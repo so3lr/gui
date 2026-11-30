@@ -13,6 +13,8 @@ const journal = [];
 let activeJob=null;
 let cancelBrowserRun=null;
 let molecule, engine = false, working = false, shown = null;
+// Browser forces: the so3lr CPU engine's kernels, or ?engine=iree for the IREE kernels.
+const browserForces = new URLSearchParams(location.search).get('engine') === 'iree' ? 'iree' : 'kernels';
 let focusIndices=null;
 let selectedAtom = null, playback = 0, toastTimeout = 0;
 let smilesRequest = null, trajectoryRequest = null, hostStatus = null, engineCheck;
@@ -432,8 +434,11 @@ byId('cancel-job').onclick=async()=>{
   try{await request('api/jobs/'+encodeURIComponent(activeJob.id)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});}
   catch(error){flash(error.message);button.disabled=false;button.textContent='Cancel run';}
 };
+// One worker serves the page's browser runs, so a model's tables are built once; a cancelled or
+// failed run ends it and the next run starts another.
+let browserWorker=null;
 function runInBrowser(structure,config) {
-  const worker=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
+  const worker=browserWorker??=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
   const cancel=byId('cancel-job');
   cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
   byId('engine-note').textContent='Loading SO3LR on this device…';
@@ -452,7 +457,9 @@ function runInBrowser(structure,config) {
     const {id,elements,coordinates}=structure;
     worker.postMessage({structure:{id,elements,coordinates},config});
   });
-  return promise.finally(()=>{worker.terminate();cancel.hidden=true;cancelBrowserRun=null;});
+  const stop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
+  return promise.then(result=>{if(!result)stop();return result;},error=>{stop();throw error;})
+    .finally(()=>{cancel.hidden=true;cancelBrowserRun=null;});
 }
 async function calculate(event) {
   event.preventDefault();if(working||!molecule||!canCalculate(molecule)||(!engine && molecule.cell))return;
@@ -465,7 +472,7 @@ async function calculate(event) {
       const {id}=await request('api/calculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...config,elements:molecule.elements,coordinates:molecule.coordinates,cell:molecule.cell,pbc:molecule.pbc})});
       await monitor({id,config,structure:molecule});
     }else{
-      config.precision='float32';
+      config.precision='float32';config.engine=browserForces;
       const result=await runInBrowser(molecule,config);
       if(!result){clearOutput();displayStructure(molecule);flash('Run cancelled.');return;}
       addResult({result,structure:molecule,config,provenance:'Browser calculation'});
@@ -647,7 +654,8 @@ function saveTrajectory() {
     if(s.conformer_count>1)meta.push('source_geometry='+(s.source_frame??1));
     if(r.md?.integrator)meta.push('integrator="'+r.md.integrator+'"');
     if(r.md?.engine)meta.push('md_engine='+r.md.engine);
-    if(r.md?.force_backend)meta.push('force_backend="'+r.md.force_backend+'"');
+    const backend=r.md?.force_backend??r.force_backend;
+    if(backend)meta.push('force_backend="'+backend+'"');
     if(Number.isFinite(r.md?.temperature))meta.push('target_temperature_K='+r.md.temperature);
     if(c.task==='md'){
       meta.push('ensemble='+(r.md?.ensemble??'NVT'));

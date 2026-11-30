@@ -4,6 +4,10 @@ import { createForceEvaluator } from './browser-force.mjs';
 import { symbols, masses } from './atomic-data.mjs';
 
 const fsInAseUnits = 0.09822694788464063;
+const backends = {
+  kernels: 'so3lr CPU-engine kernels (WebAssembly)',
+  iree: 'IREE (WebAssembly)',
+};
 const kB = 8.617330337217213e-5;
 const triples = (v) =>
   Array.from({ length: v.length / 3 }, (_, i) => Array.from(v.slice(3 * i, 3 * i + 3)));
@@ -66,7 +70,10 @@ export async function simulate(structure, config, onFrame) {
   const mass = z.map((i) => masses[i]),
     massSum = mass.reduce((a, b) => a + b, 0);
   const x = Float64Array.from(structure.coordinates.flat());
-  const evaluate = createForceEvaluator(config.model, z, config.charge);
+  const evaluate = createForceEvaluator(config.model, z, config.charge, {
+    engine: config.engine,
+    multiplicity: config.multiplicity,
+  });
   const result = {
     frames: [],
     frame_steps: [],
@@ -76,6 +83,7 @@ export async function simulate(structure, config, onFrame) {
   };
   let step = 0,
     state = await evaluate(x);
+  result.force_backend = backends[state.engine];
   function record(ke) {
     const frame = triples(x);
     result.frames.push(frame);
@@ -126,6 +134,7 @@ export async function simulate(structure, config, onFrame) {
         friction_per_fs: 0.01,
         temperature: config.temperature,
         temperature_dof: x.length - 3,
+        force_backend: result.force_backend,
       },
     });
     draw(velocity);
@@ -155,6 +164,8 @@ export async function simulate(structure, config, onFrame) {
     result.converged = maxNorm(state.forces) <= config.fmax;
     result.optimizer = 'LBFGS';
   }
+  // the system's buffers back now (a failed or cancelled run ends its worker instead)
+  await evaluate.free();
   result.coordinates = triples(x);
   result.energy = state.energy;
   result.forces = triples(state.forces);

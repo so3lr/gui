@@ -33,9 +33,12 @@ async function main() {
     assert.equal(await page.locator('#md-steps').inputValue(), '1000');
     assert.equal(await page.locator('#duration').textContent(), '1 ps');
 
-    for (const { id, model, e, f } of reference) {
+    // Both force engines against the float32 references: the so3lr CPU engine's kernels (the
+    // default) and the IREE kernels. FORCE_ENGINES=kernels (or iree) checks one.
+    const engines = (process.env.FORCE_ENGINES || 'kernels,iree').split(',');
+    for (const engine of engines) for (const { id, model, e, f } of reference) {
       const actual = await page.evaluate(
-        async ({ id, model }) => {
+        async ({ id, model, engine }) => {
           const { createForceEvaluator } = await import('./browser-force.mjs');
           const { symbols } = await import('./atomic-data.mjs');
           const inputs = await (await fetch('molecules.json')).json();
@@ -49,38 +52,61 @@ async function main() {
             'so3lr-tauri-' + model,
             structure.elements.map((el) => symbols.indexOf(el)),
             structure.charge,
+            { engine },
           );
-          const { energy, forces } = await evaluate(structure.coordinates.flat());
-          return { energy, forces: [...forces] };
+          const { energy, forces, engine: used } = await evaluate(structure.coordinates.flat());
+          return { energy, forces: [...forces], used };
         },
-        { id, model },
+        { id, model, engine },
       );
-      assert.ok(Math.abs(e - actual.energy) < 0.002, id + ' total energy (eV)');
+      const label = id + ' ' + model + ' (' + engine + ')';
+      assert.equal(actual.used, engine, label + ' engine');
+      assert.ok(Math.abs(e - actual.energy) < 0.002, label + ' total energy (eV)');
       assert.equal(f.length, actual.forces.length);
       assert.ok(
         f.every((v, i) => Math.abs(v - actual.forces[i]) < 0.001),
-        id + ' force components (eV/Å)',
+        label + ' force components (eV/Å)',
       );
     }
 
-    const promotion = await page.evaluate(async () => {
-      const {createForceEvaluator} = await import('./browser-force.mjs');
-      const {symbols} = await import('./atomic-data.mjs');
-      const structures = await (await fetch('molecules.json')).json();
-      const gc = structures.find(s => s.id === 'stacked-gc');
-      const make = () => createForceEvaluator('so3lr-tauri-l', gc.elements.map(el => symbols.indexOf(el)), gc.charge);
-      // A 1% contraction takes this geometry from 634 to 644 short-range pairs.
-      const x = gc.coordinates.flat(), contracted = x.map(v => v * 0.99);
-      const evaluate = make();
-      const original = await evaluate(x);
-      const promoted = await evaluate(contracted), fresh = await make()(contracted);
-      const restored = await evaluate(x);
-      return [[promoted, fresh], [restored, original]].map(([a,b]) => ({
-        energy: Math.abs(a.energy - b.energy),
-        force: Math.max(...a.forces.map((v,i) => Math.abs(v - b.forces[i]))),
-      }));
+    // Open shells: the CPU kernels take the multiplicity (CH3 radical, Tauri S; the reference is
+    // the so3lr CPU engine's float64 energy), the IREE kernels refuse it.
+    const radical = await page.evaluate(async () => {
+      const { createForceEvaluator } = await import('./browser-force.mjs');
+      const x = [0, 0, 0, 1.08, 0, 0, -0.54, 0.935, 0, -0.54, -0.935, 0];
+      const doublet = await createForceEvaluator('so3lr-tauri-s', [6, 1, 1, 1], 0, { multiplicity: 2 })(x);
+      let refused = false;
+      try {
+        createForceEvaluator('so3lr-tauri-s', [6, 1, 1, 1], 0, { engine: 'iree', multiplicity: 2 });
+      } catch {
+        refused = true;
+      }
+      return { energy: doublet.energy, engine: doublet.engine, refused };
     });
-    assert.ok(promotion.every(d => d.energy < 0.002 && d.force < 0.001), 'Neighbor capacity change');
+    assert.equal(radical.engine, 'kernels');
+    assert.ok(Math.abs(radical.energy - -14.5726252) < 0.002, 'CH3 doublet energy (eV)');
+    assert.ok(radical.refused, 'IREE kernels refuse open shells');
+
+    for (const engine of engines) {
+      const promotion = await page.evaluate(async (engine) => {
+        const {createForceEvaluator} = await import('./browser-force.mjs');
+        const {symbols} = await import('./atomic-data.mjs');
+        const structures = await (await fetch('molecules.json')).json();
+        const gc = structures.find(s => s.id === 'stacked-gc');
+        const make = () => createForceEvaluator('so3lr-tauri-l', gc.elements.map(el => symbols.indexOf(el)), gc.charge, {engine});
+        // A 1% contraction takes this geometry from 634 to 644 short-range pairs.
+        const x = gc.coordinates.flat(), contracted = x.map(v => v * 0.99);
+        const evaluate = make();
+        const original = await evaluate(x);
+        const promoted = await evaluate(contracted), fresh = await make()(contracted);
+        const restored = await evaluate(x);
+        return [[promoted, fresh], [restored, original]].map(([a,b]) => ({
+          energy: Math.abs(a.energy - b.energy),
+          force: Math.max(...a.forces.map((v,i) => Math.abs(v - b.forces[i]))),
+        }));
+      }, engine);
+      assert.ok(promotion.every(d => d.energy < 0.002 && d.force < 0.001), 'Neighbor capacity change (' + engine + ')');
+    }
 
     const populationError = await page.evaluate(async () => {
       const { result } = await (await fetch('ala15-paper.json')).json();
@@ -172,6 +198,7 @@ async function main() {
     await page.click('#save-trajectory');
     const torsionXYZ = await readFile(await (await torsionDownload).path(), 'utf8');
     assert.match(torsionXYZ, /optimizer="LBFGS"/);
+    assert.match(torsionXYZ, /force_backend="so3lr CPU-engine kernels \(WebAssembly\)"/);
     const lastAtoms = torsionXYZ.trim().split('\n').slice(-28).map(line => line.split(/\s+/).slice(1).map(Number));
     assert.ok(lastAtoms.every(atom => atom.length === 6 && Math.hypot(...atom.slice(3)) <= 0.01));
     // The first four atoms span the inter-ring bond in the deposited XYZ.
