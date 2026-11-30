@@ -23,4 +23,4 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 
 `reference.py` writes energies and forces from so3lr's CPU engine (`CpuSO3LR`, C++ kernels, one thread) for the library structures, perturbed and compressed geometries, charged and open-shell variants and two-atom systems, in float64, float32 or mixed precision. `build.sh check` and `build.sh native` build `check.cc`, which compares the engine against those files as WebAssembly in Node and natively. Use weights written with float64 tables (the default) for the float64 comparison. The float64 engine agrees with CpuSO3LR to 1.3e-12 eV and 9e-12 eV/Å for S, M and L. `test_browser.cjs` checks both engines against `test_data/browser_forces.json`.
 
-`benchmarks/engine-speed.mjs` (Node) and `benchmarks/engine-speed.cjs` (headless Chromium) time both engines on the library molecules and the time to a run's first forces.
+`benchmarks/engine-speed.mjs` (Node) and `benchmarks/engine-speed.cjs` (headless Chromium) time both engines on the library molecules. `benchmarks/first-forces.mjs` times a run's first forces in a fresh Node process and a second run in the same process.
