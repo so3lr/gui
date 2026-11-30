@@ -1,0 +1,15 @@
+SO3LR-Tauri S, M and L model weights, copyright 2026 Adil Kabylda.
+so3lr-tauri-{s,m,l}.bin.gz hold the 2606 pretrained weights (the same parameters as SO3LR
+revision e13d51b094bd7e2e7b8a4758aacdbafea9e82819, the one the IREE packs in
+../browser-runtime/ come from) with so3lr's repulsion, descriptor-floor and free-atom
+dispersion tables, as written by browser-engine/export_weights.py. The weights are licensed
+under CC BY-NC 4.0 (../browser-runtime/licenses/LICENSE.CC-BY-NC-4.0).
+https://github.com/general-molecular-simulations/so3lr
+https://creativecommons.org/licenses/by-nc/4.0/
+
+so3lr-engine-{sm,l}.{mjs,wasm} are the so3lr CPU engine's C++ kernels (so3lr/flash/cpp,
+MIT licensed: ../browser-runtime/licenses/SO3LR.txt) with browser-engine/engine.cc (MIT,
+this repository), compiled by Emscripten 4.0.21. They incorporate the XLA FFI API headers
+(Apache-2.0: licenses/XLA.txt) and Emscripten's runtime, musl and LLVM's libc++ and
+compiler-rt (../browser-runtime/licenses/{Emscripten,musl,LLVM}.txt). The reproducible
+build is in browser-engine/.

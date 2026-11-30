@@ -4,3 +4,5 @@ web/browser-runtime/licenses/* whitespace=-trailing-space
 web/vendor/mdtraj/dssp.mjs linguist-generated
 # Blank context lines in a unified diff contain one space.
 browser-build/*.patch whitespace=-blank-at-eol
+web/browser-engine/*.mjs linguist-generated whitespace=-trailing-space
+web/browser-engine/licenses/* whitespace=-trailing-space
