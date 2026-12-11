@@ -155,7 +155,33 @@ export async function simulate(structure, config, onFrame) {
     record(kinetic());
     const stride = Math.max(1, Math.ceil(config.steps / (config.steps > 2000 ? 1000 : 100)),
       Math.ceil(config.steps / maxFrames));
-    for (step = 1; step <= config.steps; step++) {
+    // on WebGPU the whole run stays on the GPU (webgpu-force.mjs md), reading back only the frames
+    // kept; should it stop, the steps go on here from the last frame
+    let from = 0;
+    const gpu = state.engine === 'webgpu' && config.gpuLoop !== false && config.steps > 0 ? await forces.webgpu() : null;
+    if (gpu) {
+      try {
+        const last = await gpu.md({
+          x, v: velocity, mass, thermal, dt, decay, noiseScale, seed: config.seed, from: 0, to: config.steps,
+          record: (s) => s % stride === 0,
+        }, (s, xs, vs, energy, ke) => {
+          x.set(xs);
+          velocity.set(vs);
+          step = from = s;
+          state = { energy, forces: state.forces, engine: 'webgpu' };
+          record(ke);
+        });
+        state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
+        result.md.engine = 'webgpu';
+      } catch (error) {
+        if (/same position|Non-finite/.test(error.message)) throw error;
+        console.warn('SO3LR: the MD run left the GPU (' + error.message + '); going on step by step.');
+        result.md.engine = 'webgpu-then-wasm';
+        step = from;
+        state = await evaluate(x);
+      }
+    }
+    for (step = from + 1; step <= config.steps; step++) {
       kick();
       draw(noise);
       for (let i = 0; i < x.length; i++) {

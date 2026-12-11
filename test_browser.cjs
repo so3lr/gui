@@ -35,10 +35,9 @@ async function main() {
 
     // The force engines against the float32 references: the so3lr CPU engine's kernels and the
     // IREE kernels. FORCE_ENGINES=kernels (or iree) checks one; FORCE_ENGINES=webgpu checks the
-    // WebGPU engine (the default where the browser has a GPU it can use; Tauri M only).
+    // WebGPU engine (the default where the browser has a GPU it can use).
     const engines = (process.env.FORCE_ENGINES || 'kernels,iree').split(',');
     for (const engine of engines) for (const { id, model, e, f } of reference) {
-      if (engine === 'webgpu' && model !== 'm') continue;
       const actual = await page.evaluate(
         async ({ id, model, engine }) => {
           const { createForceEvaluator } = await import('./browser-force.mjs');
