@@ -973,3 +973,275 @@ fn main(@builtin(local_invocation_index) t: u32, @builtin(subgroup_invocation_id
   OUT[wg.x * 128u + t] = select(0u, 1u, bad);
 }
 `;
+
+// ---- the pair geometry, the force sums and MD steps on the GPU ---------------------------------
+// Positions are hi + lo float32 pairs about a centre (POS, XL [N 4]); a pair's vector is
+// (hi_j - hi_i) + (lo_j - lo_i). ST [8] u32: 0 the most neighbours of an atom, 1 faults (1 two
+// atoms at one position, 2 a row longer than K, 4 a non-finite force or energy), 2 the MD step whose
+// forces FE holds, 3 the kinetic energy (float32 bits).
+const GEOM_HEAD = /* wgsl */ `
+struct Dims { n: u32, k: u32, lr: f32, l0: f32 }
+@group(0) @binding(0) var<uniform> UD: Dims;
+fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }
+`;
+
+// the rows (IDX nbr | rev | cnt, as the attention kernels read them): every atom within the cutoff,
+// ascending, one thread per atom over all atoms in tiles of 64
+export function rowsWGSL(c) {
+  return GEOM_HEAD + /* wgsl */ `
+const RC2: f32 = ${fl(c.rc * c.rc)};
+@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
+@group(0) @binding(2) var<storage, read> XL: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> IDX: array<i32>;
+@group(0) @binding(4) var<storage, read_write> ST: array<atomic<u32>, 8>;
+var<workgroup> w_hi: array<vec4f, 64>;
+var<workgroup> w_lo: array<vec4f, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let n = UD.n; let K = UD.k;
+  let i = item(wg, t);
+  let live = i < n;
+  var hi = vec3f(0.0); var lo = vec3f(0.0);
+  if (live) { hi = POS[i].xyz; lo = XL[i].xyz; }
+  var c = 0u; var close = false;
+  for (var base = 0u; base < n; base += 64u) {
+    if (base + t < n) { w_hi[t] = POS[base + t]; w_lo[t] = XL[base + t]; }
+    workgroupBarrier();
+    if (live) {
+      let m = min(64u, n - base);
+      for (var q = 0u; q < m; q++) {
+        let d = (w_hi[q].xyz - hi) + (w_lo[q].xyz - lo);
+        let r2 = dot(d, d);
+        let j = base + q;
+        if (r2 < RC2 && j != i) {
+          if (r2 < 1e-8) { close = true; }
+          if (c < K) { IDX[i * K + c] = i32(j); }
+          c += 1u;
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+  if (live) {
+    IDX[2u * n * K + i] = i32(min(c, K));
+    atomicMax(&ST[0], c);
+    if (c > K) { atomicOr(&ST[1], 2u); }
+    if (close) { atomicOr(&ST[1], 1u); }
+  }
+}
+`;
+}
+
+// per slot (one thread each): the reverse slot (i in j's row; -1 if none), what the attention kernels
+// take (P: ce rt ux uy uz), what the force sums take (SLOT: dce/dr drt/dr d(repulsion)/dr 1/r | u
+// repulsion; the repulsion half from each end), and SG zeroed for the backward to add into.
+// PT per element pair (lower Z first, both from 1): r_min + floor width, a [NK], b [NK].
+export function slotsWGSL(c) {
+  return GEOM_HEAD + /* wgsl */ `
+const RC: f32 = ${fl(c.rc)}; const INV_NC: f32 = ${fl(c.invNc)}; const W0: f32 = ${fl(c.w0)};
+const KE: f32 = ${fl(c.ke)}; const NK = ${c.nk}u; const ZM = ${c.zm}u; const PS = ${c.ps}u;
+@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
+@group(0) @binding(2) var<storage, read> XL: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> IDX: array<i32>;
+@group(0) @binding(4) var<storage, read> Z: array<u32>;
+@group(0) @binding(5) var<storage, read> PT: array<f32>;
+@group(0) @binding(6) var<storage, read_write> P: array<f32>;
+@group(0) @binding(7) var<storage, read_write> SLOT: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> SG: array<f32>;
+fn sw(x: f32, on: f32, off: f32) -> vec2f {
+  let c = (x - on) / (off - on); let p = 1.0 - c;
+  var sa = 0.0; var sb = 0.0; var da = 0.0; var db = 0.0;
+  if (p > 0.0) { sa = exp(-1.0 / p); da = -sa / (p * p) / (off - on); }
+  if (c > 0.0) { sb = exp(-1.0 / c); db = sb / (c * c) / (off - on); }
+  let den = sa + sb;
+  if (!(den > 0.0)) { return vec2f(0.0); }
+  return vec2f(sa / den, (da * sb - sa * db) / (den * den));
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let n = UD.n; let K = UD.k;
+  let a = item(wg, t);
+  if (a >= n * K) { return; }
+  for (var q = 0u; q < 5u; q++) { SG[a * 5u + q] = 0.0; }
+  let i = a / K; let k = a % K;
+  if (k >= u32(IDX[2u * n * K + i])) { return; }
+  let j = u32(IDX[a]);
+  let cj = u32(IDX[2u * n * K + j]);
+  var lo = 0u; var hi = cj;
+  while (lo < hi) {
+    let mid = (lo + hi) / 2u;
+    if (u32(IDX[j * K + mid]) < i) { lo = mid + 1u; } else { hi = mid; }
+  }
+  var rv = -1;
+  if (lo < cj) { if (u32(IDX[j * K + lo]) == i) { rv = i32(lo); } }
+  IDX[n * K + a] = rv;
+  let d = (POS[j].xyz - POS[i].xyz) + (XL[j].xyz - XL[i].xyz);
+  let r = length(d); let u = d / r;
+  let xr = r / RC; let y = (RC - r) / RC; let y2 = y * y;
+  var cut = 0.0; var dcut = 0.0;
+  if (r < RC) { cut = y2 * y * (1.0 + xr * (3.0 + 6.0 * xr)); dcut = -30.0 * xr * xr * y2 / RC; }
+  let za = Z[i]; let zb = Z[j];
+  let o = ((min(za, zb) - 1u) * ZM + max(za, zb) - 1u) * PS;
+  let dOff = PT[o];
+  var rt = r; var drt = 1.0;
+  if (r < dOff) {
+    let e2 = exp(-2.0 * max((dOff - r) / W0, 0.0));
+    let th = (1.0 - e2) / (1.0 + e2);
+    rt = dOff - W0 * th; drt = 1.0 - th * th;
+  }
+  var sc = 0.0; var dsc = 0.0;
+  for (var q = 0u; q < NK; q++) {
+    let b = PT[o + 1u + NK + q];
+    let e = PT[o + 1u + q] * exp(-b * r);
+    sc += e; dsc -= b * e;
+  }
+  let s = sw(r, 0.0, 1.5);
+  let C = 0.5 * KE * f32(za) * f32(zb);
+  let erep = C * s.x * cut * sc / r;
+  let de = C * ((s.y * cut * sc + s.x * dcut * sc + s.x * cut * dsc) / r - s.x * cut * sc / (r * r));
+  P[a * 5u] = cut * INV_NC; P[a * 5u + 1u] = rt; P[a * 5u + 2u] = u.x; P[a * 5u + 3u] = u.y; P[a * 5u + 4u] = u.z;
+  SLOT[2u * a] = vec4f(dcut * INV_NC, drt, de, 1.0 / r);
+  SLOT[2u * a + 1u] = vec4f(u, erep);
+}
+`;
+}
+
+// per atom (one thread each): its force, gathered from its own slots and their reverse slots (no
+// scatter), and its energy without the per-element offset: FE [N 4] = F, e. PA [N 8]: 5 the
+// energy's scale, 6 the scale times the energy head's bias.
+export function assembleWGSL() {
+  return GEOM_HEAD + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> IDX: array<i32>;
+@group(0) @binding(2) var<storage, read> SG: array<f32>;
+@group(0) @binding(3) var<storage, read> SLOT: array<vec4f>;
+@group(0) @binding(4) var<storage, read> HO: array<f32>;
+@group(0) @binding(5) var<storage, read> LRO: array<f32>;
+@group(0) @binding(6) var<storage, read> PA: array<f32>;
+@group(0) @binding(7) var<storage, read_write> FE: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> ST: array<atomic<u32>, 8>;
+// through its bits: Metal's fast math may drop x != x
+fn nonfinite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u; }
+// a slot's d E / d (R_j - R_i)
+fn gd(a: u32) -> vec3f {
+  let s0 = SLOT[2u * a]; let u = SLOT[2u * a + 1u].xyz;
+  let gr = SG[a * 5u] * s0.x + SG[a * 5u + 1u] * s0.y + s0.z;
+  let gu = vec3f(SG[a * 5u + 2u], SG[a * 5u + 3u], SG[a * 5u + 4u]);
+  return gr * u + (gu - dot(gu, u) * u) * s0.w;
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let n = UD.n; let K = UD.k;
+  let i = item(wg, t);
+  if (i >= n) { return; }
+  var g = vec3f(LRO[i * 8u + 5u], LRO[i * 8u + 6u], LRO[i * 8u + 7u]);
+  var e = 0.0;
+  let cnt = u32(IDX[2u * n * K + i]);
+  for (var k = 0u; k < cnt; k++) {
+    let a = i * K + k;
+    g -= gd(a);
+    e += SLOT[2u * a + 1u].w;
+    let rv = IDX[n * K + a];
+    if (rv >= 0) { g += gd(u32(IDX[a]) * K + u32(rv)); }
+  }
+  let et = PA[i * 8u + 5u] * HO[i * 4u] + PA[i * 8u + 6u] + e + LRO[i * 8u] + LRO[i * 8u + 1u];
+  FE[i] = vec4f(-g, et);
+  if (nonfinite(g.x) || nonfinite(g.y) || nonfinite(g.z) || nonfinite(et)) { atomicOr(&ST[1], 4u); }
+}
+`;
+}
+
+// One half of a BAOAB Langevin step (one workgroup), as browser-simulation.mjs takes it in float64:
+// 'B' ends step s = ST[2] (the second half kick with F(x_s), none at s = 0; the centre-of-mass
+// velocity out; the kinetic energy), 'A' starts step s + 1 (half kick, centre-of-mass velocity out;
+// half drift; friction and noise, its centre-of-mass part out; half drift) and sets ST[2] = s + 1.
+// Neither moves anything once ST[1] holds a fault, so the state stays the last good one. The noise
+// is a hash of (seed, step, atom, axis): the same whatever the steps per submission.
+export function mdWGSL(phase) {
+  return DD('MU.zero') + /* wgsl */ `
+struct MD { n: u32, seed: u32, zero: u32, pad: u32, h: f32, decay: f32, ns: f32, inv_m: f32 }
+@group(0) @binding(0) var<uniform> MU: MD;
+@group(0) @binding(1) var<storage, read_write> POS: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> XL: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> V: array<vec4f>;
+@group(0) @binding(4) var<storage, read> FE: array<vec4f>;
+@group(0) @binding(5) var<storage, read> AM: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> ST: array<atomic<u32>, 8>;
+var<workgroup> w_p: array<vec4f, 256>;
+var<workgroup> w_q: array<vec4f, 256>;
+var<workgroup> w_u: u32;
+fn pcg(v: u32) -> u32 {
+  let s = v * 747796405u + 2891336453u;
+  let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return (w >> 22u) ^ w;
+}
+fn gauss3(s: u32, i: u32) -> vec3f {
+  let key = pcg(MU.seed ^ pcg(s));
+  var g = vec3f(0.0);
+  for (var a = 0u; a < 3u; a++) {
+    let u1 = (f32(pcg(key ^ pcg(6u * i + 2u * a)) >> 8u) + 0.5) * (1.0 / 16777216.0);
+    let u2 = f32(pcg(key ^ pcg(6u * i + 2u * a + 1u)) >> 8u) * (1.0 / 16777216.0);
+    g[a] = sqrt(-2.0 * log(u1)) * cos(6.28318531 * u2);
+  }
+  return g;
+}
+fn reduce(t: u32) {
+  workgroupBarrier();
+  for (var h = 128u; h > 0u; h = h >> 1u) {
+    if (t < h) { w_p[t] += w_p[t + h]; w_q[t] += w_q[t + h]; }
+    workgroupBarrier();
+  }
+}
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) t: u32) {
+  if (t == 0u) { w_u = atomicLoad(&ST[1]); }
+  if (workgroupUniformLoad(&w_u) != 0u) { return; }
+  let n = MU.n;
+  ${phase === 'B' ? /* wgsl */ `let kick = atomicLoad(&ST[2]) > 0u;
+  var p = vec4f(0.0);
+  for (var i = t; i < n; i += 256u) {
+    var v = V[i].xyz;
+    if (kick) { v += MU.h * FE[i].xyz * AM[i].x; V[i] = vec4f(v, 0.0); }
+    p += vec4f(AM[i].z * v, 0.0);
+  }
+  w_p[t] = p; w_q[t] = vec4f(0.0);
+  reduce(t);
+  var vcm = vec3f(0.0);
+  if (kick) { vcm = w_p[0].xyz * MU.inv_m; }
+  workgroupBarrier();
+  var ke = 0.0;
+  for (var i = t; i < n; i += 256u) {
+    let v = V[i].xyz - vcm;
+    if (kick) { V[i] = vec4f(v, 0.0); }
+    ke += 0.5 * AM[i].z * dot(v, v);
+  }
+  w_p[t] = vec4f(ke, 0.0, 0.0, 0.0);
+  reduce(t);
+  if (t == 0u) { atomicStore(&ST[3], bitcast<u32>(w_p[0].x)); }` : /* wgsl */ `let s = atomicLoad(&ST[2]) + 1u;
+  var p = vec4f(0.0); var q = vec4f(0.0);
+  for (var i = t; i < n; i += 256u) {
+    let am = AM[i];
+    let v = V[i].xyz + MU.h * FE[i].xyz * am.x;
+    V[i] = vec4f(v, 0.0);
+    p += vec4f(am.z * v, 0.0);
+    q += vec4f(am.z * am.y * gauss3(s, i), 0.0);
+  }
+  w_p[t] = p; w_q[t] = q;
+  reduce(t);
+  let vcm = w_p[0].xyz * MU.inv_m; let ncm = w_q[0].xyz * MU.inv_m;
+  for (var i = t; i < n; i += 256u) {
+    let am = AM[i];
+    var v = V[i].xyz - vcm;
+    let nz = am.y * gauss3(s, i) - ncm;
+    var x = POS[i].xyz; var xl = XL[i].xyz;
+    for (var c = 0u; c < 3u; c++) {
+      var xd = dd_add(vec2f(x[c], xl[c]), vec2f(MU.h * v[c], 0.0));
+      let vc = MU.decay * v[c] + MU.ns * nz[c];
+      xd = dd_add(xd, vec2f(MU.h * vc, 0.0));
+      x[c] = xd.x; xl[c] = xd.y; v[c] = vc;
+    }
+    POS[i] = vec4f(x, 0.0); XL[i] = vec4f(xl, 0.0); V[i] = vec4f(v, 0.0);
+  }
+  if (t == 0u) { atomicStore(&ST[2], s); }`}
+}
+`;
+}

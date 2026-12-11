@@ -1,11 +1,12 @@
-// SO3LR energies and forces on the GPU through WebGPU (Tauri S, M and L). The per-atom and
-// per-pair work of the model (its attention layers, their projections and post blocks, the heads),
-// forward and backward, runs in WGSL kernels (webgpu-kernels.mjs) in float32; what is cheap or
-// wants float64 runs here: the neighbour rows, the pair geometry and the short-range repulsion,
-// and the sums making the energy and forces. The charge equilibration and the long range
-// (electrostatics and dispersion over all pairs within the long-range cutoff) run on the GPU too,
-// so one submission per evaluation goes from the pairs' geometry to its cotangents (options.lr =
-// 'js': here, in float64, between two submissions: a check).
+// SO3LR energies and forces on the GPU through WebGPU (Tauri S, M and L). Everything per atom and
+// per pair runs in WGSL kernels (webgpu-kernels.mjs) in float32: the neighbour rows, the pair
+// geometry and the short-range repulsion (positions as hi + lo float32 pairs), the model (its
+// attention layers, their projections and post blocks, the heads; forward and backward), the charge
+// equilibration and the long range (electrostatics and dispersion over all pairs within the
+// long-range cutoff), and the per-atom forces and energies; here the energy's float64 sum. One
+// submission per evaluation, one read of [N 4]. evaluate.md runs whole Langevin MD runs on the GPU,
+// many steps per submission, reading back only the frames kept. options.geometry = 'js' makes the
+// rows, geometry and force sums here in float64 (as before; options.lr = 'js' too: a check).
 //
 // The weights file is the CPU kernels' (browser-engine/export_weights.py); the tables the model
 // needs are made from it when it loads: the radial filters' (on the GPU) and the long range's
@@ -13,7 +14,7 @@
 import {
   attnBwdWGSL, attnFwdWGSL, attnOffsets, headsBwdWGSL, headsFwdWGSL, postBwdWGSL, postFwdWGSL,
   lrFinishWGSL, lrPrepWGSL, lrWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL,
-  tablesWGSL,
+  tablesWGSL, rowsWGSL, slotsWGSL, assembleWGSL, mdWGSL,
 } from './webgpu-kernels.mjs';
 
 const TABLE_INTERVALS = 4096;
@@ -21,7 +22,9 @@ const PAIR_INTERVALS = 16384;
 const KE = 14.399645351950548, HARTREE = 27.211386024367243, BOHR = 0.5291772105638411;
 const GAMMA = 0.944863062918464;
 const GAMMA_FIT = [-0.00433008, 0.24428889, 0.04125273, -0.00078893];
-const ROW_HEADROOM = 1.1, ROW_MULTIPLE = 4;
+// rows: room for 10 % more neighbours than the most an atom has (30 % in MD, where they are found
+// on the GPU between reads), in multiples of 4
+const ROW_HEADROOM = 1.1, MD_HEADROOM = 1.3, ROW_MULTIPLE = 4;
 
 // ---- the weights file (SO3LRW01, export_weights.py) -------------------------------------------
 async function fetchBytes(url) {
@@ -195,7 +198,10 @@ export function webgpuDevice() {
 const models = new Map();
 // tables: 'gpu' (double-float on the GPU, checked against float64 here at a few nodes; float64 here
 // if they differ) or 'f64' (float64 here). lr: the long range on the GPU ('gpu') or here ('js').
-export const options = { tables: 'gpu', lr: 'gpu' };
+// geometry: the rows, pair geometry and force sums on the GPU ('gpu') or here ('js', float64).
+// mdRows: the rows' width an MD run starts with (0: from the most neighbours seen; else a check of
+// the widening when they outgrow it).
+export const options = { tables: 'gpu', lr: 'gpu', geometry: 'gpu', mdRows: 0 };
 
 export function loadWebGPUModel(key) {
   if (!models.has(key)) {
@@ -458,8 +464,22 @@ async function buildModel(key) {
   await Promise.all(Object.entries({ lrPrep: lrPrepWGSL, lr: lrWGSL, lrFinish: lrFinishWGSL })
     .map(async ([name, src]) => { pipes[name] = await compile(device, src(lc), name); }));
 
+  // the rows, pair geometry, force sums and MD steps; the repulsion's per element pair table
   const sa = W.shape('nlh/a');
+  const zm = sa[0], nk = sa[2], ps = Math.ceil((1 + 2 * nk) / 4) * 4;
+  const gc = { rc, invNc: Math.fround(1 / W.num('avg_num_neighbors')), w0: W.num('pair_floor_width'), ke: KE, nk, zm, ps };
+  await Promise.all(Object.entries({ rows: rowsWGSL(gc), slots: slotsWGSL(gc), assemble: assembleWGSL(),
+    mdA: mdWGSL('A'), mdB: mdWGSL('B') }).map(async ([name, src]) => { pipes[name] = await compile(device, src, name); }));
+  const pt = new Float32Array(zm * zm * ps);
+  {
+    const ra = W.get('nlh/a'), rb = W.get('nlh/b'), rmin = W.get('nlh/rmin'), w0 = W.num('pair_floor_width');
+    for (let p = 0; p < zm * zm; p++) {
+      pt[p * ps] = rmin[p] + w0;
+      for (let q = 0; q < nk; q++) { pt[p * ps + 1 + q] = ra[p * nk + q]; pt[p * ps + 1 + nk + q] = rb[p * nk + q]; }
+    }
+  }
   return {
+    pairTable: upload(device, pt),
     key, device, pipes, d, W, L, F, NH, G, M, rc, rcLr, layers,
     heads: { hw: upload(device, hw), ht: upload(device, ht), bias: hbias }, phiNodes: upload(device, phiNodes),
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
@@ -565,7 +585,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const he = model.perElement, hb = model.heads.bias;
     for (let i = 0; i < n; i++)
       pa.set([hb[1] + he.eq[z[i]], hb[2] + he.ea[z[i]], hb[3] + he.ec[z[i]], model.lr.alphas[z[i] - 1],
-        model.lr.c6[z[i] - 1], he.scale[z[i]], 0, 0], 8 * i);
+        model.lr.c6[z[i] - 1], he.scale[z[i]], he.scale[z[i]] * hb[0], 0], 8 * i);
   }
   const lrUniform = new ArrayBuffer(16);
   new Uint32Array(lrUniform, 0, 2).set([n, 0]);
@@ -581,6 +601,11 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     POS: keep(zeros(device, n * 4)), PA: keep(upload(device, pa)), QA: keep(zeros(device, n * 4)),
     LRO: keep(zeros(device, n * 8)),
     LU: keep(upload(device, new Uint32Array(lrUniform), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
+    // positions' low parts (POS holds the high ones), forces and energies, atomic numbers, the status
+    // words (webgpu-kernels.mjs); for MD velocities, 1/m sqrt(kT/m) m, and the run's constants
+    XL: keep(zeros(device, n * 4)), FE: keep(zeros(device, n * 4)), ZB: keep(upload(device, Uint32Array.from(z))),
+    ST: keep(zeros(device, 8)), V: keep(zeros(device, n * 4)), AM: keep(zeros(device, n * 4)),
+    MU: keep(device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
   };
   const per = layers.map((_, li) => ({
     O: keep(zeros(device, n * (F + M))), XO: keep(zeros(device, n * F)), EVO: keep(zeros(device, n * M)),
@@ -592,18 +617,28 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     U: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
   }));
   const hoRead = keep(device.createBuffer({ size: Math.max(16, 16 * n), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
+  // FE [n 4] | ST [8]: one read per evaluation
+  const feRead = keep(device.createBuffer({ size: 16 * n + 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
+  // the per-element energy offsets (float64, constant)
+  let offsetSum = 0;
+  for (let i = 0; i < n; i++) offsetSum += model.perElement.offset[z[i]];
   const he = model.perElement, hb = model.heads.bias;
   const zf = Float64Array.from(z);
 
   // the rows' width K and everything sized by it
-  let K = 0, IDX = null, P = null, SG = null, sgRead = null, allRead = null, groups = null;
-  const sizeRows = (most) => {
-    K = Math.min(Math.max(ROW_MULTIPLE, Math.ceil((Math.max(most, 1) * ROW_HEADROOM) / ROW_MULTIPLE) * ROW_MULTIPLE),
+  let K = 0, IDX = null, P = null, SG = null, SLOT = null, sgRead = null, allRead = null, groups = null;
+  let most = 0;      // the most neighbours of an atom yet
+  const rowWidth = (m, headroom) =>
+    Math.min(Math.max(ROW_MULTIPLE, Math.ceil((Math.max(m, 1) * headroom) / ROW_MULTIPLE) * ROW_MULTIPLE),
       Math.max(ROW_MULTIPLE, Math.ceil((n - 1) / ROW_MULTIPLE) * ROW_MULTIPLE));
-    for (const b of [IDX, P, SG, sgRead, allRead]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
+  const sizeRows = (m, headroom = ROW_HEADROOM) => {
+    most = Math.max(most, m);
+    K = rowWidth(m, headroom);
+    for (const b of [IDX, P, SG, SLOT, sgRead, allRead]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
     IDX = keep(device.createBuffer({ size: 4 * (2 * n * K + n + 4), usage: STORAGE() }));
     P = keep(zeros(device, n * K * 5));
     SG = keep(zeros(device, n * K * 5));
+    SLOT = keep(zeros(device, n * K * 8));
     sgRead = keep(device.createBuffer({ size: 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
     // HO [n 4] | LRO [n 8] | SG [n K 5]: one read per evaluation
     allRead = keep(device.createBuffer({ size: 48 * n + 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
@@ -647,7 +682,14 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       [pipes.lr, bg(pipes.lr, [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRO])],
       [pipes.lrFinish, bg(pipes.lrFinish, [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH]), one],
     ];
-    return { f, b, l, all: [...f, ...l, ...b] };
+    // the rows and pair geometry before the model, the force sums after it
+    const wide = (items) => { const w = Math.ceil(items / 64); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
+    const rows = [pipes.rows, bg(pipes.rows, [per[0].U, buf.POS, buf.XL, IDX, buf.ST]), wide(n)];
+    const slots = [pipes.slots, bg(pipes.slots, [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT, SG]),
+      wide(n * K)];
+    const sums = [pipes.assemble, bg(pipes.assemble, [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST]),
+      wide(n)];
+    return { f, b, l, all: [...f, ...l, ...b], gpu: [rows, slots, ...f, ...l, ...b, sums] };
   }
   const gx = Math.min(n, 65535), gy = Math.ceil(n / 65535);
   const encode = (list, before, after) => {
@@ -840,8 +882,26 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     return { e, gq, ga, gc };
   }
 
+  // the GPU long range's charges, ratios and their cotangents (checks)
+  function lrInfo(ho, lro, qa) {
+    const q = new Float64Array(n), a0 = new Float64Array(n), c6 = new Float64Array(n), raw = new Float64Array(n);
+    const gq = new Float64Array(n), ga = new Float64Array(n), gc = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const pi = pa.subarray(8 * i, 8 * i + 8);
+      q[i] = qa[4 * i];
+      raw[i] = ho[4 * i + 1] + pi[0];
+      a0[i] = qa[4 * i + 1] / pi[3];
+      c6[i] = qa[4 * i + 2] / pi[4];
+      gq[i] = lro[8 * i + 2];
+      ga[i] = lro[8 * i + 3] * pi[3];
+      gc[i] = lro[8 * i + 4] * pi[4];
+    }
+    return { q, a0, c6, raw, gq, ga, gc };
+  }
+
   let busy = null;
-  const evaluate = async (positions, debug) => {
+  // the rows, geometry and force sums here (options.geometry or options.lr 'js')
+  const evaluateHost = async (positions, debug) => {
     // one evaluation at a time per system: the buffers are shared
     while (busy) await busy;
     let done;
@@ -917,22 +977,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           elr += lro[8 * i] + lro[8 * i + 1];
           for (let a = 0; a < 3; a++) gR[3 * i + a] += lro[8 * i + 5 + a];
         }
-        if (debug) {
-          const qa = await readBack(buf.QA, 4 * n);
-          const q = new Float64Array(n), a0 = new Float64Array(n), c6 = new Float64Array(n), raw = new Float64Array(n);
-          const gq = new Float64Array(n), ga = new Float64Array(n), gc = new Float64Array(n);
-          for (let i = 0; i < n; i++) {
-            const pi = pa.subarray(8 * i, 8 * i + 8);
-            q[i] = qa[4 * i];
-            raw[i] = ho[4 * i + 1] + pi[0];
-            a0[i] = qa[4 * i + 1] / pi[3];
-            c6[i] = qa[4 * i + 2] / pi[4];
-            gq[i] = lro[8 * i + 2];
-            ga[i] = lro[8 * i + 3] * pi[3];
-            gc[i] = lro[8 * i + 4] * pi[4];
-          }
-          info = { q, a0, c6, raw, gq, ga, gc };
-        }
+        if (debug) info = lrInfo(ho, lro, await readBack(buf.QA, 4 * n));
       }
       let eloc = 0;
       for (let i = 0; i < n; i++) eloc += (ho[4 * i] + hb[0]) * he.scale[z[i]] + he.offset[z[i]];
@@ -974,7 +1019,225 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     r.destroy();
     return out;
   }
+  // ---- everything on the GPU -----------------------------------------------------------------
+  const FAULT_SAME = 'Two atoms occupy the same position.';
+  const FAULT_NAN = 'Non-finite model output. Check the geometry and time step.';
+  const centroid = (x) => {
+    const c = [0, 0, 0];
+    for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) c[a] += x[3 * i + a] / n;
+    return c;
+  };
+  // positions about c as hi + lo float32 pairs
+  function putPositions(x, c) {
+    const hi = new Float32Array(4 * n), lo = new Float32Array(4 * n);
+    for (let i = 0; i < n; i++)
+      for (let a = 0; a < 3; a++) {
+        const v = x[3 * i + a] - c[a], h = Math.fround(v);
+        hi[4 * i + a] = h;
+        lo[4 * i + a] = v - h;
+      }
+    device.queue.writeBuffer(buf.POS, 0, hi);
+    device.queue.writeBuffer(buf.XL, 0, lo);
+  }
+  const clearStatus = (step = 0) => device.queue.writeBuffer(buf.ST, 0, new Uint32Array([0, 0, step, 0, 0, 0, 0, 0]));
+  const dispatch = (pass, [pipe, group, dims]) => {
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(...(dims ?? [gx, gy]));
+  };
+  const lock = async () => {
+    while (busy) await busy;
+    let done;
+    busy = new Promise((r) => (done = r));
+    return () => { busy = null; done(); };
+  };
+
+  const evaluateGPU = async (positions, debug) => {
+    const unlock = await lock();
+    try {
+      const t = [performance.now()];
+      const x = Float64Array.from(positions);
+      // the first evaluation: rows here size K (and find atoms at one position)
+      if (!IDX) rows(x);
+      putPositions(x, centroid(x));
+      let data;
+      for (;;) {
+        clearStatus();
+        encode(groups.gpu, null, (enc) => {
+          enc.copyBufferToBuffer(buf.FE, 0, feRead, 0, 16 * n);
+          enc.copyBufferToBuffer(buf.ST, 0, feRead, 16 * n, 32);
+        });
+        t.push(performance.now());
+        await feRead.mapAsync(GPUMapMode.READ);
+        t.push(performance.now());
+        data = feRead.getMappedRange().slice(0);
+        feRead.unmap();
+        const st = new Uint32Array(data, 16 * n, 8);
+        most = Math.max(most, st[0]);
+        if (st[1] & 1) throw Error(FAULT_SAME);
+        if (!(st[1] & 2)) break;
+        sizeRows(st[0]);        // a row longer than K: wider rows, the same positions again
+      }
+      const fe = new Float32Array(data, 0, 4 * n);
+      let energy = offsetSum;
+      const forces = new Float64Array(3 * n);
+      for (let i = 0; i < n; i++) {
+        energy += fe[4 * i + 3];
+        for (let a = 0; a < 3; a++) forces[3 * i + a] = fe[4 * i + a];
+      }
+      t.push(performance.now());
+      let host = t[1] - t[0], wait = 0;
+      for (let k = 1; k + 1 < t.length; k += 2) { wait += t[k + 1] - t[k]; host += t[k + 2] - t[k + 1]; }
+      evaluate.timing = { host, wait, total: t[t.length - 1] - t[0] };
+      if (!debug) return { energy, forces };
+      // the energy's parts and the long range's inputs, read again (checks)
+      const ho = await readBack(buf.HO, 4 * n), lro = await readBack(buf.LRO, 8 * n);
+      const sl = await readBack(SLOT, n * K * 8), ix = new Int32Array((await readBack(IDX, 2 * n * K + n)).buffer);
+      let eloc = 0, erep = 0, elr = 0;
+      for (let i = 0; i < n; i++) {
+        eloc += (ho[4 * i] + hb[0]) * he.scale[z[i]] + he.offset[z[i]];
+        elr += lro[8 * i] + lro[8 * i + 1];
+        for (let k = 0; k < ix[2 * n * K + i]; k++) erep += sl[(2 * (i * K + k) + 1) * 4 + 3];
+      }
+      return { energy, forces, parts: { e_loc: eloc, e_rep: erep, e_lr: elr }, ...lrInfo(ho, lro, await readBack(buf.QA, 4 * n)),
+        K, read: (b, len) => readBack(b, len), buffers: { buf, per, SG } };
+    } finally {
+      unlock();
+    }
+  };
+
+  // Langevin BAOAB MD on the GPU, as browser-simulation.mjs takes it step by step in float64.
+  // run: x, v (Å and Å per ASE time unit: step `from`'s positions and its velocities before its
+  // second half kick; at from = 0 there is none, v are the starting velocities), mass (amu), thermal
+  // (sqrt(kT/m)), dt (ASE time units), decay, noiseScale, seed, from, to, record(step). Each
+  // submission takes many steps (about 50 ms of GPU work; two in flight): per step the force
+  // evaluation, the second half kick, then the next step's half kick, drift, friction and noise and
+  // drift. Read back: the frames kept (record(step), and `to`): onFrame(step, x, v, energy, kinetic
+  // energy). Returns the last frame and its forces. A row that outgrows K (atoms crowding closer):
+  // nothing moves from that step on (webgpu-kernels.mjs mdWGSL); wider rows, the same steps again.
+  const md = async (run, onFrame) => {
+    const unlock = await lock();
+    const flight = [];
+    try {
+      const { from, to } = run;
+      const x0 = Float64Array.from(run.x);
+      if (!IDX) rows(x0);
+      if (options.mdRows) sizeRows(options.mdRows, 1);
+      else if (K < rowWidth(most, MD_HEADROOM)) sizeRows(most, MD_HEADROOM);
+      const c = centroid(x0);
+      putPositions(x0, c);
+      const v4 = new Float32Array(4 * n), am = new Float32Array(4 * n);
+      let massSum = 0;
+      for (let i = 0; i < n; i++) {
+        for (let a = 0; a < 3; a++) v4[4 * i + a] = run.v[3 * i + a];
+        am.set([1 / run.mass[i], run.thermal[i], run.mass[i], 0], 4 * i);
+        massSum += run.mass[i];
+      }
+      device.queue.writeBuffer(buf.V, 0, v4);
+      device.queue.writeBuffer(buf.AM, 0, am);
+      const mu = new ArrayBuffer(32);
+      new Uint32Array(mu, 0, 4).set([n, run.seed >>> 0, 0, 0]);
+      new Float32Array(mu, 16, 4).set([0.5 * run.dt, run.decay, run.noiseScale, 1 / massSum]);
+      device.queue.writeBuffer(buf.MU, 0, mu);
+      clearStatus(from);
+      const group = (pipe, entries) => device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
+      });
+      const stepA = [pipes.mdA, group(pipes.mdA, [[0, buf.MU], [1, buf.POS], [2, buf.XL], [3, buf.V], [4, buf.FE],
+        [5, buf.AM], [6, buf.ST]]), [1, 1]];
+      const stepB = [pipes.mdB, group(pipes.mdB, [[0, buf.MU], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST]]), [1, 1]];
+      const frameBytes = 64 * n + 32;
+      const kept = (s) => s > from && (s === to || run.record(s));
+      // the first submission: about 50 ms at the last evaluation's time (one step for large systems)
+      const perStep = (ms) => Math.max(1, Math.min(2000, Math.round(50 / ms)));
+      let next = from, per = perStep(evaluate.timing?.total ?? 10), rate = null, since = performance.now(), last = null;
+      let widened = 0;
+      const submit = () => {
+        const first = next, end = Math.min(to, first + per - 1);
+        const frames = [];
+        for (let s = first; s <= end; s++) if (kept(s)) frames.push(s);
+        // per frame POS | XL | V | FE | ST; ST at the end
+        const stage = device.createBuffer({ size: frames.length * frameBytes + 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        const enc = device.createCommandEncoder();
+        let pass = enc.beginComputePass(), f = 0;
+        for (let s = first; s <= end; s++) {
+          for (const item of groups.gpu) dispatch(pass, item);
+          dispatch(pass, stepB);
+          if (frames[f] === s) {
+            pass.end();
+            const o = f++ * frameBytes;
+            enc.copyBufferToBuffer(buf.POS, 0, stage, o, 16 * n);
+            enc.copyBufferToBuffer(buf.XL, 0, stage, o + 16 * n, 16 * n);
+            enc.copyBufferToBuffer(buf.V, 0, stage, o + 32 * n, 16 * n);
+            enc.copyBufferToBuffer(buf.FE, 0, stage, o + 48 * n, 16 * n);
+            enc.copyBufferToBuffer(buf.ST, 0, stage, o + 64 * n, 32);
+            pass = enc.beginComputePass();
+          }
+          if (s < to) dispatch(pass, stepA);
+        }
+        pass.end();
+        enc.copyBufferToBuffer(buf.ST, 0, stage, frames.length * frameBytes, 32);
+        device.queue.submit([enc.finish()]);
+        flight.push({ first, end, frames, stage, mapped: stage.mapAsync(GPUMapMode.READ).then(() => true, () => false) });
+        next = end + 1;
+      };
+      while (next <= to || flight.length) {
+        while (flight.length < 2 && next <= to) submit();
+        const b = flight.shift();
+        if (!(await b.mapped)) throw Error('The GPU did not return the MD steps.');
+        const data = b.stage.getMappedRange().slice(0);
+        b.stage.destroy();
+        // steps per submission: about 50 ms of GPU work at the rate so far
+        const now = performance.now(), ms = (now - since) / (b.end - b.first + 1);
+        since = now;
+        rate = rate === null ? ms : 0.5 * (rate + ms);
+        per = perStep(rate);
+        let fault = null;
+        for (let f = 0; f <= b.frames.length; f++) {
+          const o = f * frameBytes, so = f < b.frames.length ? o + 64 * n : o;
+          const st = new Uint32Array(data, so, 8);
+          if (st[1]) { fault = { bits: st[1], step: st[2], most: st[0] }; break; }
+          if (f === b.frames.length) break;
+          const hi = new Float32Array(data, o, 4 * n), lo = new Float32Array(data, o + 16 * n, 4 * n);
+          const vv = new Float32Array(data, o + 32 * n, 4 * n), fe = new Float32Array(data, o + 48 * n, 4 * n);
+          const xs = new Float64Array(3 * n), vs = new Float64Array(3 * n), fs = new Float64Array(3 * n);
+          let energy = offsetSum;
+          for (let i = 0; i < n; i++) {
+            energy += fe[4 * i + 3];
+            for (let a = 0; a < 3; a++) {
+              xs[3 * i + a] = hi[4 * i + a] + lo[4 * i + a] + c[a];
+              vs[3 * i + a] = vv[4 * i + a];
+              fs[3 * i + a] = fe[4 * i + a];
+            }
+          }
+          if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
+          last = { step: b.frames[f], x: xs, v: vs, energy, forces: fs };
+          onFrame(last.step, xs, vs, energy, new Float32Array(data, so + 12, 1)[0]);
+        }
+        if (fault) {
+          // void from the faulty step on: the submission in flight ends first
+          for (const q of flight) { await q.mapped; q.stage.destroy(); }
+          flight.length = 0;
+          if (fault.bits & 1) throw Error(FAULT_SAME);
+          if (fault.bits & 4) throw Error(FAULT_NAN);
+          if (++widened > 16) throw Error('The neighbour rows keep outgrowing their width.');
+          sizeRows(fault.most, MD_HEADROOM);
+          device.queue.writeBuffer(buf.ST, 0, new Uint32Array([0, 0]));
+          next = fault.step;
+        }
+      }
+      return { ...last, msPerStep: rate, widened };
+    } finally {
+      for (const q of flight) q.stage.destroy();
+      unlock();
+    }
+  };
+
+  const evaluate = (positions, debug) =>
+    options.geometry === 'js' || options.lr === 'js' ? evaluateHost(positions, debug) : evaluateGPU(positions, debug);
   evaluate.free = () => { for (const b of B) b.destroy(); B.length = 0; };
+  evaluate.md = md;
   evaluate.model = model;
   return evaluate;
 }

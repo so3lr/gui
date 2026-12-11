@@ -198,6 +198,8 @@ export function createForceEvaluator(model, species, charge, options = {}) {
     iree ??= ireeEvaluator(key, species, charge);
     return { ...(await iree(x)), engine: 'iree' };
   };
+  // the WebGPU evaluator while WebGPU serves this system (its md runs whole MD runs on the GPU), else null
+  evaluate.webgpu = async () => (engine === 'webgpu' && gpu ? gpu.catch(() => null) : null);
   // the CPU kernels' memory for this system, given back now (else when the evaluator is collected)
   evaluate.free = async () => {
     (await gpu?.catch(() => null))?.free();
