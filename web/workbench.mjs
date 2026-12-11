@@ -113,8 +113,8 @@ function withinLimits(structure) {
   const atoms=atomCount(structure);
   return structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.browser;
 }
-// Up to atomLimits.gpu atoms in the browser with Tauri M on this device's GPU, once a worker has
-// found WebGPU usable (gpuUsable: null until it answers).
+// Up to atomLimits.gpu atoms in the browser on this device's GPU, once a worker has found WebGPU
+// usable (gpuUsable: null until it answers).
 let gpuUsable=null, gpuProbe=null;
 function probeGPU() {
   if(browserForces!=='webgpu'){gpuUsable=false;return;}
@@ -126,11 +126,10 @@ function probeGPU() {
     worker.postMessage({probe:'gpu'});
   }).then(usable=>{gpuUsable=usable;updateAction();});
 }
-const selectedModel=()=>document.querySelector('input[name=potential]:checked')?.value;
 function onGPU(structure) {
   const atoms=atomCount(structure);
   return !engine && !structure.cell && structure.calculation_allowed!==false && atoms>atomLimits.browser
-    && atoms<=atomLimits.gpu && gpuUsable===true && selectedModel()==='so3lr-tauri-m';
+    && atoms<=atomLimits.gpu && gpuUsable===true;
 }
 const canCalculate=structure=>withinLimits(structure) || onGPU(structure);
 // why a structure over 256 atoms cannot run here
@@ -142,7 +141,7 @@ function largeNote(structure) {
   if(gpuUsable===null)return 'Checking this device’s GPU…';
   if(!gpuUsable)return browserForces==='webgpu'?'Structures over 256 atoms need a GPU through WebGPU, which this browser does not offer here.'
     :'Structures over 256 atoms need the WebGPU engine.';
-  return 'Structures over 256 atoms run with Tauri M.';
+  return 'Calculations support 2–256 atoms.';
 }
 function updateAction() {
   if (!molecule || working) return;
@@ -277,7 +276,7 @@ function loadMolecule(entry,config) {
   byId('md-temp').value=config?.temperature??300;
   byId('md-dt').value=config?.timestep??byId('md-dt').defaultValue;
   if(config?.precision)byId('precision').value=config.precision;
-  // over 256 atoms the browser runs Tauri M only
+  // over 256 atoms runs start with Tauri M
   const model=config?.model??entry.default_model??(atomCount(entry)>atomLimits.browser?'so3lr-tauri-m':undefined);
   const radio=Array.from(document.querySelectorAll('input[name=potential]')).find(el=>el.value===model);
   (radio??document.querySelector('input[name=potential][checked]')).checked=true;

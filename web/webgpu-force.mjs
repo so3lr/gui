@@ -1,11 +1,11 @@
-// SO3LR energies and forces on the GPU through WebGPU (Tauri M). The per-atom and per-pair work
-// of the model (three attention layers, their projections and post blocks, the heads), forward and
-// backward, runs in WGSL kernels (webgpu-kernels.mjs) in float32; what is cheap or wants float64
-// runs here: the neighbour rows, the pair geometry and the short-range repulsion, and the sums
-// making the energy and forces. The charge equilibration and the long range (electrostatics and
-// dispersion over all pairs within the long-range cutoff) run on the GPU too, so one submission
-// per evaluation goes from the pairs' geometry to its cotangents (options.lr = 'js': here, in
-// float64, between two submissions: a check).
+// SO3LR energies and forces on the GPU through WebGPU (Tauri S, M and L). The per-atom and
+// per-pair work of the model (its attention layers, their projections and post blocks, the heads),
+// forward and backward, runs in WGSL kernels (webgpu-kernels.mjs) in float32; what is cheap or
+// wants float64 runs here: the neighbour rows, the pair geometry and the short-range repulsion,
+// and the sums making the energy and forces. The charge equilibration and the long range
+// (electrostatics and dispersion over all pairs within the long-range cutoff) run on the GPU too,
+// so one submission per evaluation goes from the pairs' geometry to its cotangents (options.lr =
+// 'js': here, in float64, between two submissions: a check).
 //
 // The weights file is the CPU kernels' (browser-engine/export_weights.py); the tables the model
 // needs are made from it when it loads: the radial filters' (on the GPU) and the long range's
@@ -22,7 +22,6 @@ const KE = 14.399645351950548, HARTREE = 27.211386024367243, BOHR = 0.5291772105
 const GAMMA = 0.944863062918464;
 const GAMMA_FIT = [-0.00433008, 0.24428889, 0.04125273, -0.00078893];
 const ROW_HEADROOM = 1.1, ROW_MULTIPLE = 4;
-const PB = 8;
 
 // ---- the weights file (SO3LRW01, export_weights.py) -------------------------------------------
 async function fetchBytes(url) {
@@ -233,8 +232,13 @@ async function buildModel(key) {
   const SH = W.shape('layers_1/attention_block/spherical_filter1_layer_1/kernel')[1];
   const NB = W.num('num_radial_basis_fn');
   const HR = W.shape('layers_0/attention_block/radial_filter1_layer_1/kernel')[1];
-  if (F !== 128 || G !== 32 || degrees.length !== NH || NH * PB > 32 || M > F || SH % 4 || L < 2)
-    throw Error('The WebGPU kernels take the widths of SO3LR Tauri M only.');
+  // the attention kernels take a block of PB slots at a time: PB x NH threads (one per slot and
+  // head) fit one subgroup; their backward's hidden-layer cotangent gives each of the F threads one
+  // of the two filters' SH hidden units and half of F (F = 4 SH)
+  const PB = Math.min(8, 32 / NH);
+  if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH ||
+      !Number.isInteger(PB) || M > F || Math.max(...degrees) > 4 || L < 2)
+    throw Error('The WebGPU kernels take the SO3LR Tauri widths only (128 or 256 features, heads of 32).');
   const rc = W.num('cutoff'), rcLr = W.num('long_range_cutoff');
   const rMax = 1.05 * rc;
   const spacing = Math.fround(rMax / TABLE_INTERVALS);

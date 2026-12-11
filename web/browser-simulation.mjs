@@ -82,7 +82,7 @@ export async function simulate(structure, config, onFrame) {
   const evaluate = async (positions) => {
     const out = await forces(positions);
     if (z.length > atomLimits.browser && out.engine !== 'webgpu')
-      throw Error('Structures over 256 atoms run only with Tauri M on this device’s GPU (WebGPU).');
+      throw Error('Structures over 256 atoms run only on this device’s GPU (WebGPU).');
     return out;
   };
   evaluate.free = forces.free;

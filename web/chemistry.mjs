@@ -2,8 +2,8 @@ import {symbols} from './atomic-data.mjs';
 
 const supported = new Set(symbols.slice(1));
 
-// Browser calculations take 2-256 atoms on every engine, and up to gpuAtoms with Tauri M on the
-// device's GPU (WebGPU); imports may hold that many.
+// Browser calculations take 2-256 atoms on every engine, and up to atomLimits.gpu on the device's
+// GPU (WebGPU); imports may hold that many.
 export const atomLimits = { browser: 256, gpu: 10000 };
 
 export function validate({ elements, coordinates, charge }, maxAtoms = atomLimits.browser) {

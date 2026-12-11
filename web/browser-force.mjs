@@ -137,9 +137,9 @@ function checkOverlap(x) {
 const released = new FinalizationRegistry((free) => free());
 
 // evaluate(positions) -> {energy, forces, engine}. options.engine: 'webgpu' (default: SO3LR Tauri
-// M on the GPU, webgpu-force.mjs), 'kernels' (the so3lr CPU engine's kernels, kernel-force.mjs) or
-// 'iree'. Each next one serves when the one before cannot (engine says which ran): WebGPU needs
-// Tauri M and a GPU with the features its kernels use. options.multiplicity: 2S + 1 (WebGPU and
+// S, M or L on the GPU, webgpu-force.mjs), 'kernels' (the so3lr CPU engine's kernels,
+// kernel-force.mjs) or 'iree'. Each next one serves when the one before cannot (engine says which
+// ran): WebGPU needs a GPU with the features its kernels use. options.multiplicity: 2S + 1 (WebGPU and
 // the CPU kernels only). evaluate.free() releases this system's buffers.
 export function createForceEvaluator(model, species, charge, options = {}) {
   const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[model];
@@ -153,7 +153,7 @@ export function createForceEvaluator(model, species, charge, options = {}) {
   let gpu = null,
     iree = null,
     kernels = null,
-    engine = requested === 'webgpu' && key !== 'm' ? 'kernels' : requested;
+    engine = requested;
   const evaluate = async (x) => {
     if (engine === 'webgpu') {
       gpu ??= import('./webgpu-force.mjs').then((m) =>
