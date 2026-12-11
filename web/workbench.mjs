@@ -1,7 +1,6 @@
 import {createScene,tint} from './renderer.mjs';
 import {secondaryClasses,cartoonClasses,cartoonClass,cartoonColor,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
-import {createLibrary} from './library.mjs';
 import {parseXYZ,makePython} from './chemistry.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
@@ -14,7 +13,7 @@ const journal = [];
 let activeJob=null;
 let cancelBrowserRun=null;
 let molecule, engine = false, working = false, shown = null;
-let library, focusIndices=null;
+let focusIndices=null;
 let selectedAtom = null, playback = 0, toastTimeout = 0;
 let smilesRequest = null, trajectoryRequest = null, hostStatus = null, engineCheck;
 
@@ -241,7 +240,6 @@ function loadMolecule(entry,config) {
   setupDevices(hostStatus,config?.device??byId('device').value);
   configureMethod();
   displayStructure(entry,true);
-  library?.select(entry.id);
   updateAction();
 }
 function getSourceLink(entry){
@@ -373,7 +371,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
 }
 function lock(active) {
   working=active;
-  document.querySelectorAll('#setup input,#setup button,#setup select,.sample,.input-bar button,#runs,#starting-frame,#replay-peptide').forEach(el=>el.disabled=active);
+  document.querySelectorAll('#setup input,#setup button,#setup select,#example,.input-bar button,#runs,#starting-frame,#replay-peptide').forEach(el=>el.disabled=active);
   if(!active){configureMethod();updateAction();}
 }
 const sessionKey='so3lr-lab-active-job';
@@ -698,7 +696,12 @@ async function initialize(){
     const items=[...core,...paper].filter(canCalculate);
     const atomCount=item=>item.atom_count??item.elements.length;
     items.sort((a,b)=>atomCount(a)-atomCount(b));
-    library=createLibrary(items,item=>selectExample(item),canvas=>createScene(canvas,{interactive:false}));
+    // The examples, smallest first, in a menu above the viewer that always reads "Examples": the
+    // heading names the structure shown.
+    const picker=byId('example');
+    picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}),
+      ...items.map(item=>Object.assign(node('option',item.name+' · '+atomCount(item).toLocaleString()+' atoms'),{value:item.id,title:item.description||item.source||item.name})));
+    picker.onchange=()=>{const item=items.find(e=>e.id===picker.value);picker.value='';if(item)selectExample(item,{scroll:false});};
     let job;try{job=JSON.parse(sessionStorage.getItem(sessionKey));}catch{}
     const query=new URLSearchParams(location.search),example=query.get('example');
     const preset=items.find(item=>item.id===(example==='ala15'?'ala15_folded':example))??folded;

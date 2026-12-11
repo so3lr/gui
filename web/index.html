@@ -22,7 +22,7 @@
       <div class="input-bar">
         <button id="open-xyz" type="button" aria-haspopup="dialog">Open XYZ</button>
         <button id="open-smiles" type="button" aria-haspopup="dialog">Build from SMILES</button>
-        <a href="#library">Examples</a>
+        <label class="examples"><select id="example" aria-label="Examples"></select><em data-glyph="down"></em></label>
         <button id="open-trajectory" type="button" aria-haspopup="dialog">Open trajectory</button>
       </div>
       <div class="viewfield">
@@ -103,7 +103,6 @@
     <div class="measurements" id="measurements"></div>
     <section id="trajectory-analysis" hidden aria-label="Trajectory analysis"></section>
   </section>
-  <section id="library" class="library" aria-labelledby="library-title"><div class="row-head"><div class="library-name"><em data-glyph="library"></em><h2 id="library-title">Example library</h2></div><span id="library-count" class="library-count"></span></div><div id="molecules" class="library-grid"></div></section>
   <footer><img src="so3lr-wordmark.png" alt="SO3LR" width="980" height="252"><a href="browser-runtime/NOTICE.txt">Model license</a><a href="https://arxiv.org/abs/2611.06237" target="_blank" rel="noopener">Model paper<em data-glyph="external"></em></a></footer>
 </main>
 <dialog id="importer" aria-labelledby="import-title"><div class="dialog-head"><h2 id="import-title">Open XYZ</h2><button class="close" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
