@@ -17,7 +17,9 @@ import {
   tablesWGSL, rowsWGSL, slotsWGSL, assembleWGSL, mdWGSL,
 } from './webgpu-kernels.mjs';
 
-const TABLE_INTERVALS = 4096;
+// the radial filters' tables: 1,024 intervals (about 0.005 Å). Finer tables read more memory, and the
+// table derivative (a node difference over the spacing) loses more to float32 rounding.
+const TABLE_INTERVALS = 1024;
 const PAIR_INTERVALS = 16384;
 const KE = 14.399645351950548, HARTREE = 27.211386024367243, BOHR = 0.5291772105638411;
 const GAMMA = 0.944863062918464;
