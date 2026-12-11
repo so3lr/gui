@@ -76,10 +76,15 @@ async function smoothShown(entry){
   calm={entry,codes:smoothSecondary(series)};
   changeFrame(+byId('scrub').value);
 }
+let otherElements=null;
 function showStyle(){
   const style=byId('mode').value;
   scene.style(style);
   byId('secondary').hidden=style!=='cartoon';
+  // The cartoon draws no protein atoms: its element key lists only the other atoms' elements.
+  const key=[...byId('elements').children];
+  for(const span of key)span.style.display=style==='cartoon'&&!otherElements?.has(span.dataset.symbol)?'none':'';
+  byId('elements').hidden=key.every(span=>span.style.display==='none');
 }
 
 const analysis=createAnalysis(byId('trajectory-analysis'),{
@@ -167,18 +172,19 @@ function displayStructure(entry,fresh=false){
   const cell=focusIndices?null:entry.cell;
   byId('cell-info').hidden=!entry.cell;
   byId('cell-info').textContent=focusIndices?(entry.focus_label??'Solute')+' · '+elements.length.toLocaleString()+' of '+entry.elements.length.toLocaleString()+' atoms':'Unit cell · periodic in 3D';
-  const {residues}=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell);
+  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell),residues=loaded.residues;
+  otherElements=loaded.otherElements;
   // above 2,500 atoms only points and the cartoon draw quickly enough
   for(const option of mode.options)option.disabled=option.value==='cartoon'?!residues:large&&option.value!=='points';
   if(fresh&&residues>=10)mode.value='cartoon';
   if(mode.selectedOptions[0]?.disabled)mode.value=large?'points':'ball';
-  showStyle();
   const counts=[...new Set(elements)].sort();
   byId('elements').replaceChildren(...counts.map(symbol=>{
     const element=node('span'),swatch=node('i');swatch.style.background=tint(symbol);
-    element.title=atomNames[symbol]||symbol;
+    element.title=atomNames[symbol]||symbol;element.dataset.symbol=symbol;
     element.append(swatch,document.createTextNode(symbol));return element;
   }));
+  showStyle();
   selectedAtom=null;describeAtom();
 }
 byId('structure-scope').onchange=()=>{displayStructure(molecule);if(shown)changeFrame(+byId('scrub').value);};

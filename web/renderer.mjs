@@ -21,8 +21,6 @@ const radius = (s, mode) => mode === 'space' ? (vdw[s] ?? 1 + bondRadius(s)*0.8)
   : mode === 'wire' ? 0.17 : mode === 'sticks' ? 0.2 : s === 'H' ? 0.26 : 0.35 + 0.11*bondRadius(s);
 // half the width of a bond, Å
 const rodWidth = {ball: 0.096, wire: 0.112, sticks: 0.2, cartoon: 0.096};
-// side chains in the cartoon: sticks
-const sideRadius = 0.17;
 
 const scale = (v, a) => v.map(n => n*a);
 const minus = (a,b) => a.map((v,i) => v-b[i]);
@@ -269,8 +267,10 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
   const colorAt=i=>tint(elements[i]);
   const convert = p => basis.map(axis => inner(minus(p,origin),axis));
   const drawn=()=>mode==='cartoon'&&protein?'cartoon':mode==='cartoon'?'ball':mode;
-  const shown=i=>drawn()!=='cartoon'||protein.role[i]===0||protein.role[i]===2;
-  const radiusAt=i=>drawn()==='cartoon'?(protein.role[i]===2?sideRadius:radius(elements[i],'ball')):radius(elements[i],mode);
+  // The cartoon draws the protein as its trace alone (no side chains) and every other atom as
+  // ball and stick.
+  const shown=i=>drawn()!=='cartoon'||protein.role[i]===0;
+  const radiusAt=i=>radius(elements[i],drawn()==='cartoon'?'ball':mode);
   function current(coords) {
     if(cell){
       const view=cellGeometry(cell,coords,elements,bondRadius,elements.length<=2500);
@@ -357,14 +357,13 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
       if (style!=='space') for (const [i,j] of bonds) {
         const a=dots[i], b=dots[j];
         if (!a || !b) continue;
-        const stick=style==='cartoon'&&(protein.role[i]===2||protein.role[j]===2);
         const mx=(a.x+b.x)/2, my=(a.y+b.y)/2, mz=(a.z+b.z)/2;
         for (const end of [a,b]) {
           const dx=mx-end.x,dy=my-end.y,d=Math.hypot(dx,dy);
           if (d<0.1) continue;
           const cut=Math.min(.92,end.r*.70/d);
           items.push({a:[end.x+dx*cut,end.y+dy*cut],b:[mx+.25*dx/d,my+.25*dy/d],
-            width:end.f*(stick?sideRadius:rodWidth[style]),color:colorAt(end.i),depth:end.z+(mz-end.z)*(.5+.5*cut)});
+            width:end.f*rodWidth[style],color:colorAt(end.i),depth:end.z+(mz-end.z)*(.5+.5*cut)});
         }
       }
       if(style!=='space')for(const [p,q,i] of outside){
@@ -470,7 +469,8 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     reference=sketch;
     picked=hover=null;dipole=null;
     reset();
-    return {residues:protein?.residues??0};
+    // the elements of the atoms the cartoon still draws: those outside the protein
+    return {residues:protein?.residues??0, otherElements:new Set(elements.filter((_,i)=>!protein?.role[i]))};
   }
   function positions(coords, vector=null, nextCell=cell, classes=null) {
     cell=nextCell;dipole=vector;given=classes;
