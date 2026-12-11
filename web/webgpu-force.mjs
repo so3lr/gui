@@ -13,7 +13,7 @@
 // electrostatic pair function (here, float64). Free space only, as the other browser engines.
 import {
   attnBwdWGSL, attnFwdWGSL, attnOffsets, headsBwdWGSL, headsFwdWGSL, postBwdWGSL, postFwdWGSL,
-  lrFinishWGSL, lrPrepWGSL, lrWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL,
+  harmonicsWGSL, lrFinishWGSL, lrPrepWGSL, lrWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL,
   tablesWGSL, rowsWGSL, slotsWGSL, assembleWGSL, mdWGSL,
 } from './webgpu-kernels.mjs';
 
@@ -264,6 +264,7 @@ async function buildModel(key) {
   await Promise.all(Object.entries({
     attnFwd: attnFwdWGSL, attnBwd: attnBwdWGSL, projFwd: projFwdWGSL, projBwd: projBwdWGSL,
     postFwd: postFwdWGSL, postBwd: postBwdWGSL, headsFwd: headsFwdWGSL, headsBwd: headsBwdWGSL, tables: tablesWGSL,
+    harmonics: harmonicsWGSL,
   }).map(async ([name, src]) => { pipes[name] = await compile(device, src(d), name); }));
 
   const cdeg = degrees.map((dg) => (2 * dg + 1) ** -0.5);
@@ -467,7 +468,8 @@ async function buildModel(key) {
   // the rows, pair geometry, force sums and MD steps; the repulsion's per element pair table
   const sa = W.shape('nlh/a');
   const zm = sa[0], nk = sa[2], ps = Math.ceil((1 + 2 * nk) / 4) * 4;
-  const gc = { rc, invNc: Math.fround(1 / W.num('avg_num_neighbors')), w0: W.num('pair_floor_width'), ke: KE, nk, zm, ps };
+  const gc = { rc, invNc: Math.fround(1 / W.num('avg_num_neighbors')), w0: W.num('pair_floor_width'), ke: KE, nk, zm, ps,
+    sgs: d.M + 2 };
   await Promise.all(Object.entries({ rows: rowsWGSL(gc), slots: slotsWGSL(gc), assemble: assembleWGSL(),
     mdA: mdWGSL('A'), mdB: mdWGSL('B') }).map(async ([name, src]) => { pipes[name] = await compile(device, src, name); }));
   const pt = new Float32Array(zm * zm * ps);
@@ -626,7 +628,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const zf = Float64Array.from(z);
 
   // the rows' width K and everything sized by it
-  let K = 0, IDX = null, P = null, SG = null, SLOT = null, sgRead = null, allRead = null, groups = null;
+  // SGA: what the attention backwards add per slot (gce grt and the harmonics' cotangents); SG: gce
+  // grt gu, from SGA by the harmonics kernel
+  let K = 0, IDX = null, P = null, SG = null, SGA = null, SLOT = null, sgRead = null, allRead = null, groups = null;
   let most = 0;      // the most neighbours of an atom yet
   const rowWidth = (m, headroom) =>
     Math.min(Math.max(ROW_MULTIPLE, Math.ceil((Math.max(m, 1) * headroom) / ROW_MULTIPLE) * ROW_MULTIPLE),
@@ -634,10 +638,11 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const sizeRows = (m, headroom = ROW_HEADROOM) => {
     most = Math.max(most, m);
     K = rowWidth(m, headroom);
-    for (const b of [IDX, P, SG, SLOT, sgRead, allRead]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
+    for (const b of [IDX, P, SG, SGA, SLOT, sgRead, allRead]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
     IDX = keep(device.createBuffer({ size: 4 * (2 * n * K + n + 4), usage: STORAGE() }));
     P = keep(zeros(device, n * K * 5));
     SG = keep(zeros(device, n * K * 5));
+    SGA = keep(zeros(device, n * K * (M + 2)));
     SLOT = keep(zeros(device, n * K * 8));
     sgRead = keep(device.createBuffer({ size: 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
     // HO [n 4] | LRO [n 8] | SG [n K 5]: one read per evaluation
@@ -671,21 +676,22 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     b.push([pipes.postBwd, bg(pipes.postBwd, [per[L - 1].U, buf.GXT, buf.EVZ, per[L - 1].SAVE, lw[L - 1].postT, per[L - 1].G1])]);
     for (let li = L - 1; li >= 1; li--) {
       const y = per[li], p = per[li - 1];
-      b.push([pipes.attnBwd, bg(pipes.attnBwd, [y.U, lw[li].attn, lw[li].tab, IDX, P, y.X, p.EVO, y.G1, buf.GXA, buf.GEVA, SG])]);
+      b.push([pipes.attnBwd, bg(pipes.attnBwd, [y.U, lw[li].attn, lw[li].tab, IDX, P, y.X, p.EVO, y.G1, buf.GXA, buf.GEVA, SGA])]);
       b.push([pipes.projBwd, bg(pipes.projBwd, [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, buf.GEVA, y.GXP, y.GEVP])]);
       b.push([pipes.postBwd, bg(pipes.postBwd, [p.U, y.GXP, y.GEVP, p.SAVE, lw[li - 1].postT, p.G1])]);
     }
-    b.push([pipes.attnBwd, bg(pipes.attnBwd, [per[0].U, lw[0].attn, lw[0].tab, IDX, P, buf.X0, buf.EVZ, per[0].G1, buf.GXA, buf.GEVA, SG])]);
+    b.push([pipes.attnBwd, bg(pipes.attnBwd, [per[0].U, lw[0].attn, lw[0].tab, IDX, P, buf.X0, buf.EVZ, per[0].G1, buf.GXA, buf.GEVA, SGA])]);
     const one = [1, 1];
+    const wide = (items) => { const w = Math.ceil(items / 64); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
+    b.push([pipes.harmonics, bg(pipes.harmonics, [per[0].U, IDX, P, SGA, SG]), wide(n * K)]);
     const l = [
       [pipes.lrPrep, bg(pipes.lrPrep, [buf.LU, buf.HO, buf.PA, buf.QA]), one],
       [pipes.lr, bg(pipes.lr, [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRO])],
       [pipes.lrFinish, bg(pipes.lrFinish, [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH]), one],
     ];
     // the rows and pair geometry before the model, the force sums after it
-    const wide = (items) => { const w = Math.ceil(items / 64); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
     const rows = [pipes.rows, bg(pipes.rows, [per[0].U, buf.POS, buf.XL, IDX, buf.ST]), wide(n)];
-    const slots = [pipes.slots, bg(pipes.slots, [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT, SG]),
+    const slots = [pipes.slots, bg(pipes.slots, [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT, SGA]),
       wide(n * K)];
     const sums = [pipes.assemble, bg(pipes.assemble, [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST]),
       wide(n)];
@@ -947,7 +953,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           gh.set([he.scale[z[i]], L_.gq[i] - mq, Math.sign(apre[i]) * L_.ga[i], Math.sign(cpre[i]) * L_.gc[i]], 4 * i);
         device.queue.writeBuffer(buf.GH, 0, gh);
         info = { q, a0, c6, raw, gq: L_.gq, ga: L_.ga, gc: L_.gc };
-        encode(groups.b, (enc) => enc.clearBuffer(SG), (enc) => enc.copyBufferToBuffer(SG, 0, sgRead, 0, 20 * n * K));
+        encode(groups.b, (enc) => enc.clearBuffer(SGA), (enc) => enc.copyBufferToBuffer(SG, 0, sgRead, 0, 20 * n * K));
         t.push(performance.now());
         await sgRead.mapAsync(GPUMapMode.READ);
         t.push(performance.now());
@@ -960,7 +966,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const pos = new Float32Array(4 * n);
         for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) pos[4 * i + a] = x[3 * i + a] - c[a];
         device.queue.writeBuffer(buf.POS, 0, pos);
-        encode(groups.all, (enc) => enc.clearBuffer(SG), (enc) => {
+        encode(groups.all, (enc) => enc.clearBuffer(SGA), (enc) => {
           enc.copyBufferToBuffer(buf.HO, 0, allRead, 0, 16 * n);
           enc.copyBufferToBuffer(buf.LRO, 0, allRead, 16 * n, 32 * n);
           enc.copyBufferToBuffer(SG, 0, allRead, 48 * n, 20 * n * K);

@@ -8,7 +8,8 @@
 // projections q1 k1 v1 q2 k2 and the equivariant features ev. Forward: messages mx, mev. Backward:
 // one kernel that pulls each atom's gradients from its partners' slots (the filters are symmetric
 // in the pair; the partner's score cotangent is formed in place, its harmonics at -u by parity),
-// with no atomics. N and K (atoms, slots per atom) are run-time values; everything else is the
+// with no atomics. The backward keeps each slot's cotangent of its harmonics' values; one kernel
+// (harmonicsWGSL) turns them into the gradient in u once per evaluation, not once per layer. N and K (atoms, slots per atom) are run-time values; everything else is the
 // model's and compiled in.
 
 const YC = {
@@ -117,6 +118,41 @@ fn ylm24(ux: f32, uy: f32, uz: f32) -> array<D, 24> {
   o[23] = ds(dsu(dm(xx, dsu(xx, ds(yy, 3.0))), dm(yy, dsu(ds(xx, 3.0), yy))), ${k.e8});
   return o;
 }
+fn vm(a: f32, b: f32) -> f32 { return a * b; }
+fn vs(a: f32, s: f32) -> f32 { return a * s; }
+fn vsu(a: f32, b: f32) -> f32 { return a - b; }
+fn vcs(a: f32, c: f32) -> f32 { return a + c; }
+// the same harmonics' values alone
+fn ylm24v(ux: f32, uy: f32, uz: f32) -> array<f32, 24> {
+  let x = ux; let y = uy; let z = uz;
+  let xx = vm(x, x); let yy = vm(y, y); let zz = vm(z, z);
+  var o: array<f32, 24>;
+  o[0] = vs(y, ${k.c1});
+  o[1] = vs(z, ${k.c1});
+  o[2] = vs(x, ${k.c1});
+  o[3] = vs(vm(x, y), ${k.a2});
+  o[4] = vs(vm(y, z), ${k.a2});
+  o[5] = vs(vcs(vs(zz, 3.0), -1.0), ${k.b2});
+  o[6] = vs(vm(x, z), ${k.a2});
+  o[7] = vs(vsu(xx, yy), ${k.c2});
+  o[8] = vs(vm(y, vsu(vs(xx, 3.0), yy)), ${k.d0});
+  o[9] = vs(vm(vm(x, y), z), ${k.d1});
+  o[10] = vs(vm(y, vcs(vs(zz, 5.0), -1.0)), ${k.d2});
+  o[11] = vs(vsu(vs(vm(zz, z), 5.0), vs(z, 3.0)), ${k.d3});
+  o[12] = vs(vm(x, vcs(vs(zz, 5.0), -1.0)), ${k.d2});
+  o[13] = vs(vm(vsu(xx, yy), z), ${k.d5});
+  o[14] = vs(vm(x, vsu(xx, vs(yy, 3.0))), ${k.d0});
+  o[15] = vs(vm(vm(x, y), vsu(xx, yy)), ${k.e0});
+  o[16] = vs(vm(vm(y, vsu(vs(xx, 3.0), yy)), z), ${k.e1});
+  o[17] = vs(vm(vm(x, y), vcs(vs(zz, 7.0), -1.0)), ${k.e2});
+  o[18] = vs(vm(y, vsu(vs(vm(zz, z), 7.0), vs(z, 3.0))), ${k.e3});
+  o[19] = vs(vcs(vsu(vs(vm(zz, zz), 35.0), vs(zz, 30.0)), 3.0), ${k.e4});
+  o[20] = vs(vm(x, vsu(vs(vm(zz, z), 7.0), vs(z, 3.0))), ${k.e3});
+  o[21] = vs(vm(vsu(xx, yy), vcs(vs(zz, 7.0), -1.0)), ${k.e6});
+  o[22] = vs(vm(vm(x, vsu(xx, vs(yy, 3.0))), z), ${k.e1});
+  o[23] = vs(vsu(vm(xx, vsu(xx, vs(yy, 3.0))), vm(yy, vsu(vs(xx, 3.0), yy))), ${k.e8});
+  return o;
+}
 `;
 }
 
@@ -164,7 +200,7 @@ fn radial(rt: f32, f: u32) -> vec4f {
 };
 
 // slot meta, ev differences and harmonics of PB slots from base (workgroup memory)
-function stage1(withDY) {
+function stage1() {
   return /* wgsl */ `
     if (t < PB) {
       let k = base + t; let a = i * K + k; let ok = k < cnt;
@@ -181,9 +217,9 @@ function stage1(withDY) {
     if (t >= F - PB) {
       let q = t - (F - PB); let a = i * K + base + q;
       if (base + q < cnt) {
-        let Y = ylm24(P[a * 5u + 2u], P[a * 5u + 3u], P[a * 5u + 4u]);
-        for (var m = 0u; m < M; m++) { let yd = Y[YCA[m]]; w_y[q * M + m] = yd.v;${withDY ? ' w_dy[q * M + m] = yd.g;' : ''} }
-      } else { for (var m = 0u; m < M; m++) { w_y[q * M + m] = 0.0;${withDY ? ' w_dy[q * M + m] = vec3f(0.0);' : ''} } }
+        let Y = ylm24v(P[a * 5u + 2u], P[a * 5u + 3u], P[a * 5u + 4u]);
+        for (var m = 0u; m < M; m++) { w_y[q * M + m] = Y[YCA[m]]; }
+      } else { for (var m = 0u; m < M; m++) { w_y[q * M + m] = 0.0; } }
     }
     workgroupBarrier();`;
 }
@@ -249,7 +285,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   if (t == 0u) { w_cnt = u32(IDX[2u * N * K + i]); }
   let cnt = workgroupUniformLoad(&w_cnt);
   var mx = 0.0; var mev = 0.0;
-  for (var base = 0u; base < cnt; base += PB) {${stage1(false)}${stage2_3.replace('STAGE2_EXTRA', '').replace('Z_STORE', '')}
+  for (var base = 0u; base < cnt; base += PB) {${stage1()}${stage2_3.replace('STAGE2_EXTRA', '').replace('Z_STORE', '')}
     for (var q = 0u; q < PB; q++) {
       if (base + q < cnt) {
         let j = w_j[q]; let ce = w_ce[q];${MATVEC}
@@ -276,13 +312,14 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 }
 
 // GI = gmx [N F] | gmev [N M];  GX = gq1 gk1 gv1 gq2 gk2 [N 5F];  GEV [N M];
-// SG (added to): gce grt gux guy guz per slot
+// SGA (added to): gce grt and the cotangents of the M harmonics per slot (stride 2 + M)
 export function attnBwdWGSL(d) {
   // the harmonics' parity per column: Y(-u) = (-1)^l Y(u) (components 0-2: l = 1, 3-7: 2, 8-14: 3, 15-23: 4)
   const deg = (c) => (c < 3 ? 1 : c < 8 ? 2 : c < 15 ? 3 : 4);
   const par = d.yc.map((c) => (deg(c) % 2 ? '-1.0' : '1.0'));
   return common(d) + ATTN_COMMON(d) + /* wgsl */ `
 var<private> PAR: array<f32, ${d.M}> = array<f32, ${d.M}>(${par.join(', ')});
+const SGS = ${d.M + 2}u;
 @group(0) @binding(1) var<storage, read> W: array<f32>;
 @group(0) @binding(2) var<storage, read> TAB: array<f32>;
 @group(0) @binding(3) var<storage, read> IDX: array<i32>;
@@ -301,7 +338,6 @@ var<workgroup> w_ce: array<f32, PB>;
 var<workgroup> w_rt: array<f32, PB>;
 var<workgroup> w_diff: array<f32, ${d.PB * d.M}>;
 var<workgroup> w_y: array<f32, ${d.PB * d.M}>;
-var<workgroup> w_dy: array<vec3f, ${d.PB * d.M}>;
 var<workgroup> w_c: array<f32, ${d.PB * d.NH}>;
 var<workgroup> w_ga2: array<vec2f, ${d.PB * d.NH}>;   // (own, partner) harmonic score cotangents
 var<workgroup> w_h: array<f32, ${d.PB * 2 * d.SH}>;
@@ -330,7 +366,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   if (t == 0u) { w_cnt = u32(IDX[2u * N * K + i]); }
   let cnt = workgroupUniformLoad(&w_cnt);
   var gq1 = 0.0; var gk1 = 0.0; var gv1 = 0.0; var gq2 = 0.0; var gk2 = 0.0; var gev = 0.0;
-  for (var base = 0u; base < cnt; base += PB) {${stage1(true)}${stage2_3.replace('STAGE2_EXTRA', `
+  for (var base = 0u; base < cnt; base += PB) {${stage1()}${stage2_3.replace('STAGE2_EXTRA', `
     else if (t >= 32u && t < 32u + PB * NH) {
       // the harmonic score cotangents of this slot (own: gmev_i . Y(u)) and of the partner's (gmev_p . Y(-u))
       let q = (t - 32u) / NH; let e = (t - 32u) % NH; let k = base + q;
@@ -394,19 +430,21 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       }
       w_gc[t] = s;
     } else if (t >= 64u && t < 64u + PB) {
-      // this slot's own geometry cotangents, added to the other layers': gce, grt and gu
+      // this slot's own geometry cotangents, added to the other layers': gce and grt
       let q = t - 64u; let k = base + q;
       if (k < cnt) {
         let a = i * K + k;
         var grt = 0.0; var gce = 0.0;
         for (var e = 0u; e < NH; e++) { let hd = w_hd[q * NH + e]; grt += hd.x; gce += hd.y; }
-        var gu = vec3f(0.0);
-        for (var m = 0u; m < M; m++) { gu += (w_hd[q * NH + MDA[m]].z * w_gmevi[m]) * w_dy[q * M + m]; }
-        SG[a * 5u] += gce; SG[a * 5u + 1u] += grt;
-        SG[a * 5u + 2u] += gu.x; SG[a * 5u + 3u] += gu.y; SG[a * 5u + 4u] += gu.z;
+        SG[a * SGS] += gce; SG[a * SGS + 1u] += grt;
       }
     }
     workgroupBarrier();
+    // and the cotangents of its harmonics' values (harmonicsWGSL takes them to u)
+    for (var idx = t; idx < PB * M; idx += F) {
+      let q = idx / M; let m = idx % M;
+      if (base + q < cnt) { SG[(i * K + base + q) * SGS + 2u + m] += w_hd[q * NH + MDA[m]].z * w_gmevi[m]; }
+    }
     if (t < M) {
       let e = MDA[t]; let cd = -2.0 * W[OCDEG + e];
       for (var q = 0u; q < PB; q++) { gev += cd * w_diff[q * M + t] * w_gc[q * NH + e]; }
@@ -416,6 +454,33 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   GX[(i * 5u + 0u) * F + f] = gq1; GX[(i * 5u + 1u) * F + f] = gk1; GX[(i * 5u + 2u) * F + f] = gv1;
   GX[(i * 5u + 3u) * F + f] = gq2; GX[(i * 5u + 4u) * F + f] = gk2;
   if (t < M) { GEV[i * M + t] = gev; }
+}
+`;
+}
+
+// per slot (one thread each): the gradient in u of its harmonics, contracted with the cotangents
+// the attention backwards left (SGA: gce grt gY[M], stride 2 + M), giving SG's gce grt gu
+export function harmonicsWGSL(d) {
+  return common(d) + /* wgsl */ `
+const SGS = ${d.M + 2}u;
+@group(0) @binding(1) var<storage, read> IDX: array<i32>;
+@group(0) @binding(2) var<storage, read> P: array<f32>;
+@group(0) @binding(3) var<storage, read> SGA: array<f32>;
+@group(0) @binding(4) var<storage, read_write> SG: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let N = UD.n; let K = UD.k;
+  let a = (wg.x + wg.y * 65535u) * 64u + t;
+  if (a >= N * K) { return; }
+  let i = a / K; let k = a % K;
+  var gu = vec3f(0.0); var gce = 0.0; var grt = 0.0;
+  if (k < u32(IDX[2u * N * K + i])) {
+    gce = SGA[a * SGS]; grt = SGA[a * SGS + 1u];
+    let Y = ylm24(P[a * 5u + 2u], P[a * 5u + 3u], P[a * 5u + 4u]);
+    for (var m = 0u; m < M; m++) { gu += SGA[a * SGS + 2u + m] * Y[YCA[m]].g; }
+  }
+  SG[a * 5u] = gce; SG[a * 5u + 1u] = grt;
+  SG[a * 5u + 2u] = gu.x; SG[a * 5u + 3u] = gu.y; SG[a * 5u + 4u] = gu.z;
 }
 `;
 }
@@ -1039,7 +1104,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 export function slotsWGSL(c) {
   return GEOM_HEAD + /* wgsl */ `
 const RC: f32 = ${fl(c.rc)}; const INV_NC: f32 = ${fl(c.invNc)}; const W0: f32 = ${fl(c.w0)};
-const KE: f32 = ${fl(c.ke)}; const NK = ${c.nk}u; const ZM = ${c.zm}u; const PS = ${c.ps}u;
+const KE: f32 = ${fl(c.ke)}; const NK = ${c.nk}u; const ZM = ${c.zm}u; const PS = ${c.ps}u; const SGS = ${c.sgs}u;
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read> XL: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> IDX: array<i32>;
@@ -1062,7 +1127,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let n = UD.n; let K = UD.k;
   let a = item(wg, t);
   if (a >= n * K) { return; }
-  for (var q = 0u; q < 5u; q++) { SG[a * 5u + q] = 0.0; }
+  for (var q = 0u; q < SGS; q++) { SG[a * SGS + q] = 0.0; }
   let i = a / K; let k = a % K;
   if (k >= u32(IDX[2u * n * K + i])) { return; }
   let j = u32(IDX[a]);
