@@ -208,7 +208,7 @@ function displayStructure(entry,fresh=false){
   const cell=focusIndices?null:entry.cell;
   byId('cell-info').hidden=!entry.cell;
   byId('cell-info').textContent=focusIndices?(entry.focus_label??'Solute')+' · '+elements.length.toLocaleString()+' of '+entry.elements.length.toLocaleString()+' atoms':'Unit cell · periodic in 3D';
-  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices}),residues=loaded.residues;
+  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil}),residues=loaded.residues;
   otherElements=loaded.otherElements;
   // above 2,500 atoms only points and the cartoon draw quickly enough
   for(const option of mode.options)option.disabled=option.value==='cartoon'?!residues:large&&option.value!=='points';
@@ -757,7 +757,7 @@ async function initialize(){
     Object.assign(folded,{recording:'ala15-paper.json',default_task:'md',source_url:'https://arxiv.org/html/2611.06237v1'});
     // Ala15 with a protonated lysine at either end, two runs shown side by side
     const pair=core.find(s=>s.id==='ala15_lys_pair');
-    if(pair)Object.assign(pair,{recording:'ala15-lys-pair.json',default_task:'md',view:'as-given'});
+    if(pair)Object.assign(pair,{recording:'ala15-lys-pair.json',default_task:'md',view:'as-given',cartoon_coil:.6});
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; calculations on it keep the size limits
     const items=[...core,...paper].filter(item=>item.recording||withinLimits(item));
