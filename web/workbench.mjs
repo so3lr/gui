@@ -197,8 +197,8 @@ function visiblePositions(entry,coords,cell) {
     return shift?coords[i].map((v,k)=>v+shift.reduce((sum,s,j)=>sum+s*cell[j][k],0)):coords[i];
   });
 }
-// A new structure opens in the cartoon when it has a chain of ten residues or more; `fresh` is
-// false when the same structure is shown again (another scope, after a run).
+// The cartoon is offered, and a new structure opens in it, only for a chain of ten residues or
+// more; `fresh` is false when the same structure is shown again (another scope, after a run).
 function displayStructure(entry,fresh=false){
   const focused=byId('structure-scope').value==='solute';
   const range=entry.focus_range;
@@ -211,7 +211,7 @@ function displayStructure(entry,fresh=false){
   const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil}),residues=loaded.residues;
   otherElements=loaded.otherElements;
   // above 2,500 atoms only points and the cartoon draw quickly enough
-  for(const option of mode.options)option.disabled=option.value==='cartoon'?!residues:large&&option.value!=='points';
+  for(const option of mode.options)option.disabled=option.value==='cartoon'?residues<10:large&&option.value!=='points';
   if(fresh&&residues>=10)mode.value='cartoon';
   if(mode.selectedOptions[0]?.disabled)mode.value=large?'points':'ball';
   const counts=[...new Set(elements)].sort();
