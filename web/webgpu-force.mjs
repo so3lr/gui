@@ -239,11 +239,12 @@ async function buildModel(key) {
   const NB = W.num('num_radial_basis_fn');
   const HR = W.shape('layers_0/attention_block/radial_filter1_layer_1/kernel')[1];
   // the attention kernels take a block of PB slots at a time: PB x NH threads (one per slot and
-  // head) fit one subgroup; their backward's hidden-layer cotangent gives each of the F threads one
-  // of the two filters' SH hidden units and half of F (F = 4 SH)
+  // head) fit one subgroup, as four-slot vectors (PB 4 or 8); their backward's hidden-layer
+  // cotangent gives each of the F threads one of the two filters' SH hidden units and half of F
+  // (F = 4 SH)
   const PB = Math.min(8, 32 / NH);
   if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH ||
-      !Number.isInteger(PB) || PB % 4 || M > F || Math.max(...degrees) > 4 || L < 2)
+      !Number.isInteger(PB) || (PB !== 4 && PB !== 8) || M > F || Math.max(...degrees) > 4 || L < 2)
     throw Error('The WebGPU kernels take the SO3LR Tauri widths only (128 or 256 features, heads of 32).');
   const rc = W.num('cutoff'), rcLr = W.num('long_range_cutoff');
   const rMax = 1.05 * rc;
