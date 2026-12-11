@@ -197,8 +197,8 @@ function visiblePositions(entry,coords,cell) {
     return shift?coords[i].map((v,k)=>v+shift.reduce((sum,s,j)=>sum+s*cell[j][k],0)):coords[i];
   });
 }
-// A new structure opens in the cartoon when it has a chain of ten residues or more; `fresh` is
-// false when the same structure is shown again (another scope, after a run).
+// The cartoon is offered, and a new structure opens in it, only for a chain of ten residues or
+// more; `fresh` is false when the same structure is shown again (another scope, after a run).
 function displayStructure(entry,fresh=false){
   const focused=byId('structure-scope').value==='solute';
   const range=entry.focus_range;
@@ -211,7 +211,7 @@ function displayStructure(entry,fresh=false){
   const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil}),residues=loaded.residues;
   otherElements=loaded.otherElements;
   // above 2,500 atoms only points and the cartoon draw quickly enough
-  for(const option of mode.options)option.disabled=option.value==='cartoon'?!residues:large&&option.value!=='points';
+  for(const option of mode.options)option.disabled=option.value==='cartoon'?residues<10:large&&option.value!=='points';
   if(fresh&&residues>=10)mode.value='cartoon';
   if(mode.selectedOptions[0]?.disabled)mode.value=large?'points':'ball';
   const counts=[...new Set(elements)].sort();
@@ -262,7 +262,8 @@ function loadMolecule(entry,config) {
   byId('molecular-info').replaceChildren(document.createTextNode(prettyFormula(entry.formula)),node('span','·'),document.createTextNode(entry.elements.length+' atoms'));
   byId('charge').value=config?.charge??entry.charge;
   byId('method').querySelector('[value=md]').disabled=!!entry.cell;
-  const requestedTask=config?.task??entry.default_task;
+  // molecular dynamics unless the example or a restored run asks otherwise; periodic cells optimize
+  const requestedTask=config?.task??entry.default_task??'md';
   byId('method').value=requestedTask==='md' && !entry.cell?'md':'relax';
   byId('environment').closest('.property').hidden=!entry.cell;
   byId('scope-control').hidden=!(entry.focus_range||entry.focus_indices);
@@ -758,6 +759,10 @@ async function initialize(){
     // Ala15 with a protonated lysine at either end, two runs shown side by side
     const pair=core.find(s=>s.id==='ala15_lys_pair');
     if(pair)Object.assign(pair,{recording:'ala15-lys-pair.json',default_task:'md',view:'as-given',cartoon_coil:.6});
+    // the opening page: Ala15 to the left of that pair, three runs side by side
+    const trio=core.find(s=>s.id==='polyala_trio');
+    if(trio)Object.assign(trio,{recording:'polyala-trio.json',default_task:'md',view:'as-given',cartoon_coil:.6});
+    const landing=trio??folded;
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; calculations on it keep the size limits
     const items=[...core,...paper].filter(item=>item.recording||withinLimits(item));
@@ -770,7 +775,7 @@ async function initialize(){
     picker.onchange=()=>{const item=items.find(e=>e.id===picker.value);picker.value='';if(item)selectExample(item,{scroll:false});};
     let job;try{job=JSON.parse(sessionStorage.getItem(sessionKey));}catch{}
     const query=new URLSearchParams(location.search),example=query.get('example');
-    const preset=items.find(item=>item.id===(example==='ala15'?'ala15_folded':example))??folded;
+    const preset=items.find(item=>item.id===(example==='ala15'?'ala15_folded':example))??landing;
     const startup=job?.id?Promise.resolve():selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example});
     const online=await engineCheck;
     if(!engine)byId('smiles-help').textContent='Build a 3D starting geometry with explicit hydrogens in your browser. Use @ or @@ to specify a chiral center.';
@@ -780,7 +785,7 @@ async function initialize(){
       loadMolecule(job.structure,job.config);lock(true);byId('action').textContent='Calculating…';
       try{await monitor(job);}catch(e){byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
       finally{lock(false);}
-    }else if(!molecule){loadMolecule(folded);await selectExample(preset,{scroll:false});}
+    }else if(!molecule){loadMolecule(landing);await selectExample(preset,{scroll:false});}
 
   }catch(err){byId('engine-note').textContent='Could not load workspace';flash(err.message);}
 }

@@ -20,6 +20,11 @@ async function main() {
     await page.goto(process.env.TEST_URL || 'http://localhost:8000/gui/');
     await page.locator('#scrub').waitFor({ state: 'visible' });
     assert.equal(await page.locator('#trajectory-name').textContent(), 'Saved 500 ps trajectory');
+    assert.match(await page.locator('#molecular-info').textContent(), /522 atoms/);
+    // The opening three peptides need a GPU to run; the checks below use Ala15 (162 atoms).
+    await page.goto(new URL('?example=ala15', page.url()).href);
+    await page.locator('#scrub').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#trajectory-name').textContent(), 'Saved 500 ps trajectory');
     assert.equal(await page.locator('#action').textContent(), 'Run dynamics');
     await page.getByRole('button', { name: 'Open trajectory' }).click();
     const importer = page.getByRole('dialog', { name: 'Open trajectory' });
@@ -30,8 +35,8 @@ async function main() {
     const selectedModel = page.locator('input[name=potential]:checked');
     assert.equal(await selectedModel.inputValue(), 'so3lr-tauri-m');
     assert.match(await page.locator('#provenance').textContent(), /Tauri M/);
-    assert.equal(await page.locator('#md-steps').inputValue(), '1000');
-    assert.equal(await page.locator('#duration').textContent(), '1 ps');
+    assert.equal(await page.locator('#md-steps').inputValue(), '10000');
+    assert.equal(await page.locator('#duration').textContent(), '10 ps');
 
     // The force engines against the float32 references: the so3lr CPU engine's kernels and the
     // IREE kernels. FORCE_ENGINES=kernels (or iree) checks one; FORCE_ENGINES=webgpu checks the
@@ -190,6 +195,8 @@ async function main() {
     assert.equal(await selectedModel.inputValue(), 'so3lr-tauri-m');
     await page.goto(new URL('?example=paper-benchmark-torsionnet500', page.url()).href);
     await page.locator('#action:not(:disabled)').waitFor();
+    assert.equal(await page.locator('#method').inputValue(), 'md');
+    await page.selectOption('#method', 'relax');
     assert.equal(await page.locator('#force-limit').inputValue(), '0.01');
     assert.equal(await page.locator('#max-steps').inputValue(), '2000');
     assert.ok(await page.locator('#setup').evaluate(form => form.checkValidity()));
