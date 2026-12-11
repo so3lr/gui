@@ -24,6 +24,22 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      # Browsers keep each published file for 10 minutes, so right after a deploy a cached
+      # script could meet the new page (and fail on an element it no longer has). Every script
+      # and stylesheet URL names this commit, so a page loads only the files published with it.
+      - name: Name script and stylesheet URLs with the commit
+        run: |
+          python3 - "${GITHUB_SHA::12}" <<'EOF'
+          import pathlib, re, sys
+          ref = re.compile(r"""(["'])((?:\./)?[\w./-]+\.(?:mjs|css))\1""")
+          for path in pathlib.Path('web').rglob('*'):
+              if path.suffix in ('.mjs', '.html'):
+                  text = path.read_text()
+                  stamped = ref.sub(lambda m: f'{m[1]}{m[2]}?v={sys.argv[1]}{m[1]}', text)
+                  if stamped != text:
+                      path.write_text(stamped)
+                      print('stamped', path)
+          EOF
       # The client and its on-device models are published, at https://so3lr.github.io/gui/.
       - uses: actions/upload-pages-artifact@v3
         with:
