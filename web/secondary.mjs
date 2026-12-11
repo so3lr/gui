@@ -10,9 +10,10 @@ export const secondaryClasses = {
   E: {name:'β-strand', color:'#25868c'}, B: {name:'β-bridge', color:'#ac5878'},
 };
 
-// The cartoon's classes and colours: bends and isolated bridges are drawn as coil, and coil is
-// lighter than in the analysis plots because the viewer's background is dark.
-export const cartoonClass = code => 'HGIET'.includes(code) ? code : 'C';
+// The cartoon's classes and colours: it shows α- and 3₁₀-helices and draws everything else as
+// coil, lighter than in the analysis plots because the viewer's background is dark.
+export const cartoonClasses = ['H', 'G'];
+export const cartoonClass = code => cartoonClasses.includes(code) ? code : 'C';
 export const cartoonColor = code => code === 'C' ? '#a3a8b0' : secondaryClasses[code].color;
 
 // Residues are N–CA–C(=O): CA an sp3 carbon bonded to one nitrogen and one carbonyl carbon (a
@@ -88,7 +89,7 @@ export function findBackbone(elements, links) {
 
 // Calmer playback of a trajectory: each residue takes the class most common in the five frames
 // around it (its own on a tie), then changes class only to one that lasts five frames. On the
-// Ala15 recording this cuts the residues that change per frame from 2.6 to 0.5 and keeps 88% of
+// Ala15 recording this cuts the residues that change per frame from 2.5 to 0.5 and keeps 88% of
 // the per-frame classes. Takes DSSP codes, one string per frame; returns cartoon classes.
 export function smoothSecondary(series, half = 2, dwell = 5) {
   const frames = series.map(codes => Array.from(codes, cartoonClass)), F = frames.length;

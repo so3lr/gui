@@ -178,7 +178,7 @@ function rod(ctx, a, b, width, color, fade=0, fog=null) {
 
 // The cartoon of each chain: a spline through the CA atoms (and the caps' carbons at either
 // end), oriented by each residue's C=O, with an elliptical cross-section: flat ribbons for
-// helices, flat arrows for strands, thin tubes elsewhere. Returns rings of vertices and normals
+// helices, flat arrows for strands (when the classes include them), thin tubes elsewhere. Returns rings of vertices and normals
 // (K per ring) in the scene's axes; rings marked `back` close an arrow's base.
 const sections = {H:[1.25,.26], G:[1.25,.26], I:[1.25,.26], E:[1.05,.3], T:[.3,.3], C:[.3,.3]};
 const smooth = t => t<=0?0:t>=1?1:t*t*(3-2*t);

@@ -1,5 +1,5 @@
 import {createScene,tint} from './renderer.mjs';
-import {secondaryClasses,cartoonClass,cartoonColor,smoothSecondary} from './secondary.mjs';
+import {secondaryClasses,cartoonClasses,cartoonClass,cartoonColor,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
 import {createLibrary} from './library.mjs';
 import {parseXYZ,makePython} from './chemistry.mjs';
@@ -54,13 +54,14 @@ async function request(route,options) {
 }
 mountGlyphs();
 const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary});
-// Residues per class of the frame shown, in the cartoon's colours.
+// Residues in each helix class of the frame shown, in the cartoon's colours; both classes stay
+// listed when a frame has none.
 function showSecondary(codes){
   const counts={};
   for(const code of codes){const k=cartoonClass(code);counts[k]=(counts[k]||0)+1;}
-  byId('secondary').replaceChildren(...['H','G','I','E','T','C'].filter(k=>counts[k]).map(k=>{
+  byId('secondary').replaceChildren(...cartoonClasses.map(k=>{
     const item=node('span'),swatch=node('i');swatch.style.background=cartoonColor(k);
-    item.append(swatch,document.createTextNode(secondaryClasses[k].name+' '),node('b',String(counts[k])));
+    item.append(swatch,document.createTextNode(secondaryClasses[k].name+' '),node('b',String(counts[k]??0)));
     return item;
   }));
 }
@@ -678,6 +679,9 @@ function setupDevices(status,requested='auto') {
   picker.title=engine?'Available for '+precision+' on this host: '+devices.map(d=>d.name).join(', '):'Device requested in exported Python jobs';
 }
 async function initialize(){
+  // DSSP (42 kB) loads with the examples, so the opening recording's helices are coloured from
+  // its first frames instead of after the structure has appeared.
+  loadDssp().catch(()=>{});
   try{
     const local=['/','/index.html'].includes(location.pathname) && ['127.0.0.1','localhost','[::1]'].includes(location.hostname);
     engineCheck=(local?request('api/status').catch(()=>null):Promise.resolve(null)).then(status=>{
