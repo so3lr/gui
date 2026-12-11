@@ -1,5 +1,5 @@
 import {createScene,tint} from './renderer.mjs';
-import {secondaryClasses,cartoonClass,cartoonColor} from './secondary.mjs';
+import {secondaryClasses,cartoonClass,cartoonColor,smoothSecondary} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
 import {createLibrary} from './library.mjs';
 import {parseXYZ,makePython} from './chemistry.mjs';
@@ -63,6 +63,18 @@ function showSecondary(codes){
     item.append(swatch,document.createTextNode(secondaryClasses[k].name+' '),node('b',String(counts[k])));
     return item;
   }));
+}
+// The cartoon's classes for each frame of the trajectory shown, smoothed so that playback does
+// not flicker; the analysis plots keep each frame's own DSSP.
+let calm=null;
+async function smoothShown(entry){
+  calm=null;
+  const r=entry.result;
+  if(r.frames.length<3)return;
+  const series=await scene.secondarySeries(r.frames.map((c,k)=>visiblePositions(molecule,c,r.cells?.[k]??molecule.cell)));
+  if(!series||shown!==entry)return;
+  calm={entry,codes:smoothSecondary(series)};
+  changeFrame(+byId('scrub').value);
 }
 function showStyle(){
   const style=byId('mode').value;
@@ -308,7 +320,9 @@ function changeFrame(index) {
   const stabilize=molecule.id==='ala15_folded'||data.analysis?.peptide?.residue_count===15;
   const view=stabilize?alignedView(coords,data.frames[0],molecule.elements,vector)
     :{positions:visiblePositions(molecule,coords,cell),vector};
-  scene.positions(view.positions,byId('dipole-toggle').checked?view.vector:null,focusIndices?null:cell);
+  const classes=calm?.entry===shown?calm.codes[index]:null;
+  scene.positions(view.positions,byId('dipole-toggle').checked?view.vector:null,focusIndices?null:cell,classes);
+  byId('secondary').title=classes?'Secondary structure (DSSP), smoothed over neighbouring frames for playback':'Secondary structure of this frame (DSSP)';
   analysis.frame(index);
   const step=data.frame_steps?.[index]??index, last=data.frame_steps?.at(-1)??(data.frames.length-1);
   const time=data.times_fs?.[index];
@@ -353,6 +367,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   byId('animate').disabled=!multi;
   analysis.load(r);
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
+  smoothShown(entry).catch(()=>{});
   changeFrame(initialFrame);
 }
 function lock(active) {

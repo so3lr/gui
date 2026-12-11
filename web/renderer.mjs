@@ -262,6 +262,8 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
   // the protein found at load (null without one, or with a cell), its links, and per frame
   // its DSSP codes and cartoon
   let protein=null, topology=[], codes=null, tubes=null, fresh=false;
+  // classes the caller gives for this frame (a smoothed trajectory), in place of its own DSSP
+  let given=null;
   // the background far atoms fade toward
   let fog=null;
   const colorAt=i=>tint(elements[i]);
@@ -416,7 +418,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     // The cartoon's faces as shaded polygons, each with its depth for the painter's sort.
     function ribbons(project) {
       if (fresh) {
-        const next=assignSecondary(protein,sketch);
+        const next=given?.length===protein.residues?given:assignSecondary(protein,sketch);
         if (next) {fresh=false;if(next!==codes){codes=next;onSecondary?.(codes);}}
       }
       if (!tubes) {
@@ -462,7 +464,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     if(cell)origin=lattice(cell).cart([.5,.5,.5]);
     topology=cell?[]:neighbors(elements,coords);
     protein=cell?null:findBackbone(elements,topology);
-    codes=null;fog=null;
+    codes=null;fog=null;given=null;
     if (protein) loadDssp().then(()=>{if(!disposed){fresh=true;tubes=null;draw();}}).catch(()=>{});
     current(coords);
     reference=sketch;
@@ -470,12 +472,19 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     reset();
     return {residues:protein?.residues??0};
   }
-  function positions(coords, vector=null, nextCell=cell) {
-    cell=nextCell;dipole=vector;
+  function positions(coords, vector=null, nextCell=cell, classes=null) {
+    cell=nextCell;dipole=vector;given=classes;
     if(cell)origin=lattice(cell).cart([.5,.5,.5]);
     if (coords.length!==elements.length) throw new Error('The atom count changed between frames.');
     current(coords);
     draw();
+  }
+  // DSSP codes of each frame (coordinates as given to load), or null without a protein
+  async function secondarySeries(frames) {
+    const chain=protein;
+    if (!chain) return null;
+    await loadDssp();
+    return frames.map(f=>assignSecondary(chain,f));
   }
   function style(name) {
     if (!['ball','sticks','space','wire','points','cartoon'].includes(name)) return;
@@ -570,5 +579,5 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
   const resize=new ResizeObserver(draw);
   resize.observe(canvas);
   function dispose() {disposed=true;resize.disconnect();events.abort();dots=[];}
-  return {load,positions,style,zoom,reset,dispose};
+  return {load,positions,secondarySeries,style,zoom,reset,dispose};
 }
