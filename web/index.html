@@ -20,15 +20,15 @@
   <div class="desk">
     <section class="viewer" id="viewer" aria-labelledby="structure-title">
       <div class="input-bar">
+        <label class="examples"><select id="example" aria-label="Examples"></select><em data-glyph="down"></em></label>
         <button id="open-xyz" type="button" aria-haspopup="dialog">Open XYZ</button>
         <button id="open-smiles" type="button" aria-haspopup="dialog">Build from SMILES</button>
-        <a href="#library">Examples</a>
         <button id="open-trajectory" type="button" aria-haspopup="dialog">Open trajectory</button>
       </div>
       <div class="viewfield">
         <div class="view-heading"><div><h1 id="structure-title" aria-live="polite">Ala15</h1><div class="formula-line" id="molecular-info"></div><p id="view-status" hidden></p></div>
           <div class="view-options">
-            <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="ball">Ball &amp; stick</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
+            <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="cartoon">Cartoon</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
           </div>
         </div>
         <canvas id="structure" tabindex="0" aria-label="Interactive molecule. Drag to rotate, scroll to zoom, and click an atom to inspect it. With the viewer focused, use the bracket keys to select the previous or next atom."></canvas>
@@ -39,6 +39,7 @@
       </div>
       <div class="view-foot">
         <div id="elements" class="elements"></div>
+        <div id="secondary" class="elements secondary" aria-label="Secondary structure (DSSP)" title="Secondary structure of this frame (DSSP)" hidden></div>
         <label class="scope-picker" id="scope-control" hidden>Show <select id="structure-scope"><option value="solute">Solute</option><option value="cell">Full cell</option></select></label>
         <span id="cell-info" hidden></span>
         <label id="dipole-control" hidden><input id="dipole-toggle" type="checkbox"><span id="dipole-label">Dipole</span></label>
@@ -102,7 +103,6 @@
     <div class="measurements" id="measurements"></div>
     <section id="trajectory-analysis" hidden aria-label="Trajectory analysis"></section>
   </section>
-  <section id="library" class="library" aria-labelledby="library-title"><div class="row-head"><div class="library-name"><em data-glyph="library"></em><h2 id="library-title">Example library</h2></div><span id="library-count" class="library-count"></span></div><div id="molecules" class="library-grid"></div></section>
   <footer><img src="so3lr-wordmark.png" alt="SO3LR" width="980" height="252"><a href="browser-runtime/NOTICE.txt">Model license</a><a href="https://arxiv.org/abs/2611.06237" target="_blank" rel="noopener">Model paper<em data-glyph="external"></em></a></footer>
 </main>
 <dialog id="importer" aria-labelledby="import-title"><div class="dialog-head"><h2 id="import-title">Open XYZ</h2><button class="close" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>

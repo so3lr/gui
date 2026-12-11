@@ -24,7 +24,9 @@ Playback advances at 30 saved frames per second at 1×. Use the speed selector b
 
 ## Find an example
 
-Choose **Examples** above the viewer. Each card shows the structure name, its source, and the atom count. Choose **Points** in the viewer to see atoms as colored points.
+Choose **Examples**, first in the bar above the viewer; each entry gives the structure's name and atom count. The menu at the top right of the viewer sets how atoms are drawn: ball and stick, sticks, space-filling, wireframe or colored points.
+
+Peptides and proteins also have **Cartoon**, which opens first for chains of ten residues or more, Ala15 among them. The viewer finds the chain from bonds alone and assigns each frame's secondary structure with DSSP, as the trajectory analysis does: α- and 3₁₀-helices are drawn as ribbons in the analysis plots' colors and everything else as a plain tube, without side chains; other molecules, such as water or a ligand, stay ball and stick. The legend under the viewer counts the residues in each helix for the frame shown. Saved trajectories are smoothed for playback, so the cartoon does not flicker: each residue takes the most common class in the five frames around it and changes only to a class that lasts five frames. The analysis plots keep each frame's own DSSP, and a running calculation shows each frame's own.
 
 ## Enter your own structure
 
@@ -60,6 +62,6 @@ The core molecular inputs include aspirin imported from the SMILES `CC(=O)Oc1ccc
 
 The browser SMILES builder uses OpenChemLib 9.25.1 (BSD-3-Clause), bundled with its licence in `web/vendor/openchemlib/`; `resources.json` keeps only its `cod/` and `forcefield/` entries. [OpenChemLib](https://github.com/cheminfo/openchemlib-js)
 
-Kabylda and coauthors released the Tauri paper data under CC BY 4.0. The library includes representative geometries for larger benchmark collections. The catalog identifies the selected archive members and frames. Additional upstream attributions are listed in the coverage notes. The header and favicon use the orbital mark from the SO3LR documentation. [Zenodo release](https://doi.org/10.5281/zenodo.22920714) · [Molecular benchmark catalog](web/paper-catalog.json) · [Coverage and upstream credits](benchmarks/paper-examples.md) · [SO3LR documentation](https://so3lr.github.io/)
+Kabylda and coauthors released the Tauri paper data under CC BY 4.0. The examples include representative geometries for larger benchmark collections. The catalog identifies the selected archive members and frames. Additional upstream attributions are listed in the coverage notes. The header and favicon use the orbital mark from the SO3LR documentation. [Zenodo release](https://doi.org/10.5281/zenodo.22920714) · [Molecular benchmark catalog](web/paper-catalog.json) · [Coverage and upstream credits](benchmarks/paper-examples.md) · [SO3LR documentation](https://so3lr.github.io/)
 
 The model is pinned to SO3LR 0.2.0 at commit `e13d51b094bd7e2e7b8a4758aacdbafea9e82819`. Upstream code is MIT-licensed. The Tauri model weights are licensed under CC BY-NC 4.0. [SO3LR source](https://github.com/general-molecular-simulations/so3lr/tree/e13d51b094bd7e2e7b8a4758aacdbafea9e82819) · [Upstream notices](https://github.com/general-molecular-simulations/so3lr/blob/e13d51b094bd7e2e7b8a4758aacdbafea9e82819/NOTICES.md) · [SO3LR Tauri paper and supporting information](https://arxiv.org/html/2611.06237v1)

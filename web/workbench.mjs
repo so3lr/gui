@@ -1,6 +1,6 @@
 import {createScene,tint} from './renderer.mjs';
+import {secondaryClasses,cartoonClasses,cartoonClass,cartoonColor,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
-import {createLibrary} from './library.mjs';
 import {parseXYZ,makePython} from './chemistry.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
@@ -13,7 +13,7 @@ const journal = [];
 let activeJob=null;
 let cancelBrowserRun=null;
 let molecule, engine = false, working = false, shown = null;
-let library, focusIndices=null;
+let focusIndices=null;
 let selectedAtom = null, playback = 0, toastTimeout = 0;
 let smilesRequest = null, trajectoryRequest = null, hostStatus = null, engineCheck;
 
@@ -52,7 +52,40 @@ async function request(route,options) {
   return response.json();
 }
 mountGlyphs();
-const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();}});
+const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary});
+// Residues in each helix class of the frame shown, in the cartoon's colours; both classes stay
+// listed when a frame has none.
+function showSecondary(codes){
+  const counts={};
+  for(const code of codes){const k=cartoonClass(code);counts[k]=(counts[k]||0)+1;}
+  byId('secondary').replaceChildren(...cartoonClasses.map(k=>{
+    const item=node('span'),swatch=node('i');swatch.style.background=cartoonColor(k);
+    item.append(swatch,document.createTextNode(secondaryClasses[k].name+' '),node('b',String(counts[k]??0)));
+    return item;
+  }));
+}
+// The cartoon's classes for each frame of the trajectory shown, smoothed so that playback does
+// not flicker; the analysis plots keep each frame's own DSSP.
+let calm=null;
+async function smoothShown(entry){
+  calm=null;
+  const r=entry.result;
+  if(r.frames.length<3)return;
+  const series=await scene.secondarySeries(r.frames.map((c,k)=>visiblePositions(molecule,c,r.cells?.[k]??molecule.cell)));
+  if(!series||shown!==entry)return;
+  calm={entry,codes:smoothSecondary(series)};
+  changeFrame(+byId('scrub').value);
+}
+let otherElements=null;
+function showStyle(){
+  const style=byId('mode').value;
+  scene.style(style);
+  byId('secondary').hidden=style!=='cartoon';
+  // The cartoon draws no protein atoms: its element key lists only the other atoms' elements.
+  const key=[...byId('elements').children];
+  for(const span of key)span.style.display=style==='cartoon'&&!otherElements?.has(span.dataset.symbol)?'none':'';
+  byId('elements').hidden=key.every(span=>span.style.display==='none');
+}
 
 const analysis=createAnalysis(byId('trajectory-analysis'),{
   onFrame(index){if(shown){haltPlayback();changeFrame(index);}},
@@ -128,24 +161,30 @@ function visiblePositions(entry,coords,cell) {
     return shift?coords[i].map((v,k)=>v+shift.reduce((sum,s,j)=>sum+s*cell[j][k],0)):coords[i];
   });
 }
-function displayStructure(entry){
+// A new structure opens in the cartoon when it has a chain of ten residues or more; `fresh` is
+// false when the same structure is shown again (another scope, after a run).
+function displayStructure(entry,fresh=false){
   const focused=byId('structure-scope').value==='solute';
   const range=entry.focus_range;
   focusIndices=focused?(entry.focus_indices??(range?Array.from({length:range[1]-range[0]},(_,i)=>range[0]+i):null)):null;
   const elements=focusIndices?focusIndices.map(i=>entry.elements[i]):entry.elements, large=elements.length>2500;
   const mode=byId('mode');
-  if(large)mode.value='points';
-  mode.disabled=large;
   const cell=focusIndices?null:entry.cell;
   byId('cell-info').hidden=!entry.cell;
   byId('cell-info').textContent=focusIndices?(entry.focus_label??'Solute')+' · '+elements.length.toLocaleString()+' of '+entry.elements.length.toLocaleString()+' atoms':'Unit cell · periodic in 3D';
-  scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell);scene.style(mode.value);
+  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell),residues=loaded.residues;
+  otherElements=loaded.otherElements;
+  // above 2,500 atoms only points and the cartoon draw quickly enough
+  for(const option of mode.options)option.disabled=option.value==='cartoon'?!residues:large&&option.value!=='points';
+  if(fresh&&residues>=10)mode.value='cartoon';
+  if(mode.selectedOptions[0]?.disabled)mode.value=large?'points':'ball';
   const counts=[...new Set(elements)].sort();
   byId('elements').replaceChildren(...counts.map(symbol=>{
     const element=node('span'),swatch=node('i');swatch.style.background=tint(symbol);
-    element.title=atomNames[symbol]||symbol;
+    element.title=atomNames[symbol]||symbol;element.dataset.symbol=symbol;
     element.append(swatch,document.createTextNode(symbol));return element;
   }));
+  showStyle();
   selectedAtom=null;describeAtom();
 }
 byId('structure-scope').onchange=()=>{displayStructure(molecule);if(shown)changeFrame(+byId('scrub').value);};
@@ -206,8 +245,7 @@ function loadMolecule(entry,config) {
   (radio??document.querySelector('input[name=potential][checked]')).checked=true;
   setupDevices(hostStatus,config?.device??byId('device').value);
   configureMethod();
-  displayStructure(entry);
-  library?.select(entry.id);
+  displayStructure(entry,true);
   updateAction();
 }
 function getSourceLink(entry){
@@ -287,7 +325,9 @@ function changeFrame(index) {
   const stabilize=molecule.id==='ala15_folded'||data.analysis?.peptide?.residue_count===15;
   const view=stabilize?alignedView(coords,data.frames[0],molecule.elements,vector)
     :{positions:visiblePositions(molecule,coords,cell),vector};
-  scene.positions(view.positions,byId('dipole-toggle').checked?view.vector:null,focusIndices?null:cell);
+  const classes=calm?.entry===shown?calm.codes[index]:null;
+  scene.positions(view.positions,byId('dipole-toggle').checked?view.vector:null,focusIndices?null:cell,classes);
+  byId('secondary').title=classes?'Secondary structure (DSSP), smoothed over neighbouring frames for playback':'Secondary structure of this frame (DSSP)';
   analysis.frame(index);
   const step=data.frame_steps?.[index]??index, last=data.frame_steps?.at(-1)??(data.frames.length-1);
   const time=data.times_fs?.[index];
@@ -332,11 +372,12 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   byId('animate').disabled=!multi;
   analysis.load(r);
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
+  smoothShown(entry).catch(()=>{});
   changeFrame(initialFrame);
 }
 function lock(active) {
   working=active;
-  document.querySelectorAll('#setup input,#setup button,#setup select,.sample,.input-bar button,#runs,#starting-frame,#replay-peptide').forEach(el=>el.disabled=active);
+  document.querySelectorAll('#setup input,#setup button,#setup select,#example,.input-bar button,#runs,#starting-frame,#replay-peptide').forEach(el=>el.disabled=active);
   if(!active){configureMethod();updateAction();}
 }
 const sessionKey='so3lr-lab-active-job';
@@ -487,7 +528,7 @@ byId('setup').oninput=event=>{
 };
 byId('python').onclick=saveScript;
 byId('dipole-toggle').onchange=()=>{if(shown)changeFrame(+byId('scrub').value);};
-byId('mode').onchange=()=>scene.style(byId('mode').value);
+byId('mode').onchange=showStyle;
 byId('larger').onclick=()=>scene.zoom(1.18);byId('smaller').onclick=()=>scene.zoom(1/1.18);
 byId('reset').onclick=()=>scene.reset();
 function expand(open) {
@@ -642,6 +683,9 @@ function setupDevices(status,requested='auto') {
   picker.title=engine?'Available for '+precision+' on this host: '+devices.map(d=>d.name).join(', '):'Device requested in exported Python jobs';
 }
 async function initialize(){
+  // DSSP (42 kB) loads with the examples, so the opening recording's helices are coloured from
+  // its first frames instead of after the structure has appeared.
+  loadDssp().catch(()=>{});
   try{
     const local=['/','/index.html'].includes(location.pathname) && ['127.0.0.1','localhost','[::1]'].includes(location.hostname);
     engineCheck=(local?request('api/status').catch(()=>null):Promise.resolve(null)).then(status=>{
@@ -658,7 +702,12 @@ async function initialize(){
     const items=[...core,...paper].filter(canCalculate);
     const atomCount=item=>item.atom_count??item.elements.length;
     items.sort((a,b)=>atomCount(a)-atomCount(b));
-    library=createLibrary(items,item=>selectExample(item),canvas=>createScene(canvas,{interactive:false}));
+    // The examples, smallest first, in a menu above the viewer that always reads "Examples": the
+    // heading names the structure shown.
+    const picker=byId('example');
+    picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}),
+      ...items.map(item=>Object.assign(node('option',item.name+' · '+atomCount(item).toLocaleString()+' atoms'),{value:item.id,title:item.description||item.source||item.name})));
+    picker.onchange=()=>{const item=items.find(e=>e.id===picker.value);picker.value='';if(item)selectExample(item,{scroll:false});};
     let job;try{job=JSON.parse(sessionStorage.getItem(sessionKey));}catch{}
     const query=new URLSearchParams(location.search),example=query.get('example');
     const preset=items.find(item=>item.id===(example==='ala15'?'ala15_folded':example))??folded;
