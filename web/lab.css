@@ -44,7 +44,7 @@ nav button:hover,.references a:hover,footer a:hover,.execution-note button:hover
 .camera button:hover{background:#464b52}.camera .glyph{width:16px;height:16px}.camera b{height:16px;width:1px;background:#52575f;margin:0 4px}
 .view-foot{min-height:45px;padding:8px 20px;justify-content:space-between;gap:10px;border-top:1px solid #3c3f45;background:#222529}
 .elements{gap:14px;flex-wrap:wrap}.elements span,.gesture{display:inline-flex;align-items:center;gap:6px;color:#cacdd2;font: .76rem var(--mono)}
-.elements i{width:8px;height:8px;border-radius:100%;box-shadow:0 0 0 1px #fff2}.gesture{font-size:.73rem;color:#afb4bb}.gesture .glyph{width:13px;height:13px}
+.elements i{width:8px;height:8px;border-radius:100%;box-shadow:0 0 0 1px #fff2}.secondary{margin-right:auto}.secondary i{width:13px;height:6px;border-radius:2px}.secondary b{font-weight:400;color:#8d939c}.gesture{font-size:.73rem;color:#afb4bb}.gesture .glyph{width:13px;height:13px}
 .atom-pick{position:absolute;bottom:17px;left:20px;border:1px solid #60666f;color:#e1e5ed;background:#2c2f35fa;padding:6px 9px;border-radius:6px;font:.75rem var(--mono)}
 .viewer.expanded{position:fixed;inset:0;z-index:8;border-radius:0}.viewer.expanded .viewfield{min-height:0}body.focus-mode{overflow:hidden}
 .settings,.result{background:#fff;border:1px solid var(--line)}

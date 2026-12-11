@@ -28,7 +28,7 @@
       <div class="viewfield">
         <div class="view-heading"><div><h1 id="structure-title" aria-live="polite">Ala15</h1><div class="formula-line" id="molecular-info"></div><p id="view-status" hidden></p></div>
           <div class="view-options">
-            <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="ball">Ball &amp; stick</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
+            <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="cartoon">Cartoon</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
           </div>
         </div>
         <canvas id="structure" tabindex="0" aria-label="Interactive molecule. Drag to rotate, scroll to zoom, and click an atom to inspect it. With the viewer focused, use the bracket keys to select the previous or next atom."></canvas>
@@ -39,6 +39,7 @@
       </div>
       <div class="view-foot">
         <div id="elements" class="elements"></div>
+        <div id="secondary" class="elements secondary" aria-label="Secondary structure (DSSP)" title="Secondary structure of this frame (DSSP)" hidden></div>
         <label class="scope-picker" id="scope-control" hidden>Show <select id="structure-scope"><option value="solute">Solute</option><option value="cell">Full cell</option></select></label>
         <span id="cell-info" hidden></span>
         <label id="dipole-control" hidden><input id="dipole-toggle" type="checkbox"><span id="dipole-label">Dipole</span></label>

@@ -1,10 +1,4 @@
-// Eight-state DSSP, as returned by the analysis service. C is the original blank code.
-const classes = {
-  H: {name:'α-helix', color:'#c95715'}, G: {name:'3₁₀-helix', color:'#2879b3'},
-  T: {name:'Turn', color:'#308451'}, C: {name:'Coil', color:'#686b70'},
-  S: {name:'Bend', color:'#a77a18'}, I: {name:'π-helix', color:'#8e5ab0'},
-  E: {name:'β-strand', color:'#25868c'}, B: {name:'β-bridge', color:'#ac5878'},
-};
+import {secondaryClasses as classes} from './secondary.mjs';
 const svgNS = 'http://www.w3.org/2000/svg';
 function element(tag,cls,text) {
   const el=document.createElement(tag);

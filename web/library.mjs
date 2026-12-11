@@ -15,7 +15,8 @@ export function createLibrary(items, choose, preview) {
       const im=new Image();im.alt='';im.loading='lazy';im.src='paper-data/previews/'+item.id+'.webp';thumb.append(im);
     }else{
       const canvas=document.createElement('canvas');canvas.setAttribute('aria-hidden','true');thumb.append(canvas);
-      const scene=preview(canvas);scene.load(item.elements,item.coordinates,item.cell);
+      const scene=preview(canvas);
+      if(scene.load(item.elements,item.coordinates,item.cell).residues>=10)scene.style('cartoon');
     }
     btn.onclick=()=>choose(item);
   }

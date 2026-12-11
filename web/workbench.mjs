@@ -1,4 +1,5 @@
 import {createScene,tint} from './renderer.mjs';
+import {secondaryClasses,cartoonClass,cartoonColor} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
 import {createLibrary} from './library.mjs';
 import {parseXYZ,makePython} from './chemistry.mjs';
@@ -52,7 +53,22 @@ async function request(route,options) {
   return response.json();
 }
 mountGlyphs();
-const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();}});
+const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary});
+// Residues per class of the frame shown, in the cartoon's colours.
+function showSecondary(codes){
+  const counts={};
+  for(const code of codes){const k=cartoonClass(code);counts[k]=(counts[k]||0)+1;}
+  byId('secondary').replaceChildren(...['H','G','I','E','T','C'].filter(k=>counts[k]).map(k=>{
+    const item=node('span'),swatch=node('i');swatch.style.background=cartoonColor(k);
+    item.append(swatch,document.createTextNode(secondaryClasses[k].name+' '),node('b',String(counts[k])));
+    return item;
+  }));
+}
+function showStyle(){
+  const style=byId('mode').value;
+  scene.style(style);
+  byId('secondary').hidden=style!=='cartoon';
+}
 
 const analysis=createAnalysis(byId('trajectory-analysis'),{
   onFrame(index){if(shown){haltPlayback();changeFrame(index);}},
@@ -128,18 +144,23 @@ function visiblePositions(entry,coords,cell) {
     return shift?coords[i].map((v,k)=>v+shift.reduce((sum,s,j)=>sum+s*cell[j][k],0)):coords[i];
   });
 }
-function displayStructure(entry){
+// A new structure opens in the cartoon when it has a chain of ten residues or more; `fresh` is
+// false when the same structure is shown again (another scope, after a run).
+function displayStructure(entry,fresh=false){
   const focused=byId('structure-scope').value==='solute';
   const range=entry.focus_range;
   focusIndices=focused?(entry.focus_indices??(range?Array.from({length:range[1]-range[0]},(_,i)=>range[0]+i):null)):null;
   const elements=focusIndices?focusIndices.map(i=>entry.elements[i]):entry.elements, large=elements.length>2500;
   const mode=byId('mode');
-  if(large)mode.value='points';
-  mode.disabled=large;
   const cell=focusIndices?null:entry.cell;
   byId('cell-info').hidden=!entry.cell;
   byId('cell-info').textContent=focusIndices?(entry.focus_label??'Solute')+' · '+elements.length.toLocaleString()+' of '+entry.elements.length.toLocaleString()+' atoms':'Unit cell · periodic in 3D';
-  scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell);scene.style(mode.value);
+  const {residues}=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell);
+  // above 2,500 atoms only points and the cartoon draw quickly enough
+  for(const option of mode.options)option.disabled=option.value==='cartoon'?!residues:large&&option.value!=='points';
+  if(fresh&&residues>=10)mode.value='cartoon';
+  if(mode.selectedOptions[0]?.disabled)mode.value=large?'points':'ball';
+  showStyle();
   const counts=[...new Set(elements)].sort();
   byId('elements').replaceChildren(...counts.map(symbol=>{
     const element=node('span'),swatch=node('i');swatch.style.background=tint(symbol);
@@ -206,7 +227,7 @@ function loadMolecule(entry,config) {
   (radio??document.querySelector('input[name=potential][checked]')).checked=true;
   setupDevices(hostStatus,config?.device??byId('device').value);
   configureMethod();
-  displayStructure(entry);
+  displayStructure(entry,true);
   library?.select(entry.id);
   updateAction();
 }
@@ -487,7 +508,7 @@ byId('setup').oninput=event=>{
 };
 byId('python').onclick=saveScript;
 byId('dipole-toggle').onchange=()=>{if(shown)changeFrame(+byId('scrub').value);};
-byId('mode').onchange=()=>scene.style(byId('mode').value);
+byId('mode').onchange=showStyle;
 byId('larger').onclick=()=>scene.zoom(1.18);byId('smaller').onclick=()=>scene.zoom(1/1.18);
 byId('reset').onclick=()=>scene.reset();
 function expand(open) {
