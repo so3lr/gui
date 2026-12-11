@@ -243,7 +243,7 @@ async function buildModel(key) {
   // of the two filters' SH hidden units and half of F (F = 4 SH)
   const PB = Math.min(8, 32 / NH);
   if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH ||
-      !Number.isInteger(PB) || M > F || Math.max(...degrees) > 4 || L < 2)
+      !Number.isInteger(PB) || PB % 4 || M > F || Math.max(...degrees) > 4 || L < 2)
     throw Error('The WebGPU kernels take the SO3LR Tauri widths only (128 or 256 features, heads of 32).');
   const rc = W.num('cutoff'), rcLr = W.num('long_range_cutoff');
   const rMax = 1.05 * rc;

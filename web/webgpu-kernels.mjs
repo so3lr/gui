@@ -251,6 +251,7 @@ const MATVEC = /* wgsl */ `
 // IDX = nbr [N K] | rev [N K] | cnt [N];  P = ce rt ux uy uz per slot;  X = q1 k1 v1 q2 k2 per atom
 // O = mx [N F] | mev [N M]
 export function attnFwdWGSL(d) {
+  const q4s = [...Array(d.PB / 4).keys()];
   return common(d) + ATTN_COMMON(d) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> W: array<f32>;
 @group(0) @binding(2) var<storage, read> TAB: array<f32>;
@@ -267,9 +268,10 @@ var<workgroup> w_rt: array<f32, PB>;
 var<workgroup> w_diff: array<f32, ${d.PB * d.M}>;
 var<workgroup> w_y: array<f32, ${d.PB * d.M}>;
 var<workgroup> w_c: array<f32, ${d.PB * d.NH}>;
-var<workgroup> w_h: array<f32, ${d.PB * 2 * d.SH}>;
+var<workgroup> w_hv: array<vec4f, ${d.PB * 2 * d.SH / 4}>;   // [filter][s][slot / 4]
 var<workgroup> w_a2: array<f32, ${d.PB * d.NH}>;
 var<workgroup> w_cnt: u32;
+const PB4 = ${d.PB / 4}u;
 
 @compute @workgroup_size(${d.F})
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
@@ -278,19 +280,42 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   if (i >= N) { return; }
   let f = t; let h = t / G;
   let q1f = X[(i * 5u + 0u) * F + f]; let q2f = X[(i * 5u + 3u) * F + f];
-  var wb1c: array<f32, ${d.SH}>; var wb2c: array<f32, ${d.SH}>;
-  for (var s = 0u; s < SH; s++) { wb1c[s] = W[OWB1 + s * F + f]; wb2c[s] = W[OWB2 + s * F + f]; }
   let bb1f = W[OBB1 + f]; let bb2f = W[OBB2 + f];
   if (t < M) { w_evi[t] = EV[i * M + t]; }
   if (t == 0u) { w_cnt = u32(IDX[2u * N * K + i]); }
   let cnt = workgroupUniformLoad(&w_cnt);
   var mx = 0.0; var mev = 0.0;
-  for (var base = 0u; base < cnt; base += PB) {${stage1()}${stage2_3.replace('STAGE2_EXTRA', '').replace('Z_STORE', '')}
+  for (var base = 0u; base < cnt; base += PB) {${stage1()}
+    if (t < PB * NH) {
+      let q = t / NH; let e = t % NH; var s = 0.0;
+      for (var m = MOFF[e]; m < MOFF[e + 1u]; m++) { let dd = w_diff[q * M + m]; s += dd * dd; }
+      w_c[t] = s * W[OCDEG + e];
+    }
+    workgroupBarrier();
+    // the filters' hidden layers, four slots per vector
+    for (var idx = t; idx < 2u * SH * PB4; idx += F) {
+      let cs = idx / PB4; let q0 = 4u * (idx % PB4); let c = cs / SH; let s = cs % SH;
+      let owa = select(OWA1, OWA2, c == 1u); let oba = select(OBA1, OBA2, c == 1u);
+      var z = vec4f(W[oba + s]);
+      for (var e = 0u; e < NH; e++) {
+        z += vec4f(w_c[q0 * NH + e], w_c[(q0 + 1u) * NH + e], w_c[(q0 + 2u) * NH + e], w_c[(q0 + 3u) * NH + e]) * W[owa + e * SH + s];
+      }
+      w_hv[idx] = z / (1.0 + exp(-z));
+    }
+    workgroupBarrier();
+    // feature f of both filters for all PB slots: four multiply-adds per workgroup read; the weights
+    // come from memory (cached), so that the accumulators fit in registers
+    ${q4s.map((k) => `var w1_${k} = vec4f(bb1f); var w2_${k} = vec4f(bb2f);`).join(' ')}
+    for (var s = 0u; s < SH; s++) {
+      let wa = W[OWB1 + s * F + f]; let wb = W[OWB2 + s * F + f];
+      ${q4s.map((k) => `w1_${k} += w_hv[s * PB4 + ${k}u] * wa; w2_${k} += w_hv[(SH + s) * PB4 + ${k}u] * wb;`).join('\n      ')}
+    }
     for (var q = 0u; q < PB; q++) {
       if (base + q < cnt) {
-        let j = w_j[q]; let ce = w_ce[q];${MATVEC}
+        let j = w_j[q]; let ce = w_ce[q];
         let rad = radial(w_rt[q], f);
-        w1 += rad.x; w2 += rad.y;
+        let w1 = ${d.PB === 4 ? 'w1_0' : 'select(w1_0, w1_1, q >= 4u)'}[q & 3u] + rad.x;
+        let w2 = ${d.PB === 4 ? 'w2_0' : 'select(w2_0, w2_1, q >= 4u)'}[q & 3u] + rad.y;
         let k1j = X[(j * 5u + 1u) * F + f]; let v1j = X[(j * 5u + 2u) * F + f]; let k2j = X[(j * 5u + 4u) * F + f];
         let s1 = subgroupAdd(q1f * w1 * k1j);
         let s2 = subgroupAdd(q2f * w2 * k2j);
