@@ -180,6 +180,9 @@ const OWA1 = ${o.wa1}u; const OBA1 = ${o.ba1}u; const OWB1 = ${o.wb1}u; const OB
 const OWA2 = ${o.wa2}u; const OBA2 = ${o.ba2}u; const OWB2 = ${o.wb2}u; const OBB2 = ${o.bb2}u;
 const OWBT1 = ${o.wbt1}u; const OWBT2 = ${o.wbt2}u;
 const OCDEG = ${o.cdeg}u;
+// with d.store the layer's table buffer also keeps, after the table, each slot's two filters without
+// their radial parts (the forward writes them, the backward reads them): [N K 2F] from FWO
+const FWO = NODES * 4u * F;
 // both filters' radial tables (cubic Hermite, [NODES, 4, F]: w1, dw1, w2, dw2) at rt for feature f:
 // (w1, w2, dw1/drt, dw2/drt)
 fn radial(rt: f32, f: u32) -> vec4f {
@@ -233,7 +236,7 @@ export function attnFwdWGSL(d) {
   const q4s = [...Array(d.PB / 4).keys()];
   return common(d) + ATTN_COMMON(d) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> W: array<f32>;
-@group(0) @binding(2) var<storage, read> TAB: array<f32>;
+@group(0) @binding(2) var<storage, ${d.store ? 'read_write' : 'read'}> TAB: array<f32>;
 @group(0) @binding(3) var<storage, read> IDX: array<i32>;
 @group(0) @binding(4) var<storage, read> P: array<f32>;
 @group(0) @binding(5) var<storage, read> X: array<f32>;
@@ -293,8 +296,10 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       if (base + q < cnt) {
         let j = w_j[q]; let ce = w_ce[q];
         let rad = radial(w_rt[q], f);
-        let w1 = ${d.PB === 4 ? 'w1_0' : 'select(w1_0, w1_1, q >= 4u)'}[q & 3u] + rad.x;
-        let w2 = ${d.PB === 4 ? 'w2_0' : 'select(w2_0, w2_1, q >= 4u)'}[q & 3u] + rad.y;
+        let w1p = ${d.PB === 4 ? 'w1_0' : 'select(w1_0, w1_1, q >= 4u)'}[q & 3u];
+        let w2p = ${d.PB === 4 ? 'w2_0' : 'select(w2_0, w2_1, q >= 4u)'}[q & 3u];${d.store ? `
+        let fa = FWO + (i * K + base + q) * 2u * F; TAB[fa + f] = w1p; TAB[fa + F + f] = w2p;` : ''}
+        let w1 = w1p + rad.x; let w2 = w2p + rad.y;
         let k1j = X[(j * 5u + 1u) * F + f]; let v1j = X[(j * 5u + 2u) * F + f]; let k2j = X[(j * 5u + 4u) * F + f];
         let s1 = subgroupAdd(q1f * w1 * k1j);
         let s2 = subgroupAdd(q2f * w2 * k2j);
@@ -398,19 +403,20 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       for (var e = 0u; e < NH; e++) {
         z += vec4f(w_c[q0 * NH + e], w_c[(q0 + 1u) * NH + e], w_c[(q0 + 2u) * NH + e], w_c[(q0 + 3u) * NH + e]) * W[owa + e * SH + s];
       }
-      w_zv[idx] = z; w_hv[idx] = z / (1.0 + exp(-z));
+      w_zv[idx] = z;${d.store ? '' : ' w_hv[idx] = z / (1.0 + exp(-z));'}
     }
-    workgroupBarrier();
+    workgroupBarrier();${d.store ? '' : `
     ${q4s.map((k) => `var w1_${k} = vec4f(bb1f); var w2_${k} = vec4f(bb2f);`).join(' ')}
     for (var s = 0u; s < SH; s++) {
       let wa = W[OWB1 + s * F + f]; let wb = W[OWB2 + s * F + f];
       ${q4s.map((k) => `w1_${k} += w_hv[s * PB4 + ${k}u] * wa; w2_${k} += w_hv[(SH + s) * PB4 + ${k}u] * wb;`).join('\n      ')}
-    }
+    }`}
     for (var q = 0u; q < PB; q++) {
       if (base + q < cnt) {
         let p = w_j[q]; let ce = w_ce[q];
         let rad = radial(w_rt[q], f);
-        let w1 = ${pick('w1')}[q & 3u] + rad.x; let w2 = ${pick('w2')}[q & 3u] + rad.y;
+        ${d.store ? `let fa = FWO + (i * K + base + q) * 2u * F;
+        let w1 = TAB[fa + f] + rad.x; let w2 = TAB[fa + F + f] + rad.y;` : `let w1 = ${pick('w1')}[q & 3u] + rad.x; let w2 = ${pick('w2')}[q & 3u] + rad.y;`}
         let q1p = X[(p * 5u + 0u) * F + f]; let k1p = X[(p * 5u + 1u) * F + f]; let v1p = X[(p * 5u + 2u) * F + f];
         let q2p = X[(p * 5u + 3u) * F + f]; let k2p = X[(p * 5u + 4u) * F + f];
         let gmxp = GI[p * F + f];
