@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SO3LR WebGPU engine: checks</title>
+<style>body { font: 13px/1.4 ui-monospace, monospace; margin: 1em; } pre { white-space: pre-wrap; }</style>
+</head>
+<body>
+<p>The WebGPU force engine against float64 references (browser-engine/webgpu_reference.py):
+<code>?ref=&lt;json&gt;&amp;cases=a,b&amp;stages=1&amp;fd=1</code>.</p>
+<pre id="out">running…</pre>
+<script type="module">
+import { createWebGPUEvaluator, options } from './webgpu-force.mjs';
+
+const qs = new URLSearchParams(location.search);
+if (qs.get('tables')) options.tables = qs.get('tables');
+if (qs.get('lr')) options.lr = qs.get('lr');
+const out = document.getElementById('out');
+const lines = [];
+const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
+// max |a - b| over max |b| (and the absolute)
+const cmp = (a, b) => {
+  let d = 0, s = 0;
+  for (let i = 0; i < b.length; i++) { d = Math.max(d, Math.abs(a[i] - b[i])); s = Math.max(s, Math.abs(b[i])); }
+  return { abs: +d.toExponential(2), rel: +(d / (s || 1)).toExponential(2) };
+};
+const result = { cases: [] };
+window.RESULT = result;
+try {
+  const ref = await (await fetch(qs.get('ref') || 'webgpu_ref_m.json')).json();
+  const only = qs.get('cases')?.split(',');
+  for (const c of ref.cases) {
+    if (only && !only.includes(c.name)) continue;
+    const t0 = performance.now();
+    const ev = await createWebGPUEvaluator(ref.model, c.z, c.charge, c.spin);
+    const t1 = performance.now();
+    const r = await ev(c.R, true);
+    const row = { name: c.name, n: c.n, K: r.K, setup_ms: +(t1 - t0).toFixed(1),
+      dE: +(r.energy - c.energy).toExponential(2), F: cmp(r.forces, c.forces) };
+    if (c.layers && qs.get('stages') !== '0') {
+      const { buf, per } = r.buffers;
+      const n = c.n, F = 128, M = 24, L = c.layers.length;
+      row.parts = { e_loc: +(r.parts.e_loc - (c.parts?.e_loc ?? 0)).toExponential(2), e_rep: +(r.parts.e_rep - c.parts.e_rep).toExponential(2), e_lr: +(r.parts.e_lr - c.parts.e_lr).toExponential(2) };
+      row.x0 = cmp(await r.read(buf.X0A, n * F), c.x0);
+      row.layers = [];
+      for (let li = 0; li < L; li++) {
+        const R = c.layers[li];
+        const g1 = await r.read(per[li].G1, n * (F + M));
+        const o = { x: cmp(await r.read(per[li].XO, n * F), R.x), ev: cmp(await r.read(per[li].EVO, n * M), R.ev),
+          gx1: cmp(g1.subarray(0, n * F), R.gx1), gev1: cmp(g1.subarray(n * F), R.gev1) };
+        if (li < L - 1) {
+          o.gx = cmp(await r.read(per[li + 1].GXP, n * F), R.gx);
+          o.gev = cmp(await r.read(per[li + 1].GEVP, n * M), R.gev);
+        } else o.gx = cmp(await r.read(buf.GXT, n * F), R.gx);
+        row.layers.push(o);
+      }
+      const h = c.heads;
+      row.heads = { raw_q: cmp(r.raw, h.raw_q), q: cmp(r.q, h.q), a0: cmp(r.a0, h.a0), c6: cmp(r.c6, h.c6),
+        gq: cmp(r.gq, h.gq), ga0: cmp(r.ga, h.ga0), gc6: cmp(r.gc, h.gc6) };
+    }
+    if (qs.get('fd') === '1' && c.n <= 32) {
+      // central differences of this engine's own energy on a few coordinates
+      const fd = [];
+      for (const k of [0, 1, 2, 3 * c.n - 1].filter((v, i, a) => v < 3 * c.n && a.indexOf(v) === i)) {
+        const h = 1e-3, xp = c.R.slice(), xm = c.R.slice();
+        xp[k] += h; xm[k] -= h;
+        const ep = (await ev(xp)).energy, em = (await ev(xm)).energy;
+        fd.push([k, +(-(ep - em) / (2 * h)).toFixed(5), +r.forces[k].toFixed(5)]);
+      }
+      row.fd = fd;
+    }
+    ev.free();
+    result.cases.push(row);
+    log(JSON.stringify(row));
+  }
+  result.done = true;
+  const worst = result.cases.reduce((w, c) => ({ dE: Math.max(w.dE, Math.abs(c.dE)), dF: Math.max(w.dF, c.F.abs) }), { dE: 0, dF: 0 });
+  result.worst = worst;
+  log('worst |dE| ' + worst.dE.toExponential(2) + ' eV, worst |dF| ' + worst.dF.toExponential(2) + ' eV/A');
+} catch (e) {
+  result.error = String(e.stack || e);
+  log('ERROR ' + result.error);
+}
+</script>
+</body>
+</html>

@@ -1,4 +1,5 @@
 import { createImports } from './browser-runtime/proactor.mjs';
+import { createKernelEvaluator } from './kernel-force.mjs';
 
 async function decompress(url) {
   const response = await fetch(url);
@@ -67,9 +68,9 @@ async function loadKernel(model, n, edges) {
   };
 }
 
-export function createForceEvaluator(model, species, charge) {
-  const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[model];
-  if (!key) throw Error('Unknown SO3LR model.');
+// The IREE path: JAX's value_and_grad compiled by IREE for buckets of atoms and short-range
+// pairs, the pairs built here at every evaluation.
+function ireeEvaluator(key, species, charge) {
   const cutoff = key === 'l' ? 5 : 4.5;
   // Select the smallest suitable workload; denser geometries can promote
   // to a larger kernel without dropping neighbors. L has a longer cutoff.
@@ -121,4 +122,89 @@ export function createForceEvaluator(model, species, charge) {
     }
     return kernel(x, species, charge, si, sj, li, lj);
   };
+}
+
+function checkOverlap(x) {
+  for (let i = 0; i < x.length; i += 3)
+    for (let j = i + 3; j < x.length; j += 3) {
+      const dx = x[i] - x[j],
+        dy = x[i + 1] - x[j + 1],
+        dz = x[i + 2] - x[j + 2];
+      if (dx * dx + dy * dy + dz * dz < 1e-8) throw Error('Two atoms occupy the same position.');
+    }
+}
+
+const released = new FinalizationRegistry((free) => free());
+
+// evaluate(positions) -> {energy, forces, engine}. options.engine: 'webgpu' (default: SO3LR Tauri
+// S, M or L on the GPU, webgpu-force.mjs), 'kernels' (the so3lr CPU engine's kernels,
+// kernel-force.mjs) or 'iree'. Each next one serves when the one before cannot (engine says which
+// ran): WebGPU needs a GPU with the features its kernels use. options.multiplicity: 2S + 1 (WebGPU and
+// the CPU kernels only). evaluate.free() releases this system's buffers.
+export function createForceEvaluator(model, species, charge, options = {}) {
+  const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[model];
+  if (!key) throw Error('Unknown SO3LR model.');
+  const requested = options.engine ?? 'webgpu';
+  if (!['webgpu', 'kernels', 'iree'].includes(requested)) throw Error('Unknown force engine.');
+  const unpaired = (options.multiplicity ?? 1) - 1;
+  if (!Number.isInteger(unpaired) || unpaired < 0) throw Error('Choose a multiplicity of 1 or more.');
+  if (unpaired && requested === 'iree')
+    throw Error('The IREE force kernels take closed-shell molecules only (multiplicity 1).');
+  let gpu = null,
+    iree = null,
+    kernels = null,
+    engine = requested;
+  const evaluate = async (x) => {
+    if (engine === 'webgpu') {
+      gpu ??= import('./webgpu-force.mjs').then((m) =>
+        m.createWebGPUEvaluator(key, species, charge, unpaired),
+      );
+      let out;
+      try {
+        out = await (await gpu)(x);
+      } catch (error) {
+        if (/same position/.test(error.message)) throw error;
+        console.warn('SO3LR: WebGPU cannot serve (' + error.message + '); using the CPU kernels.');
+        engine = 'kernels';
+        gpu.then((g) => g.free()).catch(() => {});
+      }
+      if (out) {
+        if (!Number.isFinite(out.energy) || !out.forces.every(Number.isFinite))
+          throw Error('Non-finite model output. Check the geometry and time step.');
+        return { energy: out.energy, forces: out.forces, engine };
+      }
+    }
+    if (engine === 'kernels') {
+      checkOverlap(x);
+      kernels ??= createKernelEvaluator(key, species, charge, unpaired).then((k) => {
+        released.register(evaluate, k.free, evaluate);
+        return k;
+      });
+      let kernel;
+      try {
+        kernel = await kernels;
+      } catch (error) {
+        if (unpaired) throw error;
+        console.warn('SO3LR: the CPU kernels did not load (' + error.message + '); using the IREE kernels.');
+        engine = 'iree';
+      }
+      if (kernel) {
+        const { energy, forces } = kernel(x);
+        if (!Number.isFinite(energy) || !forces.every(Number.isFinite))
+          throw Error('Non-finite model output. Check the geometry and time step.');
+        return { energy, forces, engine };
+      }
+    }
+    iree ??= ireeEvaluator(key, species, charge);
+    return { ...(await iree(x)), engine: 'iree' };
+  };
+  // the CPU kernels' memory for this system, given back now (else when the evaluator is collected)
+  evaluate.free = async () => {
+    (await gpu?.catch(() => null))?.free();
+    const kernel = await kernels?.catch(() => null);
+    if (!kernel) return;
+    released.unregister(evaluate);
+    kernel.free();
+  };
+  return evaluate;
 }

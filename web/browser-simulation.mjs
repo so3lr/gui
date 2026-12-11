@@ -1,10 +1,17 @@
-import { validate } from './chemistry.mjs';
+import { atomLimits, validate } from './chemistry.mjs';
 import { analyzeFrames } from './browser-analysis.mjs';
 import { createForceEvaluator } from './browser-force.mjs';
 import { symbols, masses } from './atomic-data.mjs';
 
 const fsInAseUnits = 0.09822694788464063;
+const backends = {
+  webgpu: 'SO3LR WebGPU kernels (GPU)',
+  kernels: 'so3lr CPU-engine kernels (WebAssembly)',
+  iree: 'IREE (WebAssembly)',
+};
 const kB = 8.617330337217213e-5;
+// recorded atom positions per run at most (frames × atoms): large structures keep fewer frames
+const frameBudget = 1000000;
 const triples = (v) =>
   Array.from({ length: v.length / 3 }, (_, i) => Array.from(v.slice(3 * i, 3 * i + 3)));
 const dot = (a, b) => a.reduce((sum, v, i) => sum + v * b[i], 0);
@@ -61,12 +68,24 @@ function normals(seed) {
 
 export async function simulate(structure, config, onFrame) {
   if (structure.cell) throw Error('Periodic cells need the local engine.');
-  validate({ ...structure, charge: config.charge });
+  validate({ ...structure, charge: config.charge }, atomLimits.gpu);
   const z = structure.elements.map((el) => symbols.indexOf(el));
   const mass = z.map((i) => masses[i]),
     massSum = mass.reduce((a, b) => a + b, 0);
   const x = Float64Array.from(structure.coordinates.flat());
-  const evaluate = createForceEvaluator(config.model, z, config.charge);
+  const forces = createForceEvaluator(config.model, z, config.charge, {
+    engine: config.engine,
+    multiplicity: config.multiplicity,
+  });
+  // over 256 atoms only the WebGPU engine serves (the others would take minutes per run): stop
+  // if it cannot, or hands over to another mid-run
+  const evaluate = async (positions) => {
+    const out = await forces(positions);
+    if (z.length > atomLimits.browser && out.engine !== 'webgpu')
+      throw Error('Structures over 256 atoms run only on this device’s GPU (WebGPU).');
+    return out;
+  };
+  evaluate.free = forces.free;
   const result = {
     frames: [],
     frame_steps: [],
@@ -74,8 +93,11 @@ export async function simulate(structure, config, onFrame) {
     model: config.model,
     precision: 'float32',
   };
+  const maxFrames = Math.max(100, Math.floor(frameBudget / z.length));
   let step = 0,
     state = await evaluate(x);
+  result.force_backend = backends[state.engine];
+  const firstEngine = state.engine;
   function record(ke) {
     const frame = triples(x);
     result.frames.push(frame);
@@ -126,11 +148,13 @@ export async function simulate(structure, config, onFrame) {
         friction_per_fs: 0.01,
         temperature: config.temperature,
         temperature_dof: x.length - 3,
+        force_backend: result.force_backend,
       },
     });
     draw(velocity);
     record(kinetic());
-    const stride = Math.max(1, Math.ceil(config.steps / (config.steps > 2000 ? 1000 : 100)));
+    const stride = Math.max(1, Math.ceil(config.steps / (config.steps > 2000 ? 1000 : 100)),
+      Math.ceil(config.steps / maxFrames));
     for (step = 1; step <= config.steps; step++) {
       kick();
       draw(noise);
@@ -145,16 +169,25 @@ export async function simulate(structure, config, onFrame) {
     }
   } else {
     const advance = lbfgsStep();
+    const stride = Math.ceil(config.steps / maxFrames);
     record();
     while (step < config.steps && maxNorm(state.forces) > config.fmax) {
       advance(x, state.forces);
       state = await evaluate(x);
       step++;
-      record();
+      if (step % stride === 0) record();
     }
+    if (result.frame_steps.at(-1) !== step) record();
     result.converged = maxNorm(state.forces) <= config.fmax;
     result.optimizer = 'LBFGS';
   }
+  // an engine that fails mid-run hands over to the next one: name both
+  if (state.engine !== firstEngine) {
+    result.force_backend += ', then ' + backends[state.engine];
+    if (result.md) result.md.force_backend = result.force_backend;
+  }
+  // the system's buffers back now (a failed or cancelled run ends its worker instead)
+  await evaluate.free();
   result.coordinates = triples(x);
   result.energy = state.energy;
   result.forces = triples(state.forces);

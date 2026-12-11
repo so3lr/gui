@@ -1,7 +1,7 @@
 import {createScene,tint} from './renderer.mjs';
 import {secondaryClasses,cartoonClasses,cartoonClass,cartoonColor,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
-import {parseXYZ,makePython} from './chemistry.mjs';
+import {parseXYZ,makePython,atomLimits} from './chemistry.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
 
@@ -13,6 +13,9 @@ const journal = [];
 let activeJob=null;
 let cancelBrowserRun=null;
 let molecule, engine = false, working = false, shown = null;
+// Browser forces: SO3LR on the GPU through WebGPU where it can run, else the so3lr CPU engine's
+// kernels (browser-force.mjs); ?engine=kernels or ?engine=iree picks one.
+const browserForces = {kernels:'kernels', iree:'iree'}[new URLSearchParams(location.search).get('engine')] ?? 'webgpu';
 let focusIndices=null;
 let selectedAtom = null, playback = 0, toastTimeout = 0;
 let smilesRequest = null, trajectoryRequest = null, hostStatus = null, engineCheck;
@@ -104,9 +107,41 @@ function settings() {
     fmax:byId('force-limit').valueAsNumber,
   };
 }
-function canCalculate(structure) {
-  const atoms=structure.atom_count??structure.elements?.length;
-  return structure.calculation_allowed!==false && atoms>=2 && atoms<=256;
+const atomCount=structure=>structure.atom_count??structure.elements?.length;
+// 2–256 atoms: every engine, the local service and Python jobs.
+function withinLimits(structure) {
+  const atoms=atomCount(structure);
+  return structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.browser;
+}
+// Up to atomLimits.gpu atoms in the browser on this device's GPU, once a worker has found WebGPU
+// usable (gpuUsable: null until it answers).
+let gpuUsable=null, gpuProbe=null;
+function probeGPU() {
+  if(browserForces!=='webgpu'){gpuUsable=false;return;}
+  gpuProbe??=new Promise(resolve=>{
+    const worker=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
+    const answer=usable=>{worker.terminate();resolve(usable);};
+    worker.onmessage=({data})=>answer(data.gpu===true);
+    worker.onerror=()=>answer(false);
+    worker.postMessage({probe:'gpu'});
+  }).then(usable=>{gpuUsable=usable;updateAction();});
+}
+function onGPU(structure) {
+  const atoms=atomCount(structure);
+  return !engine && !structure.cell && structure.calculation_allowed!==false && atoms>atomLimits.browser
+    && atoms<=atomLimits.gpu && gpuUsable===true;
+}
+const canCalculate=structure=>withinLimits(structure) || onGPU(structure);
+// why a structure over 256 atoms cannot run here
+function largeNote(structure) {
+  const atoms=atomCount(structure);
+  if(atoms>atomLimits.gpu || engine || structure.cell)
+    return 'Calculations support 2–256 atoms'+(engine||structure.cell?'':', or up to '+atomLimits.gpu.toLocaleString('en-US')+' on a GPU')+'.';
+  if(gpuUsable===null)probeGPU();
+  if(gpuUsable===null)return 'Checking this device’s GPU…';
+  if(!gpuUsable)return browserForces==='webgpu'?'Structures over 256 atoms need a GPU through WebGPU, which this browser does not offer here.'
+    :'Structures over 256 atoms need the WebGPU engine.';
+  return 'Calculations support 2–256 atoms.';
 }
 function updateAction() {
   if (!molecule || working) return;
@@ -115,11 +150,12 @@ function updateAction() {
   action.hidden=action.disabled=!supported || needsService;
   const label=byId('method').value==='md'?'Run dynamics':'Optimize geometry';
   action.replaceChildren(glyph('play'),node('span',label));
-  byId('python').hidden=!supported;
+  byId('python').hidden=!withinLimits(molecule);
   byId('local-guide').hidden=!supported || !needsService;
-  byId('engine-note').textContent=!supported?(molecule.calculation_note||'Calculations support 2–256 atoms.')
+  const large=molecule.calculation_allowed!==false && atomCount(molecule)>atomLimits.browser;
+  byId('engine-note').textContent=!supported?(large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
     :needsService?'Periodic optimization needs the local service.'
-    :engine?'Runs on the local service.':'Runs on this device’s CPU.';
+    :engine?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
 }
 function describeAtom() {
   const popup=byId('atom-pick');
@@ -240,7 +276,8 @@ function loadMolecule(entry,config) {
   byId('md-temp').value=config?.temperature??300;
   byId('md-dt').value=config?.timestep??byId('md-dt').defaultValue;
   if(config?.precision)byId('precision').value=config.precision;
-  const model=config?.model??entry.default_model;
+  // over 256 atoms runs start with Tauri M
+  const model=config?.model??entry.default_model??(atomCount(entry)>atomLimits.browser?'so3lr-tauri-m':undefined);
   const radio=Array.from(document.querySelectorAll('input[name=potential]')).find(el=>el.value===model);
   (radio??document.querySelector('input[name=potential][checked]')).checked=true;
   setupDevices(hostStatus,config?.device??byId('device').value);
@@ -292,7 +329,7 @@ byId('replay-peptide').onclick=()=>{
 };
 document.addEventListener('visibilitychange',()=>{if(document.hidden)haltPlayback();});
 async function saveScript() {
-  if (!molecule || !canCalculate(molecule) || !byId('setup').reportValidity()) return;
+  if (!molecule || !withinLimits(molecule) || !byId('setup').reportValidity()) return;
   const config=settings(), structure={...molecule,charge:config.charge};
   try{
     let kernel='';
@@ -432,19 +469,35 @@ byId('cancel-job').onclick=async()=>{
   try{await request('api/jobs/'+encodeURIComponent(activeJob.id)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});}
   catch(error){flash(error.message);button.disabled=false;button.textContent='Cancel run';}
 };
+// One worker serves the page's browser runs, so a model's tables are built once; a cancelled or
+// failed run ends it and the next run starts another.
+let browserWorker=null;
 function runInBrowser(structure,config) {
-  const worker=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
+  const worker=browserWorker??=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
   const cancel=byId('cancel-job');
   cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
   byId('engine-note').textContent='Loading SO3LR on this device…';
+  // The live view draws the latest frame only, and spends at most a fifth of the time drawing:
+  // large structures draw slowly, and drawing competes with the run for the GPU.
+  let latest=null, queued=false, ended=false, nextDraw=0;
+  const draw=()=>{
+    const wait=nextDraw-performance.now();
+    if(wait>0){setTimeout(()=>requestAnimationFrame(draw),wait);return;}
+    queued=false;
+    if(ended||!latest)return;
+    const started=performance.now(), frame=latest;latest=null;
+    const positions=structure.id==='ala15_folded'?alignedView(frame,structure.coordinates,structure.elements).positions:frame;
+    scene.positions(positions,null,null);
+    nextDraw=performance.now()+4*(performance.now()-started);
+  };
   const promise=new Promise((resolve,reject)=>{
     cancelBrowserRun=()=>resolve(null);
-    worker.onerror=event=>reject(Error(event.message||'The browser simulation worker stopped.'));
+    worker.onerror=event=>{ended=true;reject(Error(event.message||'The browser simulation worker stopped.'));};
     worker.onmessage=({data})=>{
-      if(data.error){reject(Error(data.error));return;}
-      if(data.result){resolve(data.result);return;}
-      const positions=structure.id==='ala15_folded'?alignedView(data.positions,structure.coordinates,structure.elements).positions:data.positions;
-      scene.positions(positions,null,null);
+      if(data.error){ended=true;reject(Error(data.error));return;}
+      if(data.result){ended=true;resolve(data.result);return;}
+      latest=data.positions;
+      if(!queued){queued=true;requestAnimationFrame(draw);}
       byId('view-status').hidden=false;
       byId('view-status').textContent=(config.task==='md'?'Dynamics':'Optimization')+' · Step '+data.step;
       byId('engine-note').textContent='Step '+data.step+' / '+config.steps;
@@ -452,7 +505,9 @@ function runInBrowser(structure,config) {
     const {id,elements,coordinates}=structure;
     worker.postMessage({structure:{id,elements,coordinates},config});
   });
-  return promise.finally(()=>{worker.terminate();cancel.hidden=true;cancelBrowserRun=null;});
+  const stop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
+  return promise.then(result=>{ended=true;if(!result)stop();return result;},error=>{stop();throw error;})
+    .finally(()=>{cancel.hidden=true;cancelBrowserRun=null;});
 }
 async function calculate(event) {
   event.preventDefault();if(working||!molecule||!canCalculate(molecule)||(!engine && molecule.cell))return;
@@ -465,7 +520,7 @@ async function calculate(event) {
       const {id}=await request('api/calculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...config,elements:molecule.elements,coordinates:molecule.coordinates,cell:molecule.cell,pbc:molecule.pbc})});
       await monitor({id,config,structure:molecule});
     }else{
-      config.precision='float32';
+      config.precision='float32';config.engine=browserForces;
       const result=await runInBrowser(molecule,config);
       if(!result){clearOutput();displayStructure(molecule);flash('Run cancelled.');return;}
       addResult({result,structure:molecule,config,provenance:'Browser calculation'});
@@ -647,7 +702,8 @@ function saveTrajectory() {
     if(s.conformer_count>1)meta.push('source_geometry='+(s.source_frame??1));
     if(r.md?.integrator)meta.push('integrator="'+r.md.integrator+'"');
     if(r.md?.engine)meta.push('md_engine='+r.md.engine);
-    if(r.md?.force_backend)meta.push('force_backend="'+r.md.force_backend+'"');
+    const backend=r.md?.force_backend??r.force_backend;
+    if(backend)meta.push('force_backend="'+backend+'"');
     if(Number.isFinite(r.md?.temperature))meta.push('target_temperature_K='+r.md.temperature);
     if(c.task==='md'){
       meta.push('ensemble='+(r.md?.ensemble??'NVT'));
@@ -699,8 +755,7 @@ async function initialize(){
     const folded=core.find(s=>s.id==='ala15_folded');
     Object.assign(folded,{recording:'ala15-paper.json',default_task:'md',source_url:'https://arxiv.org/html/2611.06237v1'});
     core.forEach(s=>s.group='Molecular examples');
-    const items=[...core,...paper].filter(canCalculate);
-    const atomCount=item=>item.atom_count??item.elements.length;
+    const items=[...core,...paper].filter(withinLimits);
     items.sort((a,b)=>atomCount(a)-atomCount(b));
     // The examples, smallest first, in a menu above the viewer that always reads "Examples": the
     // heading names the structure shown.
