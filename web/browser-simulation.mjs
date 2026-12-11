@@ -1,4 +1,4 @@
-import { validate } from './chemistry.mjs';
+import { atomLimits, validate } from './chemistry.mjs';
 import { analyzeFrames } from './browser-analysis.mjs';
 import { createForceEvaluator } from './browser-force.mjs';
 import { symbols, masses } from './atomic-data.mjs';
@@ -66,15 +66,24 @@ function normals(seed) {
 
 export async function simulate(structure, config, onFrame) {
   if (structure.cell) throw Error('Periodic cells need the local engine.');
-  validate({ ...structure, charge: config.charge });
+  validate({ ...structure, charge: config.charge }, atomLimits.gpu);
   const z = structure.elements.map((el) => symbols.indexOf(el));
   const mass = z.map((i) => masses[i]),
     massSum = mass.reduce((a, b) => a + b, 0);
   const x = Float64Array.from(structure.coordinates.flat());
-  const evaluate = createForceEvaluator(config.model, z, config.charge, {
+  const forces = createForceEvaluator(config.model, z, config.charge, {
     engine: config.engine,
     multiplicity: config.multiplicity,
   });
+  // over 256 atoms only the WebGPU engine serves (the others would take minutes per run): stop
+  // if it cannot, or hands over to another mid-run
+  const evaluate = async (positions) => {
+    const out = await forces(positions);
+    if (z.length > atomLimits.browser && out.engine !== 'webgpu')
+      throw Error('Structures over 256 atoms run only with Tauri M on this device’s GPU (WebGPU).');
+    return out;
+  };
+  evaluate.free = forces.free;
   const result = {
     frames: [],
     frame_steps: [],

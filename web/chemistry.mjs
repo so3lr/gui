@@ -2,9 +2,13 @@ import {symbols} from './atomic-data.mjs';
 
 const supported = new Set(symbols.slice(1));
 
-export function validate({ elements, coordinates, charge }) {
-  if (!Array.isArray(elements) || elements.length < 2 || elements.length > 256) {
-    throw new Error('An isolated structure must contain 2 to 256 atoms.');
+// Browser calculations take 2-256 atoms on every engine, and up to gpuAtoms with Tauri M on the
+// device's GPU (WebGPU); imports may hold that many.
+export const atomLimits = { browser: 256, gpu: 10000 };
+
+export function validate({ elements, coordinates, charge }, maxAtoms = atomLimits.browser) {
+  if (!Array.isArray(elements) || elements.length < 2 || elements.length > maxAtoms) {
+    throw new Error(`An isolated structure must contain 2 to ${maxAtoms.toLocaleString('en-US')} atoms.`);
   }
   if (!Array.isArray(coordinates) || coordinates.length !== elements.length) {
     throw new Error('Supply one coordinate triplet for every atom.');
@@ -21,8 +25,8 @@ export function validate({ elements, coordinates, charge }) {
     }
     for (let k = 0; k < i; ++k) {
       const prior = coordinates[k];
-      const distance = Math.hypot(prior[0] - point[0], prior[1] - point[1], prior[2] - point[2]);
-      if (distance < 1e-4) throw new Error(`Atoms ${k + 1} and ${i + 1} overlap. Check their coordinates.`);
+      const dx = prior[0] - point[0], dy = prior[1] - point[1], dz = prior[2] - point[2];
+      if (dx * dx + dy * dy + dz * dz < 1e-8) throw new Error(`Atoms ${k + 1} and ${i + 1} overlap. Check their coordinates.`);
     }
     composition.set(atom, (composition.get(atom) ?? 0) + 1);
   });
@@ -38,12 +42,14 @@ export function validate({ elements, coordinates, charge }) {
 // information or per-atom data from silently acquiring a different meaning.
 export function parseXYZ(text, name = 'Imported molecule') {
   if (typeof text !== 'string' || !text.trim()) throw new Error('The XYZ file is empty.');
-  if (text.length > 1000000) throw new Error('The XYZ file exceeds 1 MB.');
+  if (text.length > 2000000) throw new Error('The XYZ file exceeds 2 MB.');
   const rows = text.trimEnd().split(/\r\n|[\r\n]/);
   const size = rows[0].trim();
   if (!/^\d+$/.test(size)) throw new Error('Start the XYZ file with its atom count.');
   const count = Number(size);
-  if (count < 2 || count > 256) throw new Error('Import a structure containing 2 to 256 atoms.');
+  if (count < 2 || count > atomLimits.gpu) {
+    throw new Error(`Import a structure containing 2 to ${atomLimits.gpu.toLocaleString('en-US')} atoms.`);
+  }
   if (rows.length > count + 2) throw new Error('Import one frame. There are extra rows after the last atom.');
   if (rows.length < count + 2) throw new Error(`Include a comment line and all ${count} atom rows.`);
   const comment = rows[1];
@@ -69,7 +75,7 @@ export function parseXYZ(text, name = 'Imported molecule') {
     elements.push(element);
     coordinates.push(fields.map(Number));
   }
-  const formula = validate({elements, coordinates, charge});
+  const formula = validate({elements, coordinates, charge}, atomLimits.gpu);
   return {
     id: 'imported', name, formula, charge, elements, coordinates,
     source: 'Imported from a single-frame XYZ structure with coordinates in ångströms.',
