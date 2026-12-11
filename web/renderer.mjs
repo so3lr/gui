@@ -184,7 +184,8 @@ function catmull(p0,p1,p2,p3,t) {
   const t2=t*t, t3=t2*t;
   return [0,1,2].map(k=>0.5*(2*p1[k]+(p2[k]-p0[k])*t+(2*p0[k]-5*p1[k]+4*p2[k]-p3[k])*t2+(3*p1[k]-p0[k]-3*p2[k]+p3[k])*t3));
 }
-function cartoon(protein, P, codes, S, K) {
+function cartoon(protein, P, codes, S, K, coil=sections.C[0]) {
+  const section=c=>c==='C'||c==='T'?[coil,coil]:sections[c];
   const tubes=[];
   let offset=0;
   for (const chain of protein.chains) {
@@ -218,7 +219,7 @@ function cartoon(protein, P, codes, S, K) {
     const samples=[];
     for (let k=0;k<g-1;k++) {
       const p0=guide[Math.max(0,k-1)], p1=guide[k], p2=guide[k+1], p3=guide[Math.min(g-1,k+2)];
-      const [a0,b0]=sections[cls[k]], [a1,b1]=sections[cls[k+1]];
+      const [a0,b0]=section(cls[k]), [a1,b1]=section(cls[k+1]);
       const arrow=cls[k]==='E' && cls[k+1]!=='E';
       for (let s=0;s<=S;s++) {
         if (s===S && k<g-2) break;
@@ -256,6 +257,10 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
   let picked=null, hover=null, mode='ball', factor=1, disposed=false, dots=[];
   const initialCamera=compose(quaternion([0,0,1],0.25),compose(quaternion([0,1,0],0.3),quaternion([1,0,0],-0.9)));
+  // the view reset returns to: tilted from the molecule's own frame, or the coordinates' axes as given
+  let home=initialCamera;
+  // the radius of the cartoon's coil tube (Å), wider for a structure that asks for it
+  let coil=sections.C[0];
   let camera=identity, dipole=null, cell=null, corners=[], outside=[];
   // the protein found at load (null without one, or with a cell), its links, and per frame
   // its DSSP codes and cartoon
@@ -423,7 +428,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
       if (!tubes) {
         // finer for small chains, whose faces are drawn large
         const r=protein.residues;
-        tubes=cartoon(protein,sketch,codes,r>300?3:r>80?6:10,r>300?6:r>80?10:16);
+        tubes=cartoon(protein,sketch,codes,r>300?3:r>80?6:10,r>300?6:r>80?10:16,coil);
       }
       const out=[];
       const face=(points,normal,base)=>{
@@ -454,11 +459,16 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     }
   }
 
-  function load(nextElements, coords, nextCell=null) {
+  // `given` keeps the coordinates' axes (x to the right, y up, z toward the viewer) without a tilt,
+  // for structures laid out to be seen one way, such as two molecules side by side; `coil` widens
+  // the cartoon's coil tube, so a chain that loses its helices still reads as a cartoon.
+  function load(nextElements, coords, nextCell=null, {given=false, coil:coilRadius=null}={}) {
     if (nextElements.length!==coords.length) throw new Error('Expected one position per atom.');
     elements=Array.from(nextElements);
     cell=nextCell;
-    basis=cell || elements.length>2500?[[1,0,0],[0,1,0],[0,0,1]]:molecularFrame(elements,coords);
+    basis=cell || given || elements.length>2500?[[1,0,0],[0,1,0],[0,0,1]]:molecularFrame(elements,coords);
+    home=given?identity:initialCamera;
+    coil=coilRadius??sections.C[0];
     origin=[0,1,2].map(i=>coords.reduce((s,p)=>s+p[i],0)/(coords.length || 1));
     if(cell)origin=lattice(cell).cart([.5,.5,.5]);
     topology=cell?[]:neighbors(elements,coords);
@@ -495,7 +505,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     factor=Math.max(.22,Math.min(6,factor*amount)); draw();
   }
   function reset() {
-    camera=initialCamera; factor=1; draw();
+    camera=home; factor=1; draw();
   }
   function at(x,y) {
     let index=null, nearest=-Infinity;
