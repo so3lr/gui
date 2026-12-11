@@ -286,6 +286,8 @@ async function buildModel(key) {
       aw.set(W.get(s + '_layer_1/bias'), ao['ba' + c]);
       aw.set(W.get(s + '_layer_2/kernel'), ao['wb' + c]);
       aw.set(W.get(s + '_layer_2/bias'), ao['bb' + c]);
+      const wb = W.get(s + '_layer_2/kernel');
+      for (let u = 0; u < d.SH; u++) for (let f = 0; f < d.F; f++) aw[ao['wbt' + c] + f * d.SH + u] = wb[u * d.F + f];
     }
     aw.set(cdeg, ao.cdeg);
     const pf = new Float32Array(po.total), pt = new Float32Array(po.total);
