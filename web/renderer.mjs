@@ -307,8 +307,9 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     const bounds=cell?corners:reference;
     const extent=bounds.reduce((n,p,i) => Math.max(n,Math.hypot(...p)+(cell?0.5:radiusAt(i))),1);
     const focal=Math.max(6,extent*5.5);
-    // depth cue: from nothing at the front of the bounding sphere to `deepest` at its back
-    const deepest=interactive?.5:.38;
+    // depth cue: from nothing at the front of the bounding sphere to `deepest` at its back,
+    // slight for small molecules, which need little help to read in depth
+    const deepest=Math.min(interactive?.5:.38,.06+.024*extent);
     const fade=z=>deepest*Math.max(0,Math.min(1,(extent-z)/(2*extent)))**1.4;
     let left=Infinity,right=-Infinity,bottom=Infinity,top=-Infinity;
     bounds.forEach((p,i) => {
@@ -386,7 +387,14 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
           ctx.beginPath();ctx.arc(x,y,r+3,0,2*Math.PI);
           ctx.strokeStyle=i===picked?'#f3d084':'rgba(236,238,244,.78)';ctx.lineWidth=i===picked?2:1;ctx.stroke();
         }
+        // a blurred shadow per atom costs GPU time that larger structures' runs need
+        const shadow=interactive && style!=='wire' && style!=='cartoon' && elements.length<=256;
+        if (shadow) {
+          ctx.shadowColor='rgba(3,5,9,.24)';
+          ctx.shadowBlur=r*0.14; ctx.shadowOffsetX=r*0.05; ctx.shadowOffsetY=r*0.10;
+        }
         ctx.drawImage(fogged(owner,colorAt(i),fade(item.z),fog,r>12?160:64),x-r,y-r,r*2,r*2);
+        if (shadow) {ctx.shadowColor='transparent';ctx.shadowBlur=ctx.shadowOffsetX=ctx.shadowOffsetY=0;}
       }
     }
     if (dipole && Math.hypot(...dipole)>1e-6) {

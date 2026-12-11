@@ -24,7 +24,9 @@ Playback advances at 30 saved frames per second at 1×. Use the speed selector b
 
 ## Find an example
 
-Choose **Examples** above the viewer. Each card shows the structure name, its source, and the atom count. Choose **Points** in the viewer to see atoms as colored points.
+Choose **Examples** above the viewer. Each card shows the structure name, its source, and the atom count. The viewer's menu sets how atoms are drawn: ball and stick, sticks, space-filling, wireframe or colored points.
+
+Peptides and proteins also have **Cartoon**, which opens first for chains of ten residues or more, Ala15 among them. The viewer finds the chain from bonds alone and assigns each frame's secondary structure with DSSP, as the trajectory analysis does: helices are drawn as ribbons, strands as arrows, and turns and coil as tubes, in the analysis plots' colors, with side chains as sticks. The legend under the viewer counts the residues in each class for the frame shown, so it changes as a recording plays.
 
 ## Enter your own structure
 
