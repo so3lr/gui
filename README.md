@@ -24,7 +24,7 @@ Playback advances at 30 saved frames per second at 1×. Use the speed selector b
 
 ## Find an example
 
-Choose **Examples** above the viewer; each entry gives the structure's name and atom count. The menu at the top right of the viewer sets how atoms are drawn: ball and stick, sticks, space-filling, wireframe or colored points.
+Choose **Examples**, first in the bar above the viewer; each entry gives the structure's name and atom count. The menu at the top right of the viewer sets how atoms are drawn: ball and stick, sticks, space-filling, wireframe or colored points.
 
 Peptides and proteins also have **Cartoon**, which opens first for chains of ten residues or more, Ala15 among them. The viewer finds the chain from bonds alone and assigns each frame's secondary structure with DSSP, as the trajectory analysis does: α- and 3₁₀-helices are drawn as ribbons in the analysis plots' colors and everything else as a plain tube, without side chains; other molecules, such as water or a ligand, stay ball and stick. The legend under the viewer counts the residues in each helix for the frame shown. Saved trajectories are smoothed for playback, so the cartoon does not flicker: each residue takes the most common class in the five frames around it and changes only to a class that lasts five frames. The analysis plots keep each frame's own DSSP, and a running calculation shows each frame's own.
 
