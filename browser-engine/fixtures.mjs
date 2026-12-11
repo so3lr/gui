@@ -1,6 +1,6 @@
 // The browser force engines against test_data/browser_forces.json in Node, with each fixture's
 // margin (test_browser.cjs checks the same in a browser, pass or fail):
-//   node browser-engine/fixtures.mjs [engines=kernels,iree]
+//   node browser-engine/fixtures.mjs [engines=kernels,iree]   (webgpu: in a browser, Tauri M only)
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -20,6 +20,7 @@ let failed = 0;
 for (const engine of (process.argv[2] || 'kernels,iree').split(',')) {
   let worstE = 0, worstF = 0;
   for (const { id, model, e, f } of reference) {
+    if (engine === 'webgpu' && model !== 'm') continue;
     const item = items.find((s) => s.id === id);
     const st = item.structure_file ? { ...item, ...read(item.structure_file) } : item;
     const evaluate = createForceEvaluator('so3lr-tauri-' + model, st.elements.map((el) => symbols.indexOf(el)),

@@ -13,8 +13,9 @@ const journal = [];
 let activeJob=null;
 let cancelBrowserRun=null;
 let molecule, engine = false, working = false, shown = null;
-// Browser forces: the so3lr CPU engine's kernels, or ?engine=iree for the IREE kernels.
-const browserForces = new URLSearchParams(location.search).get('engine') === 'iree' ? 'iree' : 'kernels';
+// Browser forces: SO3LR on the GPU through WebGPU where it can run, else the so3lr CPU engine's
+// kernels (browser-force.mjs); ?engine=kernels or ?engine=iree picks one.
+const browserForces = {kernels:'kernels', iree:'iree'}[new URLSearchParams(location.search).get('engine')] ?? 'webgpu';
 let focusIndices=null;
 let selectedAtom = null, playback = 0, toastTimeout = 0;
 let smilesRequest = null, trajectoryRequest = null, hostStatus = null, engineCheck;
@@ -121,7 +122,7 @@ function updateAction() {
   byId('local-guide').hidden=!supported || !needsService;
   byId('engine-note').textContent=!supported?(molecule.calculation_note||'Calculations support 2–256 atoms.')
     :needsService?'Periodic optimization needs the local service.'
-    :engine?'Runs on the local service.':'Runs on this device’s CPU.';
+    :engine?'Runs on the local service.':'Runs on this device.';
 }
 function describeAtom() {
   const popup=byId('atom-pick');

@@ -62,6 +62,12 @@ def cases(web):
     by = {name: (z, q, R) for name, z, q, R in lib}
     z, q, R = by["ala15_folded"]
     yield "ala15_folded-compressed", z, q, 0.0, 0.9 * R
+    # the long range's far branches: pairs past the electrostatic table (40, 70 A), in the dispersion's
+    # switch (99 A) and past the cutoff (107, 121 A); at PDB-like coordinates (far from the origin)
+    far = np.vstack([water, [[40, 0, 0]], [[0, 99, 0]], water + [0, 0, 70]]) + [150.0, 120.0, -90.0]
+    yield "far-fragments", np.array([8, 1, 1, 11, 17, 8, 1, 1]), 0.0, 0.0, far
+    # more than 256 atoms: three copies of Ala15, 35 A apart
+    yield "ala15x3", np.tile(z, 3), 3 * q, 0.0, np.vstack([R, R + [35.0, 0, 0], R + [0, 35.0, 0]])
 
 
 def flat(a):

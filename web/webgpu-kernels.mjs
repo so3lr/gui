@@ -692,6 +692,28 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
+// Double-float arithmetic (a value is hi + lo, two float32s). opq(x) is x through an XOR with a
+// run-time 0: Metal compiles WGSL with fast math, which reassociates sums and so folds the error
+// terms of these transforms to 0; every step goes through opq, which it cannot see through.
+const DD = (zero) => /* wgsl */ `
+fn opq(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ ${zero}); }
+fn two_sum(a: f32, b: f32) -> vec2f {
+  let s = opq(a + b); let bb = opq(s - a);
+  return vec2f(s, opq(opq(a - opq(s - bb)) + opq(b - bb)));
+}
+fn fast_two_sum(a: f32, b: f32) -> vec2f { let s = opq(a + b); return vec2f(s, opq(b - opq(s - a))); }
+fn two_prod(a: f32, b: f32) -> vec2f { let p = opq(a * b); return vec2f(p, opq(fma(a, b, -p))); }
+fn dd_add(a: vec2f, b: vec2f) -> vec2f {
+  let s = two_sum(a.x, b.x);
+  return fast_two_sum(s.x, opq(opq(s.y + a.y) + b.y));
+}
+fn dd_mul(a: vec2f, b: vec2f) -> vec2f {
+  let p = two_prod(a.x, b.x);
+  return fast_two_sum(p.x, opq(p.y + opq(opq(a.x * b.y) + opq(a.y * b.x))));
+}
+fn dd_mulf(a: vec2f, b: f32) -> vec2f { let p = two_prod(a.x, b); return fast_two_sum(p.x, opq(p.y + opq(a.y * b))); }
+`;
+
 // The radial filters' tables: mlp(bernstein(r)) and d/dr at each node, one filter of one layer
 // per dispatch (columns 2 c, 2 c + 1 of TAB [NODES, 4, F]), in double-float arithmetic (a value is
 // hi + lo, two float32s: about 44 bits): the Hermite derivative divides differences of neighbouring
@@ -709,25 +731,7 @@ struct TD { col: u32, zero: u32, pad1: u32, pad2: u32 }
 var<workgroup> w_b: array<vec2f, ${2 * d.NB}>;
 var<workgroup> w_h: array<vec2f, ${2 * d.HR}>;
 
-// opq(x) = x through an XOR with TU.zero (0 at run time). Metal compiles WGSL with fast math, which
-// reassociates sums and so folds the error terms of the transforms below to 0; every step goes
-// through opq, which the compiler cannot see through, so each is rounded where written.
-fn opq(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ TU.zero); }
-fn two_sum(a: f32, b: f32) -> vec2f {
-  let s = opq(a + b); let bb = opq(s - a);
-  return vec2f(s, opq(opq(a - opq(s - bb)) + opq(b - bb)));
-}
-fn fast_two_sum(a: f32, b: f32) -> vec2f { let s = opq(a + b); return vec2f(s, opq(b - opq(s - a))); }
-fn two_prod(a: f32, b: f32) -> vec2f { let p = opq(a * b); return vec2f(p, opq(fma(a, b, -p))); }
-fn dd_add(a: vec2f, b: vec2f) -> vec2f {
-  let s = two_sum(a.x, b.x);
-  return fast_two_sum(s.x, opq(opq(s.y + a.y) + b.y));
-}
-fn dd_mul(a: vec2f, b: vec2f) -> vec2f {
-  let p = two_prod(a.x, b.x);
-  return fast_two_sum(p.x, opq(p.y + opq(opq(a.x * b.y) + opq(a.y * b.x))));
-}
-fn dd_mulf(a: vec2f, b: f32) -> vec2f { let p = two_prod(a.x, b); return fast_two_sum(p.x, opq(p.y + opq(a.y * b))); }
+${DD('TU.zero')}
 fn dd_rcp(a: vec2f) -> vec2f {
   let q1 = 1.0 / a.x;
   let r = dd_add(vec2f(1.0, 0.0), -dd_mulf(a, q1));
@@ -775,6 +779,184 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   }
   TAB[(s * 4u + 2u * TU.col) * F + t] = v.x + v.y;
   TAB[(s * 4u + 2u * TU.col + 1u) * F + t] = dv.x + dv.y;
+}
+`;
+}
+
+// ---- the long range (free space, every pair within its cutoff) --------------------------------
+// LU: n, a run-time 0 (opq), the total charge. PA per atom [N 8]: the charge head's bias plus its
+// per-element shift, the Hirshfeld and C6 heads' likewise, the free-atom polarizability and C6, the
+// energy scale. QA per atom [N 4]: charge, polarizability, C6.
+const LR_HEAD = /* wgsl */ `
+struct LRD { n: u32, zero: u32, charge: f32, pad: f32 }
+@group(0) @binding(0) var<uniform> LU: LRD;
+`;
+
+// the charges equilibrated to the total charge, and the dispersion's per-atom inputs (one workgroup)
+export function lrPrepWGSL() {
+  return LR_HEAD + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> HO: array<f32>;
+@group(0) @binding(2) var<storage, read> PA: array<f32>;
+@group(0) @binding(3) var<storage, read_write> QA: array<f32>;
+var<workgroup> w_s: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) t: u32) {
+  let n = LU.n;
+  var s = 0.0;
+  for (var i = t; i < n; i += 256u) { s += HO[i * 4u + 1u] + PA[i * 8u]; }
+  w_s[t] = s;
+  workgroupBarrier();
+  for (var h = 128u; h > 0u; h = h >> 1u) { if (t < h) { w_s[t] += w_s[t + h]; } workgroupBarrier(); }
+  let shift = (LU.charge - w_s[0]) / f32(n);
+  for (var i = t; i < n; i += 256u) {
+    QA[i * 4u] = HO[i * 4u + 1u] + PA[i * 8u] + shift;
+    QA[i * 4u + 1u] = abs(HO[i * 4u + 2u] + PA[i * 8u + 1u]) * PA[i * 8u + 3u];
+    QA[i * 4u + 2u] = abs(HO[i * 4u + 3u] + PA[i * 8u + 2u]) * PA[i * 8u + 4u];
+    QA[i * 4u + 3u] = 0.0;
+  }
+}
+`;
+}
+
+// Per atom i (a workgroup), over every partner j: electrostatics (tabulated phi to R_TAB, past it
+// closed; the table holds per node phi, phi(next) - phi, phi', so the Hermite derivative needs no
+// difference of rounded values) and dispersion, so3lr's (cpu.py _long_range). LRO per atom [N 8]:
+// half its pairs' energy (double-float hi, lo), dE/dq, dE/d(polarizability), dE/dC6, dE/dR.
+export function lrWGSL(c) {
+  return LR_HEAD + DD('LU.zero') + /* wgsl */ `
+const KE: f32 = ${fl(c.ke)}; const HARTREE: f32 = ${fl(c.hartree)}; const BOHR: f32 = ${fl(c.bohr)};
+const RCL: f32 = ${fl(c.rcLr)}; const RTAB: f32 = ${fl(c.rTab)}; const PHS: f32 = ${fl(c.phs)};
+const INV_PHS: f32 = ${fl(1 / c.phs)}; const NI = ${c.intervals}u;
+const DSTART: f32 = ${fl(c.dstart)}; const FS: f32 = ${fl(c.fs)}; const GSC: f32 = ${fl(c.gsc)};
+const B0: f32 = ${fl(c.gamma[0])}; const B1: f32 = ${fl(c.gamma[1])}; const B2: f32 = ${fl(c.gamma[2])}; const B3: f32 = ${fl(c.gamma[3])};
+const ELEC = ${c.elec}; const DISP = ${c.disp};
+@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
+@group(0) @binding(2) var<storage, read> QA: array<vec4f>;
+@group(0) @binding(3) var<storage, read> PHI: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> LRO: array<f32>;
+var<workgroup> w_e: array<vec2f, 128>;
+var<workgroup> w_g: array<vec4f, 128>;
+var<workgroup> w_r: array<vec4f, 128>;
+
+// switching_fn(x, on, off) and its derivative
+fn sw(x: f32, on: f32, off: f32) -> vec2f {
+  let c = (x - on) / (off - on); let p = 1.0 - c;
+  var sa = 0.0; var sb = 0.0; var da = 0.0; var db = 0.0;
+  if (p > 0.0) { sa = exp(-1.0 / p); da = -sa / (p * p) / (off - on); }
+  if (c > 0.0) { sb = exp(-1.0 / c); db = sb / (c * c) / (off - on); }
+  let den = sa + sb;
+  if (!(den > 0.0)) { return vec2f(0.0); }
+  return vec2f(sa / den, (da * sb - sa * db) / (den * den));
+}
+
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let i = wg.x + wg.y * 65535u;
+  let n = LU.n;
+  if (i >= n) { return; }
+  let pi = POS[i].xyz; let qi = QA[i];
+  var e = vec2f(0.0);
+  var g = vec4f(0.0);          // dE/dq, dE/dalpha, dE/dC6
+  var gr = vec3f(0.0);
+  for (var j = t; j < n; j += 128u) {
+    if (j == i) { continue; }
+    let d = POS[j].xyz - pi;
+    let r = length(d);
+    if (!(r < RCL)) { continue; }
+    let qj = QA[j];
+    var epair = 0.0; var dEdr = 0.0;
+    if (ELEC) {
+      var ph = 0.0; var dph = 0.0;
+      if (r > RTAB) {
+        let inv = 1.0 / r; let fc = -1.0 / (RCL * RCL);
+        let f = sw(r, 0.45 * RCL, RCL);
+        ph = inv - 1.0 / RCL - (1.0 - f.x) * fc * (r - RCL);
+        dph = -inv * inv - (1.0 - f.x) * fc + f.y * fc * (r - RCL);
+      } else {
+        let tt = r * INV_PHS;
+        let i0 = u32(clamp(floor(tt), 0.0, f32(NI - 1u)));
+        let u = tt - f32(i0); let u2 = u * u; let u3 = u2 * u;
+        let a = PHI[i0]; let d1 = PHI[i0 + 1u].z;
+        ph = a.x + (3.0 * u2 - 2.0 * u3) * a.y + PHS * ((u3 - 2.0 * u2 + u) * a.z + (u3 - u2) * d1);
+        dph = (6.0 * u - 6.0 * u2) * a.y * INV_PHS + (3.0 * u2 - 4.0 * u + 1.0) * a.z + (3.0 * u2 - 2.0 * u) * d1;
+      }
+      epair += KE * qi.x * qj.x * ph;
+      g.x += KE * qj.x * ph;
+      dEdr += KE * qi.x * qj.x * dph;
+    }
+    if (DISP) {
+      let A = qi.y; let Bb = qj.y; let Ca = qi.z; let Cb = qj.z;
+      let D = A * A * Cb + Bb * Bb * Ca;
+      let c6p = 2.0 * Ca * Cb * A * Bb / D;
+      let s = 0.5 * (A + Bb);
+      let a17 = exp(log(s) / 7.0);
+      let rv = FS * a17;
+      let sg = ((B3 * rv + B2) * rv + B1) * rv + B0;
+      let dsg = (3.0 * B3 * rv + 2.0 * B2) * rv + B1;
+      let ig = 2.0 * sg * sg;
+      let p = GSC * 5.08 * a17;
+      let R = r / BOHR;
+      let R2 = R * R; let p2 = p * p;
+      let R6 = R2 * R2 * R2; let p6 = p2 * p2 * p2;
+      let T6 = 1.0 / (R6 + p6); let T8 = 1.0 / (R6 * R2 + p6 * p2); let T10 = 1.0 / (R6 * R2 * R2 + p6 * p2 * p2);
+      let T = T6 + 5.0 * ig * T8 + 245.0 / 8.0 * ig * ig * T10;
+      let v = -c6p * T;
+      var w = vec2f(1.0, 0.0);
+      if (r > DSTART) { w = sw(r, DSTART, RCL); }
+      epair += HARTREE * w.x * v;
+      // d T / d R and d T / d p, each power over its denominator first (no float32 underflow)
+      let R5 = R2 * R2 * R; let p5 = p2 * p2 * p;
+      let dTdR = -6.0 * (R5 * T6) * T6 - 40.0 * ig * (R5 * R2 * T8) * T8 - 306.25 * ig * ig * (R5 * R2 * R2 * T10) * T10;
+      let dTdp = -6.0 * (p5 * T6) * T6 - 40.0 * ig * (p5 * p2 * T8) * T8 - 306.25 * ig * ig * (p5 * p2 * p2 * T10) * T10;
+      let dTdig = 5.0 * T8 + 245.0 / 4.0 * ig * T10;
+      dEdr += HARTREE * (w.y * v - w.x * c6p * dTdR / BOHR);
+      let dvda17 = -c6p * (dTdig * 4.0 * sg * dsg * FS + dTdp * GSC * 5.08);
+      let k = HARTREE * w.x;
+      g.y += k * (-T * c6p * (1.0 / A - 2.0 * A * Cb / D) + dvda17 * (a17 / (14.0 * s)));
+      g.z += k * (-T * c6p * (1.0 / Ca - Bb * Bb / D));
+    }
+    e = dd_add(e, vec2f(0.5 * epair, 0.0));
+    gr -= (dEdr / r) * d;
+  }
+  w_e[t] = e; w_g[t] = g; w_r[t] = vec4f(gr, 0.0);
+  workgroupBarrier();
+  for (var h = 64u; h > 0u; h = h >> 1u) {
+    if (t < h) { w_e[t] = dd_add(w_e[t], w_e[t + h]); w_g[t] += w_g[t + h]; w_r[t] += w_r[t + h]; }
+    workgroupBarrier();
+  }
+  if (t == 0u) {
+    let o = i * 8u;
+    LRO[o] = w_e[0].x; LRO[o + 1u] = w_e[0].y; LRO[o + 2u] = w_g[0].x; LRO[o + 3u] = w_g[0].y; LRO[o + 4u] = w_g[0].z;
+    LRO[o + 5u] = w_r[0].x; LRO[o + 6u] = w_r[0].y; LRO[o + 7u] = w_r[0].z;
+  }
+}
+`;
+}
+
+// The heads' cotangents GH [N 4] (one workgroup): the energy's per-element scale, dE/dq through the
+// equilibration (minus its mean), the ratios' through their abs and free-atom values.
+export function lrFinishWGSL() {
+  return LR_HEAD + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> HO: array<f32>;
+@group(0) @binding(2) var<storage, read> PA: array<f32>;
+@group(0) @binding(3) var<storage, read> LRO: array<f32>;
+@group(0) @binding(4) var<storage, read_write> GH: array<f32>;
+var<workgroup> w_s: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) t: u32) {
+  let n = LU.n;
+  var s = 0.0;
+  for (var i = t; i < n; i += 256u) { s += LRO[i * 8u + 2u]; }
+  w_s[t] = s;
+  workgroupBarrier();
+  for (var h = 128u; h > 0u; h = h >> 1u) { if (t < h) { w_s[t] += w_s[t + h]; } workgroupBarrier(); }
+  let mean = w_s[0] / f32(n);
+  for (var i = t; i < n; i += 256u) {
+    GH[i * 4u] = PA[i * 8u + 5u];
+    GH[i * 4u + 1u] = LRO[i * 8u + 2u] - mean;
+    GH[i * 4u + 2u] = sign(HO[i * 4u + 2u] + PA[i * 8u + 1u]) * LRO[i * 8u + 3u] * PA[i * 8u + 3u];
+    GH[i * 4u + 3u] = sign(HO[i * 4u + 3u] + PA[i * 8u + 2u]) * LRO[i * 8u + 4u] * PA[i * 8u + 4u];
+  }
 }
 `;
 }

@@ -136,23 +136,44 @@ function checkOverlap(x) {
 
 const released = new FinalizationRegistry((free) => free());
 
-// evaluate(positions) -> {energy, forces, engine}. options.engine: 'kernels' (default: the so3lr
-// CPU engine's kernels, kernel-force.mjs) or 'iree'; the IREE kernels serve when the CPU kernels
-// cannot load (engine says which ran). options.multiplicity: 2S + 1 (the CPU kernels only).
-// evaluate.free() releases the CPU kernels' buffers for this system.
+// evaluate(positions) -> {energy, forces, engine}. options.engine: 'webgpu' (default: SO3LR Tauri
+// M on the GPU, webgpu-force.mjs), 'kernels' (the so3lr CPU engine's kernels, kernel-force.mjs) or
+// 'iree'. Each next one serves when the one before cannot (engine says which ran): WebGPU needs
+// Tauri M and a GPU with the features its kernels use. options.multiplicity: 2S + 1 (WebGPU and
+// the CPU kernels only). evaluate.free() releases this system's buffers.
 export function createForceEvaluator(model, species, charge, options = {}) {
   const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[model];
   if (!key) throw Error('Unknown SO3LR model.');
-  const requested = options.engine ?? 'kernels';
-  if (requested !== 'kernels' && requested !== 'iree') throw Error('Unknown force engine.');
+  const requested = options.engine ?? 'webgpu';
+  if (!['webgpu', 'kernels', 'iree'].includes(requested)) throw Error('Unknown force engine.');
   const unpaired = (options.multiplicity ?? 1) - 1;
   if (!Number.isInteger(unpaired) || unpaired < 0) throw Error('Choose a multiplicity of 1 or more.');
   if (unpaired && requested === 'iree')
     throw Error('The IREE force kernels take closed-shell molecules only (multiplicity 1).');
-  let iree = null,
+  let gpu = null,
+    iree = null,
     kernels = null,
-    engine = requested;
+    engine = requested === 'webgpu' && key !== 'm' ? 'kernels' : requested;
   const evaluate = async (x) => {
+    if (engine === 'webgpu') {
+      gpu ??= import('./webgpu-force.mjs').then((m) =>
+        m.createWebGPUEvaluator(key, species, charge, unpaired),
+      );
+      let out;
+      try {
+        out = await (await gpu)(x);
+      } catch (error) {
+        if (/same position/.test(error.message)) throw error;
+        console.warn('SO3LR: WebGPU cannot serve (' + error.message + '); using the CPU kernels.');
+        engine = 'kernels';
+        gpu.then((g) => g.free()).catch(() => {});
+      }
+      if (out) {
+        if (!Number.isFinite(out.energy) || !out.forces.every(Number.isFinite))
+          throw Error('Non-finite model output. Check the geometry and time step.');
+        return { energy: out.energy, forces: out.forces, engine };
+      }
+    }
     if (engine === 'kernels') {
       checkOverlap(x);
       kernels ??= createKernelEvaluator(key, species, charge, unpaired).then((k) => {
@@ -179,6 +200,7 @@ export function createForceEvaluator(model, species, charge, options = {}) {
   };
   // the CPU kernels' memory for this system, given back now (else when the evaluator is collected)
   evaluate.free = async () => {
+    (await gpu?.catch(() => null))?.free();
     const kernel = await kernels?.catch(() => null);
     if (!kernel) return;
     released.unregister(evaluate);

@@ -5,6 +5,7 @@ import { symbols, masses } from './atomic-data.mjs';
 
 const fsInAseUnits = 0.09822694788464063;
 const backends = {
+  webgpu: 'SO3LR WebGPU kernels (GPU)',
   kernels: 'so3lr CPU-engine kernels (WebAssembly)',
   iree: 'IREE (WebAssembly)',
 };

@@ -33,10 +33,12 @@ async function main() {
     assert.equal(await page.locator('#md-steps').inputValue(), '1000');
     assert.equal(await page.locator('#duration').textContent(), '1 ps');
 
-    // Both force engines against the float32 references: the so3lr CPU engine's kernels (the
-    // default) and the IREE kernels. FORCE_ENGINES=kernels (or iree) checks one.
+    // The force engines against the float32 references: the so3lr CPU engine's kernels and the
+    // IREE kernels. FORCE_ENGINES=kernels (or iree) checks one; FORCE_ENGINES=webgpu checks the
+    // WebGPU engine (the default where the browser has a GPU it can use; Tauri M only).
     const engines = (process.env.FORCE_ENGINES || 'kernels,iree').split(',');
     for (const engine of engines) for (const { id, model, e, f } of reference) {
+      if (engine === 'webgpu' && model !== 'm') continue;
       const actual = await page.evaluate(
         async ({ id, model, engine }) => {
           const { createForceEvaluator } = await import('./browser-force.mjs');
@@ -93,7 +95,8 @@ async function main() {
         const {symbols} = await import('./atomic-data.mjs');
         const structures = await (await fetch('molecules.json')).json();
         const gc = structures.find(s => s.id === 'stacked-gc');
-        const make = () => createForceEvaluator('so3lr-tauri-l', gc.elements.map(el => symbols.indexOf(el)), gc.charge, {engine});
+        const model = engine === 'webgpu' ? 'so3lr-tauri-m' : 'so3lr-tauri-l';
+        const make = () => createForceEvaluator(model, gc.elements.map(el => symbols.indexOf(el)), gc.charge, {engine});
         // A 1% contraction takes this geometry from 634 to 644 short-range pairs.
         const x = gc.coordinates.flat(), contracted = x.map(v => v * 0.99);
         const evaluate = make();
@@ -198,7 +201,7 @@ async function main() {
     await page.click('#save-trajectory');
     const torsionXYZ = await readFile(await (await torsionDownload).path(), 'utf8');
     assert.match(torsionXYZ, /optimizer="LBFGS"/);
-    assert.match(torsionXYZ, /force_backend="so3lr CPU-engine kernels \(WebAssembly\)"/);
+    assert.match(torsionXYZ, /force_backend="(so3lr CPU-engine kernels \(WebAssembly\)|SO3LR WebGPU kernels \(GPU\))"/);
     const lastAtoms = torsionXYZ.trim().split('\n').slice(-28).map(line => line.split(/\s+/).slice(1).map(Number));
     assert.ok(lastAtoms.every(atom => atom.length === 6 && Math.hypot(...atom.slice(3)) <= 0.01));
     // The first four atoms span the inter-ring bond in the deposited XYZ.

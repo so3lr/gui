@@ -1,17 +1,19 @@
 // SO3LR energies and forces on the GPU through WebGPU (Tauri M). The per-atom and per-pair work
 // of the model (three attention layers, their projections and post blocks, the heads), forward and
 // backward, runs in WGSL kernels (webgpu-kernels.mjs) in float32; what is cheap or wants float64
-// runs here: the neighbour rows, the pair geometry and the short-range repulsion, the charge
-// equilibration, the long range (electrostatics and dispersion over all pairs within the
-// long-range cutoff) and the sums making the energy. Two submissions per evaluation: the forward to
-// the heads, then (after the long range) the backward to the pairs' geometry cotangents.
+// runs here: the neighbour rows, the pair geometry and the short-range repulsion, and the sums
+// making the energy and forces. The charge equilibration and the long range (electrostatics and
+// dispersion over all pairs within the long-range cutoff) run on the GPU too, so one submission
+// per evaluation goes from the pairs' geometry to its cotangents (options.lr = 'js': here, in
+// float64, between two submissions: a check).
 //
 // The weights file is the CPU kernels' (browser-engine/export_weights.py); the tables the model
 // needs are made from it when it loads: the radial filters' (on the GPU) and the long range's
 // electrostatic pair function (here, float64). Free space only, as the other browser engines.
 import {
   attnBwdWGSL, attnFwdWGSL, attnOffsets, headsBwdWGSL, headsFwdWGSL, postBwdWGSL, postFwdWGSL,
-  postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL, tablesWGSL,
+  lrFinishWGSL, lrPrepWGSL, lrWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL,
+  tablesWGSL,
 } from './webgpu-kernels.mjs';
 
 const TABLE_INTERVALS = 4096;
@@ -192,8 +194,9 @@ export function webgpuDevice() {
 
 // ---- the model --------------------------------------------------------------------------------
 const models = new Map();
-// tables: 'gpu' (float32 on the GPU) or 'f64' (float64 here, then float32)
-export const options = { tables: 'gpu' };
+// tables: 'gpu' (double-float on the GPU, checked against float64 here at a few nodes; float64 here
+// if they differ) or 'f64' (float64 here). lr: the long range on the GPU ('gpu') or here ('js').
+export const options = { tables: 'gpu', lr: 'gpu' };
 
 export function loadWebGPUModel(key) {
   if (!models.has(key)) {
@@ -304,31 +307,39 @@ async function buildModel(key) {
     });
   }
 
-  // the radial filters' tables, on the GPU from the float64 basis (or here in float64: a check)
-  if (options.tables === 'f64') {
+  // the radial filters' tables, on the GPU from the float64 basis (or here in float64)
+  const { basis, dbasis } = bernstein(rMax, TABLE_INTERVALS, NB);
+  const filter = (li, c) => {
+    const p = lay(li) + 'attention_block/radial_filter' + (c + 1);
+    return { w1: W.get(p + '_layer_1/kernel'), c1: W.get(p + '_layer_1/bias'), w2: W.get(p + '_layer_2/kernel'),
+      c2: W.get(p + '_layer_2/bias') };
+  };
+  // node s of filter c of layer li in float64: values and d/dr, [F] each
+  const nodeF64 = ({ w1, c1, w2, c2 }, s) => {
+    const h = new Float64Array(HR), dh = new Float64Array(HR), v = new Float64Array(F), dv = new Float64Array(F);
+    for (let o = 0; o < HR; o++) h[o] = c1[o];
+    for (let k = 0; k < NB; k++) {
+      const b = basis[s * NB + k], db = dbasis[s * NB + k];
+      for (let o = 0; o < HR; o++) { h[o] += b * w1[k * HR + o]; dh[o] += db * w1[k * HR + o]; }
+    }
+    for (let o = 0; o < HR; o++) {
+      const sg = 1 / (1 + Math.exp(-h[o]));
+      dh[o] *= sg * (1 + h[o] * (1 - sg));
+      h[o] *= sg;
+    }
+    for (let f = 0; f < F; f++) v[f] = c2[f];
+    for (let o = 0; o < HR; o++)
+      for (let f = 0; f < F; f++) { v[f] += h[o] * w2[o * F + f]; dv[f] += dh[o] * w2[o * F + f]; }
+    return [v, dv];
+  };
+  const tablesF64 = () => {
     const t0 = performance.now();
-    const { basis, dbasis } = bernstein(rMax, TABLE_INTERVALS, NB);
     for (let li = 0; li < L; li++) {
       const tab = new Float32Array(nodes * 4 * F);
       for (let c = 0; c < 2; c++) {
-        const p = lay(li) + 'attention_block/radial_filter' + (c + 1);
-        const w1 = W.get(p + '_layer_1/kernel'), c1 = W.get(p + '_layer_1/bias');
-        const w2 = W.get(p + '_layer_2/kernel'), c2 = W.get(p + '_layer_2/bias');
-        const h = new Float64Array(HR), dh = new Float64Array(HR), v = new Float64Array(F), dv = new Float64Array(F);
+        const fw = filter(li, c);
         for (let s = 0; s < nodes; s++) {
-          for (let o = 0; o < HR; o++) { h[o] = c1[o]; dh[o] = 0; }
-          for (let k = 0; k < NB; k++) {
-            const b = basis[s * NB + k], db = dbasis[s * NB + k];
-            for (let o = 0; o < HR; o++) { h[o] += b * w1[k * HR + o]; dh[o] += db * w1[k * HR + o]; }
-          }
-          for (let o = 0; o < HR; o++) {
-            const sg = 1 / (1 + Math.exp(-h[o]));
-            dh[o] *= sg * (1 + h[o] * (1 - sg));
-            h[o] *= sg;
-          }
-          for (let f = 0; f < F; f++) { v[f] = c2[f]; dv[f] = 0; }
-          for (let o = 0; o < HR; o++)
-            for (let f = 0; f < F; f++) { v[f] += h[o] * w2[o * F + f]; dv[f] += dh[o] * w2[o * F + f]; }
+          const [v, dv] = nodeF64(fw, s);
           tab.set(v, (s * 4 + 2 * c) * F);
           tab.set(dv, (s * 4 + 2 * c + 1) * F);
         }
@@ -336,8 +347,8 @@ async function buildModel(key) {
       device.queue.writeBuffer(layers[li].tab, 0, tab);
     }
     console.log('SO3LR WebGPU: float64 tables in ' + (performance.now() - t0).toFixed(0) + ' ms');
-  } else {
-    const { basis, dbasis } = bernstein(rMax, TABLE_INTERVALS, NB);
+  };
+  const tablesGPU = async () => {
     const B = new Float32Array(4 * nodes * NB);          // (hi, lo) pairs: basis, then d/dr
     [basis, dbasis].forEach((a, h) => a.forEach((v, i) => {
       const hi = Math.fround(v);
@@ -349,12 +360,12 @@ async function buildModel(key) {
     const temp = [bBuf];
     for (let li = 0; li < L; li++)
       for (let c = 0; c < 2; c++) {
-        const p = lay(li) + 'attention_block/radial_filter' + (c + 1);
+        const { w1, c1, w2, c2 } = filter(li, c);
         const rw = new Float32Array(NB * HR + HR + HR * F + F);
-        rw.set(W.get(p + '_layer_1/kernel'), 0);
-        rw.set(W.get(p + '_layer_1/bias'), NB * HR);
-        rw.set(W.get(p + '_layer_2/kernel'), NB * HR + HR);
-        rw.set(W.get(p + '_layer_2/bias'), NB * HR + HR + HR * F);
+        rw.set(w1, 0);
+        rw.set(c1, NB * HR);
+        rw.set(w2, NB * HR + HR);
+        rw.set(c2, NB * HR + HR + HR * F);
         const rwBuf = upload(device, rw);
         const u = upload(device, new Uint32Array([c, 0, 0, 0]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
         temp.push(rwBuf, u);
@@ -367,9 +378,39 @@ async function buildModel(key) {
         pass.dispatchWorkgroups(nodes);
         pass.end();
       }
+    // a few nodes back, against float64: the double-float arithmetic needs each rounding kept as
+    // written, which a shader compiler may not do (then the tables are worse than float32 ones)
+    const sample = Array.from({ length: 16 }, (_, k) => Math.round((k * (nodes - 1)) / 15));
+    const row = 4 * F;
+    const read = device.createBuffer({ size: 4 * row * sample.length * L, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    for (let li = 0; li < L; li++)
+      sample.forEach((s, k) => enc.copyBufferToBuffer(layers[li].tab, 4 * row * s, read, 4 * row * (li * sample.length + k), 4 * row));
     device.queue.submit([enc.finish()]);
-    await device.queue.onSubmittedWorkDone();
+    await read.mapAsync(GPUMapMode.READ);
+    const got = new Float32Array(read.getMappedRange().slice(0));
+    read.destroy();
     temp.forEach((b) => b.destroy());
+    let beyond = 0, total = 0, worst = 0;
+    for (let li = 0; li < L; li++)
+      for (let c = 0; c < 2; c++) {
+        const fw = filter(li, c);
+        sample.forEach((s, k) => {
+          nodeF64(fw, s).forEach((want, w) => {
+            for (let f = 0; f < F; f++) {
+              const g = got[(li * sample.length + k) * row + (2 * c + w) * F + f], v = Math.fround(want[f]);
+              const ulps = Math.abs(g - v) / Math.max(Math.abs(v) * 2 ** -23, 1e-30);
+              total++;
+              if (ulps > 1.01) beyond++;
+              worst = Math.max(worst, ulps);
+            }
+          });
+        });
+      }
+    return beyond <= 0.002 * total && worst <= 8;
+  };
+  if (options.tables === 'f64' || !(await tablesGPU())) {
+    if (options.tables !== 'f64') console.warn('SO3LR WebGPU: the GPU tables differ from float64; making them here.');
+    tablesF64();
   }
 
   // the heads: their hidden layers side by side, the final kernels after them
@@ -400,15 +441,26 @@ async function buildModel(key) {
   const elec = sigma !== 0, disp = W.num('dispersion_energy_scale') !== 0;
   const rTab = elec ? Math.min(rcLr, 8 * sigma) : rcLr;
   const phi = phiTable(rcLr, elec ? sigma : 1, PAIR_INTERVALS, rTab);
+  const fs = W.num('fine_structure') ** (-4 / 21), gsc = W.num('dispersion_energy_scale');
+  const dstart = rcLr - W.num('dispersion_damping');
+  // on the GPU: per node phi, phi(next) - phi (from float64: no cancellation in float32), phi'
+  const phiNodes = new Float32Array(4 * (PAIR_INTERVALS + 1));
+  for (let i = 0; i <= PAIR_INTERVALS; i++)
+    phiNodes.set([phi.phi[i], i < PAIR_INTERVALS ? phi.phi[i + 1] - phi.phi[i] : 0, phi.dphi[i], 0], 4 * i);
+  const lc = {
+    ke: KE, hartree: HARTREE, bohr: BOHR, rcLr, rTab, phs: phi.spacing, intervals: PAIR_INTERVALS, dstart, fs, gsc,
+    gamma: GAMMA_FIT, elec, disp,
+  };
+  await Promise.all(Object.entries({ lrPrep: lrPrepWGSL, lr: lrWGSL, lrFinish: lrFinishWGSL })
+    .map(async ([name, src]) => { pipes[name] = await compile(device, src(lc), name); }));
 
   const sa = W.shape('nlh/a');
   return {
     key, device, pipes, d, W, L, F, NH, G, M, rc, rcLr, layers,
-    heads: { hw: upload(device, hw), ht: upload(device, ht), bias: hbias },
+    heads: { hw: upload(device, hw), ht: upload(device, ht), bias: hbias }, phiNodes: upload(device, phiNodes),
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
     lr: {
-      elec, disp, rTab, phi, ke: KE, dstart: rcLr - W.num('dispersion_damping'), gsc: W.num('dispersion_energy_scale'),
-      fs: W.num('fine_structure') ** (-4 / 21), alphas: W.get('dispersion/alphas'), c6: W.get('dispersion/c6'),
+      elec, disp, rTab, phi, ke: KE, dstart, gsc, fs, alphas: W.get('dispersion/alphas'), c6: W.get('dispersion/c6'),
     },
     sr: {
       zmax: sa[0], nk: sa[2], a: W.get('nlh/a'), b: W.get('nlh/b'), rmin: W.get('nlh/rmin'),
@@ -504,6 +556,16 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   for (let i = 0; i < n; i++)
     for (let c = 0; c < 5; c++) X0.set(p0[c].subarray(elem[i] * F, elem[i] * F + F), (i * 5 + c) * F);
   const sv = saveOffsets(d);
+  const pa = new Float32Array(8 * n);
+  {
+    const he = model.perElement, hb = model.heads.bias;
+    for (let i = 0; i < n; i++)
+      pa.set([hb[1] + he.eq[z[i]], hb[2] + he.ea[z[i]], hb[3] + he.ec[z[i]], model.lr.alphas[z[i] - 1],
+        model.lr.c6[z[i] - 1], he.scale[z[i]], 0, 0], 8 * i);
+  }
+  const lrUniform = new ArrayBuffer(16);
+  new Uint32Array(lrUniform, 0, 2).set([n, 0]);
+  new Float32Array(lrUniform, 8, 1).set([charge]);
   const B = [];          // every buffer of this system (free)
   const keep = (b) => (B.push(b), b);
   const buf = {
@@ -511,6 +573,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     EVZ: keep(zeros(device, n * M)), HO: keep(zeros(device, n * 4)), HZ: keep(zeros(device, n * d.HP)),
     GH: keep(zeros(device, n * 4)), GXT: keep(zeros(device, n * F)), GXA: keep(zeros(device, n * 5 * F)),
     GEVA: keep(zeros(device, n * M)),
+    // the long range: positions, per-atom constants, charges and ratios, per-atom results (lrWGSL)
+    POS: keep(zeros(device, n * 4)), PA: keep(upload(device, pa)), QA: keep(zeros(device, n * 4)),
+    LRO: keep(zeros(device, n * 8)),
+    LU: keep(upload(device, new Uint32Array(lrUniform), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
   };
   const per = layers.map((_, li) => ({
     O: keep(zeros(device, n * (F + M))), XO: keep(zeros(device, n * F)), EVO: keep(zeros(device, n * M)),
@@ -526,15 +592,17 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const zf = Float64Array.from(z);
 
   // the rows' width K and everything sized by it
-  let K = 0, IDX = null, P = null, SG = null, sgRead = null, groups = null;
+  let K = 0, IDX = null, P = null, SG = null, sgRead = null, allRead = null, groups = null;
   const sizeRows = (most) => {
     K = Math.min(Math.max(ROW_MULTIPLE, Math.ceil((Math.max(most, 1) * ROW_HEADROOM) / ROW_MULTIPLE) * ROW_MULTIPLE),
       Math.max(ROW_MULTIPLE, Math.ceil((n - 1) / ROW_MULTIPLE) * ROW_MULTIPLE));
-    for (const b of [IDX, P, SG, sgRead]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
+    for (const b of [IDX, P, SG, sgRead, allRead]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
     IDX = keep(device.createBuffer({ size: 4 * (2 * n * K + n + 4), usage: STORAGE() }));
     P = keep(zeros(device, n * K * 5));
     SG = keep(zeros(device, n * K * 5));
     sgRead = keep(device.createBuffer({ size: 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
+    // HO [n 4] | LRO [n 8] | SG [n K 5]: one read per evaluation
+    allRead = keep(device.createBuffer({ size: 48 * n + 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
     layers.forEach((_, li) => {
       const lam = li > 0 ? [model.lambdas.resid[li], model.lambdas.x0[li]] : [1, 0];
       const u = new ArrayBuffer(16);
@@ -569,17 +637,23 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       b.push([pipes.postBwd, bg(pipes.postBwd, [p.U, y.GXP, y.GEVP, p.SAVE, lw[li - 1].postT, p.G1])]);
     }
     b.push([pipes.attnBwd, bg(pipes.attnBwd, [per[0].U, lw[0].attn, lw[0].tab, IDX, P, buf.X0, buf.EVZ, per[0].G1, buf.GXA, buf.GEVA, SG])]);
-    return { f, b };
+    const one = [1, 1];
+    const l = [
+      [pipes.lrPrep, bg(pipes.lrPrep, [buf.LU, buf.HO, buf.PA, buf.QA]), one],
+      [pipes.lr, bg(pipes.lr, [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRO])],
+      [pipes.lrFinish, bg(pipes.lrFinish, [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH]), one],
+    ];
+    return { f, b, l, all: [...f, ...l, ...b] };
   }
   const gx = Math.min(n, 65535), gy = Math.ceil(n / 65535);
   const encode = (list, before, after) => {
     const enc = device.createCommandEncoder();
     before?.(enc);
     const pass = enc.beginComputePass();
-    for (const [pipe, group] of list) {
+    for (const [pipe, group, dims] of list) {
       pass.setPipeline(pipe);
       pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(gx, gy);
+      pass.dispatchWorkgroups(...(dims ?? [gx, gy]));
     }
     pass.end();
     after(enc);
@@ -599,12 +673,17 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     for (let i = 0; i < n; i++)
       for (let a = 0; a < 3; a++) dims[a] = Math.max(dims[a], Math.floor((x[3 * i + a] - lo[a]) / rc) + 1);
     const nc = dims[0] * dims[1] * dims[2];
-    const head = new Int32Array(nc).fill(-1), next = new Int32Array(n);
+    // the first atom of each cell (then next): an array, or a map when atoms are spread so widely
+    // that most cells would be empty
+    const sparse = nc > 8 * n + 4096;
+    const first = sparse ? new Map() : new Int32Array(nc).fill(-1), next = new Int32Array(n);
+    const headOf = sparse ? (k) => first.get(k) ?? -1 : (k) => first[k];
     for (let i = 0; i < n; i++) {
-      const c = [0, 1, 2].map((a) => Math.floor((x[3 * i + a] - lo[a]) / rc));
-      cell[i] = (c[0] * dims[1] + c[1]) * dims[2] + c[2];
-      next[i] = head[cell[i]];
-      head[cell[i]] = i;
+      const c0 = Math.floor((x[3 * i] - lo[0]) / rc), c1 = Math.floor((x[3 * i + 1] - lo[1]) / rc);
+      const c2 = Math.floor((x[3 * i + 2] - lo[2]) / rc);
+      cell[i] = (c0 * dims[1] + c1) * dims[2] + c2;
+      next[i] = headOf(cell[i]);
+      if (sparse) first.set(cell[i], i); else first[cell[i]] = i;
     }
     const pi = [], pj = [];
     const count = new Int32Array(n);
@@ -613,7 +692,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       for (let a = Math.max(0, c0 - 1); a <= Math.min(dims[0] - 1, c0 + 1); a++)
         for (let b = Math.max(0, c1 - 1); b <= Math.min(dims[1] - 1, c1 + 1); b++)
           for (let c = Math.max(0, c2 - 1); c <= Math.min(dims[2] - 1, c2 + 1); c++)
-            for (let j = head[(a * dims[1] + b) * dims[2] + c]; j >= 0; j = next[j]) {
+            for (let j = headOf((a * dims[1] + b) * dims[2] + c); j >= 0; j = next[j]) {
               if (j <= i) continue;
               const dx = x[3 * j] - x[3 * i], dy = x[3 * j + 1] - x[3 * i + 1], dz = x[3 * j + 2] - x[3 * i + 2];
               const r2 = dx * dx + dy * dy + dz * dz;
@@ -764,6 +843,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     let done;
     busy = new Promise((r) => (done = r));
     try {
+      const t = [performance.now()];
       const x = Float64Array.from(positions);
       rows(x);
       const { Pf, erep } = geometry(x);
@@ -773,41 +853,91 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       idx.set(cnt, 2 * n * K);
       device.queue.writeBuffer(IDX, 0, idx);
       device.queue.writeBuffer(P, 0, Pf);
-      encode(groups.f, null, (enc) => enc.copyBufferToBuffer(buf.HO, 0, hoRead, 0, 16 * n));
-      await hoRead.mapAsync(GPUMapMode.READ);
-      const ho = new Float32Array(hoRead.getMappedRange().slice(0));
-      hoRead.unmap();
-      // the heads' per-atom outputs, the equilibrated charges, the long range
-      let eloc = 0;
-      const raw = new Float64Array(n), a0 = new Float64Array(n), c6 = new Float64Array(n);
-      const apre = new Float64Array(n), cpre = new Float64Array(n);
-      for (let i = 0; i < n; i++) {
-        const zi = z[i];
-        eloc += (ho[4 * i] + hb[0]) * he.scale[zi] + he.offset[zi];
-        raw[i] = ho[4 * i + 1] + hb[1] + he.eq[zi];
-        apre[i] = ho[4 * i + 2] + hb[2] + he.ea[zi];
-        cpre[i] = ho[4 * i + 3] + hb[3] + he.ec[zi];
-        a0[i] = Math.abs(apre[i]);
-        c6[i] = Math.abs(cpre[i]);
-      }
-      const shift = (charge - raw.reduce((s, v) => s + v, 0)) / n;
-      const q = raw.map((v) => v + shift);
       const gR = new Float64Array(3 * n);
-      const L_ = longRange(x, q, a0, c6, gR);
-      const mq = L_.gq.reduce((s, v) => s + v, 0) / n;
-      const gh = new Float32Array(4 * n);
-      for (let i = 0; i < n; i++)
-        gh.set([he.scale[z[i]], L_.gq[i] - mq, Math.sign(apre[i]) * L_.ga[i], Math.sign(cpre[i]) * L_.gc[i]], 4 * i);
-      device.queue.writeBuffer(buf.GH, 0, gh);
-      encode(groups.b, (enc) => enc.clearBuffer(SG), (enc) => enc.copyBufferToBuffer(SG, 0, sgRead, 0, 20 * n * K));
-      await sgRead.mapAsync(GPUMapMode.READ);
-      const sg = new Float32Array(sgRead.getMappedRange().slice(0));
-      sgRead.unmap();
+      let ho, sg, elr = 0, info = null;
+      if (options.lr === 'js') {
+        encode(groups.f, null, (enc) => enc.copyBufferToBuffer(buf.HO, 0, hoRead, 0, 16 * n));
+        t.push(performance.now());
+        await hoRead.mapAsync(GPUMapMode.READ);
+        t.push(performance.now());
+        ho = new Float32Array(hoRead.getMappedRange().slice(0));
+        hoRead.unmap();
+        // the equilibrated charges, the long range, the heads' cotangents
+        const raw = new Float64Array(n), a0 = new Float64Array(n), c6 = new Float64Array(n);
+        const apre = new Float64Array(n), cpre = new Float64Array(n);
+        for (let i = 0; i < n; i++) {
+          const zi = z[i];
+          raw[i] = ho[4 * i + 1] + hb[1] + he.eq[zi];
+          apre[i] = ho[4 * i + 2] + hb[2] + he.ea[zi];
+          cpre[i] = ho[4 * i + 3] + hb[3] + he.ec[zi];
+          a0[i] = Math.abs(apre[i]);
+          c6[i] = Math.abs(cpre[i]);
+        }
+        const shift = (charge - raw.reduce((s, v) => s + v, 0)) / n;
+        const q = raw.map((v) => v + shift);
+        const L_ = longRange(x, q, a0, c6, gR);
+        elr = L_.e;
+        const mq = L_.gq.reduce((s, v) => s + v, 0) / n;
+        const gh = new Float32Array(4 * n);
+        for (let i = 0; i < n; i++)
+          gh.set([he.scale[z[i]], L_.gq[i] - mq, Math.sign(apre[i]) * L_.ga[i], Math.sign(cpre[i]) * L_.gc[i]], 4 * i);
+        device.queue.writeBuffer(buf.GH, 0, gh);
+        info = { q, a0, c6, raw, gq: L_.gq, ga: L_.ga, gc: L_.gc };
+        encode(groups.b, (enc) => enc.clearBuffer(SG), (enc) => enc.copyBufferToBuffer(SG, 0, sgRead, 0, 20 * n * K));
+        t.push(performance.now());
+        await sgRead.mapAsync(GPUMapMode.READ);
+        t.push(performance.now());
+        sg = new Float32Array(sgRead.getMappedRange().slice(0));
+        sgRead.unmap();
+      } else {
+        // positions about their centroid (float64 first): the long range differences them in float32
+        const c = [0, 0, 0];
+        for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) c[a] += x[3 * i + a] / n;
+        const pos = new Float32Array(4 * n);
+        for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) pos[4 * i + a] = x[3 * i + a] - c[a];
+        device.queue.writeBuffer(buf.POS, 0, pos);
+        encode(groups.all, (enc) => enc.clearBuffer(SG), (enc) => {
+          enc.copyBufferToBuffer(buf.HO, 0, allRead, 0, 16 * n);
+          enc.copyBufferToBuffer(buf.LRO, 0, allRead, 16 * n, 32 * n);
+          enc.copyBufferToBuffer(SG, 0, allRead, 48 * n, 20 * n * K);
+        });
+        t.push(performance.now());
+        await allRead.mapAsync(GPUMapMode.READ);
+        t.push(performance.now());
+        const all = new Float32Array(allRead.getMappedRange().slice(0));
+        allRead.unmap();
+        ho = all.subarray(0, 4 * n);
+        const lro = all.subarray(4 * n, 12 * n);
+        sg = all.subarray(12 * n);
+        for (let i = 0; i < n; i++) {
+          elr += lro[8 * i] + lro[8 * i + 1];
+          for (let a = 0; a < 3; a++) gR[3 * i + a] += lro[8 * i + 5 + a];
+        }
+        if (debug) {
+          const qa = await readBack(buf.QA, 4 * n);
+          const q = new Float64Array(n), a0 = new Float64Array(n), c6 = new Float64Array(n), raw = new Float64Array(n);
+          const gq = new Float64Array(n), ga = new Float64Array(n), gc = new Float64Array(n);
+          for (let i = 0; i < n; i++) {
+            const pi = pa.subarray(8 * i, 8 * i + 8);
+            q[i] = qa[4 * i];
+            raw[i] = ho[4 * i + 1] + pi[0];
+            a0[i] = qa[4 * i + 1] / pi[3];
+            c6[i] = qa[4 * i + 2] / pi[4];
+            gq[i] = lro[8 * i + 2];
+            ga[i] = lro[8 * i + 3] * pi[3];
+            gc[i] = lro[8 * i + 4] * pi[4];
+          }
+          info = { q, a0, c6, raw, gq, ga, gc };
+        }
+      }
+      let eloc = 0;
+      for (let i = 0; i < n; i++) eloc += (ho[4 * i] + hb[0]) * he.scale[z[i]] + he.offset[z[i]];
       // the pairs' geometry: forces
       for (let i = 0; i < n; i++)
         for (let k = 0; k < cnt[i]; k++) {
           const a = i * K + k, j = nbr[a];
-          const [r, dce, drt, drep, ux, uy, uz] = slot.subarray(a * 7, a * 7 + 7);
+          const o = a * 7, r = slot[o], dce = slot[o + 1], drt = slot[o + 2], drep = slot[o + 3];
+          const ux = slot[o + 4], uy = slot[o + 5], uz = slot[o + 6];
           const gr = sg[a * 5] * dce + sg[a * 5 + 1] * drt + drep;
           const gux = sg[a * 5 + 2], guy = sg[a * 5 + 3], guz = sg[a * 5 + 4];
           const gu = gux * ux + guy * uy + guz * uz;
@@ -815,9 +945,14 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           gR[3 * i] -= gdx; gR[3 * i + 1] -= gdy; gR[3 * i + 2] -= gdz;
           gR[3 * j] += gdx; gR[3 * j + 1] += gdy; gR[3 * j + 2] += gdz;
         }
-      const energy = eloc + erep + L_.e;
+      const energy = eloc + erep + elr;
       const forces = gR.map((v) => -v);
-      if (debug) return { energy, forces, parts: { e_loc: eloc, e_rep: erep, e_lr: L_.e }, q, a0, c6, raw, K, gq: L_.gq, ga: L_.ga, gc: L_.gc, read: (b, len) => readBack(b, len), buffers: { buf, per, SG } };
+      t.push(performance.now());
+      // host: before and after each wait on the GPU (one or two)
+      let host = t[1] - t[0], wait = 0;
+      for (let k = 1; k + 1 < t.length; k += 2) { wait += t[k + 1] - t[k]; host += t[k + 2] - t[k + 1]; }
+      evaluate.timing = { host, wait, total: t[t.length - 1] - t[0] };
+      if (debug) return { energy, forces, parts: { e_loc: eloc, e_rep: erep, e_lr: elr }, ...info, K, read: (b, len) => readBack(b, len), buffers: { buf, per, SG } };
       return { energy, forces };
     } finally {
       busy = null;

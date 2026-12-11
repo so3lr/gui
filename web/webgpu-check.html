@@ -14,6 +14,7 @@ import { createWebGPUEvaluator, options } from './webgpu-force.mjs';
 
 const qs = new URLSearchParams(location.search);
 if (qs.get('tables')) options.tables = qs.get('tables');
+if (qs.get('lr')) options.lr = qs.get('lr');
 const out = document.getElementById('out');
 const lines = [];
 const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
