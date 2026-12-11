@@ -10,6 +10,8 @@ const backends = {
   iree: 'IREE (WebAssembly)',
 };
 const kB = 8.617330337217213e-5;
+// recorded atom positions per run at most (frames × atoms): large structures keep fewer frames
+const frameBudget = 1000000;
 const triples = (v) =>
   Array.from({ length: v.length / 3 }, (_, i) => Array.from(v.slice(3 * i, 3 * i + 3)));
 const dot = (a, b) => a.reduce((sum, v, i) => sum + v * b[i], 0);
@@ -91,6 +93,7 @@ export async function simulate(structure, config, onFrame) {
     model: config.model,
     precision: 'float32',
   };
+  const maxFrames = Math.max(100, Math.floor(frameBudget / z.length));
   let step = 0,
     state = await evaluate(x);
   result.force_backend = backends[state.engine];
@@ -150,7 +153,8 @@ export async function simulate(structure, config, onFrame) {
     });
     draw(velocity);
     record(kinetic());
-    const stride = Math.max(1, Math.ceil(config.steps / (config.steps > 2000 ? 1000 : 100)));
+    const stride = Math.max(1, Math.ceil(config.steps / (config.steps > 2000 ? 1000 : 100)),
+      Math.ceil(config.steps / maxFrames));
     for (step = 1; step <= config.steps; step++) {
       kick();
       draw(noise);
@@ -165,13 +169,15 @@ export async function simulate(structure, config, onFrame) {
     }
   } else {
     const advance = lbfgsStep();
+    const stride = Math.ceil(config.steps / maxFrames);
     record();
     while (step < config.steps && maxNorm(state.forces) > config.fmax) {
       advance(x, state.forces);
       state = await evaluate(x);
       step++;
-      record();
+      if (step % stride === 0) record();
     }
+    if (result.frame_steps.at(-1) !== step) record();
     result.converged = maxNorm(state.forces) <= config.fmax;
     result.optimizer = 'LBFGS';
   }

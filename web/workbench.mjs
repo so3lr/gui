@@ -493,7 +493,7 @@ function runInBrowser(structure,config) {
   };
   const promise=new Promise((resolve,reject)=>{
     cancelBrowserRun=()=>resolve(null);
-    worker.onerror=event=>reject(Error(event.message||'The browser simulation worker stopped.'));
+    worker.onerror=event=>{ended=true;reject(Error(event.message||'The browser simulation worker stopped.'));};
     worker.onmessage=({data})=>{
       if(data.error){ended=true;reject(Error(data.error));return;}
       if(data.result){ended=true;resolve(data.result);return;}

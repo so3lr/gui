@@ -1,9 +1,9 @@
 """float64 references for the WebGPU engine's checks (webgpu-check.html), from so3lr's CPU engine
 (CpuSO3LR, its jnp path) through the engine's own methods.
 
-    python webgpu_reference.py <gui web dir> <out.json> [model=m] [stages=ids]
+    python webgpu_reference.py <gui web dir> <out.json> [model=m] [stages=ids] [a.xyz,b.xyz]
 
-Every case: energy and forces. Cases named in ``stages`` also carry each stage's values and the
+Plain XYZ files add cases (their names; charge=q in the comment line). Every case: energy and forces. Cases named in ``stages`` also carry each stage's values and the
 energy's cotangent at each: per layer the post block's input (x1, ev1: x_in + messages) and output
 (x, ev), the heads' outputs (raw charges, charges, Hirshfeld and C6 ratios) and the per-atom
 embedding x0. The cotangents come from zero perturbations added at each stage (their gradient is
@@ -70,6 +70,17 @@ def cases(web):
     yield "ala15x3", np.tile(z, 3), 3 * q, 0.0, np.vstack([R, R + [35.0, 0, 0], R + [0, 35.0, 0]])
 
 
+def xyz_cases(paths):
+    for path in paths:
+        rows = open(path).read().split("\n")
+        n = int(rows[0])
+        comment = rows[1].split()
+        charge = next((float(w.split("=")[1]) for w in comment if w.startswith("charge=")), 0.0)
+        atoms = [r.split() for r in rows[2:2 + n]]
+        yield os.path.splitext(os.path.basename(path))[0], np.array([SYMBOLS.index(a[0]) for a in atoms]), charge, \
+            0.0, np.array([[float(v) for v in a[1:4]] for a in atoms])
+
+
 def flat(a):
     return [float(f"{v:.12g}") for v in np.asarray(a, np.float64).ravel()]
 
@@ -134,7 +145,8 @@ def main():
                                                                      "aspirin", "ala15_folded", "water+far-h"}
     params, statics = load_params(f"so3lr-tauri-{model}", precision="float64", lr_cutoff=100.0)
     res = []
-    for name, z, q, spin, R in cases(web):
+    extra = sys.argv[5].split(",") if len(sys.argv) > 5 else []
+    for name, z, q, spin, R in (xyz_cases(extra) if extra else cases(web)):
         o = run_case(params, statics, name, z, q, spin, R, name in stages)
         o["model"] = model
         res.append(o)
