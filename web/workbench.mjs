@@ -262,7 +262,8 @@ function loadMolecule(entry,config) {
   byId('molecular-info').replaceChildren(document.createTextNode(prettyFormula(entry.formula)),node('span','·'),document.createTextNode(entry.elements.length+' atoms'));
   byId('charge').value=config?.charge??entry.charge;
   byId('method').querySelector('[value=md]').disabled=!!entry.cell;
-  const requestedTask=config?.task??entry.default_task;
+  // molecular dynamics unless the example or a restored run asks otherwise; periodic cells optimize
+  const requestedTask=config?.task??entry.default_task??'md';
   byId('method').value=requestedTask==='md' && !entry.cell?'md':'relax';
   byId('environment').closest('.property').hidden=!entry.cell;
   byId('scope-control').hidden=!(entry.focus_range||entry.focus_indices);

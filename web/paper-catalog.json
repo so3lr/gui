@@ -11,7 +11,7 @@
     "source_url": "https://doi.org/10.5281/zenodo.22920714",
     "source_file": "test_benchmarks/table2_external/torsionnet500.xyz",
     "source_frame": 7340,
-    "description": "Start from a twisted conformer and relax the two rings toward a common plane.",
+    "description": "A twisted benchmark conformer. Geometry optimization relaxes the two rings toward a common plane.",
     "structure_file": "paper-data/paper-benchmark-torsionnet500.json",
     "structure_kind": "Molecular geometry",
     "periodic": false,
@@ -21,7 +21,6 @@
       false
     ],
     "source_id": "305",
-    "default_task": "relax",
     "relax_steps": 2000
   },
   {
