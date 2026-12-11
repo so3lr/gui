@@ -1,6 +1,6 @@
 # SO3LR
 
-Optimize a molecule, run molecular dynamics, or explore a saved trajectory in your browser. The opening view plays a 500 ps Ala15 recording. To start your own calculation, open an XYZ file, build a structure from SMILES, or choose an example. [Open the SO3LR GUI](https://so3lr.github.io/gui/)
+Optimize a molecule, run molecular dynamics, or explore a saved trajectory in your browser. The opening view plays 500 ps of three polyalanine helices side by side. To start your own calculation, open an XYZ file, build a structure from SMILES, or choose an example. [Open the SO3LR GUI](https://so3lr.github.io/gui/)
 
 ## Start the workbench
 
@@ -10,11 +10,13 @@ From the directory containing this README, run the following command. On first l
 uv run --locked serve.py --port 8773
 ```
 
-Open the workbench in your browser. The first view plays the Ala15 recording. Playback starts paused when the browser requests reduced motion. During optimization and molecular dynamics, the viewer follows the latest saved geometry and shows its step. Periodic optimization updates the unit cell too. The local server can reconnect to an active calculation after a page refresh and supports trajectory import and periodic cell relaxation. A browser-only calculation runs while its tab stays open. [Open SO3LR](http://127.0.0.1:8773/)
+Open the workbench in your browser. The first view plays the three-polyalanine recording. Playback starts paused when the browser requests reduced motion. During optimization and molecular dynamics, the viewer follows the latest saved geometry and shows its step. Periodic optimization updates the unit cell too. The local server can reconnect to an active calculation after a page refresh and supports trajectory import and periodic cell relaxation. A browser-only calculation runs while its tab stays open. [Open SO3LR](http://127.0.0.1:8773/)
 
-## Explore the 500 ps Ala15 trajectory
+## Explore the opening trajectories
 
-The opening recording shows the 162-atom capped peptide Ac-(Ala)₁₅-NHMe in the gas phase at a target of 300 K. It comes from replica 1 (run `r2`) of the Tauri paper’s folded Ala15 study. The original SO3LR-Tauri M production run used JAX-MD with a Nosé–Hoover chain and a 0.5 fs integration step. The replay covers the first 500 ps in 501 snapshots, starting at 0.5 ps and then every 1 ps. The viewer aligns heavy atoms to the first frame to remove overall tumbling. Exported coordinates retain their original orientation. [Tauri, Figure S16](https://arxiv.org/html/2611.06237v1) · [Recording preparation](benchmarks/prepare_ala15_recording.py)
+The opening recording shows three gas-phase peptides side by side at a target of 300 K, 522 atoms in all: Ala15 (Ac-(Ala)₁₅-NHMe, left), Ac-(Ala)₁₅-LysH⁺ (middle) and Ac-LysH⁺-(Ala)₁₅ (right). Ala15 is neutral and the two lysine peptides carry charge +1 each. They come from three separate SO3LR-Tauri M runs and never interacted. With the lysine at the C-terminus the helix holds; with it at the N-terminus the helix unfolds within the first 500 ps. Each peptide is fitted to its own start on its heavy atoms, and the analysis shows each peptide's secondary structure. **Ala15** and **Ac-(Ala)₁₅-LysH⁺ and Ac-LysH⁺-(Ala)₁₅** in the Examples menu open the same runs on their own. Runs on the three peptides together need a GPU through WebGPU, as for any structure over 256 atoms. [Recording preparation](benchmarks/prepare_polyala_trio.py)
+
+The Ala15 recording shows the 162-atom capped peptide Ac-(Ala)₁₅-NHMe in the gas phase at a target of 300 K. It comes from replica 1 (run `r2`) of the Tauri paper’s folded Ala15 study. The original SO3LR-Tauri M production run used JAX-MD with a Nosé–Hoover chain and a 0.5 fs integration step. The replay covers the first 500 ps in 501 snapshots, starting at 0.5 ps and then every 1 ps. The viewer aligns heavy atoms to the first frame to remove overall tumbling. Exported coordinates retain their original orientation. [Tauri, Figure S16](https://arxiv.org/html/2611.06237v1) · [Recording preparation](benchmarks/prepare_ala15_recording.py)
 
 Playback advances at 30 saved frames per second at 1×. Use the speed selector beside Play to slow down or speed up any trajectory, or drag the slider to inspect a frame. Clicking or dragging in an analysis chart moves the structure and the other chart cursors to the same frame. Use the arrow keys when a chart has keyboard focus. Choose **Restart recording** to return to the first frame, or **Open 500 ps recording** to switch back from a calculation on Ala15.
 

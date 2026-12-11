@@ -20,6 +20,11 @@ async function main() {
     await page.goto(process.env.TEST_URL || 'http://localhost:8000/gui/');
     await page.locator('#scrub').waitFor({ state: 'visible' });
     assert.equal(await page.locator('#trajectory-name').textContent(), 'Saved 500 ps trajectory');
+    assert.match(await page.locator('#molecular-info').textContent(), /522 atoms/);
+    // The opening three peptides need a GPU to run; the checks below use Ala15 (162 atoms).
+    await page.goto(new URL('?example=ala15', page.url()).href);
+    await page.locator('#scrub').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#trajectory-name').textContent(), 'Saved 500 ps trajectory');
     assert.equal(await page.locator('#action').textContent(), 'Run dynamics');
     await page.getByRole('button', { name: 'Open trajectory' }).click();
     const importer = page.getByRole('dialog', { name: 'Open trajectory' });

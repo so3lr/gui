@@ -758,6 +758,10 @@ async function initialize(){
     // Ala15 with a protonated lysine at either end, two runs shown side by side
     const pair=core.find(s=>s.id==='ala15_lys_pair');
     if(pair)Object.assign(pair,{recording:'ala15-lys-pair.json',default_task:'md',view:'as-given',cartoon_coil:.6});
+    // the opening page: Ala15 to the left of that pair, three runs side by side
+    const trio=core.find(s=>s.id==='polyala_trio');
+    if(trio)Object.assign(trio,{recording:'polyala-trio.json',default_task:'md',view:'as-given',cartoon_coil:.6});
+    const landing=trio??folded;
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; calculations on it keep the size limits
     const items=[...core,...paper].filter(item=>item.recording||withinLimits(item));
@@ -770,7 +774,7 @@ async function initialize(){
     picker.onchange=()=>{const item=items.find(e=>e.id===picker.value);picker.value='';if(item)selectExample(item,{scroll:false});};
     let job;try{job=JSON.parse(sessionStorage.getItem(sessionKey));}catch{}
     const query=new URLSearchParams(location.search),example=query.get('example');
-    const preset=items.find(item=>item.id===(example==='ala15'?'ala15_folded':example))??folded;
+    const preset=items.find(item=>item.id===(example==='ala15'?'ala15_folded':example))??landing;
     const startup=job?.id?Promise.resolve():selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example});
     const online=await engineCheck;
     if(!engine)byId('smiles-help').textContent='Build a 3D starting geometry with explicit hydrogens in your browser. Use @ or @@ to specify a chiral center.';
@@ -780,7 +784,7 @@ async function initialize(){
       loadMolecule(job.structure,job.config);lock(true);byId('action').textContent='Calculating…';
       try{await monitor(job);}catch(e){byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
       finally{lock(false);}
-    }else if(!molecule){loadMolecule(folded);await selectExample(preset,{scroll:false});}
+    }else if(!molecule){loadMolecule(landing);await selectExample(preset,{scroll:false});}
 
   }catch(err){byId('engine-note').textContent='Could not load workspace';flash(err.message);}
 }
