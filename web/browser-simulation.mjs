@@ -85,6 +85,7 @@ export async function simulate(structure, config, onFrame) {
   let step = 0,
     state = await evaluate(x);
   result.force_backend = backends[state.engine];
+  const firstEngine = state.engine;
   function record(ke) {
     const frame = triples(x);
     result.frames.push(frame);
@@ -164,6 +165,11 @@ export async function simulate(structure, config, onFrame) {
     }
     result.converged = maxNorm(state.forces) <= config.fmax;
     result.optimizer = 'LBFGS';
+  }
+  // an engine that fails mid-run hands over to the next one: name both
+  if (state.engine !== firstEngine) {
+    result.force_backend += ', then ' + backends[state.engine];
+    if (result.md) result.md.force_backend = result.force_backend;
   }
   // the system's buffers back now (a failed or cancelled run ends its worker instead)
   await evaluate.free();

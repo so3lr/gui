@@ -669,7 +669,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const rc = model.rc, rc2 = rc * rc;
     let lo = [Infinity, Infinity, Infinity];
     for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) lo[a] = Math.min(lo[a], x[3 * i + a]);
-    const cell = new Int32Array(n), dims = [1, 1, 1];
+    const cell = new Float64Array(n), dims = [1, 1, 1];      // cell numbers may pass 2^31 (sparse)
     for (let i = 0; i < n; i++)
       for (let a = 0; a < 3; a++) dims[a] = Math.max(dims[a], Math.floor((x[3 * i + a] - lo[a]) / rc) + 1);
     const nc = dims[0] * dims[1] * dims[2];
