@@ -54,6 +54,34 @@ async function request(route,options) {
   }
   return response.json();
 }
+// A packed recording (recording_pack.py): gzip of a uint32 byte length, that much JSON (the
+// recording without its frames) and every position as int16 thousandths of an ångström, each the
+// change from the previous frame, x of all frames and atoms, then y, then z, low bytes first.
+// About half the download of the same frames in JSON, with exactly the same numbers.
+async function loadRecording(route) {
+  const response=await fetch(route);
+  if(!response.ok)throw new Error('Request failed ('+response.status+').');
+  let bytes=new Uint8Array(await response.arrayBuffer());
+  if(bytes[0]===0x1f && bytes[1]===0x8b){
+    if(typeof DecompressionStream!=='function')throw new Error('This browser cannot open the saved recording.');
+    bytes=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+  }
+  const size=new DataView(bytes.buffer,bytes.byteOffset,4).getUint32(0,true);
+  const saved=JSON.parse(new TextDecoder().decode(bytes.subarray(4,4+size)));
+  const {frames_encoding:{decimals,frames:count,atoms},...result}=saved.result;
+  const data=bytes.subarray(4+size), n=3*count*atoms, scale=10**decimals;
+  if(data.length!==2*n)throw new Error('The saved recording is incomplete.');
+  const frames=Array.from({length:count},()=>Array.from({length:atoms},()=>[0,0,0]));
+  for(let axis=0,i=0;axis<3;axis++){
+    const sum=new Int32Array(atoms);
+    for(let f=0;f<count;f++)for(let a=0;a<atoms;a++,i++){
+      sum[a]+=(data[i]|data[n+i]<<8)<<16>>16;
+      frames[f][a][axis]=sum[a]/scale;
+    }
+  }
+  saved.result={...result,frames};
+  return saved;
+}
 mountGlyphs();
 const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary});
 // Residues in each helix class of the frame shown, in the cartoon's colours; both classes stay
@@ -295,11 +323,19 @@ function liveConfig(entry){
   return entry.config;
 }
 async function recording(structure){
-  const saved=await request(structure.recording);
+  const pending=structure.recording.endsWith('.gz')?loadRecording(structure.recording):request(structure.recording);
+  // a newly opened structure shows while its recording downloads
+  const early=molecule!==structure;
+  if(early){loadMolecule(structure);byId('replay-peptide').textContent='Loading the recording…';}
+  let saved;
+  try{saved=await pending;}catch(error){if(early)clearOutput();throw error;}
   if(!saved)throw Error('The recorded calculation could not be loaded.');
   const {result,id,...config}=saved;
   const entry={result,config,structure,provenance:result.recording?.figure||structure.recording_provenance||'Recorded example'};
-  loadMolecule(structure,liveConfig(entry));
+  // loading again would reset the view, so only when the recording asks for other settings
+  const live=liveConfig(entry);
+  if(!early || live.model!==document.querySelector('input[name=potential]:checked')?.value || live.temperature!==+byId('md-temp').value)
+    loadMolecule(structure,live);
   addResult(entry,0);
 }
 async function buildFromSmiles(smiles,signal) {
@@ -345,7 +381,7 @@ async function saveScript() {
     }
     const content=makePython(structure,config.model,config.task,config,kernel);
     download(structure.id+'-'+config.task+'.py',content,'text/x-python');
-    flash('Python job downloaded.');
+    flash('Python script downloaded.');
   }catch(error){flash(error.message);}
 }
 function resultModel(config) {return ({'so3lr-tauri-s':'Tauri S','so3lr-tauri-m':'Tauri M','so3lr-tauri-l':'Tauri L'})[config.model]??(config.model||'');}
@@ -738,7 +774,7 @@ function setupDevices(status,requested='auto') {
   });
   picker.replaceChildren(automatic,...choices);
   picker.value=(!engine||devices.some(d=>d.id===requested))?requested:'auto';
-  picker.title=engine?'Available for '+precision+' on this host: '+devices.map(d=>d.name).join(', '):'Device requested in exported Python jobs';
+  picker.title=engine?'Available for '+precision+' on this host: '+devices.map(d=>d.name).join(', '):'Device requested in the downloaded code';
 }
 async function initialize(){
   // DSSP (42 kB) loads with the examples, so the opening recording's helices are coloured from
@@ -759,9 +795,10 @@ async function initialize(){
     // Ala15 with a protonated lysine at either end, two runs shown side by side
     const pair=core.find(s=>s.id==='ala15_lys_pair');
     if(pair)Object.assign(pair,{recording:'ala15-lys-pair.json',default_task:'md',view:'as-given',cartoon_coil:.6});
-    // the opening page: Ala15 to the left of that pair, three runs side by side
+    // the opening page: Ala15 to the left of that pair, three runs side by side (index.html
+    // preloads this recording)
     const trio=core.find(s=>s.id==='polyala_trio');
-    if(trio)Object.assign(trio,{recording:'polyala-trio.json',default_task:'md',view:'as-given',cartoon_coil:.6});
+    if(trio)Object.assign(trio,{recording:'polyala-trio.recording.gz',default_task:'md',view:'as-given',cartoon_coil:.6});
     const landing=trio??folded;
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; calculations on it keep the size limits

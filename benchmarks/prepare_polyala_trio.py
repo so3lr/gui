@@ -2,7 +2,7 @@
 
     python benchmarks/prepare_polyala_trio.py
 
-Writes web/polyala-trio.json, the opening recording, and adds the entry `polyala_trio` to web/molecules.json. Reads
+Writes web/polyala-trio.recording.gz, the opening recording (packed as recording_pack.py describes), and adds the entry `polyala_trio` to web/molecules.json. Reads
 web/ala15-paper.json (Ac-(Ala)15-NHMe, paper replica r2, seed 43), web/ala15-lys-pair.json and both structures from
 web/molecules.json. The pair keeps its coordinates. Ala15 is turned so that its 15 CA atoms lie on the
 15 Ala CA atoms of the middle peptide, Ac-(Ala)15-LysH+, then fitted to that start in every frame (heavy atoms),
@@ -10,12 +10,16 @@ and moved left until GAP separates it from the pair in every frame.
 """
 import json
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import recording_pack  # noqa: E402
+
 web = Path(__file__).resolve().parents[1] / "web"
-out = web / "polyala-trio.json"
+out = web / "polyala-trio.recording.gz"
 GAP = 6.0
 KB = 8.617333262e-5
 
@@ -141,7 +145,8 @@ result = {
 charge = mol_a["charge"] + mol_p["charge"]
 config = {"id": "polyala_trio", "task": "md", "model": p["model"], "charge": charge, "steps": p["steps"], "timestep": p["timestep"],
           "seed": None, "temperature": p["temperature"], "device": p["device"], "precision": p["precision"], "result": result}
-json.dump(config, open(out, "w"), ensure_ascii=False, separators=(",", ":"))
+recording_pack.write(out, config)
+assert recording_pack.read(out)["result"]["frames"] == result["frames"]
 
 formula = {e: elements.count(e) for e in "CHNO"}
 molecule = {

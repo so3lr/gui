@@ -1,4 +1,4 @@
-@font-face{font-family:"DM Sans";src:url("dm-sans.ttf") format("truetype");font-weight:100 1000;font-style:normal;font-display:swap}
+@font-face{font-family:"DM Sans";src:url("dm-sans.woff2") format("woff2");font-weight:100 1000;font-style:normal;font-display:swap}
 :root{color-scheme:light;--type:"DM Sans",system-ui,sans-serif;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;--main:#202226;--soft:#62656b;--line:#d7dadf;--back:#f5f6f8;--solar:#ffae68;font:16px/1.45 var(--type);color:var(--main);background:var(--back)}
 *,*:before,*:after{box-sizing:border-box}
 body{margin:0;-webkit-font-smoothing:antialiased}
@@ -73,15 +73,13 @@ fieldset{border:0;margin:18px 0 15px;min-width:0}
 .extra label{font-size:.78rem}.extra input{margin-top:5px;width:100%;height:34px;border:1px solid #c9cdd4;border-radius:5px;padding:0 7px}
 .execute{margin-top:auto;padding-top:17px}
 #run-input-note{color:var(--soft);font-size:.81rem;margin-bottom:7px}
-#python{width:100%;margin-top:7px}
-#action[hidden]+#python{margin-top:0}
 #local-guide,#trajectory-local-note a{color:#8f4018;text-decoration:underline;text-underline-offset:3px}
 #local-guide{display:inline-block;margin-top:5px;font-size:.8rem}
 .action{height:41px;width:100%;justify-content:center;gap:8px;border-radius:6px;border:1px solid #bb571f;background:#bc581e;font-weight:670;font-size:.9rem;color:#fffaf7}
 .action .glyph{width:14px;height:14px}.action:hover:enabled{background:#a54717}
-.execution-note{justify-content:space-between;flex-wrap:wrap;gap:3px 8px;margin-top:8px;font-family:var(--mono);color:#5b626c}
-#engine-note{font-size:.7rem}
-.execution-note button{gap:5px;padding:2px 0;color:#404b5c;font-size:.73rem}.execution-note .glyph{width:13px;height:13px}
+.execution-note{justify-content:space-between;gap:3px 10px;margin-top:8px;font-family:var(--mono);color:#5b626c}
+#engine-note{font-size:.7rem;min-width:0}
+.execution-note button{flex:none;gap:5px;padding:2px 0;color:#404b5c;font-size:.73rem}#cancel-job:not([hidden])+#python{display:none}.execution-note .glyph{width:13px;height:13px}
 #job-error,.err{color:#9d382d;font-size:.84rem;margin:8px 0;line-height:1.4}
 .row-head,.dialog-head{justify-content:space-between;gap:13px}.row-head{margin-bottom:14px}
 footer{margin:27px 0 0;padding:15px 0 18px;justify-content:space-between;gap:10px;border-top:1px solid var(--line);color:#6f737a;font-size:.77rem}
@@ -160,7 +158,7 @@ nav button:hover,.references a:hover{color:#fff}
 #dataset-source{margin-left:0}
 #engine-note{min-width:0}#source-bar{justify-content:flex-start}
 @media(max-width:650px){.brand{gap:9px;font-size:1.18rem}.brand img{width:39px;height:39px}.references a{padding:3px}}
-@media(max-width:470px){#open-trajectory{margin-left:0}.viewport-player{padding-inline:12px}}
+@media(max-width:470px){#open-trajectory{margin-left:0}.viewport-player{padding-inline:12px}.view-heading h1{font-size:1.4rem}.viewfield{min-height:400px}}
 .scope-picker{display:flex;gap:5px;align-items:center;font-size:.78rem;color:#d0d6dd}
 .scope-picker select{background:#363b42;border:1px solid #606873;border-radius:4px;color:white;padding:3px 4px}
 #example-description{font-size:.83rem;line-height:1.45;color:var(--soft);margin:-6px 0 14px}

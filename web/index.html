@@ -7,12 +7,18 @@
 <meta name="description" content="Build molecules from SMILES, inspect peptides, and run SO3LR geometry optimizations and molecular dynamics.">
 <title>SO3LR</title>
 <link rel="icon" href="so3lr-mark.png" type="image/png">
+<link rel="preload" href="dm-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="lab.css">
 <link rel="stylesheet" href="analysis.css">
+<script>
+// The opening recording (workbench.mjs) downloads with the page unless the address opens something else.
+try{if(!/[?&](example|view)=/.test(location.search)&&!sessionStorage.getItem('so3lr-lab-active-job'))
+  document.head.append(Object.assign(document.createElement('link'),{rel:'preload',as:'fetch',crossOrigin:'anonymous',href:'polyala-trio.recording.gz'}));}catch{}
+</script>
 </head>
 <body>
 <header id="top"><div class="shell mast">
-  <a class="brand" href="#top" aria-label="SO3LR workbench"><img src="so3lr-mark.png" alt="" width="512" height="512"><strong>SO3LR</strong></a>
+  <a class="brand" href="#top" aria-label="SO3LR workbench"><img src="so3lr-mark.png" alt="" width="128" height="128"><strong>SO3LR</strong></a>
   <nav aria-label="Runs"><button id="runs" type="button" aria-haspopup="dialog"><em data-glyph="clock"></em>Run history</button></nav>
   <div class="references"><a href="https://so3lr.github.io/" target="_blank" rel="noopener" aria-label="SO3LR documentation"><em data-glyph="book"></em><span>Docs</span></a><a href="https://github.com/general-molecular-simulations/so3lr" target="_blank" rel="noopener" aria-label="SO3LR on GitHub"><em data-glyph="github"></em></a></div>
 </div></header>
@@ -90,8 +96,7 @@
         <div class="execute">
           <p id="run-input-note" hidden>Starts from the input geometry.</p>
           <button id="action" class="action" type="submit" disabled><em data-glyph="play"></em><span>Loading structure</span></button>
-          <button id="python" class="outline" type="button" hidden><em data-glyph="code"></em>Download Python job</button>
-          <div class="execution-note"><span id="engine-note" role="status"></span><button id="cancel-job" type="button" hidden>Cancel run</button></div>
+          <div class="execution-note"><span id="engine-note" role="status"></span><button id="cancel-job" type="button" hidden>Cancel run</button><button id="python" type="button" title="A Python script with this structure and these settings" hidden><em data-glyph="code"></em>Download code</button></div>
           <a id="local-guide" href="https://github.com/so3lr/gui#start-the-workbench" hidden>Start the local service</a>
           <p id="job-error" role="alert" hidden></p>
         </div>
@@ -103,7 +108,7 @@
     <div class="measurements" id="measurements"></div>
     <section id="trajectory-analysis" hidden aria-label="Trajectory analysis"></section>
   </section>
-  <footer><img src="so3lr-wordmark.png" alt="SO3LR" width="980" height="252"><a href="browser-runtime/NOTICE.txt">Model license</a><a href="https://arxiv.org/abs/2611.06237" target="_blank" rel="noopener">Model paper<em data-glyph="external"></em></a></footer>
+  <footer><img src="so3lr-wordmark.png" alt="SO3LR" width="264" height="68" loading="lazy"><a href="browser-runtime/NOTICE.txt">Model license</a><a href="https://arxiv.org/abs/2611.06237" target="_blank" rel="noopener">Model paper<em data-glyph="external"></em></a></footer>
 </main>
 <dialog id="importer" aria-labelledby="import-title"><div class="dialog-head"><h2 id="import-title">Open XYZ</h2><button class="close" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
   <form id="smiles-pane" hidden>
