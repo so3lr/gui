@@ -126,12 +126,12 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,step=fals
 
 export function createAnalysis(host,{onFrame}={}) {
   host.hidden=true;
-  let graphs=[],data,peptide,axis,n;
+  let graphs=[],data,peptides=[],axis,n;
   let readouts=[];
 
   function clear() {
     graphs.forEach(graph=>graph.dispose());
-    graphs=[];readouts=[];data=null;peptide=null;
+    graphs=[];readouts=[];data=null;peptides=[];
     host.replaceChildren();host.hidden=true;
   }
   function go(i) {
@@ -143,15 +143,16 @@ export function createAnalysis(host,{onFrame}={}) {
     for(const {output,values,unit,digits} of readouts)output.textContent=numeric(values[i],digits)+' '+unit;
     for(const graph of graphs)graph.move(i);
   }
-  function populations(result) {
+  // one section per peptide; a recording of several names each (label)
+  function populations(result,peptide) {
     const section=element('div','pa-group pa-population');
     const head=element('div','pa-heading');
-    head.append(element('h3','',n>1?'Secondary structure over time':'Secondary structure'));
+    head.append(element('h3','',peptide.label??(n>1?'Secondary structure over time':'Secondary structure')));
     section.append(head);host.append(section);
     if(n>1){
       const span=result.recording?.production_duration_fs??(result.times_fs?.at(-1)-result.times_fs?.[0]);
       const period=Number.isFinite(span) && span>0?formatTime(span):'the trajectory';
-      section.append(element('p','pa-sub','Percentages averaged across '+period));
+      section.append(element('p','pa-sub',(peptide.label?'Secondary structure over time · ':'')+'Percentages averaged across '+period));
     }
     const fractionSeries=[];
     let populationGraph;
@@ -206,9 +207,10 @@ export function createAnalysis(host,{onFrame}={}) {
     clear();data=result?.analysis??{};n=result?.frames?.length||0;
     if(!n){data=null;return;}
     const candidate=data.peptide;
-    peptide=(candidate?.residue_count??candidate?.residues?.length)===15?candidate:null;
+    const fits=p=>Object.keys(classes).every(code=>p?.fractions?.[code]?.length===n);
+    peptides=(candidate?.residue_count??candidate?.residues?.length)===15?[candidate]:(data.peptides??[]).filter(fits);
     const plots=[
-      {name:'Heavy-atom RMSD',values:!peptide && !result.cells && data.heavy_atom_count?data.rmsd:null,unit:'Å',color:'#516da1',
+      {name:'Heavy-atom RMSD',values:!peptides.length && !result.cells && data.heavy_atom_count?data.rmsd:null,unit:'Å',color:'#516da1',
        caption:'Å · Aligned to frame 1 · '+data.heavy_atom_count+' heavy atoms',zero:true},
       {name:'Unit cell volume',values:cellVolumes(result),unit:'Å³',color:'#32769a',caption:'Å³ · Volume of the periodic cell'},
       {name:'Potential energy',values:result.energies,unit:'eV',color:'#795d98',caption:'eV · Potential energy of the structure'},
@@ -216,9 +218,9 @@ export function createAnalysis(host,{onFrame}={}) {
       {name:'Temperature',values:result.temperatures,unit:'K',color:classes.G.color,digits:1,reference:Number.isFinite(result.md?.temperature)?result.md.temperature:undefined,
        caption:'K · Instantaneous kinetic temperature'+(Number.isFinite(result.md?.temperature)?' · Target '+result.md.temperature+' K':'')},
     ];
-    if(!peptide && (n<2 || !plots.some(p=>p.values?.length===n && p.values.every(Number.isFinite)))){data=null;return;}
+    if(!peptides.length && (n<2 || !plots.some(p=>p.values?.length===n && p.values.every(Number.isFinite)))){data=null;return;}
     axis=timeAxis(result,n);host.hidden=false;
-    if(peptide)populations(result);
+    for(const peptide of peptides)populations(result,peptide);
     if(n>1){
       const grid=element('div','pa-plots');host.append(grid);
       for(const plot of plots)scalarGraph(grid,plot);

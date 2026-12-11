@@ -208,7 +208,7 @@ function displayStructure(entry,fresh=false){
   const cell=focusIndices?null:entry.cell;
   byId('cell-info').hidden=!entry.cell;
   byId('cell-info').textContent=focusIndices?(entry.focus_label??'Solute')+' · '+elements.length.toLocaleString()+' of '+entry.elements.length.toLocaleString()+' atoms':'Unit cell · periodic in 3D';
-  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell),residues=loaded.residues;
+  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices}),residues=loaded.residues;
   otherElements=loaded.otherElements;
   // above 2,500 atoms only points and the cartoon draw quickly enough
   for(const option of mode.options)option.disabled=option.value==='cartoon'?!residues:large&&option.value!=='points';
@@ -382,28 +382,29 @@ function addResult(entry,initialFrame) {
 function openResult(entry,initialFrame=entry.result.frames.length-1) {
   haltPlayback();shown=entry;byId('result').hidden=false;
   const {result:r,config:c}=entry, multi=r.frames.length>1;
-  const ala15Replay=entry.structure.id==='ala15_folded' && !!r.recording?.production_duration_fs;
-  if(ala15Replay)byId('replay-peptide').textContent='Restart recording';
+  // a saved peptide recording (Ala15, or the two Ala15+Lys peptides side by side)
+  const recorded=!!entry.structure.recording && !!r.recording?.production_duration_fs;
+  if(recorded)byId('replay-peptide').textContent='Restart recording';
   byId('view-status').hidden=true;
   byId('run-input-note').hidden=!canCalculate(molecule);
   const interval=r.times_fs?.[1]-r.times_fs?.[0];
   const uniform=multi && Number.isFinite(interval) && r.times_fs.every((t,i)=>Math.abs(t-r.times_fs[0]-i*interval)<1e-5);
   const sampling=multi?r.frames.length.toLocaleString()+' saved frames'+(uniform?' every '+formatTime(interval):''):'';
   const provenance=byId('provenance');
-  byId('result-heading').hidden=ala15Replay || Boolean(r.analysis?.peptide);
+  byId('result-heading').hidden=recorded || Boolean(r.analysis?.peptide||r.analysis?.peptides);
   provenance.textContent=[entry.provenance,entry.structure.conformer_count>1?'Geometry '+(entry.structure.source_frame??1):'',resultModel(c),r.md?.integrator,r.optimizer??r.periodic?.optimizer,sampling].filter(Boolean).join(' · ');
   byId('result-title').textContent=entry.structure.name+' · '+taskLabel[c.task];
   const metrics=[];
   if(Number.isFinite(r.energy))metrics.push(metric(c.task==='energy'?'Potential energy':'Final potential energy',r.energy.toFixed(5)+' eV'));
-  if(!ala15Replay && c.task==='md' && Number.isFinite(r.temperatures?.at(-1)))metrics.push(metric('Final temperature',r.temperatures.at(-1).toFixed(1)+' K'));
+  if(!recorded && c.task==='md' && Number.isFinite(r.temperatures?.at(-1)))metrics.push(metric('Final temperature',r.temperatures.at(-1).toFixed(1)+' K'));
   if(['energy','relax'].includes(c.task) && r.forces?.length)metrics.push(metric('Maximum atomic force',Math.max(...r.forces.map(v=>Math.hypot(...v))).toFixed(4)+' eV/Å'));
-  if(!ala15Replay && r.times_fs?.length)metrics.push(metric('Simulated time',formatTime(r.recording?.production_duration_fs??(r.times_fs.at(-1)-r.times_fs[0]))));
+  if(!recorded && r.times_fs?.length)metrics.push(metric('Simulated time',formatTime(r.recording?.production_duration_fs??(r.times_fs.at(-1)-r.times_fs[0]))));
   if(c.task==='relax' && (typeof r.converged==='boolean'||entry.provenance==='Stopped calculation'))metrics.push(metric('Optimization',r.converged?'Converged':entry.provenance==='Stopped calculation'?'Stopped':'Step limit reached'));
   if(c.task==='trajectory')metrics.push(metric('Saved frames',r.frames.length));
   byId('measurements').replaceChildren(...metrics);
   byId('measurements').hidden=!metrics.length;
   byId('viewport-player').hidden=!multi;
-  byId('trajectory-name').textContent=ala15Replay?'Saved 500 ps trajectory':entry.provenance==='Recorded example'?'Saved example trajectory'
+  byId('trajectory-name').textContent=recorded?'Saved '+formatTime(r.recording.production_duration_fs)+' trajectory':entry.provenance==='Recorded example'?'Saved example trajectory'
     :entry.provenance==='Imported coordinates'?'Imported trajectory':c.task==='md'?'Dynamics trajectory':'Optimization trajectory';
   byId('scrub').max=r.frames.length-1;
   byId('animate').disabled=!multi;
@@ -754,8 +755,12 @@ async function initialize(){
     const [core,paper]=await Promise.all(['molecules.json','paper-catalog.json'].map(path=>request(path)));
     const folded=core.find(s=>s.id==='ala15_folded');
     Object.assign(folded,{recording:'ala15-paper.json',default_task:'md',source_url:'https://arxiv.org/html/2611.06237v1'});
+    // Ala15 with a protonated lysine at either end, two runs shown side by side
+    const pair=core.find(s=>s.id==='ala15_lys_pair');
+    if(pair)Object.assign(pair,{recording:'ala15-lys-pair.json',default_task:'md',view:'as-given'});
     core.forEach(s=>s.group='Molecular examples');
-    const items=[...core,...paper].filter(withinLimits);
+    // a saved recording opens on any device; calculations on it keep the size limits
+    const items=[...core,...paper].filter(item=>item.recording||withinLimits(item));
     items.sort((a,b)=>atomCount(a)-atomCount(b));
     // The examples, smallest first, in a menu above the viewer that always reads "Examples": the
     // heading names the structure shown.

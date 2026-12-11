@@ -256,6 +256,8 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
   let picked=null, hover=null, mode='ball', factor=1, disposed=false, dots=[];
   const initialCamera=compose(quaternion([0,0,1],0.25),compose(quaternion([0,1,0],0.3),quaternion([1,0,0],-0.9)));
+  // the view reset returns to: tilted from the molecule's own frame, or the coordinates' axes as given
+  let home=initialCamera;
   let camera=identity, dipole=null, cell=null, corners=[], outside=[];
   // the protein found at load (null without one, or with a cell), its links, and per frame
   // its DSSP codes and cartoon
@@ -454,11 +456,14 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     }
   }
 
-  function load(nextElements, coords, nextCell=null) {
+  // `given` keeps the coordinates' axes (x to the right, y up, z toward the viewer) without a tilt,
+  // for structures laid out to be seen one way, such as two molecules side by side.
+  function load(nextElements, coords, nextCell=null, {given=false}={}) {
     if (nextElements.length!==coords.length) throw new Error('Expected one position per atom.');
     elements=Array.from(nextElements);
     cell=nextCell;
-    basis=cell || elements.length>2500?[[1,0,0],[0,1,0],[0,0,1]]:molecularFrame(elements,coords);
+    basis=cell || given || elements.length>2500?[[1,0,0],[0,1,0],[0,0,1]]:molecularFrame(elements,coords);
+    home=given?identity:initialCamera;
     origin=[0,1,2].map(i=>coords.reduce((s,p)=>s+p[i],0)/(coords.length || 1));
     if(cell)origin=lattice(cell).cart([.5,.5,.5]);
     topology=cell?[]:neighbors(elements,coords);
@@ -495,7 +500,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     factor=Math.max(.22,Math.min(6,factor*amount)); draw();
   }
   function reset() {
-    camera=initialCamera; factor=1; draw();
+    camera=home; factor=1; draw();
   }
   function at(x,y) {
     let index=null, nearest=-Infinity;
