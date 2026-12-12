@@ -151,10 +151,18 @@ export async function simulate(structure, config, onFrame) {
         force_backend: result.force_backend,
       },
     });
-    draw(velocity);
+    // a continued run starts from the last frame's velocities (after its second half kick, as BAOAB
+    // continues); a new run draws them at the temperature
+    if (config.start?.velocities) {
+      velocity.set(config.start.velocities.flat());
+      removeCOM(velocity);
+    } else draw(velocity);
     record(kinetic());
-    const stride = Math.max(1, Math.ceil(config.steps / (config.steps > 2000 ? 1000 : 100)),
+    let stride = Math.max(1, Math.ceil(config.steps / (config.steps > 2000 ? 1000 : 100)),
       Math.ceil(config.steps / maxFrames));
+    // a continued run keeps the earlier frames' grid: a multiple of their interval
+    if (config.start?.stride) stride = config.start.stride * Math.ceil(stride / config.start.stride);
+    result.md.frame_stride = stride;
     // on WebGPU the whole run stays on the GPU (webgpu-force.mjs md), reading back only the frames
     // kept; should it stop, the steps go on here from the last frame
     let from = 0;
@@ -193,6 +201,7 @@ export async function simulate(structure, config, onFrame) {
       kick();
       if (step % stride === 0 || step === config.steps) record(kinetic());
     }
+    result.velocities = triples(velocity);
   } else {
     const advance = lbfgsStep();
     const stride = Math.ceil(config.steps / maxFrames);
@@ -217,6 +226,6 @@ export async function simulate(structure, config, onFrame) {
   result.coordinates = triples(x);
   result.energy = state.energy;
   result.forces = triples(state.forces);
-  result.analysis = await analyzeFrames(structure, result.frames);
+  result.analysis = config.analysis === false ? {} : await analyzeFrames(structure, result.frames);
   return result;
 }
