@@ -33,7 +33,7 @@ async function main() {
     await page.keyboard.press('Escape');
 
     const selectedModel = page.locator('input[name=potential]:checked');
-    assert.equal(await selectedModel.inputValue(), 'so3lr-tauri-s');
+    assert.equal(await selectedModel.inputValue(), 'so3lr-tauri-m');
     assert.match(await page.locator('#provenance').textContent(), /Tauri M/);
     assert.equal(await page.locator('#md-steps').inputValue(), '10000');
     assert.equal(await page.locator('#duration').textContent(), '10 ps');
@@ -192,7 +192,7 @@ async function main() {
     assert.equal(await page.locator('#scrub').getAttribute('max'), '2');
     await page.goto(new URL('?example=ala15&view=structure', page.url()).href);
     await page.locator('#action:not(:disabled)').waitFor();
-    assert.equal(await selectedModel.inputValue(), 'so3lr-tauri-s');
+    assert.equal(await selectedModel.inputValue(), 'so3lr-tauri-m');
     await page.goto(new URL('?example=paper-benchmark-torsionnet500', page.url()).href);
     await page.locator('#action:not(:disabled)').waitFor();
     assert.equal(await page.locator('#method').inputValue(), 'md');

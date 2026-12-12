@@ -86,7 +86,13 @@ async function loadRecording(route) {
   return saved;
 }
 mountGlyphs();
-const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary});
+const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary,
+  // the heading (title, formula, display style) and the camera buttons lie over the canvas edges
+  insets(){
+    const c=byId('structure').getBoundingClientRect(), below=el=>el.getBoundingClientRect().bottom-c.top;
+    const top=Math.max(0,below(byId('structure-title')),below(byId('molecular-info')),below(byId('mode').closest('label')));
+    return {top:top+8,bottom:Math.max(0,c.bottom-document.querySelector('.camera').getBoundingClientRect().top)+8};
+  }});
 // Residues in each helix class of the frame shown, in the cartoon's colours; both classes stay
 // listed when a frame has none.
 function showSecondary(codes){
@@ -399,8 +405,8 @@ function loadMolecule(entry,config) {
   byId('md-temp').value=config?.temperature??300;
   byId('md-dt').value=config?.timestep??byId('md-dt').defaultValue;
   if(config?.precision)byId('precision').value=config.precision;
-  // every structure starts with Tauri S, the fastest (a recording keeps its own model in its provenance)
-  const model=config?.model;
+  // the examples start with Tauri M; a structure of one's own with Tauri S, or M over 256 atoms
+  const model=config?.model??entry.default_model??(atomCount(entry)>atomLimits.browser?'so3lr-tauri-m':undefined);
   const radio=Array.from(document.querySelectorAll('input[name=potential]')).find(el=>el.value===model);
   (radio??document.querySelector('input[name=potential][checked]')).checked=true;
   setupDevices(hostStatus,config?.device??byId('device').value);
@@ -540,6 +546,11 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   byId('scrub').max=r.frames.length-1;
   byId('animate').disabled=!multi;
   analysis.load(r);
+  // one zoom for the whole trajectory: the view fits every frame as it will be drawn
+  if(multi){
+    const stabilize=molecule.id==='ala15_folded'||r.analysis?.peptide?.residue_count===15;
+    scene.cover(r.frames.map((f,i)=>stabilize?alignedView(f,r.frames[0],molecule.elements).positions:visiblePositions(molecule,f,r.cells?.[i]??molecule.cell)));
+  }
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
   smoothShown(entry).catch(()=>{});
   changeFrame(initialFrame);
@@ -906,6 +917,7 @@ async function initialize(){
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; calculations on it keep the size limits
     const items=exampleItems=[...core,...paper].filter(item=>item.recording||withinLimits(item));
+    for(const item of items)item.default_model??='so3lr-tauri-m';
     items.sort((a,b)=>atomCount(a)-atomCount(b));
     // The examples, smallest first, in a menu above the viewer that always reads "Examples": the
     // heading names the structure shown.

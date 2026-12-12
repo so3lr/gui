@@ -252,13 +252,17 @@ function cartoon(protein, P, codes, S, K, coil=sections.C[0]) {
   return tubes;
 }
 
-export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) {
+export function createScene(canvas, {onSelect,onSecondary,interactive=true,insets=null}={}) {
   const ctx=canvas.getContext('2d', {alpha:true});
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
   let picked=null, hover=null, mode='ball', factor=1, disposed=false, dots=[];
   const initialCamera=compose(quaternion([0,0,1],0.25),compose(quaternion([0,1,0],0.3),quaternion([1,0,0],-0.9)));
   // the view reset returns to: tilted from the molecule's own frame, or the coordinates' axes as given
   let home=initialCamera;
+  // The fit: the view's box (home orientation) over every frame shown since the structure loaded,
+  // and frames to come (cover), so a run that turns or stretches the molecule zooms out, never in;
+  // and the canvas edges the heading and the camera buttons cover (insets(), measured on a resize).
+  let span=null, edges=null;
   // the radius of the cartoon's coil tube (Å), wider for a structure that asks for it
   let coil=sections.C[0];
   let camera=identity, dipole=null, cell=null, corners=[], outside=[];
@@ -312,20 +316,22 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     fog??=backdrop();
     const fogRGB=fog.match(/\d+/g).map(Number), style=drawn();
     const bounds=cell?corners:reference;
-    const extent=bounds.reduce((n,p,i) => Math.max(n,Math.hypot(...p)+(cell?0.5:radiusAt(i))),1);
-    const focal=Math.max(6,extent*5.5);
+    const {extent,focal}=depth();
     // depth cue: from nothing at the front of the bounding sphere to `deepest` at its back,
     // slight for small molecules, which need little help to read in depth
     const deepest=Math.min(interactive?.5:.38,.06+.024*extent);
     const fade=z=>deepest*Math.max(0,Math.min(1,(extent-z)/(2*extent)))**1.4;
-    let left=Infinity,right=-Infinity,bottom=Infinity,top=-Infinity;
-    bounds.forEach((p,i) => {
-      const [x,y,z]=turn(initialCamera,p), r=cell?0.5:radiusAt(i), f=focal/(focal-z);
-      left=Math.min(left,(x-r)*f); right=Math.max(right,(x+r)*f);
-      bottom=Math.min(bottom,(y-r)*f); top=Math.max(top,(y+r)*f);
-    });
-    const size=factor*Math.min(w * (interactive ? 0.82 : 0.9) / (right-left), h * (interactive ? 0.88 : 0.84) / (top-bottom));
-    const ox=w/2-(left+right)*size/2, oy=h/2+(bottom+top)*size/2;
+    let box;
+    if(cell)box=extend(null,corners,focal,0.5);
+    else{
+      span=extend(extend(span,reference,focal),sketch,focal);
+      const pad=sketch.reduce((n,_,i)=>Math.max(n,radiusAt(i)),0);
+      box={left:span.left-pad,right:span.right+pad,bottom:span.bottom-pad,top:span.top+pad};
+    }
+    edges??=insets?.()??{top:0,bottom:0};
+    const above=Math.min(edges.top,h*.3), below=Math.min(edges.bottom,h*.3), room=h-above-below;
+    const size=factor*Math.min(w*(interactive?.86:.9)/(box.right-box.left), room*(interactive?.94:.84)/(box.top-box.bottom));
+    const ox=w/2-(box.left+box.right)*size/2, oy=above+room/2+(box.bottom+box.top)*size/2;
     dots=[];
     sketch.forEach((p,i) => {
       if (!shown(i)) return;
@@ -462,6 +468,33 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
   // `given` keeps the coordinates' axes (x to the right, y up, z toward the viewer) without a tilt,
   // for structures laid out to be seen one way, such as two molecules side by side; `coil` widens
   // the cartoon's coil tube, so a chain that loses its helices still reads as a cartoon.
+  // the perspective, from the first frame's reach
+  function depth() {
+    const bounds=cell?corners:reference;
+    const extent=bounds.reduce((n,p,i) => Math.max(n,Math.hypot(...p)+(cell?0.5:radiusAt(i))),1);
+    return {extent,focal:Math.max(6,extent*5.5)};
+  }
+  // a box (home orientation, in perspective) grown to hold the points, each of radius r
+  function extend(box,points,focal,r=0) {
+    box??={left:Infinity,right:-Infinity,bottom:Infinity,top:-Infinity};
+    for(const p of points){
+      const [x,y,z]=turn(home,p), f=focal/Math.max(focal*.18,focal-z);
+      box.left=Math.min(box.left,(x-r)*f); box.right=Math.max(box.right,(x+r)*f);
+      box.bottom=Math.min(box.bottom,(y-r)*f); box.top=Math.max(box.top,(y+r)*f);
+    }
+    return box;
+  }
+  // frames to be shown (positions as they will be given), so their playback keeps one zoom
+  function cover(frames) {
+    if(cell || !reference.length)return;
+    const kept=origin, {focal}=depth();
+    for(const coords of frames){
+      if(coords.length!==elements.length)continue;
+      origin=[0,1,2].map(i=>coords.reduce((sum,p)=>sum+p[i],0)/coords.length);
+      span=extend(span,coords.map(convert),focal);
+    }
+    origin=kept;draw();
+  }
   function load(nextElements, coords, nextCell=null, {given=false, coil:coilRadius=null}={}) {
     if (nextElements.length!==coords.length) throw new Error('Expected one position per atom.');
     elements=Array.from(nextElements);
@@ -476,7 +509,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
     codes=null;fog=null;given=null;
     if (protein) loadDssp().then(()=>{if(!disposed){fresh=true;tubes=null;draw();}}).catch(()=>{});
     current(coords);
-    reference=sketch;
+    reference=sketch;span=null;edges=null;
     picked=hover=null;dipole=null;
     reset();
     // the elements of the atoms the cartoon still draws: those outside the protein
@@ -586,8 +619,8 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true}={}) 
       e.preventDefault();
     });
   }
-  const resize=new ResizeObserver(draw);
+  const resize=new ResizeObserver(()=>{edges=null;draw();});
   resize.observe(canvas);
   function dispose() {disposed=true;resize.disconnect();events.abort();dots=[];}
-  return {load,positions,secondarySeries,style,zoom,reset,dispose};
+  return {load,positions,cover,secondarySeries,style,zoom,reset,dispose};
 }
