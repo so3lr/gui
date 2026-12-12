@@ -8,3 +8,6 @@ https://creativecommons.org/licenses/by-nc/4.0/
 SO3LR code is MIT licensed. The runtime incorporates IREE (Apache-2.0 with
 LLVM exception), flatcc and Emscripten. License texts accompany these files
 in licenses/. The reproducible build and runtime changes are in browser-build/.
+
+The weights the default engines load (WebGPU and the CPU kernels) and their code are described
+in ../browser-engine/NOTICE.txt.
