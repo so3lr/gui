@@ -233,7 +233,7 @@ async function continueRun() {
   const used=c.seeds??[c.seed], free=Array.from({length:101},(_,i)=>i).filter(seed=>!used.includes(seed));
   const seed=free.length?free[Math.floor(Math.random()*free.length)]:Math.floor(Math.random()*101);
   const config={task:'md',model:c.model,charge:c.charge,temperature:c.temperature,timestep:c.timestep,steps,seed,
-    precision:'float32',engine:browserForces,analysis:false,start:{velocities:r.velocities,stride:r.md.frame_stride}};
+    precision:'float32',engine:browserForces,analysis:false,start:{velocities:r.velocities,stride:r.md.frame_stride,step:r.frame_steps.at(-1)}};
   clearOutput();displayStructure(molecule);lock(true);
   const stabilize=molecule.id==='ala15_folded';
   scene.positions(stabilize?alignedView(r.coordinates,molecule.coordinates,molecule.elements).positions:r.coordinates,null,null);
@@ -632,8 +632,10 @@ function runInBrowser(structure,config,start) {
       latest=data.positions;
       if(!queued){queued=true;requestAnimationFrame(draw);}
       byId('view-status').hidden=false;
-      byId('view-status').textContent=(config.task==='md'?'Dynamics':'Optimization')+' · Step '+data.step;
-      byId('engine-note').textContent='Step '+data.step+' / '+config.steps;
+      // a continued run counts on from the steps before it
+      const before=config.start?.step??0, step=(before+data.step).toLocaleString();
+      byId('view-status').textContent=(config.task==='md'?(before?'Dynamics, continued':'Dynamics'):'Optimization')+' · Step '+step;
+      byId('engine-note').textContent='Step '+step+' / '+(before+config.steps).toLocaleString();
     };
     const {id,elements,coordinates}=structure;
     worker.postMessage({structure:{id,elements,coordinates:start??coordinates},config});
