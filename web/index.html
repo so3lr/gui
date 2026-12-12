@@ -96,6 +96,7 @@ try{if(!/[?&](example|view)=/.test(location.search)&&!sessionStorage.getItem('so
         <div class="execute">
           <p id="run-input-note" hidden>Starts from the input geometry.</p>
           <button id="action" class="action" type="submit" disabled><em data-glyph="play"></em><span>Loading structure</span></button>
+          <div id="part-actions" class="part-actions" hidden><p id="part-note"></p><div id="part-buttons" class="part-buttons"></div></div>
           <div class="execution-note"><span id="engine-note" role="status"></span><button id="cancel-job" type="button" hidden>Cancel run</button><button id="python" type="button" title="A Python script with this structure and these settings" hidden><em data-glyph="code"></em>Download code</button></div>
           <a id="local-guide" href="https://github.com/so3lr/gui#start-the-workbench" hidden>Start the local service</a>
           <p id="job-error" role="alert" hidden></p>

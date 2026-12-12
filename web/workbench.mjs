@@ -17,6 +17,8 @@ let molecule, engine = false, working = false, shown = null;
 // kernels (browser-force.mjs); ?engine=kernels or ?engine=iree picks one.
 const browserForces = {kernels:'kernels', iree:'iree'}[new URLSearchParams(location.search).get('engine')] ?? 'webgpu';
 let focusIndices=null;
+// the examples in the menu (a page made of separate peptides runs each on its example's page)
+let exampleItems=[];
 let selectedAtom = null, playback = 0, toastTimeout = 0;
 let smilesRequest = null, trajectoryRequest = null, hostStatus = null, engineCheck;
 
@@ -184,6 +186,32 @@ function updateAction() {
   byId('engine-note').textContent=!supported?(large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
     :needsService?'Periodic optimization needs the local service.'
     :engine?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
+  // separate peptides side by side (the opening page): one button per peptide, which opens its page
+  // and starts the run there, as the recording's runs were separate
+  const parts=runParts(molecule);
+  byId('part-actions').hidden=!parts;
+  byId('charge').closest('label').hidden=!!parts;
+  if(!parts)return;
+  action.hidden=action.disabled=true;byId('local-guide').hidden=true;
+  byId('part-note').textContent=(byId('method').value==='md'?'Run dynamics':'Optimize')+' on one peptide’s own page:';
+  byId('part-buttons').replaceChildren(...parts.map(({name,item})=>{
+    const button=node('button',undefined,'action');
+    button.type='button';button.title='Open '+item.name+' and start the run there';
+    button.append(glyph('play'),node('span',name));
+    button.onclick=()=>runPart(item);
+    return button;
+  }));
+  byId('engine-note').textContent=engine?'Runs on the local service.':onGPU(parts[0].item)?'Runs on this device’s GPU.':'Runs on this device.';
+}
+function runParts(structure) {
+  const parts=structure.parts?.map(part=>({...part,item:exampleItems.find(item=>item.id===part.example)}));
+  return parts?.length && parts.every(part=>part.item && canCalculate(part.item))?parts:null;
+}
+// one peptide of the opening page: its own page, this page's settings (its own charge), then the run
+async function runPart(item) {
+  if(working)return;
+  await selectExample(item,{replay:false,config:{...settings(),charge:undefined}});
+  if(molecule?.id===item.id && !working && canCalculate(molecule))byId('setup').requestSubmit(byId('action'));
 }
 function describeAtom() {
   const popup=byId('atom-pick');
@@ -343,7 +371,7 @@ async function buildFromSmiles(smiles,signal) {
   if(!engine)return (await import('./smiles-browser.mjs')).buildInBrowser(smiles);
   return request('api/smiles',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({smiles}),signal});
 }
-async function selectExample(item,{replay=!!item.recording,scroll=true,play=false}={}){
+async function selectExample(item,{replay=!!item.recording,scroll=true,play=false,config}={}){
   if(working)return;
   lock(true);
   try{
@@ -352,7 +380,7 @@ async function selectExample(item,{replay=!!item.recording,scroll=true,play=fals
       const built=await buildFromSmiles(item.smiles);
       structure={...item,...built,id:item.id,name:item.name};
     }
-    if(replay)await recording(structure);else loadMolecule(structure);
+    if(replay)await recording(structure);else loadMolecule(structure,config);
     if(scroll)byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});
     if(play && shown?.result.frames.length>1 && !document.hidden && !matchMedia('(prefers-reduced-motion: reduce)').matches)byId('animate').click();
   }catch(error){flash(error.message);}
@@ -419,7 +447,7 @@ function addResult(entry,initialFrame) {
 function openResult(entry,initialFrame=entry.result.frames.length-1) {
   haltPlayback();shown=entry;byId('result').hidden=false;
   const {result:r,config:c}=entry, multi=r.frames.length>1;
-  // a saved peptide recording (Ala15, or the two Ala15+Lys peptides side by side)
+  // a saved peptide recording (Ala15, an Ala15+Lys peptide, or the three side by side)
   const recorded=!!entry.structure.recording && !!r.recording?.production_duration_fs;
   if(recorded)byId('replay-peptide').textContent='Restart recording';
   byId('view-status').hidden=true;
@@ -548,7 +576,7 @@ function runInBrowser(structure,config) {
     .finally(()=>{cancel.hidden=true;cancelBrowserRun=null;});
 }
 async function calculate(event) {
-  event.preventDefault();if(working||!molecule||!canCalculate(molecule)||(!engine && molecule.cell))return;
+  event.preventDefault();if(working||!molecule||!canCalculate(molecule)||(!engine && molecule.cell)||runParts(molecule))return;
   const config=settings();
   clearOutput();displayStructure(molecule);lock(true);
   try{
@@ -792,9 +820,11 @@ async function initialize(){
     const [core,paper]=await Promise.all(['molecules.json','paper-catalog.json'].map(path=>request(path)));
     const folded=core.find(s=>s.id==='ala15_folded');
     Object.assign(folded,{recording:'ala15-paper.json',default_task:'md',source_url:'https://arxiv.org/html/2611.06237v1'});
-    // Ala15 with a protonated lysine at either end, two runs shown side by side
-    const pair=core.find(s=>s.id==='ala15_lys_pair');
-    if(pair)Object.assign(pair,{recording:'ala15-lys-pair.json',default_task:'md',view:'as-given',cartoon_coil:.6});
+    // Ala15 with a protonated lysine at either end, one run each
+    for(const [id,recording] of [['ala15_lys_last','ala15-lys-last.recording.gz'],['ala15_lys_first','ala15-lys-first.recording.gz']]){
+      const lys=core.find(s=>s.id===id);
+      if(lys)Object.assign(lys,{recording,default_task:'md',view:'as-given',cartoon_coil:.6});
+    }
     // the opening page: Ala15 to the left of that pair, three runs side by side (index.html
     // preloads this recording)
     const trio=core.find(s=>s.id==='polyala_trio');
@@ -802,7 +832,7 @@ async function initialize(){
     const landing=trio??folded;
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; calculations on it keep the size limits
-    const items=[...core,...paper].filter(item=>item.recording||withinLimits(item));
+    const items=exampleItems=[...core,...paper].filter(item=>item.recording||withinLimits(item));
     items.sort((a,b)=>atomCount(a)-atomCount(b));
     // The examples, smallest first, in a menu above the viewer that always reads "Examples": the
     // heading names the structure shown.
@@ -812,7 +842,8 @@ async function initialize(){
     picker.onchange=()=>{const item=items.find(e=>e.id===picker.value);picker.value='';if(item)selectExample(item,{scroll:false});};
     let job;try{job=JSON.parse(sessionStorage.getItem(sessionKey));}catch{}
     const query=new URLSearchParams(location.search),example=query.get('example');
-    const preset=items.find(item=>item.id===(example==='ala15'?'ala15_folded':example))??landing;
+    // older links: ala15, and the two lysine peptides that were one example (now in the opening three)
+    const preset=items.find(item=>item.id===({ala15:'ala15_folded',ala15_lys_pair:'polyala_trio'}[example]??example))??landing;
     const startup=job?.id?Promise.resolve():selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example});
     const online=await engineCheck;
     if(!engine)byId('smiles-help').textContent='Build a 3D starting geometry with explicit hydrogens in your browser. Use @ or @@ to specify a chiral center.';

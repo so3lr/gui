@@ -1,12 +1,17 @@
-"""Put the Ala15 recording to the left of the Ala15+Lys pair: three polyalanines side by side, one recording.
+"""Put Ala15 and the two Ala15+Lys peptides side by side: three polyalanines, one recording.
 
-    python benchmarks/prepare_polyala_trio.py
+    python benchmarks/prepare_polyala_trio.py [OUT]
 
-Writes web/polyala-trio.recording.gz, the opening recording (packed as recording_pack.py describes), and adds the entry `polyala_trio` to web/molecules.json. Reads
-web/ala15-paper.json (Ac-(Ala)15-NHMe, paper replica r2, seed 43), web/ala15-lys-pair.json and both structures from
-web/molecules.json. The pair keeps its coordinates. Ala15 is turned so that its 15 CA atoms lie on the
-15 Ala CA atoms of the middle peptide, Ac-(Ala)15-LysH+, then fitted to that start in every frame (heavy atoms),
-and moved left until GAP separates it from the pair in every frame.
+Writes web/polyala-trio.recording.gz (or OUT), the opening recording (packed as recording_pack.py describes), and adds the entry
+`polyala_trio` to web/molecules.json. Reads web/ala15-paper.json (Ac-(Ala)15-NHMe, paper replica r2, seed 43), the two
+recordings benchmarks/prepare_lys_recordings.py writes and the three structures from web/molecules.json. The lysine
+peptides go side by side along x, Ac-(Ala)15-LysH+ left of Ac-LysH+-(Ala)15, at the smallest distance that keeps GAP
+between them in every frame. Ala15 is turned so that its 15 CA atoms lie on the 15 Ala CA atoms of Ac-(Ala)15-LysH+,
+then fitted to that start in every frame (heavy atoms), and moved left until GAP separates it from that peptide in every
+frame. The entry lists the three peptides as `parts` (atoms, charge, the example of each), so a run on this page
+starts on one peptide's own page, as the recording's runs were separate.
+The shipped recording was built from the two lysine runs side by side before they were split; this rebuild matches
+it to 0.001 A (positions), 1e-5 eV (kinetic energies) and 0.01 K.
 """
 import json
 import os
@@ -19,26 +24,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import recording_pack  # noqa: E402
 
 web = Path(__file__).resolve().parents[1] / "web"
-out = web / "polyala-trio.recording.gz"
+out = Path(sys.argv[1]) if len(sys.argv) > 1 else web / "polyala-trio.recording.gz"
 GAP = 6.0
 KB = 8.617333262e-5
 
 a = json.load(open(f"{web}/ala15-paper.json"))
-p = json.load(open(f"{web}/ala15-lys-pair.json"))
+lys = [recording_pack.read(f"{web}/{name}") for name in ("ala15-lys-last.recording.gz", "ala15-lys-first.recording.gz")]
 molecules = json.load(open(f"{web}/molecules.json"))
 mol_a = next(m for m in molecules if m["id"] == "ala15_folded")
-mol_p = next(m for m in molecules if m["id"] == "ala15_lys_pair")
+mol_l, mol_f = (next(m for m in molecules if m["id"] == key) for key in ("ala15_lys_last", "ala15_lys_first"))
+p = lys[0]
 ra, rp = a["result"], p["result"]
-assert ra["times_fs"] == rp["times_fs"] and ra["frame_steps"] == rp["frame_steps"]
-for key in ("timestep", "temperature", "model", "steps"):
-    assert a[key] == p[key], key
-assert ra["md"]["thermostat"] == rp["md"]["thermostat"] and ra["recording"]["checkpoint"] == rp["recording"]["checkpoint"]
+for q in lys:
+    rq = q["result"]
+    assert ra["times_fs"] == rq["times_fs"] and ra["frame_steps"] == rq["frame_steps"]
+    for key in ("timestep", "temperature", "model", "steps"):
+        assert a[key] == q[key], key
+    assert ra["md"]["thermostat"] == rq["md"]["thermostat"] and ra["recording"]["checkpoint"] == rq["recording"]["checkpoint"]
 
-el_a, el_p = mol_a["elements"], mol_p["elements"]
+# the two lysine peptides side by side along x (Ac-(Ala)15-LysH+ left), GAP apart in every frame, centred on x = 0
+(sl, tl), (sr, tr) = ((np.array(q["result"]["coordinates"]), np.array(q["result"]["frames"])) for q in lys)
+reach_left = max(sl[:, 0].max(), tl[..., 0].max())
+reach_right = -min(sr[:, 0].min(), tr[..., 0].min())
+half = round((reach_left + reach_right + GAP) / 2, 3)
+xp0 = np.round(np.concatenate([sl - [half, 0, 0], sr + [half, 0, 0]]), 3)
+xp = np.round(np.concatenate([tl - [half, 0, 0], tr + [half, 0, 0]], axis=1), 3)
+nl = len(sl)
+closest = min(np.linalg.norm(f[:nl, None] - f[None, nl:], axis=-1).min() for f in xp)
+print("lysine peptides %.3f A apart (centres), closest approach over all frames %.1f A" % (2 * half, closest))
+assert closest >= 5
+
+el_a, el_p = mol_a["elements"], mol_l["elements"] + mol_f["elements"]
 xa0, xa = np.array(ra["coordinates"]), np.array(ra["frames"])
-xp0, xp = np.array(rp["coordinates"]), np.array(rp["frames"])
 assert len(el_a) == xa0.shape[0] == xa.shape[1] and len(el_p) == xp0.shape[0] == xp.shape[1]
-nl = len(el_p) // 2  # left half of the pair = Ac-(Ala)15-LysH+
 
 
 def kabsch(p, q):
@@ -106,12 +124,13 @@ print("x extent %.1f A, y extent %.1f A" % (traj[..., 0].max() - traj[..., 0].mi
 
 elements = el_a + el_p
 n = len(elements)
-ke = np.array(ra["kinetic_energies"]) + np.array(rp["kinetic_energies"])
+ke = np.array(ra["kinetic_energies"]) + sum(np.array(q["result"]["kinetic_energies"]) for q in lys)
 temps = 2 * ke / (3 * n * KB)
 fa = ra["analysis"]["peptide"]
 peptides = [{"label": "Left · Ac-(Ala)₁₅-NHMe", "method": fa["method"], "residue_count": fa["residue_count"], "fractions": fa["fractions"]}]
-for pep, where in zip(rp["analysis"]["peptides"], ("Middle", "Right")):
-    peptides.append({**pep, "label": where + " · " + pep["label"].split(" · ", 1)[1]})
+for q, where in zip(lys, ("Middle", "Right")):
+    pep = q["result"]["analysis"]["peptides"][0]
+    peptides.append({**pep, "label": where + " · " + pep["label"]})
 for pep in peptides:
     assert all(len(v) == len(traj) for v in pep["fractions"].values()), pep["label"]
 
@@ -142,7 +161,7 @@ result = {
                        "uses the saved positions. The trajectory files contain no potential energies.",
     },
 }
-charge = mol_a["charge"] + mol_p["charge"]
+charge = mol_a["charge"] + mol_l["charge"] + mol_f["charge"]
 config = {"id": "polyala_trio", "task": "md", "model": p["model"], "charge": charge, "steps": p["steps"], "timestep": p["timestep"],
           "seed": None, "temperature": p["temperature"], "device": p["device"], "precision": p["precision"], "result": result}
 recording_pack.write(out, config)
@@ -160,9 +179,13 @@ molecule = {
     "description": "Left: Ac-(Ala)₁₅-NHMe. Middle: lysine at the C-terminus, Ac-(Ala)₁₅-LysH⁺. Right: lysine at the N-terminus, "
                    "Ac-LysH⁺-(Ala)₁₅. Three separate 500 ps gas-phase runs at 300 K with Tauri M, shown side by side.",
     "conformer_count": 1, "category": "SO3LR Tauri",
+    # the three peptides and the example of each: a run on this page starts on one peptide's own page
+    "parts": [{"atoms": [0, na], "charge": mol_a["charge"], "example": "ala15_folded", "name": "Ala15"},
+              {"atoms": [na, na + nl], "charge": mol_l["charge"], "example": "ala15_lys_last", "name": "Ala15-LysH⁺"},
+              {"atoms": [na + nl, n], "charge": mol_f["charge"], "example": "ala15_lys_first", "name": "LysH⁺-Ala15"}],
 }
 molecules = [m for m in molecules if m["id"] != "polyala_trio"]
-molecules.insert(molecules.index(mol_p) + 1, molecule)
+molecules.insert(molecules.index(mol_f) + 1, molecule)
 open(f"{web}/molecules.json", "w").write(json.dumps(molecules, indent=2, ensure_ascii=False) + "\n")
 print("atoms", n, "charge", charge, "frames", len(traj), "size %.2f MB" % (os.path.getsize(out) / 1e6))
 print("T mean %.1f, sd %.1f" % (temps.mean(), temps.std()))
