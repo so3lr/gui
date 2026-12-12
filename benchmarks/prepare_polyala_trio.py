@@ -169,7 +169,7 @@ assert recording_pack.read(out)["result"]["frames"] == result["frames"]
 
 formula = {e: elements.count(e) for e in "CHNO"}
 molecule = {
-    "id": "polyala_trio", "default_model": "so3lr-tauri-m",
+    "id": "polyala_trio",
     "name": "Ala15, Ala15-LysH⁺ and LysH⁺-Ala15",
     "formula": "".join(f"{e}{c}" for e, c in formula.items()),
     "charge": charge, "elements": elements, "coordinates": r3(start),

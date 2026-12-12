@@ -948,7 +948,6 @@
   },
   {
     "id": "ala15_folded",
-    "default_model": "so3lr-tauri-m",
     "name": "Ala15",
     "formula": "C48H82N16O16",
     "charge": 0,
@@ -1936,7 +1935,6 @@
   },
   {
     "id": "ala15_lys_last",
-    "default_model": "so3lr-tauri-m",
     "name": "Ac-(Ala)₁₅-LysH⁺",
     "formula": "C53H92N17O18",
     "charge": 1,
@@ -3031,7 +3029,6 @@
   },
   {
     "id": "ala15_lys_first",
-    "default_model": "so3lr-tauri-m",
     "name": "Ac-LysH⁺-(Ala)₁₅",
     "formula": "C53H92N17O18",
     "charge": 1,
@@ -4126,7 +4123,6 @@
   },
   {
     "id": "polyala_trio",
-    "default_model": "so3lr-tauri-m",
     "name": "Ala15, Ala15-LysH⁺ and LysH⁺-Ala15",
     "formula": "C154H266N50O52",
     "charge": 2,

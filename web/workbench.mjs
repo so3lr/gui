@@ -399,8 +399,8 @@ function loadMolecule(entry,config) {
   byId('md-temp').value=config?.temperature??300;
   byId('md-dt').value=config?.timestep??byId('md-dt').defaultValue;
   if(config?.precision)byId('precision').value=config.precision;
-  // over 256 atoms runs start with Tauri M
-  const model=config?.model??entry.default_model??(atomCount(entry)>atomLimits.browser?'so3lr-tauri-m':undefined);
+  // every structure starts with Tauri S, the fastest (a recording keeps its own model in its provenance)
+  const model=config?.model;
   const radio=Array.from(document.querySelectorAll('input[name=potential]')).find(el=>el.value===model);
   (radio??document.querySelector('input[name=potential][checked]')).checked=true;
   setupDevices(hostStatus,config?.device??byId('device').value);
@@ -413,7 +413,7 @@ function getSourceLink(entry){
 }
 function liveConfig(entry){
   if(entry.result.recording?.production_duration_fs || entry.config.steps>1000000)
-    return {task:'md',temperature:entry.config.temperature,model:entry.config.model};
+    return {task:'md',temperature:entry.config.temperature};
   return entry.config;
 }
 async function recording(structure){

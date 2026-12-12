@@ -153,7 +153,7 @@ def build(run, md, starts):
     formula = {e: el.count(e) for e in "CHNO"}
     holds = "keeps its helix" if run["fit"] == "start" else "loses its helix"
     molecule = {
-        "id": run["id"], "default_model": "so3lr-tauri-m", "name": run["name"],
+        "id": run["id"], "name": run["name"],
         "formula": "".join(f"{e}{c}" for e, c in formula.items()),
         "charge": 1, "elements": el, "coordinates": r3(placed),
         "source": "Capped Ala15 helix with a protonated lysine at the " + run["where"] + ", " + run["plain"]
