@@ -72,11 +72,15 @@ fieldset{border:0;margin:18px 0 15px;min-width:0}
 .extra{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
 .extra label{font-size:.78rem}.extra input{margin-top:5px;width:100%;height:34px;border:1px solid #c9cdd4;border-radius:5px;padding:0 7px}
 .execute{margin-top:auto;padding-top:17px}
-#run-input-note{color:var(--soft);font-size:.81rem;margin-bottom:7px}
+#run-input-note,#part-note{color:var(--soft);font-size:.81rem;margin-bottom:7px}
+.part-buttons{display:grid;gap:6px}.part-buttons .action{height:36px}
 #local-guide,#trajectory-local-note a{color:#8f4018;text-decoration:underline;text-underline-offset:3px}
 #local-guide{display:inline-block;margin-top:5px;font-size:.8rem}
 .action{height:41px;width:100%;justify-content:center;gap:8px;border-radius:6px;border:1px solid #bb571f;background:#bc581e;font-weight:670;font-size:.9rem;color:#fffaf7}
 .action .glyph{width:14px;height:14px}.action:hover:enabled{background:#a54717}
+.continue-row{display:flex;gap:6px;margin-top:7px}.continue-row[hidden]{display:none}
+.action.continue{flex:1;min-width:0;background:#fff;color:#a54717}.action.continue:hover:enabled{background:#fbf0e9}
+.continue-length{flex:0 0 96px;border:1px solid #bb571f;color:#a54717;background:#fff}.continue-length select{padding:0 26px 0 11px;color:inherit;font-size:.86rem}
 .execution-note{justify-content:space-between;gap:3px 10px;margin-top:8px;font-family:var(--mono);color:#5b626c}
 #engine-note{font-size:.7rem;min-width:0}
 .execution-note button{flex:none;gap:5px;padding:2px 0;color:#404b5c;font-size:.73rem}#cancel-job:not([hidden])+#python{display:none}.execution-note .glyph{width:13px;height:13px}

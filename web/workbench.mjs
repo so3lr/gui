@@ -3,6 +3,7 @@ import {secondaryClasses,cartoonClasses,cartoonClass,cartoonColor,smoothSecondar
 import {alignedView} from './alignment.mjs';
 import {parseXYZ,makePython,atomLimits} from './chemistry.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
+import {analyzeFrames} from './browser-analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
 
 const byId = name => document.getElementById(name);
@@ -17,6 +18,8 @@ let molecule, engine = false, working = false, shown = null;
 // kernels (browser-force.mjs); ?engine=kernels or ?engine=iree picks one.
 const browserForces = {kernels:'kernels', iree:'iree'}[new URLSearchParams(location.search).get('engine')] ?? 'webgpu';
 let focusIndices=null;
+// the examples in the menu (a page made of separate peptides runs each on its example's page)
+let exampleItems=[];
 let selectedAtom = null, playback = 0, toastTimeout = 0;
 let smilesRequest = null, trajectoryRequest = null, hostStatus = null, engineCheck;
 
@@ -184,6 +187,96 @@ function updateAction() {
   byId('engine-note').textContent=!supported?(large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
     :needsService?'Periodic optimization needs the local service.'
     :engine?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
+  updateContinue();
+  // separate peptides side by side (the opening page): one button per peptide, which opens its page
+  // and starts the run there, as the recording's runs were separate
+  const parts=runParts(molecule);
+  byId('part-actions').hidden=!parts;
+  byId('charge').closest('label').hidden=!!parts;
+  if(!parts)return;
+  action.hidden=action.disabled=true;byId('local-guide').hidden=true;
+  byId('part-note').textContent=(byId('method').value==='md'?'Run dynamics':'Optimize')+' on one peptide’s own page:';
+  byId('part-buttons').replaceChildren(...parts.map(({name,item})=>{
+    const button=node('button',undefined,'action');
+    button.type='button';button.title='Open '+item.name+' and start the run there';
+    button.append(glyph('play'),node('span',name));
+    button.onclick=()=>runPart(item);
+    return button;
+  }));
+  byId('engine-note').textContent=engine?'Runs on the local service.':onGPU(parts[0].item)?'Runs on this device’s GPU.':'Runs on this device.';
+}
+// A browser MD run goes on from its last frame and velocities (same model, charge, temperature and
+// time step) for the time picked beside the button; the trajectory grows by the new frames.
+function continuable() {
+  const r=shown?.result;
+  return !working && !engine && shown?.structure===molecule && shown.config.task==='md' && !!r?.velocities
+    && byId('method').value==='md' && !runParts(molecule);
+}
+function updateContinue() {
+  const row=byId('continue-row');
+  row.hidden=!continuable();
+  if(row.hidden)return;
+  // up to the 1,000,000 steps a run takes
+  for(const option of byId('continue-length').options)option.disabled=continueSteps(+option.value)>1000000;
+  byId('continue-run').disabled=byId('continue-length').selectedOptions[0]?.disabled??true;
+}
+const continueSteps=ps=>Math.round(1000*ps/shown.config.timestep);
+// after a new run, continuing offers its own length again (the nearest choice)
+function offerContinue(config) {
+  const ps=config.steps*config.timestep/1000, select=byId('continue-length');
+  select.value=Array.from(select.options,o=>+o.value).reduce((a,b)=>Math.abs(Math.log(b/ps))<Math.abs(Math.log(a/ps))?b:a);
+}
+async function continueRun() {
+  if(!continuable() || byId('continue-run').disabled)return;
+  const previous=shown, r=previous.result, c=previous.config, steps=continueSteps(+byId('continue-length').value);
+  // a seed this trajectory has not used yet, from the same 0-100
+  const used=c.seeds??[c.seed], free=Array.from({length:101},(_,i)=>i).filter(seed=>!used.includes(seed));
+  const seed=free.length?free[Math.floor(Math.random()*free.length)]:Math.floor(Math.random()*101);
+  const config={task:'md',model:c.model,charge:c.charge,temperature:c.temperature,timestep:c.timestep,steps,seed,
+    precision:'float32',engine:browserForces,analysis:false,start:{velocities:r.velocities,stride:r.md.frame_stride}};
+  clearOutput();displayStructure(molecule);lock(true);
+  const stabilize=molecule.id==='ala15_folded';
+  scene.positions(stabilize?alignedView(r.coordinates,molecule.coordinates,molecule.elements).positions:r.coordinates,null,null);
+  try{
+    byId('action').textContent='Calculating…';
+    const result=await runInBrowser(molecule,config,r.coordinates);
+    if(!result){openResult(previous);flash('Run cancelled; the trajectory is as it was.');return;}
+    const joined=await joinRuns(r,result,molecule);
+    const i=journal.indexOf(previous);if(i>=0)journal.splice(i,1);
+    addResult({result:joined,structure:molecule,config:{...c,steps,seed,seeds:[...used,seed]},provenance:'Browser calculation · continued'});
+  }catch(e){openResult(previous);byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
+  finally{lock(false);}
+}
+// The earlier frames on the new run's frame grid, then the new frames (its first is the earlier last);
+// past the frames one run of all the steps keeps (101 to 2,000 steps, 1,001 beyond, within the frame
+// budget), every other frame goes.
+async function joinRuns(a,b,structure) {
+  const step0=a.frame_steps.at(-1), t0=a.times_fs.at(-1), last=a.frames.length-1;
+  let grid=b.md.frame_stride;
+  const keep=a.frame_steps.map((s,i)=>i===0||i===last||s%grid===0);
+  const series=['frames','frame_steps','energies','times_fs','temperatures','kinetic_energies'];
+  const shift={frame_steps:s=>s+step0,times_fs:t=>t+t0};
+  const r={...b,md:{...b.md}};
+  for(const key of series)r[key]=[...a[key].filter((_,i)=>keep[i]),...b[key].slice(1).map(shift[key]??(v=>v))];
+  const total=r.frame_steps.at(-1), cap=Math.min(total>2000?1000:100,Math.max(100,Math.floor(1e6/structure.elements.length)));
+  while(r.frames.length-1>cap){
+    const end=r.frames.length-1;
+    for(const key of series)r[key]=r[key].filter((_,i)=>i%2===0||i===end);
+    grid*=2;
+  }
+  r.md.frame_stride=grid;
+  r.analysis=await analyzeFrames(structure,r.frames);
+  return r;
+}
+function runParts(structure) {
+  const parts=structure.parts?.map(part=>({...part,item:exampleItems.find(item=>item.id===part.example)}));
+  return parts?.length && parts.every(part=>part.item && canCalculate(part.item))?parts:null;
+}
+// one peptide of the opening page: its own page, this page's settings (its own charge), then the run
+async function runPart(item) {
+  if(working)return;
+  await selectExample(item,{replay:false,config:{...settings(),charge:undefined}});
+  if(molecule?.id===item.id && !working && canCalculate(molecule))byId('setup').requestSubmit(byId('action'));
 }
 function describeAtom() {
   const popup=byId('atom-pick');
@@ -200,7 +293,7 @@ function haltPlayback() {
 }
 function clearOutput() {
   haltPlayback();
-  shown=null; selectedAtom=null;analysis.clear();
+  shown=null; selectedAtom=null;analysis.clear();updateContinue();
   byId('view-status').hidden=true;
   byId('run-input-note').hidden=true;
   byId('replay-peptide').textContent='Open 500 ps recording';
@@ -301,12 +394,13 @@ function loadMolecule(entry,config) {
   forceLimit.value=config?.fmax??forceLimit.defaultValue;
   byId('max-steps').value=(config?.task==='relax'?config.steps:null)??entry.relax_steps??100;
   const mdSteps=byId('md-steps');
-  mdSteps.value=(config?.task==='md'?config.steps:null)??mdSteps.defaultValue;
+  // 20 ps under 100 atoms, 10 ps from 100 atoms on
+  mdSteps.value=(config?.task==='md'?config.steps:null)??(atomCount(entry)<100?20000:10000);
   byId('md-temp').value=config?.temperature??300;
   byId('md-dt').value=config?.timestep??byId('md-dt').defaultValue;
   if(config?.precision)byId('precision').value=config.precision;
-  // over 256 atoms runs start with Tauri M
-  const model=config?.model??entry.default_model??(atomCount(entry)>atomLimits.browser?'so3lr-tauri-m':undefined);
+  // every structure starts with Tauri S, the fastest (a recording keeps its own model in its provenance)
+  const model=config?.model;
   const radio=Array.from(document.querySelectorAll('input[name=potential]')).find(el=>el.value===model);
   (radio??document.querySelector('input[name=potential][checked]')).checked=true;
   setupDevices(hostStatus,config?.device??byId('device').value);
@@ -319,7 +413,7 @@ function getSourceLink(entry){
 }
 function liveConfig(entry){
   if(entry.result.recording?.production_duration_fs || entry.config.steps>1000000)
-    return {task:'md',temperature:entry.config.temperature,model:entry.config.model};
+    return {task:'md',temperature:entry.config.temperature};
   return entry.config;
 }
 async function recording(structure){
@@ -343,7 +437,7 @@ async function buildFromSmiles(smiles,signal) {
   if(!engine)return (await import('./smiles-browser.mjs')).buildInBrowser(smiles);
   return request('api/smiles',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({smiles}),signal});
 }
-async function selectExample(item,{replay=!!item.recording,scroll=true,play=false}={}){
+async function selectExample(item,{replay=!!item.recording,scroll=true,play=false,config}={}){
   if(working)return;
   lock(true);
   try{
@@ -352,7 +446,7 @@ async function selectExample(item,{replay=!!item.recording,scroll=true,play=fals
       const built=await buildFromSmiles(item.smiles);
       structure={...item,...built,id:item.id,name:item.name};
     }
-    if(replay)await recording(structure);else loadMolecule(structure);
+    if(replay)await recording(structure);else loadMolecule(structure,config);
     if(scroll)byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});
     if(play && shown?.result.frames.length>1 && !document.hidden && !matchMedia('(prefers-reduced-motion: reduce)').matches)byId('animate').click();
   }catch(error){flash(error.message);}
@@ -419,7 +513,7 @@ function addResult(entry,initialFrame) {
 function openResult(entry,initialFrame=entry.result.frames.length-1) {
   haltPlayback();shown=entry;byId('result').hidden=false;
   const {result:r,config:c}=entry, multi=r.frames.length>1;
-  // a saved peptide recording (Ala15, or the two Ala15+Lys peptides side by side)
+  // a saved peptide recording (Ala15, an Ala15+Lys peptide, or the three side by side)
   const recorded=!!entry.structure.recording && !!r.recording?.production_duration_fs;
   if(recorded)byId('replay-peptide').textContent='Restart recording';
   byId('view-status').hidden=true;
@@ -449,6 +543,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
   smoothShown(entry).catch(()=>{});
   changeFrame(initialFrame);
+  updateContinue();
 }
 function lock(active) {
   working=active;
@@ -510,7 +605,7 @@ byId('cancel-job').onclick=async()=>{
 // One worker serves the page's browser runs, so a model's tables are built once; a cancelled or
 // failed run ends it and the next run starts another.
 let browserWorker=null;
-function runInBrowser(structure,config) {
+function runInBrowser(structure,config,start) {
   const worker=browserWorker??=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
   const cancel=byId('cancel-job');
   cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
@@ -541,14 +636,14 @@ function runInBrowser(structure,config) {
       byId('engine-note').textContent='Step '+data.step+' / '+config.steps;
     };
     const {id,elements,coordinates}=structure;
-    worker.postMessage({structure:{id,elements,coordinates},config});
+    worker.postMessage({structure:{id,elements,coordinates:start??coordinates},config});
   });
   const stop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
   return promise.then(result=>{ended=true;if(!result)stop();return result;},error=>{stop();throw error;})
     .finally(()=>{cancel.hidden=true;cancelBrowserRun=null;});
 }
 async function calculate(event) {
-  event.preventDefault();if(working||!molecule||!canCalculate(molecule)||(!engine && molecule.cell))return;
+  event.preventDefault();if(working||!molecule||!canCalculate(molecule)||(!engine && molecule.cell)||runParts(molecule))return;
   const config=settings();
   clearOutput();displayStructure(molecule);lock(true);
   try{
@@ -562,6 +657,7 @@ async function calculate(event) {
       const result=await runInBrowser(molecule,config);
       if(!result){clearOutput();displayStructure(molecule);flash('Run cancelled.');return;}
       addResult({result,structure:molecule,config,provenance:'Browser calculation'});
+      if(config.task==='md')offerContinue(config);
       byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});
     }
   }catch(e){clearOutput();displayStructure(molecule);byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
@@ -612,6 +708,8 @@ byId('starting-frame').onchange=async event=>{
   finally{lock(false);}
 };
 byId('setup').onsubmit=calculate;
+byId('continue-run').onclick=continueRun;
+byId('continue-length').onchange=updateContinue;
 byId('setup').oninput=event=>{
   if(event.target.id==='precision') {
     setupDevices(hostStatus,byId('device').value);
@@ -747,10 +845,11 @@ function saveTrajectory() {
       meta.push('ensemble='+(r.md?.ensemble??'NVT'));
       if(r.md?.thermostat)meta.push('thermostat="'+r.md.thermostat+'"');
       else if(r.md?.integrator?.includes('Langevin'))meta.push('thermostat=Langevin');
-      for(const [name,value] of [['friction_per_fs',r.md?.friction_per_fs],['timestep_fs',c.timestep],['seed',c.seed],
+      for(const [name,value] of [['friction_per_fs',r.md?.friction_per_fs],['timestep_fs',c.timestep],['seed',c.seeds?undefined:c.seed],
                                  ['temperature_dof',r.md?.temperature_dof],['chain_length',r.md?.chain_length],['lr_cutoff_A',r.md?.lr_cutoff_A]]){
         if(Number.isFinite(value))meta.push(name+'='+value);
       }
+      if(c.seeds)meta.push('seeds="'+c.seeds.join(',')+'"');
     }
     if(c.task!=='energy' && Number.isInteger(r.frame_steps?.[index]))meta.push('step='+r.frame_steps[index]);
     lines.push(String(s.elements.length),meta.join(' '));
@@ -792,9 +891,11 @@ async function initialize(){
     const [core,paper]=await Promise.all(['molecules.json','paper-catalog.json'].map(path=>request(path)));
     const folded=core.find(s=>s.id==='ala15_folded');
     Object.assign(folded,{recording:'ala15-paper.json',default_task:'md',source_url:'https://arxiv.org/html/2611.06237v1'});
-    // Ala15 with a protonated lysine at either end, two runs shown side by side
-    const pair=core.find(s=>s.id==='ala15_lys_pair');
-    if(pair)Object.assign(pair,{recording:'ala15-lys-pair.json',default_task:'md',view:'as-given',cartoon_coil:.6});
+    // Ala15 with a protonated lysine at either end, one run each
+    for(const [id,recording] of [['ala15_lys_last','ala15-lys-last.recording.gz'],['ala15_lys_first','ala15-lys-first.recording.gz']]){
+      const lys=core.find(s=>s.id===id);
+      if(lys)Object.assign(lys,{recording,default_task:'md',view:'as-given',cartoon_coil:.6});
+    }
     // the opening page: Ala15 to the left of that pair, three runs side by side (index.html
     // preloads this recording)
     const trio=core.find(s=>s.id==='polyala_trio');
@@ -802,7 +903,7 @@ async function initialize(){
     const landing=trio??folded;
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; calculations on it keep the size limits
-    const items=[...core,...paper].filter(item=>item.recording||withinLimits(item));
+    const items=exampleItems=[...core,...paper].filter(item=>item.recording||withinLimits(item));
     items.sort((a,b)=>atomCount(a)-atomCount(b));
     // The examples, smallest first, in a menu above the viewer that always reads "Examples": the
     // heading names the structure shown.
@@ -812,7 +913,8 @@ async function initialize(){
     picker.onchange=()=>{const item=items.find(e=>e.id===picker.value);picker.value='';if(item)selectExample(item,{scroll:false});};
     let job;try{job=JSON.parse(sessionStorage.getItem(sessionKey));}catch{}
     const query=new URLSearchParams(location.search),example=query.get('example');
-    const preset=items.find(item=>item.id===(example==='ala15'?'ala15_folded':example))??landing;
+    // older links: ala15, and the two lysine peptides that were one example (now in the opening three)
+    const preset=items.find(item=>item.id===({ala15:'ala15_folded',ala15_lys_pair:'polyala_trio'}[example]??example))??landing;
     const startup=job?.id?Promise.resolve():selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example});
     const online=await engineCheck;
     if(!engine)byId('smiles-help').textContent='Build a 3D starting geometry with explicit hydrogens in your browser. Use @ or @@ to specify a chiral center.';
