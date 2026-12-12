@@ -645,6 +645,171 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
+// Layer 0 by element pairs. Its projections are per element and its filters its radial table's, so
+// per head the score of a pair is a function of the distance for each pair of elements: s1(rt) =
+// sum over the head's features of q1(zi) k1(zj) w1(rt), s2 likewise with q2 k2 w2. PT holds them at the
+// table's nodes, [zi zj][node][head] two vec4s: (s1, s1(next) - s1, s2, s2(next) - s2) and (ds1/drt,
+// ds2/drt), made per system (pairTablesWGSL). The difference to the next node is summed from the
+// features' differences: taken from two separately rounded sums it would lose to rounding what the
+// Hermite derivative then divides by the node spacing.
+// The kernels then work per slot and head: a block is F / NH = 32 slots, one thread per slot and
+// head. Layer 0's uniform carries the number of elements (as lr); EL per atom: zi NT, zi.
+const PAIR_COMMON = /* wgsl */ `
+const B0 = F / NH;
+// a pair's scores at rt for head h of element pair pz: (s1, s2, ds1/drt, ds2/drt) (cubic Hermite)
+fn pairT(pz: u32, rt: f32, h: u32) -> vec4f {
+  let tt = rt * INV_SP;
+  let i0 = u32(clamp(floor(tt), 0.0, f32(NODES - 2u)));
+  let u = tt - f32(i0);
+  let u2 = u * u; let u3 = u2 * u;
+  let h00 = 2.0 * u3 - 3.0 * u2 + 1.0; let h01 = 3.0 * u2 - 2.0 * u3;
+  let h10 = u3 - 2.0 * u2 + u; let h11 = u3 - u2;
+  let g0 = (6.0 * u2 - 6.0 * u) * INV_SP; let g10 = 3.0 * u2 - 4.0 * u + 1.0; let g11 = 3.0 * u2 - 2.0 * u;
+  let o = 2u * ((pz * NODES + i0) * NH + h);
+  let a = PT[o]; let d0 = PT[o + 1u]; let d1 = PT[o + 2u * NH + 1u];
+  return vec4f(a.x + h01 * a.y + SP * (h10 * d0.x + h11 * d1.x),
+               a.z + h01 * a.w + SP * (h10 * d0.y + h11 * d1.y),
+               -g0 * a.y + g10 * d0.x + g11 * d1.x,
+               -g0 * a.w + g10 * d0.y + g11 * d1.y);
+}
+`;
+
+// the pair tables from layer 0's radial table (TAB [NODES 4 F]) and the per-element projections
+// (XE [NT 5F]: q1 k1 v1 q2 k2); one workgroup per node and element pair
+export function pairTablesWGSL(d) {
+  return common(d) + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> TAB: array<f32>;
+@group(0) @binding(2) var<storage, read> XE: array<f32>;
+@group(0) @binding(3) var<storage, read_write> PT: array<vec4f>;
+@compute @workgroup_size(${d.F})
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let nt = u32(UD.lr);
+  let s = wg.x; let pz = wg.y; let zi = pz / nt; let zj = pz % nt;
+  let f = t; let h = t / G; let b = s * 4u * F; let bn = min(s + 1u, NODES - 1u) * 4u * F;
+  let qk1 = XE[(zi * 5u + 0u) * F + f] * XE[(zj * 5u + 1u) * F + f];
+  let qk2 = XE[(zi * 5u + 3u) * F + f] * XE[(zj * 5u + 4u) * F + f];
+  let v1 = subgroupAdd(qk1 * TAB[b + f]); let d1 = subgroupAdd(qk1 * TAB[b + F + f]);
+  let v2 = subgroupAdd(qk2 * TAB[b + 2u * F + f]); let d2 = subgroupAdd(qk2 * TAB[b + 3u * F + f]);
+  let n1 = subgroupAdd(qk1 * (TAB[bn + f] - TAB[b + f]));
+  let n2 = subgroupAdd(qk2 * (TAB[bn + 2u * F + f] - TAB[b + 2u * F + f]));
+  if ((t % G) == 0u) {
+    let o = 2u * ((pz * NODES + s) * NH + h);
+    PT[o] = vec4f(v1, n1, v2, n2); PT[o + 1u] = vec4f(d1, d2, 0.0, 0.0);
+  }
+}
+`;
+}
+
+// O = mx [N F] | mev [N M]
+export function attn0PairFwdWGSL(d) {
+  return common(d) + PAIR_COMMON + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> PT: array<vec4f>;
+@group(0) @binding(2) var<storage, read> IDX: array<i32>;
+@group(0) @binding(3) var<storage, read> P: array<f32>;
+@group(0) @binding(4) var<storage, read> XE: array<f32>;
+@group(0) @binding(5) var<storage, read> EL: array<u32>;
+@group(0) @binding(6) var<storage, read_write> O: array<f32>;
+
+var<workgroup> w_c1: array<f32, F>;    // [slot][head] ce s1
+var<workgroup> w_a2: array<f32, F>;    // [slot][head] ce s2
+var<workgroup> w_z: array<u32, B0>;    // the partner's element
+var<workgroup> w_y: array<f32, ${(d.F / d.NH) * d.M}>;
+var<workgroup> w_cnt: u32;
+
+@compute @workgroup_size(${d.F})
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let i = atom_id(wg);
+  let N = UD.n; let K = UD.k;
+  if (i >= N) { return; }
+  let f = t; let h = t / G;
+  let qs = t / NH; let hs = t % NH;      // this thread's slot in a block, and head
+  let row = EL[2u * i];
+  if (t == 0u) { w_cnt = u32(IDX[2u * N * K + i]); }
+  let cnt = workgroupUniformLoad(&w_cnt);
+  var mx = 0.0; var mev = 0.0;
+  for (var base = 0u; base < cnt; base += B0) {
+    let k = base + qs;
+    if (k < cnt) {
+      let a = i * K + k; let j = u32(IDX[a]); let ce = P[a * 5u]; let zj = EL[2u * j + 1u];
+      let s = pairT(row + zj, P[a * 5u + 1u], hs);
+      w_c1[t] = ce * s.x; w_a2[t] = ce * s.y;
+      let Y = ylm24v(P[a * 5u + 2u], P[a * 5u + 3u], P[a * 5u + 4u]);
+      for (var m = MOFF[hs]; m < MOFF[hs + 1u]; m++) { w_y[qs * M + m] = Y[YCA[m]]; }
+      if (hs == 0u) { w_z[qs] = zj; }
+    }
+    workgroupBarrier();
+    let nq = min(B0, cnt - base);
+    for (var q = 0u; q < nq; q++) { mx += w_c1[q * NH + h] * XE[(w_z[q] * 5u + 2u) * F + f]; }
+    if (t < M) {
+      let e = MDA[t];
+      for (var q = 0u; q < nq; q++) { mev += w_a2[q * NH + e] * w_y[q * M + t]; }
+    }
+    workgroupBarrier();
+  }
+  O[i * F + f] = mx;
+  if (t < M) { O[N * F + i * M + t] = mev; }
+}
+`;
+}
+
+// GI = gmx [N F] | gmev [N M]; SG (added to): gce grt and the harmonics' cotangents per slot. Per
+// atom first, for each element and head, gmx_i . v1(element) over the head's features (at most 16
+// elements: webgpu-force.mjs takes the general layer-0 kernels for more)
+export function attn0PairBwdWGSL(d) {
+  return common(d) + PAIR_COMMON + /* wgsl */ `
+const SGS = ${d.M + 2}u;
+const NTMAX = 16u;
+@group(0) @binding(1) var<storage, read> PT: array<vec4f>;
+@group(0) @binding(2) var<storage, read> IDX: array<i32>;
+@group(0) @binding(3) var<storage, read> P: array<f32>;
+@group(0) @binding(4) var<storage, read> XE: array<f32>;
+@group(0) @binding(5) var<storage, read> EL: array<u32>;
+@group(0) @binding(6) var<storage, read> GI: array<f32>;
+@group(0) @binding(7) var<storage, read_write> SG: array<f32>;
+
+var<workgroup> w_g1: array<f32, ${16 * d.NH}>;   // [element][head]
+var<workgroup> w_gmevi: array<f32, M>;
+var<workgroup> w_cnt: u32;
+
+@compute @workgroup_size(${d.F})
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let i = atom_id(wg);
+  let N = UD.n; let K = UD.k; let nt = min(u32(UD.lr), NTMAX);
+  if (i >= N) { return; }
+  let f = t; let h = t / G;
+  let gmx = GI[i * F + f];
+  for (var e = 0u; e < nt; e++) {
+    let s = subgroupAdd(gmx * XE[(e * 5u + 2u) * F + f]);
+    if ((t % G) == 0u) { w_g1[e * NH + h] = s; }
+  }
+  if (t < M) { w_gmevi[t] = GI[N * F + i * M + t]; }
+  if (t == 0u) { w_cnt = u32(IDX[2u * N * K + i]); }
+  let cnt = workgroupUniformLoad(&w_cnt);
+  let qs = t / NH; let hs = t % NH;
+  let row = EL[2u * i];
+  for (var base = 0u; base < cnt; base += B0) {
+    let k = base + qs; let ok = k < cnt; let a = i * K + k;
+    var gce = 0.0; var grt = 0.0;
+    if (ok) {
+      let j = u32(IDX[a]); let ce = P[a * 5u]; let zj = EL[2u * j + 1u];
+      let s = pairT(row + zj, P[a * 5u + 1u], hs);
+      let Y = ylm24v(P[a * 5u + 2u], P[a * 5u + 3u], P[a * 5u + 4u]);
+      var ga2 = 0.0;
+      for (var m = MOFF[hs]; m < MOFF[hs + 1u]; m++) { ga2 += w_gmevi[m] * Y[YCA[m]]; }
+      let ga1 = w_g1[zj * NH + hs];
+      gce = ga1 * s.x + ga2 * s.y;
+      grt = ce * (ga1 * s.z + ga2 * s.w);
+      let cs2 = ce * s.y;
+      for (var m = MOFF[hs]; m < MOFF[hs + 1u]; m++) { SG[a * SGS + 2u + m] += cs2 * w_gmevi[m]; }
+    }
+    // the slot's heads are NH consecutive lanes
+    for (var o = 1u; o < NH; o = o << 1u) { gce += subgroupShuffleXor(gce, o); grt += subgroupShuffleXor(grt, o); }
+    if (ok && hs == 0u) { SG[a * SGS] += gce; SG[a * SGS + 1u] += grt; }
+  }
+}
+`;
+}
+
 // per slot (one thread each): the gradient in u of its harmonics, contracted with the cotangents
 // the attention backwards left (SGA: gce grt gY[M], stride 2 + M), giving SG's gce grt gu
 export function harmonicsWGSL(d) {
