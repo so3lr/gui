@@ -7,7 +7,7 @@
 </head>
 <body>
 <p>The WebGPU force engine against float64 references (browser-engine/webgpu_reference.py):
-<code>?ref=&lt;json&gt;&amp;cases=a,b&amp;stages=1&amp;fd=1</code>.</p>
+<code>?ref=&lt;json&gt;&amp;cases=a,b&amp;stages=1&amp;fd=1</code> (<code>&amp;store=0</code>: no stored filters).</p>
 <pre id="out">running…</pre>
 <script type="module">
 import { createWebGPUEvaluator, options } from './webgpu-force.mjs';
@@ -15,6 +15,7 @@ import { createWebGPUEvaluator, options } from './webgpu-force.mjs';
 const qs = new URLSearchParams(location.search);
 if (qs.get('tables')) options.tables = qs.get('tables');
 if (qs.get('lr')) options.lr = qs.get('lr');
+if (qs.get('store')) options.filterStore = +qs.get('store');
 const out = document.getElementById('out');
 const lines = [];
 const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
