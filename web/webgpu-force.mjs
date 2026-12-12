@@ -12,8 +12,8 @@
 // needs are made from it when it loads: the radial filters' (on the GPU) and the long range's
 // electrostatic pair function (here, float64). Free space only, as the other browser engines.
 import {
-  attnBwdWGSL, attnFwdWGSL, attnOffsets, headsBwdWGSL, headsFwdWGSL, postBwdWGSL, postFwdWGSL,
-  harmonicsWGSL, lrFinishWGSL, lrPrepWGSL, lrWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL,
+  attn0BwdWGSL, attn0FwdWGSL, attnBwdWGSL, attnFwdWGSL, attnOffsets, headsBwdWGSL, headsFwdWGSL, postBwdWGSL,
+  postFwdWGSL, harmonicsWGSL, lrFinishWGSL, lrPrepWGSL, lrWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL,
   tablesWGSL, rowsWGSL, slotsWGSL, assembleWGSL, mdWGSL,
 } from './webgpu-kernels.mjs';
 
@@ -25,8 +25,12 @@ const KE = 14.399645351950548, HARTREE = 27.211386024367243, BOHR = 0.5291772105
 const GAMMA = 0.944863062918464;
 const GAMMA_FIT = [-0.00433008, 0.24428889, 0.04125273, -0.00078893];
 // rows: room for 10 % more neighbours than the most an atom has (30 % in MD, where they are found
-// on the GPU between reads), in multiples of 4
-const ROW_HEADROOM = 1.1, MD_HEADROOM = 1.3, ROW_MULTIPLE = 4;
+// on the GPU between reads), in multiples of the attention's blocks of slots (8: a block's first
+// stage reads all of its slots' entries)
+const ROW_HEADROOM = 1.1, MD_HEADROOM = 1.3, ROW_MULTIPLE = 8;
+// Tauri L's post blocks (256 x 256 weights) take four atoms per workgroup from this many atoms (below
+// it one: four times fewer workgroups leave the GPU idle)
+const POST_TILE_ATOMS = 128;
 
 // ---- the weights file (SO3LRW01, export_weights.py) -------------------------------------------
 async function fetchBytes(url) {
@@ -168,23 +172,32 @@ export function webgpuDevice() {
         maxBufferSize: lim.maxBufferSize,
       },
     });
-    const pipe = await compile(device, subgroupCheckWGSL, 'subgroup check');
-    const out = zeros(device, 128 * 8);
-    const read = device.createBuffer({ size: 4 * 128 * 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    // workgroups of 128 threads (Tauri S and M) and of 256 (L), eight of each: [8 128] then [8 256]
+    const sizes = [128, 256];
+    const pipes = await Promise.all(sizes.map((size) => compile(device, subgroupCheckWGSL(size), 'subgroup check ' + size)));
+    const out = zeros(device, 384 * 8);
+    const read = device.createBuffer({ size: 4 * 384 * 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const enc = device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipe);
-    pass.setBindGroup(0, device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: out } }] }));
-    pass.dispatchWorkgroups(8);
-    pass.end();
-    enc.copyBufferToBuffer(out, 0, read, 0, 4 * 128 * 8);
+    pipes.forEach((pipe, k) => {
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, device.createBindGroup({ layout: pipe.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: out, offset: 4 * 8 * sizes[0] * k, size: 4 * 8 * sizes[k] } }] }));
+      pass.dispatchWorkgroups(8);
+      pass.end();
+    });
+    enc.copyBufferToBuffer(out, 0, read, 0, 4 * 384 * 8);
     device.queue.submit([enc.finish()]);
     await read.mapAsync(GPUMapMode.READ);
-    const bad = new Uint32Array(read.getMappedRange()).reduce((s, v) => s + v, 0);
+    const flags = new Uint32Array(read.getMappedRange());
+    const bad = (from, to) => flags.subarray(from, to).some((v) => v);
+    // 256 threads: Tauri L only (buildModel refuses it)
+    device.so3lrWide = !bad(8 * sizes[0], 8 * (sizes[0] + sizes[1]));
+    const narrowBad = bad(0, 8 * sizes[0]);
     read.unmap();
     read.destroy();
     out.destroy();
-    if (bad) throw Error('The GPU lays out subgroups other than the kernels assume.');
+    if (narrowBad) throw Error('The GPU lays out subgroups other than the kernels assume.');
     device.lost.then((info) => {
       console.warn('SO3LR: the WebGPU device was lost (' + info.message + ').');
       devicePromise = null;
@@ -204,8 +217,9 @@ const models = new Map();
 // mdRows: the rows' width an MD run starts with (0: from the most neighbours seen; else a check of
 // the widening when they outgrow it).
 // filterStore: the most bytes per layer for the slots' filters kept from the forward for the
-// backward (64 MB: Tauri M to about 1,400 atoms, L to about 700); larger runs recompute them.
-export const options = { tables: 'gpu', lr: 'gpu', geometry: 'gpu', mdRows: 0, filterStore: 64 << 20 };
+// backward, from layer 1 (96 MB: Tauri M to about 2,000 atoms, L to about 1,000); larger runs
+// recompute them.
+export const options = { tables: 'gpu', lr: 'gpu', geometry: 'gpu', mdRows: 0, filterStore: 96 << 20 };
 
 export function loadWebGPUModel(key) {
   if (!models.has(key)) {
@@ -242,14 +256,17 @@ async function buildModel(key) {
   const SH = W.shape('layers_1/attention_block/spherical_filter1_layer_1/kernel')[1];
   const NB = W.num('num_radial_basis_fn');
   const HR = W.shape('layers_0/attention_block/radial_filter1_layer_1/kernel')[1];
-  // the attention kernels take a block of PB slots at a time: PB x NH threads (one per slot and
-  // head) fit one subgroup, as four-slot vectors (PB 4 or 8); their backward's hidden-layer
+  // the attention kernels take a block of PB slots at a time, as four-slot vectors: 8, or 4 in a
+  // kernel that needs more workgroup memory than the device has with 8 (Tauri L's backward: about
+  // 30 KB). Their backward forms per slot and head (PB x NH threads) the spherical
+  // filters' inputs and, in the next subgroups, the harmonic score cotangents; its hidden-layer
   // cotangent gives each of the F threads one of the two filters' SH hidden units and half of F
   // (F = 4 SH)
-  const PB = Math.min(8, 32 / NH);
-  if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH ||
-      !Number.isInteger(PB) || (PB !== 4 && PB !== 8) || M > F || Math.max(...degrees) > 4 || L < 2)
+  const PB = 8;
+  if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH || 2 * PB * NH > F ||
+      M > F || Math.max(...degrees) > 4 || L < 2)
     throw Error('The WebGPU kernels take the SO3LR Tauri widths only (128 or 256 features, heads of 32).');
+  if (F === 256 && !device.so3lrWide) throw Error('The GPU lays out subgroups of 256 threads other than the kernels assume.');
   const rc = W.num('cutoff'), rcLr = W.num('long_range_cutoff');
   const rMax = 1.05 * rc;
   const spacing = Math.fround(rMax / TABLE_INTERVALS);
@@ -266,12 +283,21 @@ async function buildModel(key) {
     HE: hs[0], HQ: hs[1], HA: hs[2], HC: hs[3], HP: hs[0] + hs[1] + hs[2] + hs[3],
   };
   const pipes = {};
+  const attention = new Set(['attnFwd', 'attnBwd', 'attnFwdS', 'attnBwdS']);
   await Promise.all(Object.entries({
     attnFwd: attnFwdWGSL, attnBwd: attnBwdWGSL, projFwd: projFwdWGSL, projBwd: projBwdWGSL,
     postFwd: postFwdWGSL, postBwd: postBwdWGSL, headsFwd: headsFwdWGSL, headsBwd: headsBwdWGSL, tables: tablesWGSL,
-    harmonics: harmonicsWGSL,
+    harmonics: harmonicsWGSL, attn0Fwd: attn0FwdWGSL, attn0Bwd: attn0BwdWGSL,
     attnFwdS: (x) => attnFwdWGSL({ ...x, store: true }), attnBwdS: (x) => attnBwdWGSL({ ...x, store: true }),
-  }).map(async ([name, src]) => { pipes[name] = await compile(device, src(d), name); }));
+    ...(F === 256 ? { postFwd4: (x) => postFwdWGSL(x, 4), postBwd4: (x) => postBwdWGSL(x, 4) } : {}),
+  }).map(async ([name, src]) => {
+    try {
+      pipes[name] = await compile(device, src(d), name);
+    } catch (e) {
+      if (!attention.has(name)) throw e;
+      pipes[name] = await compile(device, src({ ...d, PB: 4 }), name + ' (4 slots per block)');
+    }
+  }));
 
   const cdeg = degrees.map((dg) => (2 * dg + 1) ** -0.5);
   const lay = (li) => 'layers_' + li + '/';
@@ -328,10 +354,24 @@ async function buildModel(key) {
 
   // the radial filters' tables, on the GPU from the float64 basis (or here in float64)
   const { basis, dbasis } = bernstein(rMax, TABLE_INTERVALS, NB);
+  // layer 0's equivariant features are zero, so its spherical filters' inputs are too and each filter
+  // is a constant per feature, bb + silu(ba) wb: added here to its radial filter's last bias (the
+  // layer-0 attention kernels take the table alone), rounded to float32 as the weights are (the GPU
+  // builds the tables from float32 weights)
+  const sphere0 = [1, 2].map((c) => {
+    const s = lay(0) + 'attention_block/spherical_filter' + c;
+    const ba = W.get(s + '_layer_1/bias'), wb = W.get(s + '_layer_2/kernel'), k = W.get(s + '_layer_2/bias');
+    for (let u = 0; u < SH; u++) {
+      const hv = silu(ba[u]);
+      for (let f = 0; f < F; f++) k[f] += hv * wb[u * F + f];
+    }
+    return k;
+  });
   const filter = (li, c) => {
     const p = lay(li) + 'attention_block/radial_filter' + (c + 1);
-    return { w1: W.get(p + '_layer_1/kernel'), c1: W.get(p + '_layer_1/bias'), w2: W.get(p + '_layer_2/kernel'),
-      c2: W.get(p + '_layer_2/bias') };
+    const c2 = W.get(p + '_layer_2/bias');
+    if (li === 0) c2.forEach((v, f) => { c2[f] = Math.fround(v + sphere0[c][f]); });
+    return { w1: W.get(p + '_layer_1/kernel'), c1: W.get(p + '_layer_1/bias'), w2: W.get(p + '_layer_2/kernel'), c2 };
   };
   // node s of filter c of layer li in float64: values and d/dr, [F] each
   const nodeF64 = ({ w1, c1, w2, c2 }, s) => {
@@ -640,7 +680,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // grt gu, from SGA by the harmonics kernel
   let K = 0, IDX = null, P = null, SG = null, SGA = null, SLOT = null, sgRead = null, allRead = null, groups = null;
   // up to options.filterStore bytes per layer, each layer's table buffer also keeps its slots'
-  // filters from the forward for the backward (TF: the table, then [n K 2F])
+  // filters from the forward for the backward (TF: the table, then [n K 2F]; from layer 1: layer 0's
+  // filters are its table's alone)
   let TF = [];
   let most = 0;      // the most neighbours of an atom yet
   const rowWidth = (m, headroom) =>
@@ -662,7 +703,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     if (8 * n * K * F <= options.filterStore) {
       const tabBytes = 16 * d.nodes * F;
       const enc = device.createCommandEncoder();
-      TF = layers.map((lw) => {
+      TF = layers.map((lw, li) => {
+        if (li === 0) return null;
         const b = keep(device.createBuffer({ size: tabBytes + 8 * n * K * F, usage: STORAGE() }));
         enc.copyBufferToBuffer(lw.tab, 0, b, 0, tabBytes);
         return b;
@@ -687,24 +729,29 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const lw = layers;
     const store = TF.length > 0, aF = store ? pipes.attnFwdS : pipes.attnFwd, aB = store ? pipes.attnBwdS : pipes.attnBwd;
     const tab = (li) => (store ? TF[li] : lw[li].tab);
-    f.push([aF, bg(aF, [per[0].U, lw[0].attn, tab(0), IDX, P, buf.X0, buf.EVZ, per[0].O])]);
-    f.push([pipes.postFwd, bg(pipes.postFwd, [per[0].U, buf.XIN0, per[0].O, buf.EVZ, lw[0].post, per[0].XO, per[0].EVO, per[0].SAVE])]);
+    // the post blocks: four atoms per workgroup (Tauri L from POST_TILE_ATOMS) or one
+    const tiled = pipes.postFwd4 && n >= POST_TILE_ATOMS;
+    const pF = tiled ? pipes.postFwd4 : pipes.postFwd, pB = tiled ? pipes.postBwd4 : pipes.postBwd;
+    const nt = Math.ceil(n / 4), pd = tiled ? [Math.min(nt, 65535), Math.ceil(nt / 65535)] : undefined;
+    const a0F = pipes.attn0Fwd, a0B = pipes.attn0Bwd;
+    f.push([a0F, bg(a0F, [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].O])]);
+    f.push([pF, bg(pF, [per[0].U, buf.XIN0, per[0].O, buf.EVZ, lw[0].post, per[0].XO, per[0].EVO, per[0].SAVE]), pd]);
     for (let li = 1; li < L; li++) {
       const y = per[li], p = per[li - 1];
       f.push([pipes.projFwd, bg(pipes.projFwd, [y.U, p.XO, buf.X0A, lw[li].projT, y.XIN, y.X, y.INV])]);
       f.push([aF, bg(aF, [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O])]);
-      f.push([pipes.postFwd, bg(pipes.postFwd, [y.U, y.XIN, y.O, p.EVO, lw[li].post, y.XO, y.EVO, y.SAVE])]);
+      f.push([pF, bg(pF, [y.U, y.XIN, y.O, p.EVO, lw[li].post, y.XO, y.EVO, y.SAVE]), pd]);
     }
     f.push([pipes.headsFwd, bg(pipes.headsFwd, [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ])]);
     b.push([pipes.headsBwd, bg(pipes.headsBwd, [per[0].U, buf.GH, buf.HZ, model.heads.ht, buf.GXT])]);
-    b.push([pipes.postBwd, bg(pipes.postBwd, [per[L - 1].U, buf.GXT, buf.EVZ, per[L - 1].SAVE, lw[L - 1].postT, per[L - 1].G1])]);
+    b.push([pB, bg(pB, [per[L - 1].U, buf.GXT, buf.EVZ, per[L - 1].SAVE, lw[L - 1].postT, per[L - 1].G1]), pd]);
     for (let li = L - 1; li >= 1; li--) {
       const y = per[li], p = per[li - 1];
       b.push([aB, bg(aB, [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.G1, buf.GXA, buf.GEVA, SGA])]);
       b.push([pipes.projBwd, bg(pipes.projBwd, [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, buf.GEVA, y.GXP, y.GEVP])]);
-      b.push([pipes.postBwd, bg(pipes.postBwd, [p.U, y.GXP, y.GEVP, p.SAVE, lw[li - 1].postT, p.G1])]);
+      b.push([pB, bg(pB, [p.U, y.GXP, y.GEVP, p.SAVE, lw[li - 1].postT, p.G1]), pd]);
     }
-    b.push([aB, bg(aB, [per[0].U, lw[0].attn, tab(0), IDX, P, buf.X0, buf.EVZ, per[0].G1, buf.GXA, buf.GEVA, SGA])]);
+    b.push([a0B, bg(a0B, [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].G1, SGA])]);
     const one = [1, 1];
     const wide = (items) => { const w = Math.ceil(items / 64); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
     b.push([pipes.harmonics, bg(pipes.harmonics, [per[0].U, IDX, P, SGA, SG]), wide(n * K)]);
