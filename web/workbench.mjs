@@ -86,7 +86,13 @@ async function loadRecording(route) {
   return saved;
 }
 mountGlyphs();
-const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary});
+const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary,
+  // the heading (title, formula, display style) and the camera buttons lie over the canvas edges
+  insets(){
+    const c=byId('structure').getBoundingClientRect(), below=el=>el.getBoundingClientRect().bottom-c.top;
+    const top=Math.max(0,below(byId('structure-title')),below(byId('molecular-info')),below(byId('mode').closest('label')));
+    return {top:top+8,bottom:Math.max(0,c.bottom-document.querySelector('.camera').getBoundingClientRect().top)+8};
+  }});
 // Residues in each helix class of the frame shown, in the cartoon's colours; both classes stay
 // listed when a frame has none.
 function showSecondary(codes){
@@ -540,6 +546,11 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   byId('scrub').max=r.frames.length-1;
   byId('animate').disabled=!multi;
   analysis.load(r);
+  // one zoom for the whole trajectory: the view fits every frame as it will be drawn
+  if(multi){
+    const stabilize=molecule.id==='ala15_folded'||r.analysis?.peptide?.residue_count===15;
+    scene.cover(r.frames.map((f,i)=>stabilize?alignedView(f,r.frames[0],molecule.elements).positions:visiblePositions(molecule,f,r.cells?.[i]??molecule.cell)));
+  }
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
   smoothShown(entry).catch(()=>{});
   changeFrame(initialFrame);
