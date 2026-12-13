@@ -12,23 +12,26 @@
 // needs are made from it when it loads: the radial filters' (on the GPU) and the long range's
 // electrostatic pair function (here, float64). Free space only, as the other browser engines.
 import {
-  attn0BwdWGSL, attn0FwdWGSL, attn0PairBwdWGSL, attn0PairFwdWGSL, attnBwdWGSL, pairTablesWGSL, attnFwdWGSL, attnOffsets,
+  attn0BwdWGSL, attn0FwdWGSL, attn0PairBwdWGSL, attn0PairFwdWGSL, attnBwdWGSL, pairTablesWGSL, attnFwdLoWGSL, attnFwdWGSL, attnOffsets,
   headsBwd2DWGSL, headsBwdWGSL, headsFwd2DWGSL, headsFwdWGSL, postBwd2DWGSL, postBwd2x4WGSL, postBwd4x8WGSL, postBwdWGSL,
-  postFwd2DWGSL, postFwd2x4WGSL, postFwd4x8WGSL, postFwdWGSL, harmonicsWGSL, lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrWGSL,
+  postFwd2DWGSL, postFwd2x4WGSL, postFwd4x8WGSL, postFwdWGSL, harmonicsWGSL, lrFinishWGSL, lrPrepWGSL, lrSg4WGSL,
+  lrSumWGSL, lrSymWGSL, lrTile8WGSL, lrWGSL,
   packPolyWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL, rowsCellWGSL,
-  cellBoundWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL, slotsWGSL, assembleWGSL, mdWGSL,
+  cellBoundWGSL, cellBoundVerletWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL,
+  rowsVerletWGSL, rowsCellVerletWGSL, pruneVerletWGSL, slotsWGSL, assembleWGSL, mdWGSL,
 } from './webgpu-kernels.mjs';
 
 // the radial filters' tables: 512 intervals (about 0.01 Å), stored as per-interval cubic polynomials
 // for layers >= 1 (one row read per lookup) and Hermite nodes for layer 0 (pair tables / fallback).
 const TABLE_INTERVALS = 512;
 const PAIR_INTERVALS = 4096;
+const GPU_PHI_INTERVALS = 1024;
 const KE = 14.399645351950548, HARTREE = 27.211386024367243, BOHR = 0.5291772105638411;
 const GAMMA = 0.944863062918464;
 const GAMMA_FIT = [-0.00433008, 0.24428889, 0.04125273, -0.00078893];
 // rows: room for 10 % more neighbours than the most an atom has (30 % in MD, where they are found
 // on the GPU between reads), in multiples of the forward attention's 16-slot blocks
-const ROW_HEADROOM = 1.1, MD_HEADROOM = 1.3, ROW_MULTIPLE = 16;
+const ROW_HEADROOM = 1.1, MD_HEADROOM = 1.3, ROW_MULTIPLE = 16, VERLET_SKIN = 0.8;
 
 // ---- the weights file (SO3LRW01, export_weights.py) -------------------------------------------
 async function fetchBytes(url) {
@@ -316,14 +319,16 @@ async function buildModel(key) {
     'observables_0/electrostatic_energy/partial_charges/charge_dense_final_vec',
     'observables_2/hirshfeld_ratios_dense_final', 'observables_3/c6_ratios_dense_final'];
   const hs = hid.map((h) => W.shape(h + '/kernel')[1]);
+  const cdeg = degrees.map((dg) => (2 * dg + 1) ** -0.5);
   const d = {
-    F, NH, G, M, SH, PB, nodes, spacing, spacing64: rMax / tableIntervals, rc, md, yc, NB, HR,
+    F, NH, G, M, SH, PB, nodes, spacing, spacing64: rMax / tableIntervals, rc, md, yc, NB, HR, cdeg,
     HE: hs[0], HQ: hs[1], HA: hs[2], HC: hs[3], HP: hs[0] + hs[1] + hs[2] + hs[3],
   };
   const pipes = {};
   const attnBlocks = {
-    attnFwd: [16, 8, 4], attnFwdS: [16, 8, 4],
+    attnFwd: [16, 8, 4], attnFwdS: [16, 8, 4], attnFwdHi: [16, 8, 4],
     attnBwd: [8, 4], attnBwdS: [8, 4], attnBwd1: [8, 4], attnBwdS1: [8, 4],
+    attnBwdSym: [8, 4], attnBwdSym1: [8, 4],
   };
   const optional = new Set(['pairTables', 'attn0PairFwd', 'attn0PairBwd']);   // else the general layer-0 kernels
   const canHeadsFwd2D = d.HP % 128 === 0 && d.HE % 4 === 0 && d.HQ % 4 === 0 && d.HA % 4 === 0 && d.HC % 4 === 0;
@@ -335,6 +340,14 @@ async function buildModel(key) {
     attnFwdS: (x) => attnFwdWGSL({ ...x, store: true, f16: useF16 }),
     attnBwdS: (x) => attnBwdWGSL({ ...x, store: true, f16: useF16 }),
     attnBwdS1: (x) => attnBwdWGSL({ ...x, store: true, firstBwd: true, f16: useF16 }),
+    ...(useF16 ? {
+      attnFwdHi: (x) => attnFwdWGSL({ ...x, store: true, f16: true, symHi: true }),
+      attnFwdLo: (x) => attnFwdLoWGSL({ ...x, f16: true }),
+      attnBwdSym: (x) => attnBwdWGSL({ ...x, store: true, f16: true, sym: true }),
+      attnBwdSym1: (x) => attnBwdWGSL({ ...x, store: true, firstBwd: true, f16: true, sym: true }),
+      projBwdSym: (x) => projBwdWGSL({ ...x, f16: true, sym: true }),
+      projBwdSym4: (x) => projBwdWGSL({ ...x, f16: true, sym: true }, 4),
+    } : {}),
     projFwd: (x) => projFwdWGSL({ ...x, f16: useF16 }), projBwd: (x) => projBwdWGSL({ ...x, f16: useF16 }),
     projFwd4: (x) => projFwdWGSL({ ...x, f16: useF16 }, 4), projBwd4: (x) => projBwdWGSL({ ...x, f16: useF16 }, 4),
     postFwd: postFwdWGSL, postBwd: (x) => postBwdWGSL({ ...x, f16: useF16 }),
@@ -349,7 +362,7 @@ async function buildModel(key) {
       headsBwd2D4: (x) => headsBwd2DWGSL({ ...x, f16: useF16 }, 4),
     } : {}),
     tables: tablesWGSL, packPoly: (x) => packPolyWGSL({ ...x, f16: useF16 }),
-    harmonics: harmonicsWGSL, attn0Fwd: attn0FwdWGSL, attn0Bwd: (x) => attn0BwdWGSL({ ...x, f16: useF16 }),
+    harmonics: (x) => harmonicsWGSL({ ...x, f16: useF16 }), attn0Fwd: attn0FwdWGSL, attn0Bwd: (x) => attn0BwdWGSL({ ...x, f16: useF16 }),
     pairTables: pairTablesWGSL, attn0PairFwd: attn0PairFwdWGSL, attn0PairBwd: (x) => attn0PairBwdWGSL({ ...x, f16: useF16 }),
   }).map(async ([name, src]) => {
     const pbs = attnBlocks[name];
@@ -371,7 +384,6 @@ async function buildModel(key) {
     }
   }));
 
-  const cdeg = degrees.map((dg) => (2 * dg + 1) ** -0.5);
   const lay = (li) => 'layers_' + li + '/';
   const ao = attnOffsets(d), po = postOffsets(d);
   const FE = F + NH;
@@ -635,37 +647,43 @@ async function buildModel(key) {
     });
   }
 
-  // the long range (free space): the electrostatic pair function's table to 8 sigma, past it closed
+  // the long range (free space): cubic polynomial electrostatic table over [0, rcLr]
   const sigma = W.num('electrostatic_energy_scale');
   const elec = sigma !== 0, disp = W.num('dispersion_energy_scale') !== 0;
-  const rTab = elec ? Math.min(rcLr, 8 * sigma) : rcLr;
+  const rTab = rcLr;
   const phi = phiTable(rcLr, elec ? sigma : 1, PAIR_INTERVALS, rTab);
+  const phiGpu = phiTable(rcLr, elec ? sigma : 1, GPU_PHI_INTERVALS, rTab);
   const fs = W.num('fine_structure') ** (-4 / 21), gsc = W.num('dispersion_energy_scale');
   const dstart = rcLr - W.num('dispersion_damping');
-  // on the GPU: per-interval cubic polynomial coefficients (c0, c1, c2, c3) computed in float64
-  // so each lookup reads one vec4f row and evaluates phi and phi' via Horner
-  const phiNodes = new Float32Array(4 * PAIR_INTERVALS);
-  const hp = phi.spacing;
-  for (let i = 0; i < PAIR_INTERVALS; i++) {
-    const f0 = phi.phi[i], df = phi.phi[i + 1] - f0, hd0 = hp * phi.dphi[i], hd1 = hp * phi.dphi[i + 1];
+  // on the GPU: 16 KB L1-resident per-interval cubic polynomial coefficients (c0, c1, c2, c3)
+  const phiNodes = new Float32Array(4 * GPU_PHI_INTERVALS);
+  const hp = phiGpu.spacing;
+  for (let i = 0; i < GPU_PHI_INTERVALS; i++) {
+    const f0 = phiGpu.phi[i], df = phiGpu.phi[i + 1] - f0, hd0 = hp * phiGpu.dphi[i], hd1 = hp * phiGpu.dphi[i + 1];
     phiNodes.set([f0, hd0, 3 * df - 2 * hd0 - hd1, -2 * df + hd0 + hd1], 4 * i);
   }
+  const dcut = useF16 && rcLr > 20 ? 20 : rcLr;
+  const dstartEff = useF16 && rcLr > 20 ? Math.min(dstart, 17) : dstart;
   const lc = {
-    ke: KE, hartree: HARTREE, bohr: BOHR, rcLr, rTab, phs: phi.spacing, intervals: PAIR_INTERVALS, dstart, fs, gsc,
-    gamma: GAMMA_FIT, elec, disp,
+    ke: KE, hartree: HARTREE, bohr: BOHR, rcLr, rTab, phs: phiGpu.spacing, intervals: GPU_PHI_INTERVALS, dstart, dcut, dstartEff,
+    fs, gsc, gamma: GAMMA_FIT, elec, disp,
   };
-  await Promise.all(Object.entries({ lrPrep: lrPrepWGSL, lr: lrWGSL, lrSg4: lrSg4WGSL, lrFinish: lrFinishWGSL })
+  await Promise.all(Object.entries({
+    lrPrep: lrPrepWGSL, lr: lrWGSL, lrSg4: lrSg4WGSL, lrTile8: lrTile8WGSL, lrSym: lrSymWGSL, lrSum: (x) => lrSumWGSL(x), lrFinish: lrFinishWGSL,
+  })
     .map(async ([name, src]) => { pipes[name] = await compile(device, src(lc), name); }));
 
   // the rows, pair geometry, force sums and MD steps; the repulsion's per element pair table
   const sa = W.shape('nlh/a');
   const zm = sa[0], nk = sa[2], ps = Math.ceil((1 + 2 * nk) / 4) * 4;
-  const gc = { rc, invNc: Math.fround(1 / W.num('avg_num_neighbors')), w0: W.num('pair_floor_width'), ke: KE, nk, zm, ps,
+  const gc = { rc, skin: VERLET_SKIN, invNc: Math.fround(1 / W.num('avg_num_neighbors')), w0: W.num('pair_floor_width'), ke: KE, nk, zm, ps,
     sgs: d.M + 2 };
   await Promise.all(Object.entries({
     rows: rowsWGSL(gc), rowsCell: rowsCellWGSL(gc),
-    cellBound: cellBoundWGSL(), cellCount: cellCountWGSL(), cellScan: cellScanWGSL(), cellScatter: cellScatterWGSL(),
-    slots: slotsWGSL(gc), assemble: assembleWGSL(), mdA: mdWGSL('A'), mdB: mdWGSL('B'),
+    rowsVerlet: rowsVerletWGSL(gc), rowsCellVerlet: rowsCellVerletWGSL(gc), pruneVerlet: pruneVerletWGSL(gc),
+    cellBound: cellBoundWGSL(), cellBoundVerlet: cellBoundVerletWGSL(),
+    cellCount: cellCountWGSL(), cellScan: cellScanWGSL(), cellScatter: cellScatterWGSL(),
+    slots: slotsWGSL(gc), assemble: assembleWGSL(), mdA: mdWGSL('A', VERLET_SKIN), mdB: mdWGSL('B', VERLET_SKIN),
   }).map(async ([name, src]) => { pipes[name] = await compile(device, src, name); }));
   const pt = new Float32Array(zm * zm * ps);
   {
@@ -799,33 +817,39 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   new Float32Array(lrUniform, 8, 1).set([charge]);
   const B = [];          // every buffer of this system (free)
   const keep = (b) => (B.push(b), b);
+  const x0e = new Float32Array(2 * NT * F);
+  x0e.set(x0, 0);
+  x0e.set(xe, NT * F);
   const buf = {
-    X0: keep(upload(device, X0)), XIN0: keep(upload(device, perAtom(xe, F))), X0A: keep(upload(device, perAtom(x0, F))),
+    X0: keep(upload(device, X0)), X0A: keep(upload(device, perAtom(x0, F))),
+    X0E: keep(upload(device, x0e)),
     EVZ: keep(zeros(device, n * M)), HO: keep(zeros(device, n * 4)), HZ: keep(zeros(device, n * d.HP)),
     GH: keep(zeros(device, n * 4)), GXT: keep(zeros(device, n * F)), GXA: keep(zeros(device, useF16 ? Math.ceil((n * 5 * F) / 2) : n * 5 * F)),
-    GEVA: keep(zeros(device, n * M)),
     // the long range: positions, per-atom constants, charges and ratios, per-atom results (lrWGSL)
     POS: keep(zeros(device, n * 4)), PA: keep(upload(device, pa)), QA: keep(zeros(device, n * 4)),
     LRO: keep(zeros(device, n * 8)),
+    LRP: keep(zeros(device, n >= 768 && n <= 8192 ? Math.ceil(n / 64) * n * 8 : 8)),
     LU: keep(upload(device, new Uint32Array(lrUniform), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
     // positions' low parts (POS holds the high ones), forces and energies, atomic numbers, the status
     // words (webgpu-kernels.mjs); for MD velocities, 1/m sqrt(kT/m) m, and the run's constants
-    XL: keep(zeros(device, n * 4)), FE: keep(zeros(device, n * 4)), ZB: keep(upload(device, Uint32Array.from(z))),
+    XL: keep(zeros(device, n * 4)), POS_REF: keep(zeros(device, n * 4)), XL_REF: keep(zeros(device, n * 4)),
+    FE: keep(zeros(device, n * 4)), ZB: keep(upload(device, Uint32Array.from(z))),
     ST: keep(zeros(device, 8)), V: keep(zeros(device, n * 4)), AM: keep(zeros(device, n * 4)),
     MU: keep(device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
+    VU: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
     // layer 0 by element pairs; U0: n K, the number of elements (float)
     XE: keep(upload(device, XE)), EL: keep(upload(device, Uint32Array.from({ length: 2 * n }, (_, k) => (k % 2 ? elem[k >> 1] : elem[k >> 1] * NT)))),
     PT0: keep(zeros(device, pairs ? NT * NT * (d.nodes - 1) * NH * 8 : 4)),
     U0: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
   };
-  // GPU 3D spatial cell list buffers for large N (replaces O(N^2) rows with O(N))
+  // GPU 3D spatial cell list buffers for medium/large N (replaces O(N^2) rows with O(N))
   const MAX_CELLS = 16384;
   const useCellRows = n >= 1500;
   let cell = null;
   if (useCellRows) {
     const cu = new ArrayBuffer(16);
     new Uint32Array(cu, 0, 2).set([n, MAX_CELLS]);
-    new Float32Array(cu, 8, 1).set([1 / Math.max(model.rc, 6.0)]);
+    new Float32Array(cu, 8, 1).set([1 / Math.max(model.rc + VERLET_SKIN, 6.0)]);
     cell = {
       U: keep(upload(device, new Uint32Array(cu), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
       META: keep(zeros(device, 8)), CNT: keep(zeros(device, MAX_CELLS)),
@@ -854,7 +878,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     O: keep(zeros(device, n * (F + M))), XO: keep(zeros(device, n * F)), EVO: keep(zeros(device, n * M)),
     SAVE: keep(zeros(device, n * sv.total)), G1: keep(zeros(device, useF16 ? Math.ceil((n * (F + M)) / 2) : n * (F + M))),
     ...(li > 0 ? {
-      XIN: keep(zeros(device, n * F)), X: keep(zeros(device, useF16 ? Math.ceil((n * 5 * F) / 2) : n * 5 * F)), INV: keep(zeros(device, n * 4 * NH)),
+      X: keep(zeros(device, useF16 ? Math.ceil((n * 5 * F) / 2) : n * 5 * F)), INV: keep(zeros(device, n * 4 * NH)),
       GXP: keep(zeros(device, n * F)), GEVP: keep(zeros(device, n * M)),
     } : {}),
     U: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
@@ -871,7 +895,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // the rows' width K and everything sized by it
   // SGA: what the attention backwards add per slot (gce grt and the harmonics' cotangents); SG: gce
   // grt gu, from SGA by the harmonics kernel
-  let K = 0, IDX = null, P = null, SG = null, SGA = null, SLOT = null, sgRead = null, allRead = null, groups = null;
+  let K = 0, KV = 0, IDX = null, IDX_V = null, P = null, SG = null, SGA = null, SLOT = null, GEVA = null, sgRead = null, allRead = null, groups = null;
   // up to options.filterStore bytes per layer, each layer's table buffer also keeps its slots'
   // filters from the forward for the backward (TF: the table, then [n K 2F]; from layer 1: layer 0's
   // filters are its table's alone)
@@ -883,30 +907,35 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const sizeRows = (m, headroom = ROW_HEADROOM) => {
     most = Math.max(most, m);
     K = rowWidth(m, headroom);
-    for (const b of [IDX, P, SG, SGA, SLOT, sgRead, allRead, ...TF]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
+    KV = Math.min(Math.max(ROW_MULTIPLE, Math.ceil(Math.max(n - 1, 1) / ROW_MULTIPLE) * ROW_MULTIPLE),
+      Math.max(K + 32, Math.ceil((K * 1.9) / ROW_MULTIPLE) * ROW_MULTIPLE));
+    for (const b of [IDX, IDX_V, P, SG, SGA, SLOT, GEVA, sgRead, allRead, ...TF]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
     TF = [];
     IDX = keep(device.createBuffer({ size: 4 * (2 * n * K + n + 4), usage: STORAGE() }));
+    IDX_V = keep(device.createBuffer({ size: 4 * (n * KV + n + 4), usage: STORAGE() }));
     P = keep(zeros(device, n * K * 5));
     SG = keep(zeros(device, n * K * 5));
-    SGA = keep(zeros(device, n * K * (M + 2)));
+    SGA = keep(zeros(device, n * K * (useF16 ? 2 + M / 2 : M + 2)));
     SLOT = keep(zeros(device, n * K * 8));
+    GEVA = keep(zeros(device, n * M + (useF16 ? n * K * NH : 0)));
     sgRead = keep(device.createBuffer({ size: 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
     // HO [n 4] | LRO [n 8] | SG [n K 5]: one read per evaluation
     allRead = keep(device.createBuffer({ size: 48 * n + 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
     const maxStore = Math.min(options.filterStore, Math.floor(device.limits.maxStorageBufferBindingSize / 4));
-    if (4 * n * K * F <= maxStore) {
+    const storeBytes = 4 * n * K * (F + (useF16 ? NH : 0));
+    if (storeBytes <= maxStore) {
       const tabBytes = (useF16 ? 16 : 32) * (d.nodes - 1) * F;
       const enc = device.createCommandEncoder();
       TF = layers.map((lw, li) => {
         if (li === 0) return null;
-        const b = keep(device.createBuffer({ size: tabBytes + 4 * n * K * F, usage: STORAGE() }));
+        const b = keep(device.createBuffer({ size: tabBytes + storeBytes, usage: STORAGE() }));
         enc.copyBufferToBuffer(lw.tab, 0, b, 0, tabBytes);
         return b;
       });
       device.queue.submit([enc.finish()]);
     }
     layers.forEach((_, li) => {
-      const lam = li > 0 ? [model.lambdas.resid[li], model.lambdas.x0[li]] : [1, 0];
+      const lam = li > 0 ? [model.lambdas.resid[li], model.lambdas.x0[li]] : [0, NT];
       const u = new ArrayBuffer(16);
       new Uint32Array(u, 0, 2).set([n, K]);
       new Float32Array(u, 8, 2).set(lam);
@@ -916,6 +945,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     new Uint32Array(u0, 0, 2).set([n, K]);
     new Float32Array(u0, 8, 1).set([NT]);
     device.queue.writeBuffer(buf.U0, 0, u0);
+    device.queue.writeBuffer(buf.VU, 0, new Uint32Array([n, K, KV, 0]));
     groups = makeGroups();
   };
   const bg = (pipe, buffers) => device.createBindGroup({
@@ -925,8 +955,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   function makeGroups() {
     const f = [], b = [];
     const lw = layers;
-    const store = TF.length > 0, aF = store ? pipes.attnFwdS : pipes.attnFwd;
-    const aB = store ? pipes.attnBwdS : pipes.attnBwd, aB1 = store ? pipes.attnBwdS1 : pipes.attnBwd1;
+    const store = TF.length > 0, sym = store && useF16;
+    const aF = sym ? pipes.attnFwdHi : store ? pipes.attnFwdS : pipes.attnFwd;
+    const aB = sym ? pipes.attnBwdSym : store ? pipes.attnBwdS : pipes.attnBwd;
+    const aB1 = sym ? pipes.attnBwdSym1 : store ? pipes.attnBwdS1 : pipes.attnBwd1;
     const tab = (li) => (store ? TF[li] : lw[li].tab);
     const grid = (t) => { const w = Math.ceil(n / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
     // adaptive tiling for dense kernels: keep enough workgroups to saturate the GPU at small N,
@@ -939,7 +971,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     else { pF = pipes.postFwd; pB = pipes.postBwd; pd = undefined; }
     const postUse16 = useF16 && (pF === pipes.postFwd4x8 || pF === pipes.postFwd2x4);
     const jT = n >= (F === 256 ? 128 : 256) ? 4 : 1;
-    const jF = jT === 4 ? pipes.projFwd4 : pipes.projFwd, jB = jT === 4 ? pipes.projBwd4 : pipes.projBwd;
+    const jF = jT === 4 ? pipes.projFwd4 : pipes.projFwd;
+    const jB = sym ? (jT === 4 ? pipes.projBwdSym4 : pipes.projBwdSym) : (jT === 4 ? pipes.projBwd4 : pipes.projBwd);
     const jd = jT > 1 ? grid(jT) : undefined;
     const hF = pipes.headsFwd2D2 && n >= 300 ? pipes.headsFwd2D2 : pipes.headsFwd2D1 && n >= 96 ? pipes.headsFwd2D1 : pipes.headsFwd;
     const hFd = pipes.headsFwd2D2 && n >= 300 ? grid(8) : pipes.headsFwd2D1 && n >= 96 ? grid(4) : undefined;
@@ -951,12 +984,13 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       : pipes.headsBwd2D1 && F === 256 && n >= 128 ? grid(4) : undefined;
     const a0F = pairs ? pipes.attn0PairFwd : pipes.attn0Fwd, a0B = pairs ? pipes.attn0PairBwd : pipes.attn0Bwd;
     f.push([a0F, bg(a0F, pairs ? [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].O] : [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].O])]);
-    f.push([pF, bg(pF, [per[0].U, buf.XIN0, per[0].O, buf.EVZ, postUse16 ? lw[0].post16 : lw[0].post, per[0].XO, per[0].EVO, per[0].SAVE]), pd]);
+    f.push([pF, bg(pF, [per[0].U, buf.X0A, per[0].O, buf.EVZ, postUse16 ? lw[0].post16 : lw[0].post, per[0].XO, per[0].EVO, per[0].SAVE, buf.X0E, buf.EL]), pd]);
     for (let li = 1; li < L; li++) {
       const y = per[li], p = per[li - 1];
-      f.push([jF, bg(jF, [y.U, p.XO, buf.X0A, lw[li].projT, y.XIN, y.X, y.INV]), jd]);
+      f.push([jF, bg(jF, [y.U, p.XO, buf.X0E, lw[li].projT, y.X, y.INV, buf.EL]), jd]);
       f.push([aF, bg(aF, [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O])]);
-      f.push([pF, bg(pF, [y.U, y.XIN, y.O, p.EVO, postUse16 ? lw[li].post16 : lw[li].post, y.XO, y.EVO, y.SAVE]), pd]);
+      if (sym) f.push([pipes.attnFwdLo, bg(pipes.attnFwdLo, [y.U, tab(li), IDX, P, y.X, y.O])]);
+      f.push([pF, bg(pF, [y.U, p.XO, y.O, p.EVO, postUse16 ? lw[li].post16 : lw[li].post, y.XO, y.EVO, y.SAVE, buf.X0E, buf.EL]), pd]);
     }
     f.push([hF, bg(hF, [per[0].U, per[L - 1].XO, hF !== pipes.headsFwd && model.heads.hw16 ? model.heads.hw16 : model.heads.hw, buf.HO, buf.HZ]), hFd]);
     b.push([hB, bg(hB, [per[0].U, buf.GH, buf.HZ, hB !== pipes.headsBwd && model.heads.ht16 ? model.heads.ht16 : model.heads.ht, buf.GXT]), hBd]);
@@ -964,18 +998,28 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     for (let li = L - 1; li >= 1; li--) {
       const y = per[li], p = per[li - 1];
       const abp = li === L - 1 ? aB1 : aB;
-      b.push([abp, bg(abp, [y.U, lw[li].attnBwd, tab(li), IDX, P, y.X, p.EVO, y.G1, buf.GXA, buf.GEVA, SGA])]);
-      b.push([jB, bg(jB, [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, buf.GEVA, y.GXP, y.GEVP]), jd]);
+      b.push([abp, bg(abp, [y.U, lw[li].attnBwd, tab(li), IDX, P, y.X, p.EVO, y.G1, buf.GXA, GEVA, SGA])]);
+      b.push([jB, bg(jB, sym
+        ? [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, GEVA, y.GXP, y.GEVP, IDX, p.EVO]
+        : [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, GEVA, y.GXP, y.GEVP]), jd]);
       b.push([pB, bg(pB, [p.U, y.GXP, y.GEVP, p.SAVE, postUse16 ? lw[li - 1].postT16 : lw[li - 1].postT, p.G1]), pd]);
     }
     b.push([a0B, bg(a0B, pairs ? [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].G1, SGA] : [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].G1, SGA])]);
     const one = [1, 1];
     const wide = (items) => { const w = Math.ceil(items / 64); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
     b.push([pipes.harmonics, bg(pipes.harmonics, [per[0].U, IDX, P, SGA, SG]), wide(n * K)]);
-    const lrUse4 = n >= 512 && n < 2048;
-    const l = [
+    const useLrSym = n >= 768 && n <= 8192;
+    const nbLr = Math.ceil(n / 64), nPairsLr = (nbLr * (nbLr + 1)) / 2;
+    const lrPipe = n >= 1024 ? pipes.lrTile8 : n >= 256 ? pipes.lrSg4 : pipes.lr;
+    const lrDims = n >= 1024 ? grid(16) : n >= 256 ? grid(4) : undefined;
+    const l = useLrSym ? [
       [pipes.lrPrep, bg(pipes.lrPrep, [buf.LU, buf.HO, buf.PA, buf.QA]), one],
-      [lrUse4 ? pipes.lrSg4 : pipes.lr, bg(lrUse4 ? pipes.lrSg4 : pipes.lr, [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRO]), lrUse4 ? grid(4) : undefined],
+      [pipes.lrSym, bg(pipes.lrSym, [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRP]), [Math.min(nPairsLr, 65535), Math.ceil(nPairsLr / 65535)]],
+      [pipes.lrSum, bg(pipes.lrSum, [buf.LU, buf.LRP, buf.LRO]), wide(n)],
+      [pipes.lrFinish, bg(pipes.lrFinish, [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH]), one],
+    ] : [
+      [pipes.lrPrep, bg(pipes.lrPrep, [buf.LU, buf.HO, buf.PA, buf.QA]), one],
+      [lrPipe, bg(lrPipe, [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRO]), lrDims],
       [pipes.lrFinish, bg(pipes.lrFinish, [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH]), one],
     ];
     // the rows and pair geometry before the model, the force sums after it
@@ -986,11 +1030,26 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       [pipes.cellScatter, bg(pipes.cellScatter, [cell.U, buf.POS, buf.XL, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S, cell.XL_S]), wide(n)],
       [pipes.rowsCell, bg(pipes.rowsCell, [per[0].U, cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S, cell.XL_S, IDX, buf.ST]), wide(n)],
     ] : [[pipes.rows, bg(pipes.rows, [per[0].U, buf.POS, buf.XL, IDX, buf.ST]), wide(n)]];
+    const mdRowPass = cell ? [
+      [pipes.cellBoundVerlet, bg(pipes.cellBoundVerlet, [cell.U, buf.POS, cell.META, cell.CNT, buf.ST]), one],
+      [pipes.cellCount, bg(pipes.cellCount, [cell.U, buf.POS, cell.META, cell.CNT, cell.CID]), wide(n)],
+      [pipes.cellScan, bg(pipes.cellScan, [cell.META, cell.CNT, cell.OFF, cell.CUR]), one],
+      [pipes.cellScatter, bg(pipes.cellScatter, [cell.U, buf.POS, buf.XL, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S, cell.XL_S]), wide(n)],
+      [pipes.rowsCellVerlet, bg(pipes.rowsCellVerlet, [buf.VU, cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S, cell.XL_S, buf.POS_REF, buf.XL_REF, IDX_V]), wide(n)],
+      [pipes.pruneVerlet, bg(pipes.pruneVerlet, [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST]), wide(n)],
+    ] : [
+      [pipes.rowsVerlet, bg(pipes.rowsVerlet, [buf.VU, buf.POS, buf.XL, buf.POS_REF, buf.XL_REF, IDX_V, buf.ST]), wide(n)],
+      [pipes.pruneVerlet, bg(pipes.pruneVerlet, [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST]), wide(n)],
+    ];
     const slots = [pipes.slots, bg(pipes.slots, [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT]),
       wide(n * K)];
     const sums = [pipes.assemble, bg(pipes.assemble, [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST]),
       wide(n)];
-    return { f, b, l, all: [...f, ...l, ...b], gpu: [...rowPass, slots, ...f, ...l, ...b, sums] };
+    return {
+      f, b, l, all: [...f, ...l, ...b],
+      gpu: [...rowPass, slots, ...f, ...l, ...b, sums],
+      mdGpu: [...mdRowPass, slots, ...f, ...l, ...b, sums],
+    };
   }
   const gx = Math.min(n, 65535), gy = Math.ceil(n / 65535);
   const encode = (list, before, after) => {
@@ -1049,14 +1108,22 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     }
     const most = count.reduce((m, v) => Math.max(m, v), 0);
     if (!IDX || most > K) sizeRows(most);
+    const adj = Array.from({ length: n }, () => []);
+    for (let p = 0; p < pi.length; p++) { adj[pi[p]].push(pj[p]); adj[pj[p]].push(pi[p]); }
+    for (let i = 0; i < n; i++) adj[i].sort((a, b) => a - b);
     nbr = new Int32Array(n * K);
     rev = new Int32Array(n * K);
     cnt = new Int32Array(n);
-    for (let p = 0; p < pi.length; p++) {
-      const i = pi[p], j = pj[p];
-      const si = cnt[i]++, sj = cnt[j]++;
-      nbr[i * K + si] = j; rev[i * K + si] = sj;
-      nbr[j * K + sj] = i; rev[j * K + sj] = si;
+    for (let i = 0; i < n; i++) {
+      const row = adj[i];
+      cnt[i] = row.length;
+      for (let k = 0; k < row.length; k++) {
+        const j = row[k], rj = adj[j];
+        let lo = 0, hi = rj.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (rj[mid] < i) lo = mid + 1; else hi = mid; }
+        nbr[i * K + k] = j;
+        rev[i * K + k] = lo;
+      }
     }
   }
 
@@ -1208,6 +1275,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     let done;
     busy = new Promise((r) => (done = r));
     try {
+      if (perm) applyOrder(null);
       const t = [performance.now()];
       const x = Float64Array.from(positions);
       rows(x);
@@ -1328,19 +1396,75 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) c[a] += x[3 * i + a] / n;
     return c;
   };
+  let perm = null;
+  function mortonOrder(x) {
+    let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const px = x[3 * i], py = x[3 * i + 1], pz = x[3 * i + 2];
+      if (px < x0) x0 = px; if (px > x1) x1 = px;
+      if (py < y0) y0 = py; if (py > y1) y1 = py;
+      if (pz < z0) z0 = pz; if (pz > z1) z1 = pz;
+    }
+    const sx = 1023 / Math.max(x1 - x0, 1e-6), sy = 1023 / Math.max(y1 - y0, 1e-6), sz = 1023 / Math.max(z1 - z0, 1e-6);
+    const spread = (v) => {
+      v &= 0x3ff;
+      v = (v | (v << 16)) & 0x030000ff;
+      v = (v | (v << 8)) & 0x0300f00f;
+      v = (v | (v << 4)) & 0x030c30c3;
+      return (v | (v << 2)) & 0x09249249;
+    };
+    const keys = new Uint32Array(n);
+    const ord = Int32Array.from({ length: n }, (_, i) => i);
+    for (let i = 0; i < n; i++) {
+      const ix = Math.min(1023, Math.max(0, ((x[3 * i] - x0) * sx) | 0));
+      const iy = Math.min(1023, Math.max(0, ((x[3 * i + 1] - y0) * sy) | 0));
+      const iz = Math.min(1023, Math.max(0, ((x[3 * i + 2] - z0) * sz) | 0));
+      keys[i] = spread(ix) | (spread(iy) << 1) | (spread(iz) << 2);
+    }
+    ord.sort((a, b) => keys[a] - keys[b]);
+    return ord;
+  }
+  function applyOrder(newPerm) {
+    if (!perm && !newPerm) return;
+    perm = newPerm;
+    const x0aP = new Float32Array(n * F);
+    const paP = new Float32Array(8 * n), zbP = new Uint32Array(n), elP = new Uint32Array(2 * n);
+    for (let i = 0; i < n; i++) {
+      const oi = perm ? perm[i] : i, e = elem[oi];
+      x0aP.set(x0.subarray(e * F, e * F + F), i * F);
+      paP.set(pa.subarray(8 * oi, 8 * oi + 8), 8 * i);
+      zbP[i] = z[oi];
+      elP[2 * i] = e * NT;
+      elP[2 * i + 1] = e;
+    }
+    device.queue.writeBuffer(buf.X0A, 0, x0aP);
+    device.queue.writeBuffer(buf.PA, 0, paP);
+    device.queue.writeBuffer(buf.ZB, 0, zbP);
+    device.queue.writeBuffer(buf.EL, 0, elP);
+    if (!pairs) {
+      const x0P = new Float32Array(n * 5 * F);
+      for (let i = 0; i < n; i++) {
+        const oi = perm ? perm[i] : i;
+        x0P.set(X0.subarray(oi * 5 * F, (oi + 1) * 5 * F), i * 5 * F);
+      }
+      device.queue.writeBuffer(buf.X0, 0, x0P);
+    }
+  }
   // positions about c as hi + lo float32 pairs
   function putPositions(x, c) {
     const hi = new Float32Array(4 * n), lo = new Float32Array(4 * n);
-    for (let i = 0; i < n; i++)
+    for (let i = 0; i < n; i++) {
+      const oi = perm ? perm[i] : i;
       for (let a = 0; a < 3; a++) {
-        const v = x[3 * i + a] - c[a], h = Math.fround(v);
+        const v = x[3 * oi + a] - c[a], h = Math.fround(v);
         hi[4 * i + a] = h;
         lo[4 * i + a] = v - h;
       }
+    }
     device.queue.writeBuffer(buf.POS, 0, hi);
     device.queue.writeBuffer(buf.XL, 0, lo);
   }
-  const clearStatus = (step = 0) => device.queue.writeBuffer(buf.ST, 0, new Uint32Array([0, 0, step, 0, 0, 0, 0, 0]));
+  const clearStatus = (step = 0) => device.queue.writeBuffer(buf.ST, 0, new Uint32Array([0, 0, step, 0, 1, 0, 0, 0]));
   const dispatch = (pass, [pipe, group, dims]) => {
     pass.setPipeline(pipe);
     pass.setBindGroup(0, group);
@@ -1356,10 +1480,13 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const evaluateGPU = async (positions, debug) => {
     const unlock = await lock();
     try {
+      if (perm) applyOrder(null);
       const t = [performance.now()];
       const x = Float64Array.from(positions);
       // the first evaluation: rows here size K (and find atoms at one position)
       if (!IDX) rows(x);
+      if (debug) { if (perm) applyOrder(null); }
+      else if (!perm && n >= 256) applyOrder(mortonOrder(x));
       putPositions(x, centroid(x));
       let data;
       for (;;) {
@@ -1383,8 +1510,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       let energy = offsetSum;
       const forces = new Float64Array(3 * n);
       for (let i = 0; i < n; i++) {
+        const oi = perm ? perm[i] : i;
         energy += fe[4 * i + 3];
-        for (let a = 0; a < 3; a++) forces[3 * i + a] = fe[4 * i + a];
+        for (let a = 0; a < 3; a++) forces[3 * oi + a] = fe[4 * i + a];
       }
       t.push(performance.now());
       let host = t[1] - t[0], wait = 0;
@@ -1425,14 +1553,17 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (!IDX) rows(x0);
       if (options.mdRows) sizeRows(options.mdRows, 1);
       else if (K < rowWidth(most, MD_HEADROOM)) sizeRows(most, MD_HEADROOM);
+      if (n >= 256) applyOrder(mortonOrder(x0));
       const c = centroid(x0);
       putPositions(x0, c);
-      const v4 = new Float32Array(4 * n), am = new Float32Array(4 * n);
+      const v4 = new Float32Array(4 * n), am = new Float32Array(4 * n), amU = new Uint32Array(am.buffer);
       let massSum = 0;
       for (let i = 0; i < n; i++) {
-        for (let a = 0; a < 3; a++) v4[4 * i + a] = run.v[3 * i + a];
-        am.set([1 / run.mass[i], run.thermal[i], run.mass[i], 0], 4 * i);
-        massSum += run.mass[i];
+        const oi = perm ? perm[i] : i;
+        for (let a = 0; a < 3; a++) v4[4 * i + a] = run.v[3 * oi + a];
+        am.set([1 / run.mass[oi], run.thermal[oi], run.mass[oi], 0], 4 * i);
+        amU[4 * i + 3] = oi;
+        massSum += run.mass[oi];
       }
       device.queue.writeBuffer(buf.V, 0, v4);
       device.queue.writeBuffer(buf.AM, 0, am);
@@ -1446,7 +1577,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
       });
       const stepA = [pipes.mdA, group(pipes.mdA, [[0, buf.MU], [1, buf.POS], [2, buf.XL], [3, buf.V], [4, buf.FE],
-        [5, buf.AM], [6, buf.ST]]), [1, 1]];
+        [5, buf.AM], [6, buf.ST], [7, buf.POS_REF], [8, buf.XL_REF]]), [1, 1]];
       const stepB = [pipes.mdB, group(pipes.mdB, [[0, buf.MU], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST]]), [1, 1]];
       const frameBytes = 64 * n + 32;
       const kept = (s) => s > from && (s === to || run.record(s));
@@ -1463,7 +1594,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const enc = device.createCommandEncoder();
         let pass = enc.beginComputePass(), f = 0;
         for (let s = first; s <= end; s++) {
-          for (const item of groups.gpu) dispatch(pass, item);
+          for (const item of groups.mdGpu) dispatch(pass, item);
           dispatch(pass, stepB);
           if (frames[f] === s) {
             pass.end();
@@ -1505,11 +1636,12 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           const xs = new Float64Array(3 * n), vs = new Float64Array(3 * n), fs = new Float64Array(3 * n);
           let energy = offsetSum;
           for (let i = 0; i < n; i++) {
+            const oi = perm ? perm[i] : i;
             energy += fe[4 * i + 3];
             for (let a = 0; a < 3; a++) {
-              xs[3 * i + a] = hi[4 * i + a] + lo[4 * i + a] + c[a];
-              vs[3 * i + a] = vv[4 * i + a];
-              fs[3 * i + a] = fe[4 * i + a];
+              xs[3 * oi + a] = hi[4 * i + a] + lo[4 * i + a] + c[a];
+              vs[3 * oi + a] = vv[4 * i + a];
+              fs[3 * oi + a] = fe[4 * i + a];
             }
           }
           if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
@@ -1525,6 +1657,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           if (++widened > 16) throw Error('The neighbour rows keep outgrowing their width.');
           sizeRows(fault.most, MD_HEADROOM);
           device.queue.writeBuffer(buf.ST, 0, new Uint32Array([0, 0]));
+          device.queue.writeBuffer(buf.ST, 16, new Uint32Array([1]));
           next = fault.step;
         }
       }
