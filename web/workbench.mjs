@@ -623,7 +623,16 @@ function runInBrowser(structure,config,start) {
   byId('engine-note').textContent='Loading SO3LR on this device…';
   // The live view draws the latest frame only, and spends at most a fifth of the time drawing:
   // large structures draw slowly, and drawing competes with the run for the GPU.
-  let latest=null, queued=false, ended=false, nextDraw=0;
+  let latest=null, queued=false, ended=false, nextDraw=0, wake=null;
+  const keepAwake=()=>{
+    if(ended||config.task!=='md'||document.visibilityState!=='visible'||wake)return;
+    navigator.wakeLock?.request('screen').then(w=>{
+      if(ended){w.release().catch(()=>{});return;}
+      wake=w;w.addEventListener?.('release',()=>{if(wake===w)wake=null;});
+    }).catch(()=>{});
+  };
+  keepAwake();
+  if(config.task==='md')document.addEventListener('visibilitychange',keepAwake);
   const draw=()=>{
     const wait=nextDraw-performance.now();
     if(wait>0){setTimeout(()=>requestAnimationFrame(draw),wait);return;}
@@ -653,7 +662,12 @@ function runInBrowser(structure,config,start) {
   });
   const stop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
   return promise.then(result=>{ended=true;if(!result)stop();return result;},error=>{stop();throw error;})
-    .finally(()=>{cancel.hidden=true;cancelBrowserRun=null;});
+    .finally(()=>{
+      ended=true;
+      if(config.task==='md')document.removeEventListener('visibilitychange',keepAwake);
+      wake?.release().catch(()=>{});wake=null;
+      cancel.hidden=true;cancelBrowserRun=null;
+    });
 }
 async function calculate(event) {
   event.preventDefault();if(working||!molecule||!canCalculate(molecule)||(!engine && molecule.cell)||runParts(molecule))return;

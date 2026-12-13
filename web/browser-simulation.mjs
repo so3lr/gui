@@ -66,13 +66,43 @@ function normals(seed) {
   return () => Math.sqrt(-2 * Math.log(uniform())) * Math.cos(2 * Math.PI * uniform());
 }
 
+// Optional Hydrogen Mass Repartitioning (Hopkins et al., JCTC 2015) for 2 fs MD steps: transfers
+// mass from each covalently bonded heavy atom (r < 1.35 Å) to its hydrogens while conserving total
+// mass and keeping heavy atoms >= 4 amu.
+export function repartitionHydrogenMasses(z, x, mass, targetH = 3.024) {
+  const n = z.length, parent = new Int32Array(n).fill(-1), counts = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    if (z[i] !== 1) continue;
+    let best = -1, bestR2 = 1.35 * 1.35;
+    for (let j = 0; j < n; j++) {
+      if (z[j] <= 1) continue;
+      const dx = x[3 * j] - x[3 * i], dy = x[3 * j + 1] - x[3 * i + 1], dz = x[3 * j + 2] - x[3 * i + 2];
+      const r2 = dx * dx + dy * dy + dz * dz;
+      if (r2 < bestR2) { bestR2 = r2; best = j; }
+    }
+    if (best >= 0) { parent[i] = best; counts[best]++; }
+  }
+  let moved = 0;
+  const maxShare = new Float64Array(n);
+  for (let j = 0; j < n; j++) if (counts[j] > 0) maxShare[j] = Math.max(0, (mass[j] - 4.0) / counts[j]);
+  for (let i = 0; i < n; i++) {
+    const j = parent[i];
+    if (j < 0) continue;
+    const dm = Math.max(0, Math.min(targetH - mass[i], maxShare[j]));
+    if (dm > 0) { mass[i] += dm; mass[j] -= dm; moved++; }
+  }
+  return moved;
+}
+
 export async function simulate(structure, config, onFrame) {
   if (structure.cell) throw Error('Periodic cells need the local engine.');
   validate({ ...structure, charge: config.charge }, atomLimits.gpu);
   const z = structure.elements.map((el) => symbols.indexOf(el));
-  const mass = z.map((i) => masses[i]),
-    massSum = mass.reduce((a, b) => a + b, 0);
   const x = Float64Array.from(structure.coordinates.flat());
+  const mass = z.map((i) => masses[i]);
+  const hmrTarget = typeof config.hmr === 'number' && config.hmr > 1 ? config.hmr : 3.024;
+  const hmrCount = config.task === 'md' && config.hmr ? repartitionHydrogenMasses(z, x, mass, hmrTarget) : 0;
+  const massSum = mass.reduce((a, b) => a + b, 0);
   const forces = createForceEvaluator(config.model, z, config.charge, {
     engine: config.engine,
     multiplicity: config.multiplicity,
@@ -149,6 +179,7 @@ export async function simulate(structure, config, onFrame) {
         temperature: config.temperature,
         temperature_dof: x.length - 3,
         force_backend: result.force_backend,
+        ...(hmrCount > 0 ? { hmr_amu: hmrTarget, hmr_hydrogens: hmrCount } : {}),
       },
     });
     // a continued run starts from the last frame's velocities (after its second half kick, as BAOAB
