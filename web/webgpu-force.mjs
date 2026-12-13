@@ -252,16 +252,18 @@ const models = new Map();
 // backward, from layer 1 (packed f16 pairs; 384 MB: Tauri M to ~7,000 atoms, L to ~4,500);
 // larger runs recompute them. pairTables: layer 0 by element pairs (up to 16 elements and 64 MB
 // of tables, 15 elements with Tauri L; false: the general layer-0 kernels, a check). f16: use
-// native f16 weights and ALU in attention (S/M/L) when shader-f16 is available (false: pure f32).
+// native f16 weights/buffers and attention ALU (with f32 accumulators in post/heads) when
+// shader-f16 is available (false: pure f32).
 export const options = { tables: 'gpu', lr: 'gpu', geometry: 'gpu', mdRows: 0, filterStore: 384 << 20, pairTables: true, f16: true };
 
 export function loadWebGPUModel(key) {
-  if (!models.has(key)) {
+  const ck = key + (options.f16 ? ':16' : ':32');
+  if (!models.has(ck)) {
     const loading = buildModel(key);
-    models.set(key, loading);
-    loading.catch(() => models.delete(key));
+    models.set(ck, loading);
+    loading.catch(() => models.delete(ck));
   }
-  return models.get(key);
+  return models.get(ck);
 }
 
 async function buildModel(key) {
@@ -301,10 +303,12 @@ async function buildModel(key) {
       M > F || Math.max(...degrees) > 4 || L < 2)
     throw Error('The WebGPU kernels take the SO3LR Tauri widths only (128 or 256 features, heads of 32).');
   if (F === 256 && !device.so3lrWide) throw Error('The GPU lays out subgroups of 256 threads other than the kernels assume.');
+  const useF16 = Boolean(options.f16 && device.so3lrF16);
   const rc = W.num('cutoff'), rcLr = W.num('long_range_cutoff');
   const rMax = 1.05 * rc;
-  const spacing = Math.fround(rMax / TABLE_INTERVALS);
-  const nodes = TABLE_INTERVALS + 1;
+  const tableIntervals = useF16 ? 256 : TABLE_INTERVALS;
+  const spacing = Math.fround(rMax / tableIntervals);
+  const nodes = tableIntervals + 1;
   const hid = ['observables_0/energy_dense_regression',
     'observables_0/electrostatic_energy/partial_charges/charge_dense_regression_vec',
     'observables_2/hirshfeld_ratios_dense_regression', 'observables_3/c6_ratios_dense_regression'];
@@ -313,7 +317,7 @@ async function buildModel(key) {
     'observables_2/hirshfeld_ratios_dense_final', 'observables_3/c6_ratios_dense_final'];
   const hs = hid.map((h) => W.shape(h + '/kernel')[1]);
   const d = {
-    F, NH, G, M, SH, PB, nodes, spacing, spacing64: rMax / TABLE_INTERVALS, rc, md, yc, NB, HR,
+    F, NH, G, M, SH, PB, nodes, spacing, spacing64: rMax / tableIntervals, rc, md, yc, NB, HR,
     HE: hs[0], HQ: hs[1], HA: hs[2], HC: hs[3], HP: hs[0] + hs[1] + hs[2] + hs[3],
   };
   const pipes = {};
@@ -322,7 +326,6 @@ async function buildModel(key) {
     attnBwd: [8, 4], attnBwdS: [8, 4], attnBwd1: [8, 4], attnBwdS1: [8, 4],
   };
   const optional = new Set(['pairTables', 'attn0PairFwd', 'attn0PairBwd']);   // else the general layer-0 kernels
-  const useF16 = Boolean(options.f16 && device.so3lrF16);
   const canHeadsFwd2D = d.HP % 128 === 0 && d.HE % 4 === 0 && d.HQ % 4 === 0 && d.HA % 4 === 0 && d.HC % 4 === 0;
   const canHeadsBwd2D = d.HP % 4 === 0;
   await Promise.all(Object.entries({
@@ -332,22 +335,22 @@ async function buildModel(key) {
     attnFwdS: (x) => attnFwdWGSL({ ...x, store: true, f16: useF16 }),
     attnBwdS: (x) => attnBwdWGSL({ ...x, store: true, f16: useF16 }),
     attnBwdS1: (x) => attnBwdWGSL({ ...x, store: true, firstBwd: true, f16: useF16 }),
-    projFwd: projFwdWGSL, projBwd: projBwdWGSL,
-    projFwd4: (x) => projFwdWGSL(x, 4), projBwd4: (x) => projBwdWGSL(x, 4),
-    postFwd: postFwdWGSL, postBwd: postBwdWGSL,
-    postFwd4: (x) => postFwdWGSL(x, 4), postBwd4: (x) => postBwdWGSL(x, 4),
-    postFwd2x4: postFwd2x4WGSL, postBwd2x4: postBwd2x4WGSL,
-    postFwd2D4: (x) => postFwd2DWGSL(x, 4), postBwd2D4: (x) => postBwd2DWGSL(x, 4),
-    postFwd4x8: postFwd4x8WGSL, postBwd4x8: postBwd4x8WGSL,
+    projFwd: (x) => projFwdWGSL({ ...x, f16: useF16 }), projBwd: (x) => projBwdWGSL({ ...x, f16: useF16 }),
+    projFwd4: (x) => projFwdWGSL({ ...x, f16: useF16 }, 4), projBwd4: (x) => projBwdWGSL({ ...x, f16: useF16 }, 4),
+    postFwd: postFwdWGSL, postBwd: (x) => postBwdWGSL({ ...x, f16: useF16 }),
+    postFwd4: (x) => postFwdWGSL(x, 4), postBwd4: (x) => postBwdWGSL({ ...x, f16: useF16 }, 4),
+    postFwd2x4: (x) => postFwd2x4WGSL({ ...x, f16: useF16 }), postBwd2x4: (x) => postBwd2x4WGSL({ ...x, f16: useF16 }),
+    postFwd2D4: (x) => postFwd2DWGSL(x, 4), postBwd2D4: (x) => postBwd2DWGSL({ ...x, f16: useF16 }, 4),
+    postFwd4x8: (x) => postFwd4x8WGSL({ ...x, f16: useF16 }), postBwd4x8: (x) => postBwd4x8WGSL({ ...x, f16: useF16 }),
     headsFwd: headsFwdWGSL, headsBwd: headsBwdWGSL,
-    ...(canHeadsFwd2D ? { headsFwd2D1: (x) => headsFwd2DWGSL(x, 1), headsFwd2D2: (x) => headsFwd2DWGSL(x, 2) } : {}),
+    ...(canHeadsFwd2D ? { headsFwd2D1: (x) => headsFwd2DWGSL({ ...x, f16: useF16 }, 1), headsFwd2D2: (x) => headsFwd2DWGSL({ ...x, f16: useF16 }, 2) } : {}),
     ...(canHeadsBwd2D ? {
-      headsBwd2D1: (x) => headsBwd2DWGSL(x, 1), headsBwd2D2: (x) => headsBwd2DWGSL(x, 2),
-      headsBwd2D4: (x) => headsBwd2DWGSL(x, 4),
+      headsBwd2D1: (x) => headsBwd2DWGSL({ ...x, f16: useF16 }, 1), headsBwd2D2: (x) => headsBwd2DWGSL({ ...x, f16: useF16 }, 2),
+      headsBwd2D4: (x) => headsBwd2DWGSL({ ...x, f16: useF16 }, 4),
     } : {}),
-    tables: tablesWGSL, packPoly: packPolyWGSL,
-    harmonics: harmonicsWGSL, attn0Fwd: attn0FwdWGSL, attn0Bwd: attn0BwdWGSL,
-    pairTables: pairTablesWGSL, attn0PairFwd: attn0PairFwdWGSL, attn0PairBwd: attn0PairBwdWGSL,
+    tables: tablesWGSL, packPoly: (x) => packPolyWGSL({ ...x, f16: useF16 }),
+    harmonics: harmonicsWGSL, attn0Fwd: attn0FwdWGSL, attn0Bwd: (x) => attn0BwdWGSL({ ...x, f16: useF16 }),
+    pairTables: pairTablesWGSL, attn0PairFwd: attn0PairFwdWGSL, attn0PairBwd: (x) => attn0PairBwdWGSL({ ...x, f16: useF16 }),
   }).map(async ([name, src]) => {
     const pbs = attnBlocks[name];
     if (pbs) {
@@ -388,7 +391,19 @@ async function buildModel(key) {
       aw.set(W.get(s + '_layer_2/kernel'), ao['wb' + c]);
       aw.set(W.get(s + '_layer_2/bias'), ao['bb' + c]);
       const wb = W.get(s + '_layer_2/kernel');
-      if (useF16 || d.F === 256) {
+      if (useF16) {
+        // 2x8 unrolled coalesced vec4<f16> layout [F / 8, 2 * SH, 4] for attention backward pull
+        for (let iter2 = 0; iter2 < d.F / 8; iter2++)
+          for (let sh2 = 0; sh2 < 2 * d.SH; sh2++) {
+            const hp = sh2 >> 2, kl = sh2 & 3;
+            const ff0 = (iter2 * 2) * 4 + kl, ff1 = (iter2 * 2 + 1) * 4 + kl;
+            const dst = ao['wbt' + c] + (iter2 * 2 * d.SH + sh2) * 4;
+            aw[dst] = wb[hp * 2 * d.F + ff0];
+            aw[dst + 1] = wb[(hp * 2 + 1) * d.F + ff0];
+            aw[dst + 2] = wb[hp * 2 * d.F + ff1];
+            aw[dst + 3] = wb[(hp * 2 + 1) * d.F + ff1];
+          }
+      } else if (d.F === 256) {
         // 2x8 coalesced vec2 layout [F / 4, 2 * SH, 2] for attention backward pull
         for (let iter = 0; iter < d.F / 4; iter++)
           for (let sh2 = 0; sh2 < 2 * d.SH; sh2++) {
@@ -432,13 +447,15 @@ async function buildModel(key) {
     layers.push({
       attn: attnBuf, attnBwd: attnBuf,
       post: upload(device, pf), postT: upload(device, pt),
+      post16: useF16 ? upload(device, f32ToF16(pf)) : null,
+      postT16: useF16 ? upload(device, f32ToF16(pt)) : null,
       proj: upload(device, pw), projT: upload(device, pwt),
-      tab: zeros(device, li === 0 ? nodes * 4 * F : (nodes - 1) * 8 * F), Wproj: proj,
+      tab: zeros(device, li === 0 ? nodes * 4 * F : (nodes - 1) * (useF16 ? 4 : 8) * F), Wproj: proj,
     });
   }
 
   // the radial filters' tables, on the GPU from the float64 basis (or here in float64)
-  const { basis, dbasis } = bernstein(rMax, TABLE_INTERVALS, NB);
+  const { basis, dbasis } = bernstein(rMax, tableIntervals, NB);
   // layer 0's equivariant features are zero, so its spherical filters' inputs are too and each filter
   // is a constant per feature, bb + silu(ba) wb: added here to its radial filter's last bias (the
   // layer-0 attention kernels take the table alone), rounded to float32 as the weights are (the GPU
@@ -478,7 +495,7 @@ async function buildModel(key) {
   };
   const tablesF64 = () => {
     const t0 = performance.now();
-    const h = rMax / TABLE_INTERVALS;
+    const h = rMax / tableIntervals;
     for (let li = 0; li < L; li++) {
       if (li === 0) {
         const tab = new Float32Array(nodes * 4 * F);
@@ -501,16 +518,17 @@ async function buildModel(key) {
             const [f0, d0] = prev, [f1, d1] = next;
             for (let f = 0; f < F; f++) {
               const df = f1[f] - f0[f], hd0 = h * d0[f], hd1 = h * d1[f];
+              const c2 = 3 * df - 2 * hd0 - hd1, c3 = -2 * df + hd0 + hd1;
               const dst = ((s * F + f) * 2 + c) * 4;
               tab[dst] = f0[f];
               tab[dst + 1] = hd0;
-              tab[dst + 2] = 3 * df - 2 * hd0 - hd1;
-              tab[dst + 3] = -2 * df + hd0 + hd1;
+              tab[dst + 2] = useF16 ? c2 * 256 : c2;
+              tab[dst + 3] = useF16 ? c3 * 4096 : c3;
             }
             prev = next;
           }
         }
-        device.queue.writeBuffer(layers[li].tab, 0, tab);
+        device.queue.writeBuffer(layers[li].tab, 0, useF16 ? f32ToF16(tab) : tab);
       }
     }
     console.log('SO3LR WebGPU: float64 tables in ' + (performance.now() - t0).toFixed(0) + ' ms');
@@ -659,8 +677,12 @@ async function buildModel(key) {
   }
   return {
     pairTable: upload(device, pt),
-    key, device, pipes, d, W, L, F, NH, G, M, rc, rcLr, layers,
-    heads: { hw: upload(device, hw), ht: upload(device, ht), bias: hbias }, phiNodes: upload(device, phiNodes),
+    key, device, pipes, d, W, L, F, NH, G, M, rc, rcLr, layers, useF16,
+    heads: {
+      hw: upload(device, hw), ht: upload(device, ht),
+      hw16: useF16 ? upload(device, f32ToF16(hw)) : null, ht16: useF16 ? upload(device, f32ToF16(ht)) : null,
+      bias: hbias,
+    }, phiNodes: upload(device, phiNodes),
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
     lr: {
       elec, disp, rTab, phi, ke: KE, dstart, gsc, fs, alphas: W.get('dispersion/alphas'), c6: W.get('dispersion/c6'),
@@ -741,7 +763,7 @@ function layer0Projections(model, x0, NT) {
 // GPU buffers. Throws when WebGPU cannot serve the model.
 export async function createWebGPUEvaluator(key, species, charge = 0, unpaired = 0) {
   const model = await loadWebGPUModel(key);
-  const { device, pipes, d, F, M, NH, L, layers } = model;
+  const { device, pipes, d, F, M, NH, L, layers, useF16 } = model;
   const n = species.length;
   const z = Int32Array.from(species);
   for (const v of z) if (!(v >= 1 && v <= Math.min(model.sr.zmax, 86))) throw Error('Element ' + v + ' is not supported.');
@@ -780,7 +802,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const buf = {
     X0: keep(upload(device, X0)), XIN0: keep(upload(device, perAtom(xe, F))), X0A: keep(upload(device, perAtom(x0, F))),
     EVZ: keep(zeros(device, n * M)), HO: keep(zeros(device, n * 4)), HZ: keep(zeros(device, n * d.HP)),
-    GH: keep(zeros(device, n * 4)), GXT: keep(zeros(device, n * F)), GXA: keep(zeros(device, n * 5 * F)),
+    GH: keep(zeros(device, n * 4)), GXT: keep(zeros(device, n * F)), GXA: keep(zeros(device, useF16 ? Math.ceil((n * 5 * F) / 2) : n * 5 * F)),
     GEVA: keep(zeros(device, n * M)),
     // the long range: positions, per-atom constants, charges and ratios, per-atom results (lrWGSL)
     POS: keep(zeros(device, n * 4)), PA: keep(upload(device, pa)), QA: keep(zeros(device, n * 4)),
@@ -793,7 +815,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     MU: keep(device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
     // layer 0 by element pairs; U0: n K, the number of elements (float)
     XE: keep(upload(device, XE)), EL: keep(upload(device, Uint32Array.from({ length: 2 * n }, (_, k) => (k % 2 ? elem[k >> 1] : elem[k >> 1] * NT)))),
-    PT0: keep(zeros(device, pairs ? NT * NT * d.nodes * NH * 8 : 4)),
+    PT0: keep(zeros(device, pairs ? NT * NT * (d.nodes - 1) * NH * 8 : 4)),
     U0: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
   };
   // GPU 3D spatial cell list buffers for large N (replaces O(N^2) rows with O(N))
@@ -824,15 +846,15 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       layout: pipes.pairTables.getBindGroupLayout(0),
       entries: [buf.U0, layers[0].tab, buf.XE, buf.PT0].map((b, k) => ({ binding: k, resource: { buffer: b } })),
     }));
-    pass.dispatchWorkgroups(d.nodes, NT * NT);
+    pass.dispatchWorkgroups(d.nodes - 1, NT * NT);
     pass.end();
     device.queue.submit([enc.finish()]);
   }
   const per = layers.map((_, li) => ({
     O: keep(zeros(device, n * (F + M))), XO: keep(zeros(device, n * F)), EVO: keep(zeros(device, n * M)),
-    SAVE: keep(zeros(device, n * sv.total)), G1: keep(zeros(device, n * (F + M))),
+    SAVE: keep(zeros(device, n * sv.total)), G1: keep(zeros(device, useF16 ? Math.ceil((n * (F + M)) / 2) : n * (F + M))),
     ...(li > 0 ? {
-      XIN: keep(zeros(device, n * F)), X: keep(zeros(device, n * 5 * F)), INV: keep(zeros(device, n * 4 * NH)),
+      XIN: keep(zeros(device, n * F)), X: keep(zeros(device, useF16 ? Math.ceil((n * 5 * F) / 2) : n * 5 * F)), INV: keep(zeros(device, n * 4 * NH)),
       GXP: keep(zeros(device, n * F)), GEVP: keep(zeros(device, n * M)),
     } : {}),
     U: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
@@ -873,7 +895,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     allRead = keep(device.createBuffer({ size: 48 * n + 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
     const maxStore = Math.min(options.filterStore, Math.floor(device.limits.maxStorageBufferBindingSize / 4));
     if (4 * n * K * F <= maxStore) {
-      const tabBytes = 32 * (d.nodes - 1) * F;
+      const tabBytes = (useF16 ? 16 : 32) * (d.nodes - 1) * F;
       const enc = device.createCommandEncoder();
       TF = layers.map((lw, li) => {
         if (li === 0) return null;
@@ -910,11 +932,12 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     // adaptive tiling for dense kernels: keep enough workgroups to saturate the GPU at small N,
     // and amortize weight reads across 4-16 atoms at medium and large N
     let pF, pB, pd;
-    if (n >= 2000) { pF = pipes.postFwd4x8; pB = pipes.postBwd4x8; pd = grid(16); }
+    if (n >= (useF16 ? 900 : 2000)) { pF = pipes.postFwd4x8; pB = pipes.postBwd4x8; pd = grid(16); }
     else if (n >= 900) { pF = pipes.postFwd2D4; pB = pipes.postBwd2D4; pd = grid(16); }
     else if (n >= 256) { pF = pipes.postFwd2x4; pB = pipes.postBwd2x4; pd = grid(8); }
     else if (F === 256 && n >= 128) { pF = pipes.postFwd4; pB = pipes.postBwd4; pd = grid(4); }
     else { pF = pipes.postFwd; pB = pipes.postBwd; pd = undefined; }
+    const postUse16 = useF16 && (pF === pipes.postFwd4x8 || pF === pipes.postFwd2x4);
     const jT = n >= (F === 256 ? 128 : 256) ? 4 : 1;
     const jF = jT === 4 ? pipes.projFwd4 : pipes.projFwd, jB = jT === 4 ? pipes.projBwd4 : pipes.projBwd;
     const jd = jT > 1 ? grid(jT) : undefined;
@@ -928,22 +951,22 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       : pipes.headsBwd2D1 && F === 256 && n >= 128 ? grid(4) : undefined;
     const a0F = pairs ? pipes.attn0PairFwd : pipes.attn0Fwd, a0B = pairs ? pipes.attn0PairBwd : pipes.attn0Bwd;
     f.push([a0F, bg(a0F, pairs ? [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].O] : [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].O])]);
-    f.push([pF, bg(pF, [per[0].U, buf.XIN0, per[0].O, buf.EVZ, lw[0].post, per[0].XO, per[0].EVO, per[0].SAVE]), pd]);
+    f.push([pF, bg(pF, [per[0].U, buf.XIN0, per[0].O, buf.EVZ, postUse16 ? lw[0].post16 : lw[0].post, per[0].XO, per[0].EVO, per[0].SAVE]), pd]);
     for (let li = 1; li < L; li++) {
       const y = per[li], p = per[li - 1];
       f.push([jF, bg(jF, [y.U, p.XO, buf.X0A, lw[li].projT, y.XIN, y.X, y.INV]), jd]);
       f.push([aF, bg(aF, [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O])]);
-      f.push([pF, bg(pF, [y.U, y.XIN, y.O, p.EVO, lw[li].post, y.XO, y.EVO, y.SAVE]), pd]);
+      f.push([pF, bg(pF, [y.U, y.XIN, y.O, p.EVO, postUse16 ? lw[li].post16 : lw[li].post, y.XO, y.EVO, y.SAVE]), pd]);
     }
-    f.push([hF, bg(hF, [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ]), hFd]);
-    b.push([hB, bg(hB, [per[0].U, buf.GH, buf.HZ, model.heads.ht, buf.GXT]), hBd]);
-    b.push([pB, bg(pB, [per[L - 1].U, buf.GXT, buf.EVZ, per[L - 1].SAVE, lw[L - 1].postT, per[L - 1].G1]), pd]);
+    f.push([hF, bg(hF, [per[0].U, per[L - 1].XO, hF !== pipes.headsFwd && model.heads.hw16 ? model.heads.hw16 : model.heads.hw, buf.HO, buf.HZ]), hFd]);
+    b.push([hB, bg(hB, [per[0].U, buf.GH, buf.HZ, hB !== pipes.headsBwd && model.heads.ht16 ? model.heads.ht16 : model.heads.ht, buf.GXT]), hBd]);
+    b.push([pB, bg(pB, [per[L - 1].U, buf.GXT, buf.EVZ, per[L - 1].SAVE, postUse16 ? lw[L - 1].postT16 : lw[L - 1].postT, per[L - 1].G1]), pd]);
     for (let li = L - 1; li >= 1; li--) {
       const y = per[li], p = per[li - 1];
       const abp = li === L - 1 ? aB1 : aB;
       b.push([abp, bg(abp, [y.U, lw[li].attnBwd, tab(li), IDX, P, y.X, p.EVO, y.G1, buf.GXA, buf.GEVA, SGA])]);
       b.push([jB, bg(jB, [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, buf.GEVA, y.GXP, y.GEVP]), jd]);
-      b.push([pB, bg(pB, [p.U, y.GXP, y.GEVP, p.SAVE, lw[li - 1].postT, p.G1]), pd]);
+      b.push([pB, bg(pB, [p.U, y.GXP, y.GEVP, p.SAVE, postUse16 ? lw[li - 1].postT16 : lw[li - 1].postT, p.G1]), pd]);
     }
     b.push([a0B, bg(a0B, pairs ? [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].G1, SGA] : [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].G1, SGA])]);
     const one = [1, 1];
