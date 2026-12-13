@@ -12,25 +12,22 @@
 // needs are made from it when it loads: the radial filters' (on the GPU) and the long range's
 // electrostatic pair function (here, float64). Free space only, as the other browser engines.
 import {
-  attn0BwdWGSL, attn0FwdWGSL, attn0PairBwdWGSL, attn0PairFwdWGSL, attnBwdWGSL, pairTablesWGSL, attnFwdWGSL, attnOffsets, headsBwdWGSL, headsFwdWGSL, postBwdWGSL,
-  postFwdWGSL, harmonicsWGSL, lrFinishWGSL, lrPrepWGSL, lrWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL,
-  tablesWGSL, rowsWGSL, slotsWGSL, assembleWGSL, mdWGSL,
+  attn0BwdWGSL, attn0FwdWGSL, attn0PairBwdWGSL, attn0PairFwdWGSL, attnBwdWGSL, pairTablesWGSL, attnFwdWGSL, attnOffsets,
+  headsBwd2DWGSL, headsBwdWGSL, headsFwd2DWGSL, headsFwdWGSL, postBwd2DWGSL, postBwdWGSL, postFwd2DWGSL, postFwdWGSL,
+  harmonicsWGSL, lrFinishWGSL, lrPrepWGSL, lrWGSL, packPolyWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets,
+  subgroupCheckWGSL, tablesWGSL, rowsWGSL, slotsWGSL, assembleWGSL, mdWGSL,
 } from './webgpu-kernels.mjs';
 
-// the radial filters' tables: 1,024 intervals (about 0.005 Å). Finer tables read more memory, and the
-// table derivative (a node difference over the spacing) loses more to float32 rounding.
-const TABLE_INTERVALS = 1024;
-const PAIR_INTERVALS = 16384;
+// the radial filters' tables: 512 intervals (about 0.01 Å), stored as per-interval cubic polynomials
+// for layers >= 1 (one row read per lookup) and Hermite nodes for layer 0 (pair tables / fallback).
+const TABLE_INTERVALS = 512;
+const PAIR_INTERVALS = 4096;
 const KE = 14.399645351950548, HARTREE = 27.211386024367243, BOHR = 0.5291772105638411;
 const GAMMA = 0.944863062918464;
 const GAMMA_FIT = [-0.00433008, 0.24428889, 0.04125273, -0.00078893];
 // rows: room for 10 % more neighbours than the most an atom has (30 % in MD, where they are found
-// on the GPU between reads), in multiples of the attention's blocks of slots (8: a block's first
-// stage reads all of its slots' entries)
-const ROW_HEADROOM = 1.1, MD_HEADROOM = 1.3, ROW_MULTIPLE = 8;
-// Tauri L's post blocks (256 x 256 weights) take four atoms per workgroup from this many atoms (below
-// it one: four times fewer workgroups leave the GPU idle)
-const POST_TILE_ATOMS = 128;
+// on the GPU between reads), in multiples of the forward attention's 16-slot blocks
+const ROW_HEADROOM = 1.1, MD_HEADROOM = 1.3, ROW_MULTIPLE = 16;
 
 // ---- the weights file (SO3LRW01, export_weights.py) -------------------------------------------
 async function fetchBytes(url) {
@@ -280,26 +277,54 @@ async function buildModel(key) {
     'observables_2/hirshfeld_ratios_dense_final', 'observables_3/c6_ratios_dense_final'];
   const hs = hid.map((h) => W.shape(h + '/kernel')[1]);
   const d = {
-    F, NH, G, M, SH, PB, nodes, spacing, rc, md, yc, NB, HR,
+    F, NH, G, M, SH, PB, nodes, spacing, spacing64: rMax / TABLE_INTERVALS, rc, md, yc, NB, HR,
     HE: hs[0], HQ: hs[1], HA: hs[2], HC: hs[3], HP: hs[0] + hs[1] + hs[2] + hs[3],
   };
   const pipes = {};
-  const attention = new Set(['attnFwd', 'attnBwd', 'attnFwdS', 'attnBwdS']);
+  const attnBlocks = {
+    attnFwd: [16, 8, 4], attnFwdS: [16, 8, 4],
+    attnBwd: [8, 4], attnBwdS: [8, 4], attnBwd1: [8, 4], attnBwdS1: [8, 4],
+  };
   const optional = new Set(['pairTables', 'attn0PairFwd', 'attn0PairBwd']);   // else the general layer-0 kernels
+  const canHeadsFwd2D = d.HP % 128 === 0 && d.HE % 4 === 0 && d.HQ % 4 === 0 && d.HA % 4 === 0 && d.HC % 4 === 0;
+  const canHeadsBwd2D = d.HP % 4 === 0;
   await Promise.all(Object.entries({
-    attnFwd: attnFwdWGSL, attnBwd: attnBwdWGSL, projFwd: projFwdWGSL, projBwd: projBwdWGSL,
-    postFwd: postFwdWGSL, postBwd: postBwdWGSL, headsFwd: headsFwdWGSL, headsBwd: headsBwdWGSL, tables: tablesWGSL,
+    attnFwd: attnFwdWGSL, attnBwd: attnBwdWGSL,
+    attnBwd1: (x) => attnBwdWGSL({ ...x, firstBwd: true }),
+    attnFwdS: (x) => attnFwdWGSL({ ...x, store: true }),
+    attnBwdS: (x) => attnBwdWGSL({ ...x, store: true }),
+    attnBwdS1: (x) => attnBwdWGSL({ ...x, store: true, firstBwd: true }),
+    projFwd: projFwdWGSL, projBwd: projBwdWGSL,
+    projFwd4: (x) => projFwdWGSL(x, 4), projBwd4: (x) => projBwdWGSL(x, 4),
+    postFwd: postFwdWGSL, postBwd: postBwdWGSL,
+    postFwd4: (x) => postFwdWGSL(x, 4), postBwd4: (x) => postBwdWGSL(x, 4),
+    postFwd2D4: (x) => postFwd2DWGSL(x, 4), postBwd2D4: (x) => postBwd2DWGSL(x, 4),
+    headsFwd: headsFwdWGSL, headsBwd: headsBwdWGSL,
+    ...(canHeadsFwd2D ? { headsFwd2D1: (x) => headsFwd2DWGSL(x, 1), headsFwd2D2: (x) => headsFwd2DWGSL(x, 2) } : {}),
+    ...(canHeadsBwd2D ? {
+      headsBwd2D1: (x) => headsBwd2DWGSL(x, 1), headsBwd2D2: (x) => headsBwd2DWGSL(x, 2),
+      headsBwd2D4: (x) => headsBwd2DWGSL(x, 4),
+    } : {}),
+    tables: tablesWGSL, packPoly: packPolyWGSL,
     harmonics: harmonicsWGSL, attn0Fwd: attn0FwdWGSL, attn0Bwd: attn0BwdWGSL,
     pairTables: pairTablesWGSL, attn0PairFwd: attn0PairFwdWGSL, attn0PairBwd: attn0PairBwdWGSL,
-    attnFwdS: (x) => attnFwdWGSL({ ...x, store: true }), attnBwdS: (x) => attnBwdWGSL({ ...x, store: true }),
-    ...(F === 256 ? { postFwd4: (x) => postFwdWGSL(x, 4), postBwd4: (x) => postBwdWGSL(x, 4) } : {}),
   }).map(async ([name, src]) => {
+    const pbs = attnBlocks[name];
+    if (pbs) {
+      let lastErr;
+      for (const pb of pbs) {
+        try {
+          pipes[name] = await compile(device, src({ ...d, PB: pb }), pb === pbs[0] ? name : `${name} (${pb} slots per block)`);
+          return;
+        } catch (e) { lastErr = e; }
+      }
+      throw lastErr;
+    }
     try {
       pipes[name] = await compile(device, src(d), name);
     } catch (e) {
       if (optional.has(name)) return;
-      if (!attention.has(name)) throw e;
-      pipes[name] = await compile(device, src({ ...d, PB: 4 }), name + ' (4 slots per block)');
+      throw e;
     }
   }));
 
@@ -323,7 +348,18 @@ async function buildModel(key) {
       aw.set(W.get(s + '_layer_2/kernel'), ao['wb' + c]);
       aw.set(W.get(s + '_layer_2/bias'), ao['bb' + c]);
       const wb = W.get(s + '_layer_2/kernel');
-      for (let u = 0; u < d.SH; u++) for (let f = 0; f < d.F; f++) aw[ao['wbt' + c] + f * d.SH + u] = wb[u * d.F + f];
+      if (d.F === 256) {
+        // 2x8 coalesced vec2f layout [F / 4, 2 * SH, 2] for L's attention backward pull
+        for (let iter = 0; iter < d.F / 4; iter++)
+          for (let sh2 = 0; sh2 < 2 * d.SH; sh2++) {
+            const hp = sh2 >> 2, kl = sh2 & 3, ff = iter * 4 + kl;
+            const dst = ao['wbt' + c] + (iter * 2 * d.SH + sh2) * 2;
+            aw[dst] = wb[hp * 2 * d.F + ff];
+            aw[dst + 1] = wb[(hp * 2 + 1) * d.F + ff];
+          }
+      } else {
+        for (let u = 0; u < d.SH; u++) for (let f = 0; f < d.F; f++) aw[ao['wbt' + c] + f * d.SH + u] = wb[u * d.F + f];
+      }
     }
     aw.set(cdeg, ao.cdeg);
     const pf = new Float32Array(po.total), pt = new Float32Array(po.total);
@@ -335,9 +371,11 @@ async function buildModel(key) {
       arr.set(getOr0(lay(li) + 'res_mlp_1_layer_1/bias', F), po.b1);
       arr.set(tr ? transpose(w2, F, F) : w2, po.w2);
       arr.set(getOr0(lay(li) + 'res_mlp_1_layer_2/bias', F), po.b2);
-      arr.set(tr ? transpose(we, FE, FE) : we, po.we);
+      const weM = tr ? transpose(we, FE, FE) : we;
+      arr.set(weM, po.we);
       arr.set(getOr0(lay(li) + 'exchange_block/mlp_layer_2/bias', FE), po.be);
       arr.set(cdeg, po.cdeg);
+      for (let e = 0; e < NH; e++) for (let k = 0; k < FE; k++) arr[po.wet + e * FE + k] = weM[k * FE + F + e];
     }
     const proj = ['Wq1', 'Wk1', 'Wv1', 'Wq2', 'Wk2'].map((n) => W.get(p + n));
     const pw = new Float32Array(5 * F * G), pwt = new Float32Array(5 * F * G);
@@ -352,7 +390,8 @@ async function buildModel(key) {
     });
     layers.push({
       attn: upload(device, aw), post: upload(device, pf), postT: upload(device, pt),
-      proj: upload(device, pw), projT: upload(device, pwt), tab: zeros(device, nodes * 4 * F), Wproj: proj,
+      proj: upload(device, pw), projT: upload(device, pwt),
+      tab: zeros(device, li === 0 ? nodes * 4 * F : (nodes - 1) * 8 * F), Wproj: proj,
     });
   }
 
@@ -397,17 +436,40 @@ async function buildModel(key) {
   };
   const tablesF64 = () => {
     const t0 = performance.now();
+    const h = rMax / TABLE_INTERVALS;
     for (let li = 0; li < L; li++) {
-      const tab = new Float32Array(nodes * 4 * F);
-      for (let c = 0; c < 2; c++) {
-        const fw = filter(li, c);
-        for (let s = 0; s < nodes; s++) {
-          const [v, dv] = nodeF64(fw, s);
-          tab.set(v, (s * 4 + 2 * c) * F);
-          tab.set(dv, (s * 4 + 2 * c + 1) * F);
+      if (li === 0) {
+        const tab = new Float32Array(nodes * 4 * F);
+        for (let c = 0; c < 2; c++) {
+          const fw = filter(li, c);
+          for (let s = 0; s < nodes; s++) {
+            const [v, dv] = nodeF64(fw, s);
+            tab.set(v, (s * 4 + 2 * c) * F);
+            tab.set(dv, (s * 4 + 2 * c + 1) * F);
+          }
         }
+        device.queue.writeBuffer(layers[li].tab, 0, tab);
+      } else {
+        const tab = new Float32Array((nodes - 1) * 8 * F);
+        for (let c = 0; c < 2; c++) {
+          const fw = filter(li, c);
+          let prev = nodeF64(fw, 0);
+          for (let s = 0; s < nodes - 1; s++) {
+            const next = nodeF64(fw, s + 1);
+            const [f0, d0] = prev, [f1, d1] = next;
+            const dst = (s * 8 + 4 * c) * F;
+            for (let f = 0; f < F; f++) {
+              const df = f1[f] - f0[f], hd0 = h * d0[f], hd1 = h * d1[f];
+              tab[dst + f] = f0[f];
+              tab[dst + F + f] = hd0;
+              tab[dst + 2 * F + f] = 3 * df - 2 * hd0 - hd1;
+              tab[dst + 3 * F + f] = -2 * df + hd0 + hd1;
+            }
+            prev = next;
+          }
+        }
+        device.queue.writeBuffer(layers[li].tab, 0, tab);
       }
-      device.queue.writeBuffer(layers[li].tab, 0, tab);
     }
     console.log('SO3LR WebGPU: float64 tables in ' + (performance.now() - t0).toFixed(0) + ' ms');
   };
@@ -420,8 +482,11 @@ async function buildModel(key) {
     }));
     const bBuf = upload(device, B);
     const enc = device.createCommandEncoder();
-    const temp = [bBuf];
-    for (let li = 0; li < L; li++)
+    const hTabs = layers.map((lw, li) => (li === 0 ? lw.tab : zeros(device, nodes * 4 * F)));
+    const ddBuf = zeros(device, nodes * 4 * F * 2);
+    const u0z = upload(device, new Uint32Array([0, 0, 0, 0]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    const temp = [bBuf, ddBuf, u0z, ...hTabs.slice(1)];
+    for (let li = 0; li < L; li++) {
       for (let c = 0; c < 2; c++) {
         const { w1, c1, w2, c2 } = filter(li, c);
         const rw = new Float32Array(NB * HR + HR + HR * F + F);
@@ -436,18 +501,29 @@ async function buildModel(key) {
         pass.setPipeline(pipes.tables);
         pass.setBindGroup(0, device.createBindGroup({
           layout: pipes.tables.getBindGroupLayout(0),
-          entries: [u, bBuf, rwBuf, layers[li].tab].map((b, k) => ({ binding: k, resource: { buffer: b } })),
+          entries: [u, bBuf, rwBuf, hTabs[li], ddBuf].map((b, k) => ({ binding: k, resource: { buffer: b } })),
         }));
         pass.dispatchWorkgroups(nodes);
         pass.end();
       }
+      if (li > 0) {
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipes.packPoly);
+        pass.setBindGroup(0, device.createBindGroup({
+          layout: pipes.packPoly.getBindGroupLayout(0),
+          entries: [u0z, ddBuf, layers[li].tab].map((b, k) => ({ binding: k, resource: { buffer: b } })),
+        }));
+        pass.dispatchWorkgroups(nodes - 1);
+        pass.end();
+      }
+    }
     // a few nodes back, against float64: the double-float arithmetic needs each rounding kept as
     // written, which a shader compiler may not do (then the tables are worse than float32 ones)
     const sample = Array.from({ length: 16 }, (_, k) => Math.round((k * (nodes - 1)) / 15));
     const row = 4 * F;
     const read = device.createBuffer({ size: 4 * row * sample.length * L, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     for (let li = 0; li < L; li++)
-      sample.forEach((s, k) => enc.copyBufferToBuffer(layers[li].tab, 4 * row * s, read, 4 * row * (li * sample.length + k), 4 * row));
+      sample.forEach((s, k) => enc.copyBufferToBuffer(hTabs[li], 4 * row * s, read, 4 * row * (li * sample.length + k), 4 * row));
     device.queue.submit([enc.finish()]);
     await read.mapAsync(GPUMapMode.READ);
     const got = new Float32Array(read.getMappedRange().slice(0));
@@ -731,7 +807,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     // HO [n 4] | LRO [n 8] | SG [n K 5]: one read per evaluation
     allRead = keep(device.createBuffer({ size: 48 * n + 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
     if (8 * n * K * F <= options.filterStore) {
-      const tabBytes = 16 * d.nodes * F;
+      const tabBytes = 32 * (d.nodes - 1) * F;
       const enc = device.createCommandEncoder();
       TF = layers.map((lw, li) => {
         if (li === 0) return null;
@@ -761,28 +837,44 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   function makeGroups() {
     const f = [], b = [];
     const lw = layers;
-    const store = TF.length > 0, aF = store ? pipes.attnFwdS : pipes.attnFwd, aB = store ? pipes.attnBwdS : pipes.attnBwd;
+    const store = TF.length > 0, aF = store ? pipes.attnFwdS : pipes.attnFwd;
+    const aB = store ? pipes.attnBwdS : pipes.attnBwd, aB1 = store ? pipes.attnBwdS1 : pipes.attnBwd1;
     const tab = (li) => (store ? TF[li] : lw[li].tab);
-    // the post blocks: four atoms per workgroup (Tauri L from POST_TILE_ATOMS) or one
-    const tiled = pipes.postFwd4 && n >= POST_TILE_ATOMS;
-    const pF = tiled ? pipes.postFwd4 : pipes.postFwd, pB = tiled ? pipes.postBwd4 : pipes.postBwd;
-    const nt = Math.ceil(n / 4), pd = tiled ? [Math.min(nt, 65535), Math.ceil(nt / 65535)] : undefined;
+    const grid = (t) => { const w = Math.ceil(n / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
+    // adaptive tiling for dense kernels: keep enough workgroups to saturate the GPU at small N,
+    // and amortize weight reads across 4-16 atoms at medium and large N
+    let pF, pB, pd;
+    if (n >= 900) { pF = pipes.postFwd2D4; pB = pipes.postBwd2D4; pd = grid(16); }
+    else if (n >= (F === 256 ? 128 : 256)) { pF = pipes.postFwd4; pB = pipes.postBwd4; pd = grid(4); }
+    else { pF = pipes.postFwd; pB = pipes.postBwd; pd = undefined; }
+    const jT = n >= (F === 256 ? 128 : 256) ? 4 : 1;
+    const jF = jT === 4 ? pipes.projFwd4 : pipes.projFwd, jB = jT === 4 ? pipes.projBwd4 : pipes.projBwd;
+    const jd = jT > 1 ? grid(jT) : undefined;
+    const hF = pipes.headsFwd2D2 && n >= 300 ? pipes.headsFwd2D2 : pipes.headsFwd2D1 && n >= 96 ? pipes.headsFwd2D1 : pipes.headsFwd;
+    const hFd = pipes.headsFwd2D2 && n >= 300 ? grid(8) : pipes.headsFwd2D1 && n >= 96 ? grid(4) : undefined;
+    const hB = pipes.headsBwd2D4 && n >= 900 ? pipes.headsBwd2D4
+      : pipes.headsBwd2D2 && n >= 300 ? pipes.headsBwd2D2
+      : pipes.headsBwd2D1 && F === 256 && n >= 128 ? pipes.headsBwd2D1 : pipes.headsBwd;
+    const hBd = pipes.headsBwd2D4 && n >= 900 ? grid(16)
+      : pipes.headsBwd2D2 && n >= 300 ? grid(8)
+      : pipes.headsBwd2D1 && F === 256 && n >= 128 ? grid(4) : undefined;
     const a0F = pairs ? pipes.attn0PairFwd : pipes.attn0Fwd, a0B = pairs ? pipes.attn0PairBwd : pipes.attn0Bwd;
     f.push([a0F, bg(a0F, pairs ? [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].O] : [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].O])]);
     f.push([pF, bg(pF, [per[0].U, buf.XIN0, per[0].O, buf.EVZ, lw[0].post, per[0].XO, per[0].EVO, per[0].SAVE]), pd]);
     for (let li = 1; li < L; li++) {
       const y = per[li], p = per[li - 1];
-      f.push([pipes.projFwd, bg(pipes.projFwd, [y.U, p.XO, buf.X0A, lw[li].projT, y.XIN, y.X, y.INV])]);
+      f.push([jF, bg(jF, [y.U, p.XO, buf.X0A, lw[li].projT, y.XIN, y.X, y.INV]), jd]);
       f.push([aF, bg(aF, [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O])]);
       f.push([pF, bg(pF, [y.U, y.XIN, y.O, p.EVO, lw[li].post, y.XO, y.EVO, y.SAVE]), pd]);
     }
-    f.push([pipes.headsFwd, bg(pipes.headsFwd, [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ])]);
-    b.push([pipes.headsBwd, bg(pipes.headsBwd, [per[0].U, buf.GH, buf.HZ, model.heads.ht, buf.GXT])]);
+    f.push([hF, bg(hF, [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ]), hFd]);
+    b.push([hB, bg(hB, [per[0].U, buf.GH, buf.HZ, model.heads.ht, buf.GXT]), hBd]);
     b.push([pB, bg(pB, [per[L - 1].U, buf.GXT, buf.EVZ, per[L - 1].SAVE, lw[L - 1].postT, per[L - 1].G1]), pd]);
     for (let li = L - 1; li >= 1; li--) {
       const y = per[li], p = per[li - 1];
-      b.push([aB, bg(aB, [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.G1, buf.GXA, buf.GEVA, SGA])]);
-      b.push([pipes.projBwd, bg(pipes.projBwd, [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, buf.GEVA, y.GXP, y.GEVP])]);
+      const abp = li === L - 1 ? aB1 : aB;
+      b.push([abp, bg(abp, [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.G1, buf.GXA, buf.GEVA, SGA])]);
+      b.push([jB, bg(jB, [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, buf.GEVA, y.GXP, y.GEVP]), jd]);
       b.push([pB, bg(pB, [p.U, y.GXP, y.GEVP, p.SAVE, lw[li - 1].postT, p.G1]), pd]);
     }
     b.push([a0B, bg(a0B, pairs ? [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].G1, SGA] : [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].G1, SGA])]);
@@ -796,7 +888,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     ];
     // the rows and pair geometry before the model, the force sums after it
     const rows = [pipes.rows, bg(pipes.rows, [per[0].U, buf.POS, buf.XL, IDX, buf.ST]), wide(n)];
-    const slots = [pipes.slots, bg(pipes.slots, [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT, SGA]),
+    const slots = [pipes.slots, bg(pipes.slots, [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT]),
       wide(n * K)];
     const sums = [pipes.assemble, bg(pipes.assemble, [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST]),
       wide(n)];
