@@ -66,13 +66,43 @@ function normals(seed) {
   return () => Math.sqrt(-2 * Math.log(uniform())) * Math.cos(2 * Math.PI * uniform());
 }
 
+// Optional Hydrogen Mass Repartitioning (Hopkins et al., JCTC 2015) for 2 fs MD steps: transfers
+// mass from each covalently bonded heavy atom (r < 1.35 Å) to its hydrogens while conserving total
+// mass and keeping heavy atoms >= 4 amu.
+export function repartitionHydrogenMasses(z, x, mass, targetH = 3.024) {
+  const n = z.length, parent = new Int32Array(n).fill(-1), counts = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    if (z[i] !== 1) continue;
+    let best = -1, bestR2 = 1.35 * 1.35;
+    for (let j = 0; j < n; j++) {
+      if (z[j] <= 1) continue;
+      const dx = x[3 * j] - x[3 * i], dy = x[3 * j + 1] - x[3 * i + 1], dz = x[3 * j + 2] - x[3 * i + 2];
+      const r2 = dx * dx + dy * dy + dz * dz;
+      if (r2 < bestR2) { bestR2 = r2; best = j; }
+    }
+    if (best >= 0) { parent[i] = best; counts[best]++; }
+  }
+  let moved = 0;
+  const maxShare = new Float64Array(n);
+  for (let j = 0; j < n; j++) if (counts[j] > 0) maxShare[j] = Math.max(0, (mass[j] - 4.0) / counts[j]);
+  for (let i = 0; i < n; i++) {
+    const j = parent[i];
+    if (j < 0) continue;
+    const dm = Math.max(0, Math.min(targetH - mass[i], maxShare[j]));
+    if (dm > 0) { mass[i] += dm; mass[j] -= dm; moved++; }
+  }
+  return moved;
+}
+
 export async function simulate(structure, config, onFrame) {
   if (structure.cell) throw Error('Periodic cells need the local engine.');
   validate({ ...structure, charge: config.charge }, atomLimits.gpu);
   const z = structure.elements.map((el) => symbols.indexOf(el));
-  const mass = z.map((i) => masses[i]),
-    massSum = mass.reduce((a, b) => a + b, 0);
   const x = Float64Array.from(structure.coordinates.flat());
+  const mass = z.map((i) => masses[i]);
+  const hmrTarget = typeof config.hmr === 'number' && config.hmr > 1 ? config.hmr : 3.024;
+  const hmrCount = config.task === 'md' && config.hmr ? repartitionHydrogenMasses(z, x, mass, hmrTarget) : 0;
+  const massSum = mass.reduce((a, b) => a + b, 0);
   const forces = createForceEvaluator(config.model, z, config.charge, {
     engine: config.engine,
     multiplicity: config.multiplicity,
@@ -98,6 +128,8 @@ export async function simulate(structure, config, onFrame) {
     state = await evaluate(x);
   result.force_backend = backends[state.engine];
   const firstEngine = state.engine;
+  let stepStart = null,
+    lastProgress = 0;
   function record(ke) {
     const frame = triples(x);
     result.frames.push(frame);
@@ -108,8 +140,17 @@ export async function simulate(structure, config, onFrame) {
       result.kinetic_energies.push(ke);
       result.temperatures.push((2 * ke) / ((x.length - 3) * kB));
     }
-    onFrame(step, frame);
+    const now = stepStart !== null ? performance.now() : 0;
+    if (stepStart !== null) lastProgress = now;
+    onFrame(step, frame, stepStart !== null && step > 0 ? (now - stepStart) / 1000 : undefined);
   }
+  const reportProgress = (s) => {
+    const now = performance.now();
+    if (stepStart !== null && s > 0 && now - lastProgress >= 120) {
+      lastProgress = now;
+      onFrame(s, null, (now - stepStart) / 1000);
+    }
+  };
   if (config.task === 'md') {
     const velocity = new Float64Array(x.length);
     const dt = config.timestep * fsInAseUnits,
@@ -149,6 +190,7 @@ export async function simulate(structure, config, onFrame) {
         temperature: config.temperature,
         temperature_dof: x.length - 3,
         force_backend: result.force_backend,
+        ...(hmrCount > 0 ? { hmr_amu: hmrTarget, hmr_hydrogens: hmrCount } : {}),
       },
     });
     // a continued run starts from the last frame's velocities (after its second half kick, as BAOAB
@@ -167,6 +209,7 @@ export async function simulate(structure, config, onFrame) {
     // kept; should it stop, the steps go on here from the last frame
     let from = 0;
     const gpu = state.engine === 'webgpu' && config.gpuLoop !== false && config.steps > 0 ? await forces.webgpu() : null;
+    stepStart = performance.now();
     if (gpu) {
       try {
         const last = await gpu.md({
@@ -178,7 +221,7 @@ export async function simulate(structure, config, onFrame) {
           step = from = s;
           state = { energy, forces: state.forces, engine: 'webgpu' };
           record(ke);
-        });
+        }, reportProgress);
         state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
         result.md.engine = 'webgpu';
       } catch (error) {
@@ -200,19 +243,36 @@ export async function simulate(structure, config, onFrame) {
       state = await evaluate(x);
       kick();
       if (step % stride === 0 || step === config.steps) record(kinetic());
+      else reportProgress(step);
     }
+    const elapsed_s = (performance.now() - stepStart) / 1000;
+    result.timing = {
+      elapsed_s,
+      steps: config.steps,
+      atoms: z.length,
+      s_per_atom_step: config.steps > 0 ? elapsed_s / (z.length * config.steps) : null,
+    };
     result.velocities = triples(velocity);
   } else {
     const advance = lbfgsStep();
     const stride = Math.ceil(config.steps / maxFrames);
     record();
+    stepStart = performance.now();
     while (step < config.steps && maxNorm(state.forces) > config.fmax) {
       advance(x, state.forces);
       state = await evaluate(x);
       step++;
       if (step % stride === 0) record();
+      else reportProgress(step);
     }
+    const elapsed_s = (performance.now() - stepStart) / 1000;
     if (result.frame_steps.at(-1) !== step) record();
+    result.timing = {
+      elapsed_s,
+      steps: step,
+      atoms: z.length,
+      s_per_atom_step: step > 0 ? elapsed_s / (z.length * step) : null,
+    };
     result.converged = maxNorm(state.forces) <= config.fmax;
     result.optimizer = 'LBFGS';
   }

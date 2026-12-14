@@ -350,10 +350,12 @@ async function buildModel(key) {
     } : {}),
     projFwd: (x) => projFwdWGSL({ ...x, f16: useF16 }), projBwd: (x) => projBwdWGSL({ ...x, f16: useF16 }),
     projFwd4: (x) => projFwdWGSL({ ...x, f16: useF16 }, 4), projBwd4: (x) => projBwdWGSL({ ...x, f16: useF16 }, 4),
-    postFwd: postFwdWGSL, postBwd: (x) => postBwdWGSL({ ...x, f16: useF16 }),
-    postFwd4: (x) => postFwdWGSL(x, 4), postBwd4: (x) => postBwdWGSL({ ...x, f16: useF16 }, 4),
+    postFwd: (x) => postFwdWGSL({ ...x, f16: useF16 }), postBwd: (x) => postBwdWGSL({ ...x, f16: useF16 }),
+    postFwd4: (x) => postFwdWGSL({ ...x, f16: useF16 }, 4), postBwd4: (x) => postBwdWGSL({ ...x, f16: useF16 }, 4),
+    postFwd2D1: (x) => postFwd2DWGSL({ ...x, f16: useF16 }, 1), postBwd2D1: (x) => postBwd2DWGSL({ ...x, f16: useF16 }, 1),
+    postFwd2D2: (x) => postFwd2DWGSL({ ...x, f16: useF16 }, 2), postBwd2D2: (x) => postBwd2DWGSL({ ...x, f16: useF16 }, 2),
     postFwd2x4: (x) => postFwd2x4WGSL({ ...x, f16: useF16 }), postBwd2x4: (x) => postBwd2x4WGSL({ ...x, f16: useF16 }),
-    postFwd2D4: (x) => postFwd2DWGSL(x, 4), postBwd2D4: (x) => postBwd2DWGSL({ ...x, f16: useF16 }, 4),
+    postFwd2D4: (x) => postFwd2DWGSL({ ...x, f16: useF16 }, 4), postBwd2D4: (x) => postBwd2DWGSL({ ...x, f16: useF16 }, 4),
     postFwd4x8: (x) => postFwd4x8WGSL({ ...x, f16: useF16 }), postBwd4x8: (x) => postBwd4x8WGSL({ ...x, f16: useF16 }),
     headsFwd: headsFwdWGSL, headsBwd: headsBwdWGSL,
     ...(canHeadsFwd2D ? { headsFwd2D1: (x) => headsFwd2DWGSL({ ...x, f16: useF16 }, 1), headsFwd2D2: (x) => headsFwd2DWGSL({ ...x, f16: useF16 }, 2) } : {}),
@@ -455,7 +457,13 @@ async function buildModel(key) {
             pwt[((c * NH + h) * G + j) * G + i] = v;
           }
     });
-    const attnBuf = li > 0 && useF16 ? upload(device, f32ToF16(aw)) : upload(device, aw);
+    let attnBuf;
+    if (li > 0 && useF16) {
+      const otab16 = Math.ceil(ao.total / 8) * 8;
+      const awPad = new Uint16Array(otab16 + (nodes - 1) * 8 * F);
+      awPad.set(f32ToF16(aw), 0);
+      attnBuf = upload(device, awPad);
+    } else attnBuf = upload(device, aw);
     layers.push({
       attn: attnBuf, attnBwd: attnBuf,
       post: upload(device, pf), postT: upload(device, pt),
@@ -622,6 +630,12 @@ async function buildModel(key) {
   if (options.tables === 'f64' || !(await tablesGPU())) {
     if (options.tables !== 'f64') console.warn('SO3LR WebGPU: the GPU tables differ from float64; making them here.');
     tablesF64();
+  }
+  if (useF16) {
+    const otabBytes = Math.ceil(ao.total / 8) * 16, tabBytes = 16 * (nodes - 1) * F;
+    const enc = device.createCommandEncoder();
+    for (let li = 1; li < L; li++) enc.copyBufferToBuffer(layers[li].tab, 0, layers[li].attn, otabBytes, tabBytes);
+    device.queue.submit([enc.finish()]);
   }
 
   // the heads: their hidden layers side by side, the final kernels after them
@@ -875,10 +889,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     device.queue.submit([enc.finish()]);
   }
   const per = layers.map((_, li) => ({
-    O: keep(zeros(device, n * (F + M))), XO: keep(zeros(device, n * F)), EVO: keep(zeros(device, n * M)),
-    SAVE: keep(zeros(device, n * sv.total)), G1: keep(zeros(device, useF16 ? Math.ceil((n * (F + M)) / 2) : n * (F + M))),
+    O: keep(zeros(device, n * (F + M))), XO: keep(zeros(device, n * F)), EVO: keep(zeros(device, useF16 ? Math.ceil((n * M) / 2) : n * M)),
+    SAVE: keep(zeros(device, n * sv.total)), G1: keep(zeros(device, useF16 ? n * F + Math.ceil((n * M) / 2) : n * (F + M))),
     ...(li > 0 ? {
-      X: keep(zeros(device, useF16 ? Math.ceil((n * 5 * F) / 2) : n * 5 * F)), INV: keep(zeros(device, n * 4 * NH)),
+      X: keep(zeros(device, useF16 ? n * 2 * F : n * 5 * F)), INV: keep(zeros(device, n * 4 * NH)),
       GXP: keep(zeros(device, n * F)), GEVP: keep(zeros(device, n * M)),
     } : {}),
     U: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
@@ -924,15 +938,19 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const maxStore = Math.min(options.filterStore, Math.floor(device.limits.maxStorageBufferBindingSize / 4));
     const storeBytes = 4 * n * K * (F + (useF16 ? NH : 0));
     if (storeBytes <= maxStore) {
-      const tabBytes = (useF16 ? 16 : 32) * (d.nodes - 1) * F;
-      const enc = device.createCommandEncoder();
-      TF = layers.map((lw, li) => {
-        if (li === 0) return null;
-        const b = keep(device.createBuffer({ size: tabBytes + storeBytes, usage: STORAGE() }));
-        enc.copyBufferToBuffer(lw.tab, 0, b, 0, tabBytes);
-        return b;
-      });
-      device.queue.submit([enc.finish()]);
+      if (useF16) {
+        TF = layers.map((_, li) => (li === 0 ? null : keep(device.createBuffer({ size: Math.max(16, storeBytes), usage: STORAGE() }))));
+      } else {
+        const tabBytes = 32 * (d.nodes - 1) * F;
+        const enc = device.createCommandEncoder();
+        TF = layers.map((lw, li) => {
+          if (li === 0) return null;
+          const b = keep(device.createBuffer({ size: tabBytes + storeBytes, usage: STORAGE() }));
+          enc.copyBufferToBuffer(lw.tab, 0, b, 0, tabBytes);
+          return b;
+        });
+        device.queue.submit([enc.finish()]);
+      }
     }
     layers.forEach((_, li) => {
       const lam = li > 0 ? [model.lambdas.resid[li], model.lambdas.x0[li]] : [0, NT];
@@ -966,30 +984,30 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     let pF, pB, pd;
     if (n >= (useF16 ? 900 : 2000)) { pF = pipes.postFwd4x8; pB = pipes.postBwd4x8; pd = grid(16); }
     else if (n >= 900) { pF = pipes.postFwd2D4; pB = pipes.postBwd2D4; pd = grid(16); }
-    else if (n >= 256) { pF = pipes.postFwd2x4; pB = pipes.postBwd2x4; pd = grid(8); }
-    else if (F === 256 && n >= 128) { pF = pipes.postFwd4; pB = pipes.postBwd4; pd = grid(4); }
+    else if (n >= 64) { pF = pipes.postFwd2x4; pB = pipes.postBwd2x4; pd = grid(8); }
+    else if (n >= 16) { pF = pipes.postFwd2D1; pB = pipes.postBwd2D1; pd = grid(4); }
     else { pF = pipes.postFwd; pB = pipes.postBwd; pd = undefined; }
-    const postUse16 = useF16 && (pF === pipes.postFwd4x8 || pF === pipes.postFwd2x4);
-    const jT = n >= (F === 256 ? 128 : 256) ? 4 : 1;
+    const postUse16 = useF16 && pF !== pipes.postFwd && pF !== pipes.postFwd4;
+    const jT = n >= 48 ? 4 : 1;
     const jF = jT === 4 ? pipes.projFwd4 : pipes.projFwd;
     const jB = sym ? (jT === 4 ? pipes.projBwdSym4 : pipes.projBwdSym) : (jT === 4 ? pipes.projBwd4 : pipes.projBwd);
     const jd = jT > 1 ? grid(jT) : undefined;
-    const hF = pipes.headsFwd2D2 && n >= 300 ? pipes.headsFwd2D2 : pipes.headsFwd2D1 && n >= 96 ? pipes.headsFwd2D1 : pipes.headsFwd;
-    const hFd = pipes.headsFwd2D2 && n >= 300 ? grid(8) : pipes.headsFwd2D1 && n >= 96 ? grid(4) : undefined;
+    const hF = pipes.headsFwd2D2 && n >= 128 ? pipes.headsFwd2D2 : pipes.headsFwd2D1 && n >= 32 ? pipes.headsFwd2D1 : pipes.headsFwd;
+    const hFd = pipes.headsFwd2D2 && n >= 128 ? grid(8) : pipes.headsFwd2D1 && n >= 32 ? grid(4) : undefined;
     const hB = pipes.headsBwd2D4 && n >= 900 ? pipes.headsBwd2D4
-      : pipes.headsBwd2D2 && n >= 300 ? pipes.headsBwd2D2
-      : pipes.headsBwd2D1 && F === 256 && n >= 128 ? pipes.headsBwd2D1 : pipes.headsBwd;
+      : pipes.headsBwd2D2 && n >= 128 ? pipes.headsBwd2D2
+      : pipes.headsBwd2D1 && n >= 32 ? pipes.headsBwd2D1 : pipes.headsBwd;
     const hBd = pipes.headsBwd2D4 && n >= 900 ? grid(16)
-      : pipes.headsBwd2D2 && n >= 300 ? grid(8)
-      : pipes.headsBwd2D1 && F === 256 && n >= 128 ? grid(4) : undefined;
+      : pipes.headsBwd2D2 && n >= 128 ? grid(8)
+      : pipes.headsBwd2D1 && n >= 32 ? grid(4) : undefined;
     const a0F = pairs ? pipes.attn0PairFwd : pipes.attn0Fwd, a0B = pairs ? pipes.attn0PairBwd : pipes.attn0Bwd;
     f.push([a0F, bg(a0F, pairs ? [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].O] : [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].O])]);
     f.push([pF, bg(pF, [per[0].U, buf.X0A, per[0].O, buf.EVZ, postUse16 ? lw[0].post16 : lw[0].post, per[0].XO, per[0].EVO, per[0].SAVE, buf.X0E, buf.EL]), pd]);
     for (let li = 1; li < L; li++) {
       const y = per[li], p = per[li - 1];
-      f.push([jF, bg(jF, [y.U, p.XO, buf.X0E, lw[li].projT, y.X, y.INV, buf.EL]), jd]);
-      f.push([aF, bg(aF, [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O])]);
-      if (sym) f.push([pipes.attnFwdLo, bg(pipes.attnFwdLo, [y.U, tab(li), IDX, P, y.X, y.O])]);
+      f.push([jF, bg(jF, useF16 ? [y.U, p.XO, buf.X0E, lw[li].projT, y.X, y.INV, buf.EL, y.G1] : [y.U, p.XO, buf.X0E, lw[li].projT, y.X, y.INV, buf.EL]), jd]);
+      f.push([aF, bg(aF, useF16 ? [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O, y.G1] : [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O])]);
+      if (sym) f.push([pipes.attnFwdLo, bg(pipes.attnFwdLo, [y.U, tab(li), IDX, P, y.X, y.O, y.G1])]);
       f.push([pF, bg(pF, [y.U, p.XO, y.O, p.EVO, postUse16 ? lw[li].post16 : lw[li].post, y.XO, y.EVO, y.SAVE, buf.X0E, buf.EL]), pd]);
     }
     f.push([hF, bg(hF, [per[0].U, per[L - 1].XO, hF !== pipes.headsFwd && model.heads.hw16 ? model.heads.hw16 : model.heads.hw, buf.HO, buf.HZ]), hFd]);
@@ -1010,8 +1028,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     b.push([pipes.harmonics, bg(pipes.harmonics, [per[0].U, IDX, P, SGA, SG]), wide(n * K)]);
     const useLrSym = n >= 768 && n <= 8192;
     const nbLr = Math.ceil(n / 64), nPairsLr = (nbLr * (nbLr + 1)) / 2;
-    const lrPipe = n >= 1024 ? pipes.lrTile8 : n >= 256 ? pipes.lrSg4 : pipes.lr;
-    const lrDims = n >= 1024 ? grid(16) : n >= 256 ? grid(4) : undefined;
+    const lrPipe = n >= 1024 ? pipes.lrTile8 : n >= 48 ? pipes.lrSg4 : pipes.lr;
+    const lrDims = n >= 1024 ? grid(16) : n >= 48 ? grid(4) : undefined;
     const l = useLrSym ? [
       [pipes.lrPrep, bg(pipes.lrPrep, [buf.LU, buf.HO, buf.PA, buf.QA]), one],
       [pipes.lrSym, bg(pipes.lrSym, [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRP]), [Math.min(nPairsLr, 65535), Math.ceil(nPairsLr / 65535)]],
@@ -1427,17 +1445,14 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   function applyOrder(newPerm) {
     if (!perm && !newPerm) return;
     perm = newPerm;
-    const x0aP = new Float32Array(n * F);
     const paP = new Float32Array(8 * n), zbP = new Uint32Array(n), elP = new Uint32Array(2 * n);
     for (let i = 0; i < n; i++) {
       const oi = perm ? perm[i] : i, e = elem[oi];
-      x0aP.set(x0.subarray(e * F, e * F + F), i * F);
       paP.set(pa.subarray(8 * oi, 8 * oi + 8), 8 * i);
       zbP[i] = z[oi];
       elP[2 * i] = e * NT;
       elP[2 * i + 1] = e;
     }
-    device.queue.writeBuffer(buf.X0A, 0, x0aP);
     device.queue.writeBuffer(buf.PA, 0, paP);
     device.queue.writeBuffer(buf.ZB, 0, zbP);
     device.queue.writeBuffer(buf.EL, 0, elP);
@@ -1486,7 +1501,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       // the first evaluation: rows here size K (and find atoms at one position)
       if (!IDX) rows(x);
       if (debug) { if (perm) applyOrder(null); }
-      else if (!perm && n >= 256) applyOrder(mortonOrder(x));
+      else if (!perm && n >= 64) applyOrder(mortonOrder(x));
       putPositions(x, centroid(x));
       let data;
       for (;;) {
@@ -1544,16 +1559,22 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // drift. Read back: the frames kept (record(step), and `to`): onFrame(step, x, v, energy, kinetic
   // energy). Returns the last frame and its forces. A row that outgrows K (atoms crowding closer):
   // nothing moves from that step on (webgpu-kernels.mjs mdWGSL); wider rows, the same steps again.
-  const md = async (run, onFrame) => {
+  const md = async (run, onFrame, onProgress) => {
     const unlock = await lock();
-    const flight = [];
+    const flight = [], stagePool = [];
+    const takeStage = (need) => {
+      for (let i = 0; i < stagePool.length; i++) {
+        if (stagePool[i].size >= need) return stagePool.splice(i, 1)[0];
+      }
+      return device.createBuffer({ size: need, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    };
     try {
       const { from, to } = run;
       const x0 = Float64Array.from(run.x);
       if (!IDX) rows(x0);
       if (options.mdRows) sizeRows(options.mdRows, 1);
       else if (K < rowWidth(most, MD_HEADROOM)) sizeRows(most, MD_HEADROOM);
-      if (n >= 256) applyOrder(mortonOrder(x0));
+      if (n >= 64) applyOrder(mortonOrder(x0));
       const c = centroid(x0);
       putPositions(x0, c);
       const v4 = new Float32Array(4 * n), am = new Float32Array(4 * n), amU = new Uint32Array(am.buffer);
@@ -1581,8 +1602,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const stepB = [pipes.mdB, group(pipes.mdB, [[0, buf.MU], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST]]), [1, 1]];
       const frameBytes = 64 * n + 32;
       const kept = (s) => s > from && (s === to || run.record(s));
-      // the first submission: about 50 ms at the last evaluation's time (one step for large systems)
-      const perStep = (ms) => Math.max(1, Math.min(2000, Math.round(50 / ms)));
+      // the first submission: about 50 ms at the last evaluation's time (at least four steps)
+      const perStep = (ms) => Math.max(4, Math.min(2000, Math.round(50 / ms)));
       let next = from, per = perStep(evaluate.timing?.total ?? 10), rate = null, since = performance.now(), last = null;
       let widened = 0;
       const submit = () => {
@@ -1590,7 +1611,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const frames = [];
         for (let s = first; s <= end; s++) if (kept(s)) frames.push(s);
         // per frame POS | XL | V | FE | ST; ST at the end
-        const stage = device.createBuffer({ size: frames.length * frameBytes + 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        const stage = takeStage(frames.length * frameBytes + 32);
         const enc = device.createCommandEncoder();
         let pass = enc.beginComputePass(), f = 0;
         for (let s = first; s <= end; s++) {
@@ -1618,8 +1639,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         while (flight.length < 2 && next <= to) submit();
         const b = flight.shift();
         if (!(await b.mapped)) throw Error('The GPU did not return the MD steps.');
-        const data = b.stage.getMappedRange().slice(0);
-        b.stage.destroy();
+        const data = b.stage.getMappedRange().slice(0, b.frames.length * frameBytes + 32);
+        b.stage.unmap();
+        if (stagePool.length < 3) stagePool.push(b.stage); else b.stage.destroy();
         // steps per submission: about 50 ms of GPU work at the rate so far
         const now = performance.now(), ms = (now - since) / (b.end - b.first + 1);
         since = now;
@@ -1648,6 +1670,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           last = { step: b.frames[f], x: xs, v: vs, energy, forces: fs };
           onFrame(last.step, xs, vs, energy, new Float32Array(data, so + 12, 1)[0]);
         }
+        if (!fault && !b.frames.length) onProgress?.(b.end);
         if (fault) {
           // void from the faulty step on: the submission in flight ends first
           for (const q of flight) { await q.mapped; q.stage.destroy(); }
@@ -1664,6 +1687,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       return { ...last, msPerStep: rate, widened };
     } finally {
       for (const q of flight) q.stage.destroy();
+      for (const s of stagePool) s.destroy();
       unlock();
     }
   };
