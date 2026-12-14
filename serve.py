@@ -135,7 +135,7 @@ def calculator(model, atom_count, device, precision):
                            has_aux=True, observables=["partial_charges", "dipole_vec"])
 
 
-def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, progress, precision="mixed", cell=None, on_frame=None):
+def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, progress, precision="mixed", cell=None, on_frame=None, paused_time=None):
     platform, target = choose_device(device, precision)
     t0 = time.perf_counter()
     with precision_context(precision), jax.default_device(target):
@@ -151,7 +151,7 @@ def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, p
             # ASE does not compare atoms.info when deciding whether a result is reusable.
             atoms.calc.reset()
             result = static_or_relax(atoms, task, steps, fmax, progress, on_frame)
-    elapsed_s = time.perf_counter() - t0
+    elapsed_s = max(0.0, time.perf_counter() - t0 - (paused_time() if paused_time else 0.0))
     steps_done = result["frame_steps"][-1] if result.get("frame_steps") else 0
     result["timing"] = {
         "elapsed_s": elapsed_s,
@@ -261,6 +261,7 @@ class JobQueue:
         self.waiting = deque()
         self.records = OrderedDict()
         self.started = {}
+        self.paused_total = {}
         self.changed = Condition()
         Thread(target=self.work, daemon=True, name="so3lr-calculator").start()
 
@@ -282,6 +283,30 @@ class JobQueue:
         with self.changed:
             return self.records.get(job)
 
+    def paused_seconds(self, key):
+        with self.changed:
+            return self.paused_total.get(key, 0.0)
+
+    def pause(self, key):
+        with self.changed:
+            record = self.records.get(key)
+            if record is None:
+                return None
+            if record["status"] == "running":
+                self.records[key] = {**record, "status": "paused"}
+                self.changed.notify_all()
+            return self.records[key]
+
+    def resume(self, key):
+        with self.changed:
+            record = self.records.get(key)
+            if record is None:
+                return None
+            if record["status"] == "paused":
+                self.records[key] = {**record, "status": "running"}
+                self.changed.notify_all()
+            return self.records[key]
+
     def cancel(self, key):
         with self.changed:
             record = self.records.get(key)
@@ -290,8 +315,9 @@ class JobQueue:
             if record["status"] == "queued":
                 self.waiting = deque(entry for entry in self.waiting if entry[0] != key)
                 self.records[key] = {"status": "cancelled"}
-            elif record["status"] == "running":
+            elif record["status"] in ("running", "paused"):
                 self.records[key] = {**record, "status": "cancelling"}
+                self.changed.notify_all()
             return self.records[key]
 
     def publish_frame(self, key, step, positions, cell):
@@ -301,13 +327,16 @@ class JobQueue:
 
     def progress(self, key, step, total):
         with self.changed:
-            status = self.records[key]["status"]
             now = time.perf_counter()
             if step > 0 and key not in self.started:
                 self.started[key] = now
-            elapsed_s = (now - self.started[key]) if key in self.started else 0.0
+            elapsed_s = max(0.0, (now - self.started[key]) - self.paused_total.get(key, 0.0)) if key in self.started else 0.0
             self.records[key] = {**self.records[key], "progress": {"step": step, "total": total, "elapsed_s": elapsed_s}}
-            return status == "cancelling"
+            while self.records[key]["status"] == "paused":
+                paused_at = time.perf_counter()
+                self.changed.wait_for(lambda: self.records[key]["status"] != "paused")
+                self.paused_total[key] = self.paused_total.get(key, 0.0) + (time.perf_counter() - paused_at)
+            return self.records[key]["status"] == "cancelling"
 
     def work(self):
         while True:
@@ -316,13 +345,17 @@ class JobQueue:
                 key, settings = self.waiting.popleft()
                 self.records[key] = {"status": "running"}
                 self.started[key] = time.perf_counter()
+                self.paused_total[key] = 0.0
             try:
-                result = solve(**settings, progress=partial(self.progress, key), on_frame=partial(self.publish_frame, key))
+                result = solve(**settings, progress=partial(self.progress, key),
+                               on_frame=partial(self.publish_frame, key),
+                               paused_time=partial(self.paused_seconds, key))
                 record = {"status": "done", "result": result}
             except Exception as error:
                 record = {"status": "error", "error": str(error) or type(error).__name__}
             with self.changed:
                 self.started.pop(key, None)
+                self.paused_total.pop(key, None)
                 if self.records[key]["status"] == "cancelling" and "result" in record:
                     record["status"] = "cancelled"
                 self.records[key] = record
@@ -366,16 +399,16 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         path = urlsplit(self.path).path
         parts = path.strip("/").split("/")
-        cancel = len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "cancel"
-        if not cancel and path not in ("/api/calculate", "/api/smiles", "/api/analyze"):
+        job_action = parts[3] if len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] in ("cancel", "pause", "resume") else None
+        if not job_action and path not in ("/api/calculate", "/api/smiles", "/api/analyze"):
             return self.reply(404, {"error": "Unknown API endpoint."})
         origin = self.headers.get("Origin")
         if origin and origin != "http://" + self.headers.get("Host", ""):
             return self.reply(403, {"error": "Submit calculations from this local workbench."})
-        if self.headers.get_content_type() != "application/json" and not (cancel and self.headers.get("Content-Length", "0") == "0"):
+        if self.headers.get_content_type() != "application/json" and not (job_action and self.headers.get("Content-Length", "0") == "0"):
             return self.reply(415, {"error": "Send the request as application/json."})
-        if cancel:
-            record = self.server.jobs.cancel(parts[2])
+        if job_action:
+            record = getattr(self.server.jobs, job_action)(parts[2])
             return self.reply(200 if record else 404, record or {"error": "Job no longer available."})
         try:
             length = int(self.headers.get("Content-Length", "0"))

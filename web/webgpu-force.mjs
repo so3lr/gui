@@ -1606,12 +1606,12 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const targetMs = onProgress ? 28 : 50;
       const perStep = (ms) => Math.max(4, Math.min(2000, Math.round(targetMs / ms)));
       let next = from, per = perStep(evaluate.timing?.total ?? 10), rate = null, since = performance.now(), last = null;
-      let widened = 0;
+      let widened = 0, lastStep = from, lastPos = null;
       const submit = () => {
         const first = next, end = Math.min(to, first + per - 1);
         const frames = [];
         for (let s = first; s <= end; s++) if (kept(s)) frames.push(s);
-        const preview = !frames.length && Boolean(onProgress);
+        const preview = Boolean(onProgress) && frames.at(-1) !== end;
         // per frame POS | XL | V | FE | ST; ST at the end (plus POS when streaming live preview)
         const readBytes = frames.length * frameBytes + 32 + (preview ? 16 * n : 0);
         const stage = takeStage(readBytes);
@@ -1633,14 +1633,23 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           if (s < to) dispatch(pass, stepA);
         }
         pass.end();
-        enc.copyBufferToBuffer(buf.ST, 0, stage, frames.length * frameBytes, 32);
-        if (preview) enc.copyBufferToBuffer(buf.POS, 0, stage, 32, 16 * n);
+        const stOffset = frames.length * frameBytes;
+        enc.copyBufferToBuffer(buf.ST, 0, stage, stOffset, 32);
+        if (preview) enc.copyBufferToBuffer(buf.POS, 0, stage, stOffset + 32, 16 * n);
         device.queue.submit([enc.finish()]);
         flight.push({ first, end, frames, preview, readBytes, stage, mapped: stage.mapAsync(GPUMapMode.READ).then(() => true, () => false) });
         next = end + 1;
       };
       while (next <= to || flight.length) {
-        while (flight.length < 2 && next <= to) submit();
+        if (!flight.length && next <= to && run.isPaused?.()) {
+          await run.waitIfPaused(() => onProgress?.(lastStep, lastPos, true));
+          since = performance.now();
+        }
+        while (flight.length < (run.isPaused?.() ? 0 : 2) && next <= to) {
+          submit();
+          if (run.isPaused?.()) break;
+        }
+        if (!flight.length) continue;
         const b = flight.shift();
         if (!(await b.mapped)) throw Error('The GPU did not return the MD steps.');
         const data = b.stage.getMappedRange().slice(0, b.readBytes);
@@ -1672,19 +1681,20 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           }
           if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
           last = { step: b.frames[f], x: xs, v: vs, energy, forces: fs };
+          lastStep = last.step;
+          lastPos = xs;
           onFrame(last.step, xs, vs, energy, new Float32Array(data, so + 12, 1)[0]);
         }
-        if (!fault && !b.frames.length && onProgress) {
-          let xp = null;
-          if (b.preview) {
-            const hi = new Float32Array(data, 32, 4 * n);
-            xp = new Float64Array(3 * n);
-            for (let i = 0; i < n; i++) {
-              const oi = perm ? perm[i] : i;
-              for (let a = 0; a < 3; a++) xp[3 * oi + a] = hi[4 * i + a] + c[a];
-            }
+        if (!fault && b.preview) {
+          const hi = new Float32Array(data, b.frames.length * frameBytes + 32, 4 * n);
+          const xp = new Float64Array(3 * n);
+          for (let i = 0; i < n; i++) {
+            const oi = perm ? perm[i] : i;
+            for (let a = 0; a < 3; a++) xp[3 * oi + a] = hi[4 * i + a] + c[a];
           }
-          onProgress(b.end, xp);
+          lastStep = b.end;
+          lastPos = xp;
+          if (!b.frames.length) onProgress(b.end, xp);
         }
         if (fault) {
           // void from the faulty step on: the submission in flight ends first
