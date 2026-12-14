@@ -533,19 +533,22 @@ function liveTimingText(elapsedS,stepsDone,atoms) {
   if(stepsDone>0 && atoms>0)parts.push(formatPace(elapsedS/(atoms*stepsDone))+' s/atom/step');
   return parts.join(' · ');
 }
+function frameView(data,index) {
+  const coords=data.frames[index], vector=data.dipoles_debye?.[index];
+  const cell=data.cells?.[index]??molecule.cell;
+  const stabilize=molecule.id==='ala15_folded'||data.analysis?.peptide?.residue_count===15;
+  return stabilize?{...alignedView(coords,data.frames[0],molecule.elements,vector),cell}
+    :{positions:visiblePositions(molecule,coords,cell),vector,cell};
+}
 function changeFrame(index) {
   const data=shown.result;
   byId('scrub').value=index;
   const vector=data.dipoles_debye?.[index];
   byId('dipole-control').hidden=!vector;
   byId('dipole-label').textContent=vector?'Dipole · '+Math.hypot(...vector).toFixed(2)+' D':'Dipole';
-  const coords=data.frames[index];
-  const cell=data.cells?.[index]??molecule.cell;
-  const stabilize=molecule.id==='ala15_folded'||data.analysis?.peptide?.residue_count===15;
-  const view=stabilize?alignedView(coords,data.frames[0],molecule.elements,vector)
-    :{positions:visiblePositions(molecule,coords,cell),vector};
+  const view=frameView(data,index);
   const classes=calm?.entry===shown?calm.codes[index]:null;
-  scene.positions(view.positions,byId('dipole-toggle').checked?view.vector:null,focusIndices?null:cell,classes);
+  scene.positions(view.positions,byId('dipole-toggle').checked?view.vector:null,focusIndices?null:view.cell,classes);
   byId('secondary').title=classes?'Secondary structure (DSSP), smoothed over neighbouring frames for playback':'Secondary structure of this frame (DSSP)';
   analysis.frame(index);
   const step=data.frame_steps?.[index]??index, last=data.frame_steps?.at(-1)??(data.frames.length-1);
@@ -888,18 +891,37 @@ const zone=byId('filezone');zone.ondragover=e=>{e.preventDefault();zone.classLis
 document.addEventListener('visibilitychange',()=>{if(document.hidden && playback)haltPlayback();});
 byId('scrub').oninput=e=>{haltPlayback();changeFrame(Number(e.target.value));};
 byId('animate').onclick=()=>{
-  if(playback)return haltPlayback();
-  const end=shown.result.frames.length-1;
+  if(playback){haltPlayback();changeFrame(+byId('scrub').value);return;}
+  const data=shown.result, end=data.frames.length-1;
   if(+byId('scrub').value>=end)changeFrame(0);
   byId('animate').replaceChildren(glyph('pause'));byId('animate').setAttribute('aria-label','Pause trajectory');byId('animate').title='Pause trajectory';
   const scrub=byId('scrub'), speed=byId('playback-speed');
   let position=Number(scrub.value), previous=performance.now();
+  let cachedIdx=-1, viewA=null, viewB=null, blended=null;
   function advance(now) {
     position+=Math.max(0,now-previous)*30*Number(speed.value)/1000;
     previous=now;
     const index=Math.min(end,Math.floor(position));
     if(index!==Number(scrub.value))changeFrame(index);
-    if(index===end)haltPlayback();
+    const alpha=position-index;
+    if(index<end && alpha>0.001 && !data.cells && !molecule.cell){
+      if(cachedIdx!==index){
+        viewA=cachedIdx+1===index && viewB?viewB:frameView(data,index);
+        viewB=frameView(data,index+1);
+        cachedIdx=index;
+      }
+      const pA=viewA.positions, pB=viewB.positions, n=pA.length, w=1-alpha;
+      if(!blended || blended.length!==n)blended=Array.from({length:n},()=>[0,0,0]);
+      for(let i=0;i<n;i++){
+        const a=pA[i], b=pB[i], dst=blended[i];
+        dst[0]=w*a[0]+alpha*b[0]; dst[1]=w*a[1]+alpha*b[1]; dst[2]=w*a[2]+alpha*b[2];
+      }
+      const showDipole=byId('dipole-toggle').checked && viewA.vector && viewB.vector;
+      const vec=showDipole?[0,1,2].map(k=>w*viewA.vector[k]+alpha*viewB.vector[k]):null;
+      const classes=calm?.entry===shown?calm.codes[index]:null;
+      scene.positions(blended,vec,null,classes,true);
+    }
+    if(index===end){changeFrame(end);haltPlayback();}
     else playback=requestAnimationFrame(advance);
   }
   playback=requestAnimationFrame(advance);

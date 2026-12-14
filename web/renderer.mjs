@@ -64,32 +64,49 @@ function molecularFrame(elements, coords) {
   return [horizontal,vertical,cross(horizontal,vertical)];
 }
 
-// Bonded pairs [i, j] (j < i) by a grid of cells as wide as the longest possible bond: the
-// renderer calls this for every frame drawn, and structures reach thousands of atoms.
+// Bonded pairs [i, j] (j < i) by an integer-keyed grid of cells as wide as the longest possible
+// bond: allocation-free spatial hashing keeps per-frame redraws smooth.
 export function neighbors(elements, coords) {
   const links = [], n = coords.length;
   if (n < 2) return links;
-  const radii = elements.map(bondRadius);
-  const size = 2.38*Math.max(...radii);
-  const lo = [0,1,2].map(k => Math.min(...coords.map(p => p[k])));
-  const key = p => [0,1,2].map(k => Math.floor((p[k]-lo[k])/size));
-  const cells = new Map(), at = coords.map(key);
-  at.forEach((c,i) => {
-    const id = c.join();
-    if (!cells.has(id)) cells.set(id, []);
-    cells.get(id).push(i);
-  });
-  for (let i=0; i<n; i++) {
-    const [a,b,c] = at[i], p = coords[i];
-    for (let x=a-1; x<=a+1; x++) for (let y=b-1; y<=b+1; y++) for (let z=c-1; z<=c+1; z++) {
-      const members = cells.get(x+','+y+','+z);
-      if (!members) continue;
-      for (const j of members) {
+  const rad = new Float64Array(n);
+  let maxR = 0;
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const r = bondRadius(elements[i]);
+    rad[i] = r;
+    if (r > maxR) maxR = r;
+    const p = coords[i];
+    if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0];
+    if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
+    if (p[2] < z0) z0 = p[2]; if (p[2] > z1) z1 = p[2];
+  }
+  const inv = 1 / (2.38 * maxR || 1);
+  const nx = Math.floor((x1 - x0) * inv) + 1, ny = Math.floor((y1 - y0) * inv) + 1, nz = Math.floor((z1 - z0) * inv) + 1;
+  const nc = nx * ny * nz, sparse = nc > 8 * n + 4096;
+  const first = sparse ? new Map() : new Int32Array(nc).fill(-1), next = new Int32Array(n);
+  const cx = new Int32Array(n), cy = new Int32Array(n), cz = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = coords[i];
+    const a = Math.floor((p[0] - x0) * inv), b = Math.floor((p[1] - y0) * inv), c = Math.floor((p[2] - z0) * inv);
+    cx[i] = a; cy[i] = b; cz[i] = c;
+    const id = (a * ny + b) * nz + c;
+    if (sparse) { next[i] = first.get(id) ?? -1; first.set(id, i); }
+    else { next[i] = first[id]; first[id] = i; }
+  }
+  for (let i = 0; i < n; i++) {
+    const a = cx[i], b = cy[i], c = cz[i], p = coords[i], ri = rad[i];
+    const xl = a > 0 ? a - 1 : 0, xh = a + 1 < nx ? a + 1 : nx - 1;
+    const yl = b > 0 ? b - 1 : 0, yh = b + 1 < ny ? b + 1 : ny - 1;
+    const zl = c > 0 ? c - 1 : 0, zh = c + 1 < nz ? c + 1 : nz - 1;
+    for (let x = xl; x <= xh; x++) for (let y = yl; y <= yh; y++) for (let z = zl; z <= zh; z++) {
+      const id = (x * ny + y) * nz + z;
+      for (let j = sparse ? (first.get(id) ?? -1) : first[id]; j >= 0; j = next[j]) {
         if (j >= i) continue;
-        const cutoff = 1.19*(radii[i]+radii[j]);
-        const dx = p[0]-coords[j][0], dy = p[1]-coords[j][1], dz = p[2]-coords[j][2];
-        const d2 = dx*dx+dy*dy+dz*dz;
-        if (d2 > 0.25*0.25 && d2 <= cutoff*cutoff) links.push([i,j]);
+        const cutoff = 1.19 * (ri + rad[j]);
+        const q = coords[j], dx = p[0] - q[0], dy = p[1] - q[1], dz = p[2] - q[2];
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > 0.0625 && d2 <= cutoff * cutoff) links.push([i, j]);
       }
     }
   }
@@ -184,7 +201,19 @@ function catmull(p0,p1,p2,p3,t) {
   const t2=t*t, t3=t2*t;
   return [0,1,2].map(k=>0.5*(2*p1[k]+(p2[k]-p0[k])*t+(2*p0[k]-5*p1[k]+4*p2[k]-p3[k])*t2+(3*p1[k]-p0[k]-3*p2[k]+p3[k])*t3));
 }
+const ringTrig = new Map();
+function trigTable(K) {
+  let tab = ringTrig.get(K);
+  if (!tab) {
+    const cos = new Float64Array(K), sin = new Float64Array(K);
+    for (let j = 0; j < K; j++) { cos[j] = Math.cos((2 * Math.PI * j) / K); sin[j] = Math.sin((2 * Math.PI * j) / K); }
+    tab = { cos, sin };
+    ringTrig.set(K, tab);
+  }
+  return tab;
+}
 function cartoon(protein, P, codes, S, K, coil=sections.C[0]) {
+  const { cos: cosT, sin: sinT } = trigTable(K);
   const section=c=>c==='C'||c==='T'?[coil,coil]:sections[c];
   const tubes=[];
   let offset=0;
@@ -241,9 +270,9 @@ function cartoon(protein, P, codes, S, K, coil=sections.C[0]) {
       const D=unit(minus(q.D,scale(T,inner(q.D,T)))), N=cross(T,D);
       const points=[], normals=[];
       for (let j=0;j<K;j++) {
-        const c=Math.cos(2*Math.PI*j/K), s2=Math.sin(2*Math.PI*j/K);
-        points.push(plus(q.X,plus(scale(D,q.a*c),scale(N,q.b*s2))));
-        normals.push(unit(plus(scale(D,q.b*c),scale(N,q.a*s2))));
+        const c=cosT[j], s2=sinT[j];
+        points.push([q.X[0]+D[0]*q.a*c+N[0]*q.b*s2, q.X[1]+D[1]*q.a*c+N[1]*q.b*s2, q.X[2]+D[2]*q.a*c+N[2]*q.b*s2]);
+        normals.push(unit([D[0]*q.b*c+N[0]*q.a*s2, D[1]*q.b*c+N[1]*q.a*s2, D[2]*q.b*c+N[2]*q.a*s2]));
       }
       return {points,normals,T,color:cartoonColor(q.color),back:q.back};
     });
@@ -268,7 +297,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
   let camera=identity, dipole=null, cell=null, corners=[], outside=[];
   // the protein found at load (null without one, or with a cell), its links, and per frame
   // its DSSP codes and cartoon
-  let protein=null, topology=[], codes=null, tubes=null, fresh=false;
+  let protein=null, pureProtein=false, linksDirty=false, topology=[], codes=null, tubes=null, fresh=false;
   // classes the caller gives for this frame (a smoothed trajectory), in place of its own DSSP
   let given=null;
   // the background far atoms fade toward
@@ -280,17 +309,23 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
   // ball and stick.
   const shown=i=>drawn()!=='cartoon'||protein.role[i]===0;
   const radiusAt=i=>radius(elements[i],drawn()==='cartoon'?'ball':mode);
-  function current(coords) {
+  function current(coords, keepLinks=false) {
     if(cell){
       const view=cellGeometry(cell,coords,elements,bondRadius,elements.length<=2500);
       sketch=view.points.map(convert); corners=view.corners.map(convert);links=view.links;
       outside=view.outside.map(([a,b,i])=>[convert(a),convert(b),i]);
+      linksDirty=false;
     }else{
       // A gas-phase trajectory can translate as a whole. Center the current frame
       // for display while preserving its Cartesian coordinates for analysis/export.
       origin=[0,1,2].map(i=>coords.reduce((sum,p)=>sum+p[i],0)/coords.length);
       sketch=coords.map(convert); corners=[];outside=[];
-      links=elements.length<=2500?neighbors(elements,sketch):[];
+      if (drawn()==='cartoon' && pureProtein) {
+        links=[];linksDirty=true;
+      } else if (!keepLinks) {
+        links=elements.length<=2500?neighbors(elements,sketch):[];
+        linksDirty=false;
+      }
     }
     fresh=true;tubes=null;
   }
@@ -506,6 +541,8 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
     if(cell)origin=lattice(cell).cart([.5,.5,.5]);
     topology=cell?[]:neighbors(elements,coords);
     protein=cell?null:findBackbone(elements,topology);
+    const otherSet=new Set(elements.filter((_,i)=>!protein?.role[i]));
+    pureProtein=Boolean(protein) && otherSet.size===0;
     codes=null;fog=null;given=null;
     if (protein) loadDssp().then(()=>{if(!disposed){fresh=true;tubes=null;draw();}}).catch(()=>{});
     current(coords);
@@ -513,13 +550,13 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
     picked=hover=null;dipole=null;
     reset();
     // the elements of the atoms the cartoon still draws: those outside the protein
-    return {residues:protein?.residues??0, otherElements:new Set(elements.filter((_,i)=>!protein?.role[i]))};
+    return {residues:protein?.residues??0, otherElements:otherSet};
   }
-  function positions(coords, vector=null, nextCell=cell, classes=null) {
+  function positions(coords, vector=null, nextCell=cell, classes=null, keepLinks=false) {
     cell=nextCell;dipole=vector;given=classes;
     if(cell)origin=lattice(cell).cart([.5,.5,.5]);
     if (coords.length!==elements.length) throw new Error('The atom count changed between frames.');
-    current(coords);
+    current(coords, keepLinks);
     draw();
   }
   // DSSP codes of each frame (coordinates as given to load), or null without a protein
@@ -531,7 +568,12 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
   }
   function style(name) {
     if (!['ball','sticks','space','wire','points','cartoon'].includes(name)) return;
-    mode=name;draw();
+    mode=name;
+    if (linksDirty && drawn()!=='cartoon' && !cell && sketch.length) {
+      links=elements.length<=2500?neighbors(elements,sketch):[];
+      linksDirty=false;
+    }
+    draw();
   }
   function zoom(amount) {
     if (!(amount>0) || !Number.isFinite(amount)) return;

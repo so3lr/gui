@@ -144,11 +144,11 @@ export async function simulate(structure, config, onFrame) {
     if (stepStart !== null) lastProgress = now;
     onFrame(step, frame, stepStart !== null && step > 0 ? (now - stepStart) / 1000 : undefined);
   }
-  const reportProgress = (s) => {
+  const reportProgress = (s, xp) => {
     const now = performance.now();
-    if (stepStart !== null && s > 0 && now - lastProgress >= 120) {
+    if (stepStart !== null && s > 0 && now - lastProgress >= 28) {
       lastProgress = now;
-      onFrame(s, null, (now - stepStart) / 1000);
+      onFrame(s, xp ? triples(xp) : null, (now - stepStart) / 1000);
     }
   };
   if (config.task === 'md') {

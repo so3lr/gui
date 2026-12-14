@@ -1602,16 +1602,19 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const stepB = [pipes.mdB, group(pipes.mdB, [[0, buf.MU], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST]]), [1, 1]];
       const frameBytes = 64 * n + 32;
       const kept = (s) => s > from && (s === to || run.record(s));
-      // the first submission: about 50 ms at the last evaluation's time (at least four steps)
-      const perStep = (ms) => Math.max(4, Math.min(2000, Math.round(50 / ms)));
+      // interactive UI runs use ~28 ms submissions (~35 Hz live preview); headless batches use ~50 ms
+      const targetMs = onProgress ? 28 : 50;
+      const perStep = (ms) => Math.max(4, Math.min(2000, Math.round(targetMs / ms)));
       let next = from, per = perStep(evaluate.timing?.total ?? 10), rate = null, since = performance.now(), last = null;
       let widened = 0;
       const submit = () => {
         const first = next, end = Math.min(to, first + per - 1);
         const frames = [];
         for (let s = first; s <= end; s++) if (kept(s)) frames.push(s);
-        // per frame POS | XL | V | FE | ST; ST at the end
-        const stage = takeStage(frames.length * frameBytes + 32);
+        const preview = !frames.length && Boolean(onProgress);
+        // per frame POS | XL | V | FE | ST; ST at the end (plus POS when streaming live preview)
+        const readBytes = frames.length * frameBytes + 32 + (preview ? 16 * n : 0);
+        const stage = takeStage(readBytes);
         const enc = device.createCommandEncoder();
         let pass = enc.beginComputePass(), f = 0;
         for (let s = first; s <= end; s++) {
@@ -1631,15 +1634,16 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         }
         pass.end();
         enc.copyBufferToBuffer(buf.ST, 0, stage, frames.length * frameBytes, 32);
+        if (preview) enc.copyBufferToBuffer(buf.POS, 0, stage, 32, 16 * n);
         device.queue.submit([enc.finish()]);
-        flight.push({ first, end, frames, stage, mapped: stage.mapAsync(GPUMapMode.READ).then(() => true, () => false) });
+        flight.push({ first, end, frames, preview, readBytes, stage, mapped: stage.mapAsync(GPUMapMode.READ).then(() => true, () => false) });
         next = end + 1;
       };
       while (next <= to || flight.length) {
         while (flight.length < 2 && next <= to) submit();
         const b = flight.shift();
         if (!(await b.mapped)) throw Error('The GPU did not return the MD steps.');
-        const data = b.stage.getMappedRange().slice(0, b.frames.length * frameBytes + 32);
+        const data = b.stage.getMappedRange().slice(0, b.readBytes);
         b.stage.unmap();
         if (stagePool.length < 3) stagePool.push(b.stage); else b.stage.destroy();
         // steps per submission: about 50 ms of GPU work at the rate so far
@@ -1670,7 +1674,18 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           last = { step: b.frames[f], x: xs, v: vs, energy, forces: fs };
           onFrame(last.step, xs, vs, energy, new Float32Array(data, so + 12, 1)[0]);
         }
-        if (!fault && !b.frames.length) onProgress?.(b.end);
+        if (!fault && !b.frames.length && onProgress) {
+          let xp = null;
+          if (b.preview) {
+            const hi = new Float32Array(data, 32, 4 * n);
+            xp = new Float64Array(3 * n);
+            for (let i = 0; i < n; i++) {
+              const oi = perm ? perm[i] : i;
+              for (let a = 0; a < 3; a++) xp[3 * oi + a] = hi[4 * i + a] + c[a];
+            }
+          }
+          onProgress(b.end, xp);
+        }
         if (fault) {
           // void from the faulty step on: the submission in flight ends first
           for (const q of flight) { await q.mapped; q.stage.destroy(); }
