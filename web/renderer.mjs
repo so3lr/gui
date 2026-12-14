@@ -284,7 +284,7 @@ function cartoon(protein, P, codes, S, K, coil=sections.C[0]) {
 export function createScene(canvas, {onSelect,onSecondary,interactive=true,insets=null}={}) {
   const ctx=canvas.getContext('2d', {alpha:true});
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
-  let picked=null, hover=null, mode='ball', baseZoom=1, factor=1, disposed=false, dots=[];
+  let picked=null, hover=null, mode='ball', factor=1, disposed=false, dots=[];
   const initialCamera=compose(quaternion([0,0,1],0.25),compose(quaternion([0,1,0],0.3),quaternion([1,0,0],-0.9)));
   // the view reset returns to: tilted from the molecule's own frame, or the coordinates' axes as given
   let home=initialCamera;
@@ -297,7 +297,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
   let camera=identity, dipole=null, cell=null, corners=[], outside=[];
   // the protein found at load (null without one, or with a cell), its links, and per frame
   // its DSSP codes and cartoon
-  let protein=null, pureProtein=false, linksDirty=false, topology=[], codes=null, tubes=null, fresh=false;
+  let protein=null, pureProtein=false, cartoonGuides=null, covered=null, linksDirty=false, topology=[], codes=null, tubes=null, fresh=false;
   // classes the caller gives for this frame (a smoothed trajectory), in place of its own DSSP
   let given=null;
   // the background far atoms fade toward
@@ -309,6 +309,10 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
   // ball and stick.
   const shown=i=>drawn()!=='cartoon'||protein.role[i]===0;
   const radiusAt=i=>radius(elements[i],drawn()==='cartoon'?'ball':mode);
+  const boundPoints=pts=>drawn()==='cartoon'&&cartoonGuides?.length?cartoonGuides.map(i=>pts[i]):pts;
+  const boundPad=()=>drawn()==='cartoon'&&protein
+    ?Math.max(1.45,coil,cartoonGuides.reduce((n,i)=>protein.role[i]===0?Math.max(n,radiusAt(i)):n,0))
+    :sketch.reduce((n,_,i)=>Math.max(n,radiusAt(i)),0);
   function current(coords, keepLinks=false) {
     if(cell){
       const view=cellGeometry(cell,coords,elements,bondRadius,elements.length<=2500);
@@ -359,13 +363,22 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
     let box;
     if(cell)box=extend(null,corners,focal,0.5);
     else{
-      span=extend(extend(span,reference,focal),sketch,focal);
-      const pad=sketch.reduce((n,_,i)=>Math.max(n,radiusAt(i)),0);
+      span=extend(extend(span,boundPoints(reference),focal),boundPoints(sketch),focal);
+      const pad=boundPad();
       box={left:span.left-pad,right:span.right+pad,bottom:span.bottom-pad,top:span.top+pad};
     }
-    edges??=insets?.()??{top:0,bottom:0};
-    const above=Math.min(edges.top,h*.3), below=Math.min(edges.bottom,h*.3), room=h-above-below;
-    const size=factor*Math.min(w*(interactive?.86:.9)/(box.right-box.left), room*(interactive?.94:.84)/(box.top-box.bottom));
+    edges??=insets?.()??{top:0,bottom:0,camWidth:0};
+    const boxW=Math.max(1e-3,box.right-box.left), boxH=Math.max(1e-3,box.top-box.bottom);
+    const above=interactive?Math.min(edges.top,h*.3):0;
+    const floorPad=interactive?14:0, camBelow=interactive?Math.min(edges.bottom,h*.3):0;
+    const fillW=interactive?.9:.9, fillH=interactive?.93:.84;
+    let baseSize=Math.min(65, w*fillW/boxW, Math.max(1,h-above-floorPad)*fillH/boxH);
+    let below=floorPad;
+    if (interactive && edges.camWidth>0 && w/2+0.5*boxW*baseSize > w-edges.camWidth) {
+      below=camBelow;
+      baseSize=Math.min(65, w*fillW/boxW, Math.max(1,h-above-below)*fillH/boxH);
+    }
+    const size=factor*baseSize, room=h-above-below;
     const ox=w/2-(box.left+box.right)*size/2, oy=above+room/2+(box.bottom+box.top)*size/2;
     dots=[];
     sketch.forEach((p,i) => {
@@ -505,8 +518,9 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
   // the cartoon's coil tube, so a chain that loses its helices still reads as a cartoon.
   // the perspective, from the first frame's reach
   function depth() {
-    const bounds=cell?corners:reference;
-    const extent=bounds.reduce((n,p,i) => Math.max(n,Math.hypot(...p)+(cell?0.5:radiusAt(i))),1);
+    const bounds=cell?corners:boundPoints(reference);
+    const pad=cell?0.5:boundPad();
+    const extent=bounds.reduce((n,p) => Math.max(n,Math.hypot(...p)+pad),1);
     return {extent,focal:Math.max(6,extent*5.5)};
   }
   // a box (home orientation, in perspective) grown to hold the points, each of radius r
@@ -519,32 +533,41 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
     }
     return box;
   }
+  function fitCovered() {
+    if(!covered || cell || !reference.length)return;
+    const kept=origin, {focal}=depth();
+    for(const coords of covered){
+      if(coords.length!==elements.length)continue;
+      origin=[0,1,2].map(i=>coords.reduce((sum,p)=>sum+p[i],0)/coords.length);
+      span=extend(span,boundPoints(coords).map(convert),focal);
+    }
+    origin=kept;
+  }
   // frames to be shown (positions as they will be given), so their playback keeps one zoom
   function cover(frames) {
     if(cell || !reference.length)return;
-    const kept=origin, {focal}=depth();
-    for(const coords of frames){
-      if(coords.length!==elements.length)continue;
-      origin=[0,1,2].map(i=>coords.reduce((sum,p)=>sum+p[i],0)/coords.length);
-      span=extend(span,coords.map(convert),focal);
-    }
-    origin=kept;draw();
+    covered=frames;
+    fitCovered();
+    draw();
   }
-  function load(nextElements, coords, nextCell=null, {given=false, coil:coilRadius=null, zoom:initialZoom=1}={}) {
+  function load(nextElements, coords, nextCell=null, {given=false, coil:coilRadius=null}={}) {
     if (nextElements.length!==coords.length) throw new Error('Expected one position per atom.');
     elements=Array.from(nextElements);
     cell=nextCell;
     basis=cell || given || elements.length>2500?[[1,0,0],[0,1,0],[0,0,1]]:molecularFrame(elements,coords);
     home=given?identity:initialCamera;
     coil=coilRadius??sections.C[0];
-    baseZoom=initialZoom>0 && Number.isFinite(initialZoom)?initialZoom:1;
     origin=[0,1,2].map(i=>coords.reduce((s,p)=>s+p[i],0)/(coords.length || 1));
     if(cell)origin=lattice(cell).cart([.5,.5,.5]);
     topology=cell?[]:neighbors(elements,coords);
     protein=cell?null:findBackbone(elements,topology);
+    cartoonGuides=protein?[
+      ...protein.chains.flatMap(c=>[c.head,...c.residues.map(r=>r.ca),c.tail].filter(i=>i!=null)),
+      ...elements.map((_,i)=>i).filter(i=>protein.role[i]===0),
+    ]:null;
     const otherSet=new Set(elements.filter((_,i)=>!protein?.role[i]));
     pureProtein=Boolean(protein) && otherSet.size===0;
-    codes=null;fog=null;given=null;
+    codes=null;fog=null;given=null;covered=null;
     if (protein) loadDssp().then(()=>{if(!disposed){fresh=true;tubes=null;draw();}}).catch(()=>{});
     current(coords);
     reference=sketch;span=null;edges=null;
@@ -569,7 +592,9 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
   }
   function style(name) {
     if (!['ball','sticks','space','wire','points','cartoon'].includes(name)) return;
+    const wasCartoon=drawn()==='cartoon';
     mode=name;
+    if ((drawn()==='cartoon')!==wasCartoon) { span=null; fitCovered(); }
     if (linksDirty && drawn()!=='cartoon' && !cell && sketch.length) {
       links=elements.length<=2500?neighbors(elements,sketch):[];
       linksDirty=false;
@@ -581,7 +606,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
     factor=Math.max(.22,Math.min(6,factor*amount)); draw();
   }
   function reset() {
-    camera=home; factor=baseZoom; draw();
+    camera=home; factor=1; draw();
   }
   function at(x,y) {
     let index=null, nearest=-Infinity;

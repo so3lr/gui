@@ -89,9 +89,11 @@ mountGlyphs();
 const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary,
   // the heading (title, formula, display style) and the camera buttons lie over the canvas edges
   insets(){
-    const c=byId('structure').getBoundingClientRect(), below=el=>el.getBoundingClientRect().bottom-c.top;
-    const top=Math.max(0,below(byId('structure-title')),below(byId('molecular-info')),below(byId('mode').closest('label')));
-    return {top:top+8,bottom:Math.max(0,c.bottom-document.querySelector('.camera').getBoundingClientRect().top)+8};
+    const c=byId('structure').getBoundingClientRect(), box=el=>el.getBoundingClientRect();
+    const top=Math.max(0,box(byId('structure-title')).bottom-c.top,box(byId('molecular-info')).bottom-c.top,
+      box(byId('mode').closest('label')).bottom-c.top);
+    const cam=box(document.querySelector('.camera'));
+    return {top:top+10,bottom:Math.max(0,c.bottom-cam.top)+10,camWidth:Math.max(0,c.right-cam.left)+12};
   }});
 // Residues in each helix class of the frame shown, in the cartoon's colours; both classes stay
 // listed when a frame has none.
@@ -339,7 +341,7 @@ function displayStructure(entry,fresh=false){
   const cell=focusIndices?null:entry.cell;
   byId('cell-info').hidden=!entry.cell;
   byId('cell-info').textContent=focusIndices?(entry.focus_label??'Solute')+' · '+elements.length.toLocaleString()+' of '+entry.elements.length.toLocaleString()+' atoms':'Unit cell · periodic in 3D';
-  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil,zoom:focusIndices?1:entry.zoom}),residues=loaded.residues;
+  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil}),residues=loaded.residues;
   otherElements=loaded.otherElements;
   // above 2,500 atoms only points and the cartoon draw quickly enough
   for(const option of mode.options)option.disabled=option.value==='cartoon'?residues<10:large&&option.value!=='points';
@@ -1064,7 +1066,7 @@ async function initialize(){
     // the opening page: Ala15 to the left of that pair, three runs side by side (index.html
     // preloads this recording)
     const trio=core.find(s=>s.id==='polyala_trio');
-    if(trio)Object.assign(trio,{recording:'polyala-trio.recording.gz',default_task:'md',view:'as-given',cartoon_coil:.6,zoom:1.26});
+    if(trio)Object.assign(trio,{recording:'polyala-trio.recording.gz',default_task:'md',view:'as-given',cartoon_coil:.6});
     const landing=trio??folded;
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; calculations on it keep the size limits
