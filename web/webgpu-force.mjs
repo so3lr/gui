@@ -1559,7 +1559,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // drift. Read back: the frames kept (record(step), and `to`): onFrame(step, x, v, energy, kinetic
   // energy). Returns the last frame and its forces. A row that outgrows K (atoms crowding closer):
   // nothing moves from that step on (webgpu-kernels.mjs mdWGSL); wider rows, the same steps again.
-  const md = async (run, onFrame) => {
+  const md = async (run, onFrame, onProgress) => {
     const unlock = await lock();
     const flight = [], stagePool = [];
     const takeStage = (need) => {
@@ -1670,6 +1670,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           last = { step: b.frames[f], x: xs, v: vs, energy, forces: fs };
           onFrame(last.step, xs, vs, energy, new Float32Array(data, so + 12, 1)[0]);
         }
+        if (!fault && !b.frames.length) onProgress?.(b.end);
         if (fault) {
           // void from the faulty step on: the submission in flight ends first
           for (const q of flight) { await q.mapped; q.stage.destroy(); }

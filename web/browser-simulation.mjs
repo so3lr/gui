@@ -128,6 +128,8 @@ export async function simulate(structure, config, onFrame) {
     state = await evaluate(x);
   result.force_backend = backends[state.engine];
   const firstEngine = state.engine;
+  let stepStart = null,
+    lastProgress = 0;
   function record(ke) {
     const frame = triples(x);
     result.frames.push(frame);
@@ -138,8 +140,17 @@ export async function simulate(structure, config, onFrame) {
       result.kinetic_energies.push(ke);
       result.temperatures.push((2 * ke) / ((x.length - 3) * kB));
     }
-    onFrame(step, frame);
+    const now = stepStart !== null ? performance.now() : 0;
+    if (stepStart !== null) lastProgress = now;
+    onFrame(step, frame, stepStart !== null && step > 0 ? (now - stepStart) / 1000 : undefined);
   }
+  const reportProgress = (s) => {
+    const now = performance.now();
+    if (stepStart !== null && s > 0 && now - lastProgress >= 120) {
+      lastProgress = now;
+      onFrame(s, null, (now - stepStart) / 1000);
+    }
+  };
   if (config.task === 'md') {
     const velocity = new Float64Array(x.length);
     const dt = config.timestep * fsInAseUnits,
@@ -198,6 +209,7 @@ export async function simulate(structure, config, onFrame) {
     // kept; should it stop, the steps go on here from the last frame
     let from = 0;
     const gpu = state.engine === 'webgpu' && config.gpuLoop !== false && config.steps > 0 ? await forces.webgpu() : null;
+    stepStart = performance.now();
     if (gpu) {
       try {
         const last = await gpu.md({
@@ -209,7 +221,7 @@ export async function simulate(structure, config, onFrame) {
           step = from = s;
           state = { energy, forces: state.forces, engine: 'webgpu' };
           record(ke);
-        });
+        }, reportProgress);
         state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
         result.md.engine = 'webgpu';
       } catch (error) {
@@ -231,19 +243,36 @@ export async function simulate(structure, config, onFrame) {
       state = await evaluate(x);
       kick();
       if (step % stride === 0 || step === config.steps) record(kinetic());
+      else reportProgress(step);
     }
+    const elapsed_s = (performance.now() - stepStart) / 1000;
+    result.timing = {
+      elapsed_s,
+      steps: config.steps,
+      atoms: z.length,
+      s_per_atom_step: config.steps > 0 ? elapsed_s / (z.length * config.steps) : null,
+    };
     result.velocities = triples(velocity);
   } else {
     const advance = lbfgsStep();
     const stride = Math.ceil(config.steps / maxFrames);
     record();
+    stepStart = performance.now();
     while (step < config.steps && maxNorm(state.forces) > config.fmax) {
       advance(x, state.forces);
       state = await evaluate(x);
       step++;
       if (step % stride === 0) record();
+      else reportProgress(step);
     }
+    const elapsed_s = (performance.now() - stepStart) / 1000;
     if (result.frame_steps.at(-1) !== step) record();
+    result.timing = {
+      elapsed_s,
+      steps: step,
+      atoms: z.length,
+      s_per_atom_step: step > 0 ? elapsed_s / (z.length * step) : null,
+    };
     result.converged = maxNorm(state.forces) <= config.fmax;
     result.optimizer = 'LBFGS';
   }

@@ -11,6 +11,7 @@ from pathlib import Path
 from queue import Full
 from secrets import randbelow
 from threading import Condition, Thread
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -136,6 +137,7 @@ def calculator(model, atom_count, device, precision):
 
 def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, progress, precision="mixed", cell=None, on_frame=None):
     platform, target = choose_device(device, precision)
+    t0 = time.perf_counter()
     with precision_context(precision), jax.default_device(target):
         if cell is not None:
             result = run_periodic(elements, coordinates, cell, model=model, precision=precision,
@@ -149,6 +151,14 @@ def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, p
             # ASE does not compare atoms.info when deciding whether a result is reusable.
             atoms.calc.reset()
             result = static_or_relax(atoms, task, steps, fmax, progress, on_frame)
+    elapsed_s = time.perf_counter() - t0
+    steps_done = result["frame_steps"][-1] if result.get("frame_steps") else 0
+    result["timing"] = {
+        "elapsed_s": elapsed_s,
+        "steps": steps_done,
+        "atoms": len(elements),
+        "s_per_atom_step": (elapsed_s / (len(elements) * steps_done)) if steps_done > 0 else None,
+    }
     if cell is None:
         result["analysis"] = analyze_trajectory(elements, result["frames"])
     result.update(model=model, precision=precision, device=platform, device_name=device_name(target))
@@ -250,6 +260,7 @@ class JobQueue:
     def __init__(self):
         self.waiting = deque()
         self.records = OrderedDict()
+        self.started = {}
         self.changed = Condition()
         Thread(target=self.work, daemon=True, name="so3lr-calculator").start()
 
@@ -291,7 +302,11 @@ class JobQueue:
     def progress(self, key, step, total):
         with self.changed:
             status = self.records[key]["status"]
-            self.records[key] = {**self.records[key], "progress": {"step": step, "total": total}}
+            now = time.perf_counter()
+            if step > 0 and key not in self.started:
+                self.started[key] = now
+            elapsed_s = (now - self.started[key]) if key in self.started else 0.0
+            self.records[key] = {**self.records[key], "progress": {"step": step, "total": total, "elapsed_s": elapsed_s}}
             return status == "cancelling"
 
     def work(self):
@@ -300,12 +315,14 @@ class JobQueue:
                 self.changed.wait_for(lambda: self.waiting)
                 key, settings = self.waiting.popleft()
                 self.records[key] = {"status": "running"}
+                self.started[key] = time.perf_counter()
             try:
                 result = solve(**settings, progress=partial(self.progress, key), on_frame=partial(self.publish_frame, key))
                 record = {"status": "done", "result": result}
             except Exception as error:
                 record = {"status": "error", "error": str(error) or type(error).__name__}
             with self.changed:
+                self.started.pop(key, None)
                 if self.records[key]["status"] == "cancelling" and "result" in record:
                     record["status"] = "cancelled"
                 self.records[key] = record

@@ -271,6 +271,9 @@ async function joinRuns(a,b,structure) {
     grid*=2;
   }
   r.md.frame_stride=grid;
+  const elapsed_s=(a.timing?.elapsed_s??0)+(b.timing?.elapsed_s??0), steps=(a.timing?.steps??0)+(b.timing?.steps??0);
+  const atoms=structure.elements.length;
+  if(elapsed_s>0)r.timing={elapsed_s,steps,atoms,s_per_atom_step:steps>0?elapsed_s/(atoms*steps):null};
   r.analysis=await analyzeFrames(structure,r.frames);
   return r;
 }
@@ -488,6 +491,20 @@ function resultModel(config) {return ({'so3lr-tauri-s':'Tauri S','so3lr-tauri-m'
 function metric(label,value) {
   const cell=node('div');cell.append(node('small',label),node('strong',value));return cell;
 }
+function formatElapsed(seconds) {
+  if(seconds<10)return seconds.toFixed(2)+' s';
+  if(seconds<60)return seconds.toFixed(1)+' s';
+  const total=Math.round(seconds);
+  if(total<3600)return Math.floor(total/60)+'m '+String(total%60).padStart(2,'0')+'s';
+  return Math.floor(total/3600)+'h '+String(Math.floor((total%3600)/60)).padStart(2,'0')+'m';
+}
+const formatPace=sPerAtomStep=>sPerAtomStep.toExponential(2);
+function liveTimingText(elapsedS,stepsDone,atoms) {
+  if(!(elapsedS>0))return '';
+  const parts=[formatElapsed(elapsedS)];
+  if(stepsDone>0 && atoms>0)parts.push(formatPace(elapsedS/(atoms*stepsDone))+' s/atom/step');
+  return parts.join(' · ');
+}
 function changeFrame(index) {
   const data=shown.result;
   byId('scrub').value=index;
@@ -537,6 +554,16 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   if(['energy','relax'].includes(c.task) && r.forces?.length)metrics.push(metric('Maximum atomic force',Math.max(...r.forces.map(v=>Math.hypot(...v))).toFixed(4)+' eV/Å'));
   if(!recorded && r.times_fs?.length)metrics.push(metric('Simulated time',formatTime(r.recording?.production_duration_fs??(r.times_fs.at(-1)-r.times_fs[0]))));
   if(c.task==='relax' && (typeof r.converged==='boolean'||entry.provenance==='Stopped calculation'))metrics.push(metric('Optimization',r.converged?'Converged':entry.provenance==='Stopped calculation'?'Stopped':'Step limit reached'));
+  if(!recorded && Number.isFinite(r.timing?.elapsed_s)){
+    metrics.push(metric('Wall time',formatElapsed(r.timing.elapsed_s)));
+    if(Number.isFinite(r.timing.s_per_atom_step) && r.timing.s_per_atom_step>0){
+      const s=r.timing.s_per_atom_step, cell=metric('Pace (s/atom/step)',formatPace(s));
+      const nsDay=c.task==='md' && Number.isFinite(c.timestep) && r.timing.atoms>0
+        ?' · '+((86400*c.timestep*1e-6)/(s*r.timing.atoms)).toFixed(1)+' ns/day':'';
+      cell.title=s.toExponential(3)+' s/atom/step ('+(s*1e6).toFixed(2)+' µs/atom/step'+nsDay+')';
+      metrics.push(cell);
+    }
+  }
   if(c.task==='trajectory')metrics.push(metric('Saved frames',r.frames.length));
   byId('measurements').replaceChildren(...metrics);
   byId('measurements').hidden=!metrics.length;
@@ -589,17 +616,20 @@ async function monitor(job) {
         addResult(entry);
         byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});return;
       }
-      const frame=state.preview;
+      const frame=state.preview, p=state.progress, atoms=job.structure.elements.length;
+      const timing=p?liveTimingText(p.elapsed_s,p.step,atoms):'';
       if(frame && frame.step>lastPreviewStep){
         lastPreviewStep=frame.step;
         const positions=molecule.id==='ala15_folded'?alignedView(frame.positions,molecule.coordinates,molecule.elements).positions:frame.positions;
         scene.positions(positions,null,frame.cell);
-        const time=job.config.task==='md'?' · '+formatTime(frame.step*job.config.timestep):'';
-        byId('view-status').hidden=false;
-        byId('view-status').textContent=(job.config.task==='md'?'Dynamics':'Optimization')+' · Step '+frame.step+time;
       }
-      const p=state.progress;
-      byId('engine-note').textContent=state.status==='cancelling'?'Stopping at the next step…':state.status==='queued'?'Waiting for engine':p?'Step '+p.step.toLocaleString()+' / '+p.total.toLocaleString():'Running '+resultModel(job.config);
+      const shownStep=p?.step??(frame?.step>0?frame.step:null);
+      if(shownStep!=null){
+        const time=job.config.task==='md'?' · '+formatTime(shownStep*job.config.timestep):'';
+        byId('view-status').hidden=false;
+        byId('view-status').textContent=(job.config.task==='md'?'Dynamics':'Optimization')+' · Step '+shownStep.toLocaleString()+time+(timing?' · '+timing:'');
+      }
+      byId('engine-note').textContent=state.status==='cancelling'?'Stopping at the next step…':state.status==='queued'?'Waiting for engine':p?'Step '+p.step.toLocaleString()+' / '+p.total.toLocaleString()+(timing?' · '+timing:''):'Running '+resultModel(job.config);
       await new Promise(resolve=>setTimeout(resolve,state.status==='queued'?700:300));
     }
   }finally{activeJob=null;cancel.hidden=true;
@@ -649,13 +679,17 @@ function runInBrowser(structure,config,start) {
     worker.onmessage=({data})=>{
       if(data.error){ended=true;reject(Error(data.error));return;}
       if(data.result){ended=true;resolve(data.result);return;}
-      latest=data.positions;
-      if(!queued){queued=true;requestAnimationFrame(draw);}
+      if(data.positions){
+        latest=data.positions;
+        if(!queued){queued=true;requestAnimationFrame(draw);}
+      }
       byId('view-status').hidden=false;
       // a continued run counts on from the steps before it
-      const before=config.start?.step??0, step=(before+data.step).toLocaleString();
-      byId('view-status').textContent=(config.task==='md'?(before?'Dynamics, continued':'Dynamics'):'Optimization')+' · Step '+step;
-      byId('engine-note').textContent='Step '+step+' / '+(before+config.steps).toLocaleString();
+      const before=config.start?.step??0, totalStep=before+data.step, step=totalStep.toLocaleString();
+      const simTime=config.task==='md'?' · '+formatTime(totalStep*config.timestep):'';
+      const timing=liveTimingText(data.elapsedS,data.step,structure.elements.length);
+      byId('view-status').textContent=(config.task==='md'?(before?'Dynamics, continued':'Dynamics'):'Optimization')+' · Step '+step+simTime+(timing?' · '+timing:'');
+      byId('engine-note').textContent='Step '+step+' / '+(before+config.steps).toLocaleString()+(timing?' · '+timing:'');
     };
     const {id,elements,coordinates}=structure;
     worker.postMessage({structure:{id,elements,coordinates:start??coordinates},config});
@@ -879,6 +913,10 @@ function saveTrajectory() {
       if(c.seeds)meta.push('seeds="'+c.seeds.join(',')+'"');
     }
     if(c.task!=='energy' && Number.isInteger(r.frame_steps?.[index]))meta.push('step='+r.frame_steps[index]);
+    if(index===last && Number.isFinite(r.timing?.elapsed_s)){
+      meta.push('wall_time_s='+r.timing.elapsed_s.toFixed(4));
+      if(Number.isFinite(r.timing.s_per_atom_step) && r.timing.s_per_atom_step>0)meta.push('s_per_atom_step='+r.timing.s_per_atom_step.toExponential(4));
+    }
     lines.push(String(s.elements.length),meta.join(' '));
     s.elements.forEach((sym,i)=>lines.push([sym,...coordinates[i],...(charges?[charges[i]]:[]),...(forces?forces[i]:[])].join(' ')));
   }

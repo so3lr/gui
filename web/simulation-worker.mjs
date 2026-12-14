@@ -11,8 +11,8 @@ self.onmessage = async ({ data: { structure, config, probe } }) => {
     return;
   }
   try {
-    const result = await simulate(structure, config, (step, positions) =>
-      postMessage({ step, positions }),
+    const result = await simulate(structure, config, (step, positions, elapsedS) =>
+      postMessage({ step, positions, elapsedS }),
     );
     postMessage({ result });
   } catch (error) {
