@@ -284,7 +284,7 @@ function cartoon(protein, P, codes, S, K, coil=sections.C[0]) {
 export function createScene(canvas, {onSelect,onSecondary,interactive=true,insets=null}={}) {
   const ctx=canvas.getContext('2d', {alpha:true});
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
-  let picked=null, hover=null, mode='ball', factor=1, disposed=false, dots=[];
+  let picked=null, hover=null, mode='ball', baseZoom=1, factor=1, disposed=false, dots=[];
   const initialCamera=compose(quaternion([0,0,1],0.25),compose(quaternion([0,1,0],0.3),quaternion([1,0,0],-0.9)));
   // the view reset returns to: tilted from the molecule's own frame, or the coordinates' axes as given
   let home=initialCamera;
@@ -530,13 +530,14 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
     }
     origin=kept;draw();
   }
-  function load(nextElements, coords, nextCell=null, {given=false, coil:coilRadius=null}={}) {
+  function load(nextElements, coords, nextCell=null, {given=false, coil:coilRadius=null, zoom:initialZoom=1}={}) {
     if (nextElements.length!==coords.length) throw new Error('Expected one position per atom.');
     elements=Array.from(nextElements);
     cell=nextCell;
     basis=cell || given || elements.length>2500?[[1,0,0],[0,1,0],[0,0,1]]:molecularFrame(elements,coords);
     home=given?identity:initialCamera;
     coil=coilRadius??sections.C[0];
+    baseZoom=initialZoom>0 && Number.isFinite(initialZoom)?initialZoom:1;
     origin=[0,1,2].map(i=>coords.reduce((s,p)=>s+p[i],0)/(coords.length || 1));
     if(cell)origin=lattice(cell).cart([.5,.5,.5]);
     topology=cell?[]:neighbors(elements,coords);
@@ -580,7 +581,7 @@ export function createScene(canvas, {onSelect,onSecondary,interactive=true,inset
     factor=Math.max(.22,Math.min(6,factor*amount)); draw();
   }
   function reset() {
-    camera=home; factor=1; draw();
+    camera=home; factor=baseZoom; draw();
   }
   function at(x,y) {
     let index=null, nearest=-Infinity;

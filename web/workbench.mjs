@@ -339,7 +339,7 @@ function displayStructure(entry,fresh=false){
   const cell=focusIndices?null:entry.cell;
   byId('cell-info').hidden=!entry.cell;
   byId('cell-info').textContent=focusIndices?(entry.focus_label??'Solute')+' · '+elements.length.toLocaleString()+' of '+entry.elements.length.toLocaleString()+' atoms':'Unit cell · periodic in 3D';
-  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil}),residues=loaded.residues;
+  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil,zoom:focusIndices?1:entry.zoom}),residues=loaded.residues;
   otherElements=loaded.otherElements;
   // above 2,500 atoms only points and the cartoon draw quickly enough
   for(const option of mode.options)option.disabled=option.value==='cartoon'?residues<10:large&&option.value!=='points';
@@ -1064,7 +1064,7 @@ async function initialize(){
     // the opening page: Ala15 to the left of that pair, three runs side by side (index.html
     // preloads this recording)
     const trio=core.find(s=>s.id==='polyala_trio');
-    if(trio)Object.assign(trio,{recording:'polyala-trio.recording.gz',default_task:'md',view:'as-given',cartoon_coil:.6});
+    if(trio)Object.assign(trio,{recording:'polyala-trio.recording.gz',default_task:'md',view:'as-given',cartoon_coil:.6,zoom:1.26});
     const landing=trio??folded;
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; calculations on it keep the size limits
