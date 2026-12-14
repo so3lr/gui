@@ -32,7 +32,7 @@ nav button:hover,.references a:hover,footer a:hover,.execution-note button:hover
 .view-heading{position:relative;z-index:1;justify-content:space-between;align-items:flex-start;padding:24px 24px 0;pointer-events:none;gap:8px}
 .result-meta{font-family:var(--mono);text-transform:uppercase;font-weight:500;font-size:.73rem;letter-spacing:.115em}
 .view-heading h1{margin:0 0 3px;font-weight:570;letter-spacing:-.045em;font-size:clamp(1.5rem,2.2vw,2.15rem);line-height:1.15;overflow-wrap:anywhere}
-#view-status{color:#f5d4b9;font:.75rem var(--mono);margin-top:7px}
+#view-status{color:#f5d4b9;font:.75rem var(--mono);font-variant-numeric:tabular-nums;margin-top:7px}
 .formula-line{font: .84rem var(--mono);color:#c7cad0;gap:10px}.formula-line span{color:#939cab}
 #structure{position:absolute;inset:52px 3% 20px;width:94%;height:calc(100% - 72px);touch-action:none;display:block}
 .selectbox{display:flex;position:relative;align-items:center;border-radius:6px}
@@ -80,9 +80,9 @@ fieldset{border:0;margin:18px 0 15px;min-width:0}
 .action .glyph{width:14px;height:14px}.action:hover:enabled{background:#a54717}
 .continue-row{display:flex;gap:6px;margin-top:7px}.continue-row[hidden]{display:none}
 .action.continue{flex:1;min-width:0;background:#fff;color:#a54717}.action.continue:hover:enabled{background:#fbf0e9}
-.continue-length{flex:0 0 96px;border:1px solid #bb571f;color:#a54717;background:#fff}.continue-length select{padding:0 26px 0 11px;color:inherit;font-size:.86rem}
+.continue-length{flex:0 0 104px;border:1px solid #bb571f;color:#a54717;background:#fff}.continue-length select{padding:0 26px 0 11px;color:inherit;font-size:.86rem}
 .execution-note{justify-content:space-between;gap:3px 10px;margin-top:8px;font-family:var(--mono);color:#5b626c}
-#engine-note{font-size:.7rem;min-width:0}
+#engine-note{font-size:.7rem;font-variant-numeric:tabular-nums;min-width:0}
 .execution-note button{flex:none;gap:5px;padding:2px 0;color:#404b5c;font-size:.73rem}#cancel-job:not([hidden])+#python{display:none}.execution-note .glyph{width:13px;height:13px}
 #job-error,.err{color:#9d382d;font-size:.84rem;margin:8px 0;line-height:1.4}
 .row-head,.dialog-head{justify-content:space-between;gap:13px}.row-head{margin-bottom:14px}
@@ -91,7 +91,7 @@ footer a{gap:7px}footer img{display:block;width:88px;height:auto}footer .glyph{w
 .result{margin-top:18px;padding:20px 22px}.result-meta{color:#9a501f;font-size:.7rem;margin-bottom:5px}
 .measurements{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:6px;overflow:hidden}
 .measurements div{padding:12px 16px;background:#f5f7fa}
-.measurements small,.measurements strong{display:block}.measurements small{font-size:.83rem;color:var(--soft)}.measurements strong{font:550 1.12rem var(--mono);margin-top:6px}
+.measurements small,.measurements strong{display:block}.measurements small{font-size:.83rem;color:var(--soft)}.measurements strong{font:550 1.12rem var(--mono);font-variant-numeric:tabular-nums;margin-top:6px}
 dialog{max-width:calc(100vw - 32px);width:445px;border:1px solid var(--line);border-radius:13px;background:white;padding:24px;color:var(--main);box-shadow:0 16px 90px #161c2540}dialog::backdrop{background:#171a20c2}
 .dialog-head h2{font-size:1.45rem}.close:hover{background:var(--back)}dialog>p{font-size:.92rem;color:var(--soft);margin:9px 0 16px}
 .filezone{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;padding:21px 8px;border:1px dashed #9da7b8;border-radius:7px;background:#fdf6f0;margin:17px 0;font-size:.93rem}.filezone span{font: .76rem var(--mono);color:var(--soft)}
@@ -133,7 +133,7 @@ textarea{width:100%;border:1px solid #c6ccd5;border-radius:6px;padding:9px;font:
 #animate:hover:enabled{background:#414a56}
 .timeline input{flex:1;min-width:40px;accent-color:#ffae68;cursor:pointer}
 .timeline select{background:#34383e;color:#ebeef3;border:1px solid #5f6773;border-radius:5px;padding:3px;font:.74rem var(--mono)}
-#frame-index{font:.74rem var(--mono);color:#d6dde7;text-align:right}
+#frame-index{font:.74rem var(--mono);font-variant-numeric:tabular-nums;color:#d6dde7;text-align:right}
 .view-options{display:grid;gap:6px;justify-items:stretch;flex:none}
 .view-heading>div:first-child{min-width:0}
 .view-heading .formula-line{flex-wrap:wrap}
