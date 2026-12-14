@@ -250,6 +250,7 @@ async function continueRun() {
     const joined=await joinRuns(r,result,molecule);
     const i=journal.indexOf(previous);if(i>=0)journal.splice(i,1);
     addResult({result:joined,structure:molecule,config:{...c,steps,seed,seeds:[...used,seed]},provenance:'Browser calculation · continued'});
+    revealResult();
   }catch(e){openResult(previous);byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
   finally{lock(false);}
 }
@@ -559,6 +560,13 @@ function changeFrame(index) {
   byId('scrub').setAttribute('aria-valuetext',label);
   describeAtom();
 }
+function revealResult() {
+  if(innerWidth<=650){byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});return;}
+  const target=byId('measurements').hidden?byId('result'):byId('measurements');
+  const bottom=target.getBoundingClientRect().bottom+scrollY+12;
+  if(bottom<=innerHeight){if(scrollY>0)scrollTo({top:0,behavior:'smooth'});}
+  else target.scrollIntoView({block:'end',behavior:'smooth'});
+}
 function addResult(entry,initialFrame) {
   journal.unshift(entry);
   if(journal.length>16)journal.pop();
@@ -648,7 +656,7 @@ async function monitor(job) {
         if(state.status==='cancelled'&&!state.result){flash('Run cancelled.');return;}
         const entry={result:state.result,structure:job.structure,config:job.config,provenance:state.status==='cancelled'?'Stopped calculation':'Local calculation'};
         addResult(entry);
-        byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});return;
+        revealResult();return;
       }
       const isPaused=state.status==='paused';
       if(pausable){
@@ -792,7 +800,7 @@ async function calculate(event) {
       if(!result){clearOutput();displayStructure(molecule);flash('Run cancelled.');return;}
       addResult({result,structure:molecule,config,provenance:'Browser calculation'});
       if(config.task==='md')offerContinue(config);
-      byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});
+      revealResult();
     }
   }catch(e){clearOutput();displayStructure(molecule);byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
   finally{lock(false);}
