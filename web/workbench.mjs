@@ -12,7 +12,7 @@ const atomNames = {C:'Carbon',H:'Hydrogen',O:'Oxygen',N:'Nitrogen',F:'Fluorine',
 const sourceFrames = new Map();
 const journal = [];
 let activeJob=null;
-let cancelBrowserRun=null;
+let cancelBrowserRun=null, toggleBrowserPause=null;
 let molecule, engine = false, working = false, shown = null;
 // Browser forces: SO3LR on the GPU through WebGPU where it can run, else the so3lr CPU engine's
 // kernels (browser-force.mjs); ?engine=kernels or ?engine=iree picks one.
@@ -89,9 +89,11 @@ mountGlyphs();
 const scene = createScene(byId('structure'),{onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},onSecondary:showSecondary,
   // the heading (title, formula, display style) and the camera buttons lie over the canvas edges
   insets(){
-    const c=byId('structure').getBoundingClientRect(), below=el=>el.getBoundingClientRect().bottom-c.top;
-    const top=Math.max(0,below(byId('structure-title')),below(byId('molecular-info')),below(byId('mode').closest('label')));
-    return {top:top+8,bottom:Math.max(0,c.bottom-document.querySelector('.camera').getBoundingClientRect().top)+8};
+    const c=byId('structure').getBoundingClientRect(), box=el=>el.getBoundingClientRect();
+    const top=Math.max(0,box(byId('structure-title')).bottom-c.top,box(byId('molecular-info')).bottom-c.top,
+      box(byId('mode').closest('label')).bottom-c.top);
+    const cam=box(document.querySelector('.camera'));
+    return {top:top+10,bottom:Math.max(0,c.bottom-cam.top)+10,camWidth:Math.max(0,c.right-cam.left)+12};
   }});
 // Residues in each helix class of the frame shown, in the cartoon's colours; both classes stay
 // listed when a frame has none.
@@ -250,6 +252,7 @@ async function continueRun() {
     const joined=await joinRuns(r,result,molecule);
     const i=journal.indexOf(previous);if(i>=0)journal.splice(i,1);
     addResult({result:joined,structure:molecule,config:{...c,steps,seed,seeds:[...used,seed]},provenance:'Browser calculation · continued'});
+    revealResult();
   }catch(e){openResult(previous);byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
   finally{lock(false);}
 }
@@ -559,6 +562,13 @@ function changeFrame(index) {
   byId('scrub').setAttribute('aria-valuetext',label);
   describeAtom();
 }
+function revealResult() {
+  if(innerWidth<=650){byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});return;}
+  const target=byId('measurements').hidden?byId('result'):byId('measurements');
+  const bottom=target.getBoundingClientRect().bottom+scrollY+12;
+  if(bottom<=innerHeight){if(scrollY>0)scrollTo({top:0,behavior:'smooth'});}
+  else target.scrollIntoView({block:'end',behavior:'smooth'});
+}
 function addResult(entry,initialFrame) {
   journal.unshift(entry);
   if(journal.length>16)journal.pop();
@@ -626,7 +636,9 @@ function remember(job){
 }
 async function monitor(job) {
   activeJob=job;remember(job);
-  const cancel=byId('cancel-job');cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
+  const cancel=byId('cancel-job'), pause=byId('pause-job'), pausable=job.config.task!=='energy';
+  cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
+  pause.hidden=!pausable;pause.disabled=false;pause.textContent='Pause';
   try{
     let retries=0, lastPreviewStep=-1;
     while(true){
@@ -646,7 +658,13 @@ async function monitor(job) {
         if(state.status==='cancelled'&&!state.result){flash('Run cancelled.');return;}
         const entry={result:state.result,structure:job.structure,config:job.config,provenance:state.status==='cancelled'?'Stopped calculation':'Local calculation'};
         addResult(entry);
-        byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});return;
+        revealResult();return;
+      }
+      const isPaused=state.status==='paused';
+      if(pausable){
+        pause.hidden=state.status==='cancelling';
+        pause.disabled=state.status==='queued';
+        pause.textContent=isPaused?'Resume':'Pause';
       }
       const frame=state.preview, p=state.progress, atoms=job.structure.elements.length;
       const timing=p?liveTimingText(p.elapsed_s,p.step,atoms):'';
@@ -659,42 +677,69 @@ async function monitor(job) {
       if(shownStep!=null){
         const time=job.config.task==='md'?' · '+formatLiveTime(shownStep*job.config.timestep):'';
         byId('view-status').hidden=false;
-        byId('view-status').textContent=(job.config.task==='md'?'Dynamics':'Optimization')+' · Step '+shownStep.toLocaleString()+time+(timing?' · '+timing:'');
+        byId('view-status').textContent=(job.config.task==='md'?'Dynamics':'Optimization')+(isPaused?' (paused)':'')+' · Step '+shownStep.toLocaleString()+time+(timing?' · '+timing:'');
       }
-      byId('engine-note').textContent=state.status==='cancelling'?'Stopping at the next step…':state.status==='queued'?'Waiting for engine':p?'Step '+p.step.toLocaleString()+' / '+p.total.toLocaleString()+(timing?' · '+timing:''):'Running '+resultModel(job.config);
+      byId('engine-note').textContent=state.status==='cancelling'?'Stopping at the next step…':state.status==='queued'?'Waiting for engine':isPaused?'Paused'+(p?' · Step '+p.step.toLocaleString()+' / '+p.total.toLocaleString()+(timing?' · '+timing:''):''):p?'Step '+p.step.toLocaleString()+' / '+p.total.toLocaleString()+(timing?' · '+timing:''):'Running '+resultModel(job.config);
       await new Promise(resolve=>setTimeout(resolve,state.status==='queued'?700:300));
     }
-  }finally{activeJob=null;cancel.hidden=true;
+  }finally{activeJob=null;cancel.hidden=true;pause.hidden=true;
     if(!shown){byId('view-status').hidden=true;displayStructure(job.structure);}
   }
 }
+byId('pause-job').onclick=async()=>{
+  if(toggleBrowserPause){toggleBrowserPause();return;}
+  if(!activeJob)return;
+  const button=byId('pause-job'), resuming=button.textContent==='Resume';
+  button.disabled=true;
+  try{
+    const state=await request('api/jobs/'+encodeURIComponent(activeJob.id)+'/'+(resuming?'resume':'pause'),{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    button.textContent=state.status==='paused'?'Resume':'Pause';
+  }catch(error){flash(error.message);}
+  finally{if(activeJob)button.disabled=false;}
+};
 byId('cancel-job').onclick=async()=>{
   if(cancelBrowserRun){cancelBrowserRun();return;}
   if(!activeJob)return;
-  const button=byId('cancel-job');button.disabled=true;button.textContent='Stopping…';
+  const button=byId('cancel-job'), pause=byId('pause-job');
+  button.disabled=true;pause.disabled=true;button.textContent='Stopping…';
   try{await request('api/jobs/'+encodeURIComponent(activeJob.id)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});}
-  catch(error){flash(error.message);button.disabled=false;button.textContent='Cancel run';}
+  catch(error){flash(error.message);button.disabled=false;pause.disabled=false;button.textContent='Cancel run';}
 };
 // One worker serves the page's browser runs, so a model's tables are built once; a cancelled or
 // failed run ends it and the next run starts another.
 let browserWorker=null;
 function runInBrowser(structure,config,start) {
   const worker=browserWorker??=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
-  const cancel=byId('cancel-job');
+  const cancel=byId('cancel-job'), pause=byId('pause-job');
   cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
+  pause.hidden=false;pause.disabled=false;pause.textContent='Pause';
   byId('engine-note').textContent='Loading SO3LR on this device…';
   // The live view draws the latest frame only, and spends at most a fifth of the time drawing:
   // large structures draw slowly, and drawing competes with the run for the GPU.
-  let latest=null, queued=false, ended=false, nextDraw=0, wake=null;
+  let latest=null, queued=false, ended=false, paused=false, nextDraw=0, wake=null, lastStatus=null;
   const keepAwake=()=>{
-    if(ended||config.task!=='md'||document.visibilityState!=='visible'||wake)return;
+    if(ended||paused||config.task!=='md'||document.visibilityState!=='visible'||wake)return;
     navigator.wakeLock?.request('screen').then(w=>{
-      if(ended){w.release().catch(()=>{});return;}
+      if(ended||paused){w.release().catch(()=>{});return;}
       wake=w;w.addEventListener?.('release',()=>{if(wake===w)wake=null;});
     }).catch(()=>{});
   };
   keepAwake();
   if(config.task==='md')document.addEventListener('visibilitychange',keepAwake);
+  const renderStatus=()=>{
+    if(!lastStatus){
+      byId('engine-note').textContent=paused?'Paused · loading SO3LR…':'Loading SO3LR on this device…';
+      return;
+    }
+    byId('view-status').hidden=false;
+    // a continued run counts on from the steps before it
+    const before=config.start?.step??0, totalStep=before+lastStatus.step, step=totalStep.toLocaleString();
+    const simTime=config.task==='md'?' · '+formatLiveTime(totalStep*config.timestep):'';
+    const timing=liveTimingText(lastStatus.elapsedS,lastStatus.step,structure.elements.length);
+    const kind=config.task==='md'?(before?'Dynamics, continued':'Dynamics'):'Optimization';
+    byId('view-status').textContent=kind+(paused?' (paused)':'')+' · Step '+step+simTime+(timing?' · '+timing:'');
+    byId('engine-note').textContent=(paused?'Paused · ':'')+'Step '+step+' / '+(before+config.steps).toLocaleString()+(timing?' · '+timing:'');
+  };
   const draw=()=>{
     const wait=nextDraw-performance.now();
     if(wait>0){setTimeout(()=>requestAnimationFrame(draw),wait);return;}
@@ -707,21 +752,26 @@ function runInBrowser(structure,config,start) {
   };
   const promise=new Promise((resolve,reject)=>{
     cancelBrowserRun=()=>resolve(null);
+    toggleBrowserPause=()=>{
+      if(ended)return;
+      paused=!paused;
+      pause.textContent=paused?'Resume':'Pause';
+      worker.postMessage({control:paused?'pause':'resume'});
+      if(paused){wake?.release().catch(()=>{});wake=null;}
+      else keepAwake();
+      renderStatus();
+    };
     worker.onerror=event=>{ended=true;reject(Error(event.message||'The browser simulation worker stopped.'));};
     worker.onmessage=({data})=>{
       if(data.error){ended=true;reject(Error(data.error));return;}
       if(data.result){ended=true;resolve(data.result);return;}
       if(data.positions){
         latest=data.positions;
+        if(data.paused)nextDraw=0;
         if(!queued){queued=true;requestAnimationFrame(draw);}
       }
-      byId('view-status').hidden=false;
-      // a continued run counts on from the steps before it
-      const before=config.start?.step??0, totalStep=before+data.step, step=totalStep.toLocaleString();
-      const simTime=config.task==='md'?' · '+formatLiveTime(totalStep*config.timestep):'';
-      const timing=liveTimingText(data.elapsedS,data.step,structure.elements.length);
-      byId('view-status').textContent=(config.task==='md'?(before?'Dynamics, continued':'Dynamics'):'Optimization')+' · Step '+step+simTime+(timing?' · '+timing:'');
-      byId('engine-note').textContent='Step '+step+' / '+(before+config.steps).toLocaleString()+(timing?' · '+timing:'');
+      lastStatus={step:data.step,elapsedS:data.elapsedS};
+      renderStatus();
     };
     const {id,elements,coordinates}=structure;
     worker.postMessage({structure:{id,elements,coordinates:start??coordinates},config});
@@ -732,7 +782,8 @@ function runInBrowser(structure,config,start) {
       ended=true;
       if(config.task==='md')document.removeEventListener('visibilitychange',keepAwake);
       wake?.release().catch(()=>{});wake=null;
-      cancel.hidden=true;cancelBrowserRun=null;
+      cancel.hidden=true;pause.hidden=true;
+      cancelBrowserRun=null;toggleBrowserPause=null;
     });
 }
 async function calculate(event) {
@@ -751,7 +802,7 @@ async function calculate(event) {
       if(!result){clearOutput();displayStructure(molecule);flash('Run cancelled.');return;}
       addResult({result,structure:molecule,config,provenance:'Browser calculation'});
       if(config.task==='md')offerContinue(config);
-      byId('viewer').scrollIntoView({block:'start',behavior:'smooth'});
+      revealResult();
     }
   }catch(e){clearOutput();displayStructure(molecule);byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
   finally{lock(false);}

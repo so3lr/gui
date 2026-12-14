@@ -94,7 +94,7 @@ export function repartitionHydrogenMasses(z, x, mass, targetH = 3.024) {
   return moved;
 }
 
-export async function simulate(structure, config, onFrame) {
+export async function simulate(structure, config, onFrame, control) {
   if (structure.cell) throw Error('Periodic cells need the local engine.');
   validate({ ...structure, charge: config.charge }, atomLimits.gpu);
   const z = structure.elements.map((el) => symbols.indexOf(el));
@@ -129,7 +129,13 @@ export async function simulate(structure, config, onFrame) {
   result.force_backend = backends[state.engine];
   const firstEngine = state.engine;
   let stepStart = null,
-    lastProgress = 0;
+    basePausedMs = 0,
+    lastProgress = 0,
+    lastYield = performance.now();
+  const activeElapsedS = () =>
+    stepStart !== null
+      ? Math.max(0, (performance.now() - stepStart - ((control ? control.pausedMs() : 0) - basePausedMs)) / 1000)
+      : 0;
   function record(ke) {
     const frame = triples(x);
     result.frames.push(frame);
@@ -140,15 +146,31 @@ export async function simulate(structure, config, onFrame) {
       result.kinetic_energies.push(ke);
       result.temperatures.push((2 * ke) / ((x.length - 3) * kB));
     }
-    const now = stepStart !== null ? performance.now() : 0;
-    if (stepStart !== null) lastProgress = now;
-    onFrame(step, frame, stepStart !== null && step > 0 ? (now - stepStart) / 1000 : undefined);
+    if (stepStart !== null) lastProgress = performance.now();
+    onFrame(step, frame, stepStart !== null && step > 0 ? activeElapsedS() : undefined);
   }
-  const reportProgress = (s, xp) => {
+  const reportProgress = (s, xp, settled = false) => {
     const now = performance.now();
+    if (settled) {
+      lastProgress = now;
+      onFrame(s, triples(xp ?? x), stepStart !== null && s > 0 ? activeElapsedS() : undefined, { paused: true });
+      return;
+    }
     if (stepStart !== null && s > 0 && now - lastProgress >= 28) {
       lastProgress = now;
-      onFrame(s, xp ? triples(xp) : null, (now - stepStart) / 1000);
+      onFrame(s, xp ? triples(xp) : null, activeElapsedS());
+    }
+  };
+  const checkpoint = async (s) => {
+    if (!control) return;
+    const now = performance.now();
+    if (control.isPaused() || now - lastYield >= 20) {
+      await new Promise((r) => setTimeout(r, 0));
+      lastYield = performance.now();
+    }
+    if (control.isPaused()) {
+      await control.waitIfPaused(() => reportProgress(s, x, true));
+      lastYield = performance.now();
     }
   };
   if (config.task === 'md') {
@@ -209,12 +231,16 @@ export async function simulate(structure, config, onFrame) {
     // kept; should it stop, the steps go on here from the last frame
     let from = 0;
     const gpu = state.engine === 'webgpu' && config.gpuLoop !== false && config.steps > 0 ? await forces.webgpu() : null;
+    await checkpoint(0);
+    basePausedMs = control ? control.pausedMs() : 0;
     stepStart = performance.now();
     if (gpu) {
       try {
         const last = await gpu.md({
           x, v: velocity, mass, thermal, dt, decay, noiseScale, seed: config.seed, from: 0, to: config.steps,
           record: (s) => s % stride === 0,
+          isPaused: () => Boolean(control?.isPaused()),
+          waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
         }, (s, xs, vs, energy, ke) => {
           x.set(xs);
           velocity.set(vs);
@@ -243,9 +269,10 @@ export async function simulate(structure, config, onFrame) {
       state = await evaluate(x);
       kick();
       if (step % stride === 0 || step === config.steps) record(kinetic());
-      else reportProgress(step);
+      else reportProgress(step, x);
+      if (step < config.steps) await checkpoint(step);
     }
-    const elapsed_s = (performance.now() - stepStart) / 1000;
+    const elapsed_s = activeElapsedS();
     result.timing = {
       elapsed_s,
       steps: config.steps,
@@ -257,15 +284,18 @@ export async function simulate(structure, config, onFrame) {
     const advance = lbfgsStep();
     const stride = Math.ceil(config.steps / maxFrames);
     record();
+    await checkpoint(0);
+    basePausedMs = control ? control.pausedMs() : 0;
     stepStart = performance.now();
     while (step < config.steps && maxNorm(state.forces) > config.fmax) {
       advance(x, state.forces);
       state = await evaluate(x);
       step++;
       if (step % stride === 0) record();
-      else reportProgress(step);
+      else reportProgress(step, x);
+      if (step < config.steps && maxNorm(state.forces) > config.fmax) await checkpoint(step);
     }
-    const elapsed_s = (performance.now() - stepStart) / 1000;
+    const elapsed_s = activeElapsedS();
     if (result.frame_steps.at(-1) !== step) record();
     result.timing = {
       elapsed_s,

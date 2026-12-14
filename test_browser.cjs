@@ -183,9 +183,12 @@ async function main() {
     await page.selectOption('#method', 'md');
     await page.locator('#md-steps').fill('10000');
     await page.click('#action');
+    await page.click('#pause-job');
+    assert.equal(await page.locator('#pause-job').textContent(), 'Resume');
     await page.click('#cancel-job');
     await page.locator('#action:not(:disabled)').waitFor();
     assert.ok(await page.locator('#result').isHidden());
+    assert.ok(await page.locator('#pause-job').isHidden());
     await page.locator('#md-steps').fill('2');
     await page.click('#action');
     await waitForResult();

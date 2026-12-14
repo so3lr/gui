@@ -25,7 +25,7 @@ import recording_pack  # noqa: E402
 
 web = Path(__file__).resolve().parents[1] / "web"
 out = Path(sys.argv[1]) if len(sys.argv) > 1 else web / "polyala-trio.recording.gz"
-GAP = 6.0
+GAP = 1.5
 KB = 8.617333262e-5
 
 a = json.load(open(f"{web}/ala15-paper.json"))
@@ -52,7 +52,7 @@ xp = np.round(np.concatenate([tl - [half, 0, 0], tr + [half, 0, 0]], axis=1), 3)
 nl = len(sl)
 closest = min(np.linalg.norm(f[:nl, None] - f[None, nl:], axis=-1).min() for f in xp)
 print("lysine peptides %.3f A apart (centres), closest approach over all frames %.1f A" % (2 * half, closest))
-assert closest >= 5
+assert closest >= 3.4
 
 el_a, el_p = mol_a["elements"], mol_l["elements"] + mol_f["elements"]
 xa0, xa = np.array(ra["coordinates"]), np.array(ra["frames"])
@@ -119,7 +119,7 @@ start, traj = start - centre, traj - centre
 na = len(el_a)
 closest = min(np.linalg.norm(f[:na, None] - f[None, na:na + nl], axis=-1).min() for f in traj)
 print("closest approach of Ala15 to the middle peptide over all frames %.1f A" % closest)
-assert closest >= 5
+assert closest >= 3.4
 print("x extent %.1f A, y extent %.1f A" % (traj[..., 0].max() - traj[..., 0].min(), traj[..., 1].max() - traj[..., 1].min()))
 
 elements = el_a + el_p
