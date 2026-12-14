@@ -491,14 +491,42 @@ function resultModel(config) {return ({'so3lr-tauri-s':'Tauri S','so3lr-tauri-m'
 function metric(label,value) {
   const cell=node('div');cell.append(node('small',label),node('strong',value));return cell;
 }
+function formatSig(value,sig=4) {
+  if(!(value>0))return '0.'+'0'.repeat(sig-1);
+  if(value<1)return value.toFixed(sig-1);
+  const digits=Math.max(0,sig-1-Math.floor(Math.log10(value)));
+  const text=value.toFixed(digits);
+  return digits>0 && text.replace('.','').length>sig?value.toFixed(digits-1):text;
+}
+function formatLiveTime(fs) {
+  if(fs>=999950)return formatSig(fs/1e6,4)+' ns';
+  if(fs>=999.95)return formatSig(fs/1000,4)+' ps';
+  return formatSig(fs,4)+' fs';
+}
 function formatElapsed(seconds) {
-  if(seconds<10)return seconds.toFixed(2)+' s';
-  if(seconds<60)return seconds.toFixed(1)+' s';
+  if(seconds<0.01)return seconds.toFixed(3)+' s';
+  if(seconds<9.995)return seconds.toFixed(2)+' s';
+  if(seconds<59.95)return seconds.toFixed(1)+' s';
   const total=Math.round(seconds);
   if(total<3600)return Math.floor(total/60)+'m '+String(total%60).padStart(2,'0')+'s';
   return Math.floor(total/3600)+'h '+String(Math.floor((total%3600)/60)).padStart(2,'0')+'m';
 }
 const formatPace=sPerAtomStep=>sPerAtomStep.toExponential(2);
+let frameTimeFormat={scale:1,unit:'fs',decimals:0};
+function setFrameTimeFormat(times) {
+  if(!times?.length){frameTimeFormat={scale:1,unit:'fs',decimals:0};return;}
+  const top=Math.max(0,times.at(-1));
+  const scale=top>=1e6?1e6:top>=1000?1000:1;
+  const unit=scale===1e6?'ns':scale===1000?'ps':'fs';
+  let decimals=0;
+  for(let d=0;d<4;d++){
+    const p=10**d;
+    if(times.every(t=>Math.abs((t/scale)*p-Math.round((t/scale)*p))<1e-4)){decimals=d;break;}
+    decimals=d+1;
+  }
+  frameTimeFormat={scale,unit,decimals};
+}
+const formatFrameTime=fs=>(fs/frameTimeFormat.scale).toFixed(frameTimeFormat.decimals)+' '+frameTimeFormat.unit;
 function liveTimingText(elapsedS,stepsDone,atoms) {
   if(!(elapsedS>0))return '';
   const parts=[formatElapsed(elapsedS)];
@@ -523,7 +551,7 @@ function changeFrame(index) {
   const step=data.frame_steps?.[index]??index, last=data.frame_steps?.at(-1)??(data.frames.length-1);
   const time=data.times_fs?.[index];
   const frameLabel=shown.config.task==='trajectory'?'Frame '+(index+1)+' / '+data.frames.length:'Step '+step+' / '+last;
-  const label=Number.isFinite(time)?formatTime(time)+' / '+formatTime(data.times_fs.at(-1)):frameLabel;
+  const label=Number.isFinite(time)?formatFrameTime(time)+' / '+formatTime(data.times_fs.at(-1)):frameLabel;
   byId('frame-index').textContent=label;
   byId('scrub').setAttribute('aria-valuetext',label);
   describeAtom();
@@ -536,6 +564,7 @@ function addResult(entry,initialFrame) {
 function openResult(entry,initialFrame=entry.result.frames.length-1) {
   haltPlayback();shown=entry;byId('result').hidden=false;
   const {result:r,config:c}=entry, multi=r.frames.length>1;
+  setFrameTimeFormat(r.times_fs);
   // a saved peptide recording (Ala15, an Ala15+Lys peptide, or the three side by side)
   const recorded=!!entry.structure.recording && !!r.recording?.production_duration_fs;
   if(recorded)byId('replay-peptide').textContent='Restart recording';
@@ -625,7 +654,7 @@ async function monitor(job) {
       }
       const shownStep=p?.step??(frame?.step>0?frame.step:null);
       if(shownStep!=null){
-        const time=job.config.task==='md'?' · '+formatTime(shownStep*job.config.timestep):'';
+        const time=job.config.task==='md'?' · '+formatLiveTime(shownStep*job.config.timestep):'';
         byId('view-status').hidden=false;
         byId('view-status').textContent=(job.config.task==='md'?'Dynamics':'Optimization')+' · Step '+shownStep.toLocaleString()+time+(timing?' · '+timing:'');
       }
@@ -686,7 +715,7 @@ function runInBrowser(structure,config,start) {
       byId('view-status').hidden=false;
       // a continued run counts on from the steps before it
       const before=config.start?.step??0, totalStep=before+data.step, step=totalStep.toLocaleString();
-      const simTime=config.task==='md'?' · '+formatTime(totalStep*config.timestep):'';
+      const simTime=config.task==='md'?' · '+formatLiveTime(totalStep*config.timestep):'';
       const timing=liveTimingText(data.elapsedS,data.step,structure.elements.length);
       byId('view-status').textContent=(config.task==='md'?(before?'Dynamics, continued':'Dynamics'):'Optimization')+' · Step '+step+simTime+(timing?' · '+timing:'');
       byId('engine-note').textContent='Step '+step+' / '+(before+config.steps).toLocaleString()+(timing?' · '+timing:'');
