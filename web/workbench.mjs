@@ -9,7 +9,7 @@ import {glyph,mountGlyphs} from './glyphs.mjs';
 import {encodeShareUrl,decodeShareHash,buildInteractiveReportHtml,loadRemoteShared,makeNotebookSnippet} from './share.mjs';
 
 const byId = name => document.getElementById(name);
-const taskLabel = {energy:'Single-point energy',relax:'Geometry optimization',md:'Molecular dynamics',trajectory:'Imported trajectory'};
+const taskLabel = {energy:'Single-point energy',relax:'Geometry optimization',md:'Molecular dynamics',trajectory:'Imported trajectory',structure:'Molecular structure'};
 const atomNames = {C:'Carbon',H:'Hydrogen',O:'Oxygen',N:'Nitrogen',F:'Fluorine',S:'Sulfur',P:'Phosphorus',Cl:'Chlorine'};
 const sourceFrames = new Map();
 const journal = [];
@@ -184,7 +184,7 @@ function syncBackdrop(){
   scene.setPaper(onPaper);
   for(const span of byId('elements').children){
     const swatch=span.querySelector('i');
-    if(swatch && span.dataset.symbol)swatch.style.background=tint(span.dataset.symbol,onPaper);
+    if(swatch && span.dataset.symbol)swatch.style.background=tint(span.dataset.symbol);
   }
 }
 function showStyle(){
@@ -425,7 +425,6 @@ function displayStructure(entry,fresh=false){
   if(colorPicker.selectedOptions[0]?.disabled)colorPicker.value='auto';
   if(startupExplicitStyle && [...mode.options].some(o=>o.value===startupExplicitStyle && !o.disabled)){
     mode.value=startupExplicitStyle;
-    startupExplicitStyle=null;
   } else if(fresh){
     mode.value=residues>=3?preferredBackboneStyle:(large?'points':preferredAtomStyle);
   }
@@ -433,9 +432,8 @@ function displayStructure(entry,fresh=false){
   if(mode.selectedOptions[0]?.disabled)mode.value=large?'points':'illustrative';
   byId('draw-sketch').disabled=large && residues<3;
   const counts=[...new Set(elements)].sort();
-  const onPaper=isPaperActive();
   byId('elements').replaceChildren(...counts.map(symbol=>{
-    const element=node('span'),swatch=node('i');swatch.style.background=tint(symbol,onPaper);
+    const element=node('span'),swatch=node('i');swatch.style.background=tint(symbol);
     element.title=atomNames[symbol]||symbol;element.dataset.symbol=symbol;
     element.append(swatch,document.createTextNode(symbol));return element;
   }));
@@ -674,9 +672,9 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   const uniform=multi && Number.isFinite(interval) && r.times_fs.every((t,i)=>Math.abs(t-r.times_fs[0]-i*interval)<1e-5);
   const sampling=multi?r.frames.length.toLocaleString()+' saved frames'+(uniform?' every '+formatTime(interval):''):'';
   const provenance=byId('provenance');
-  byId('result-heading').hidden=recorded || Boolean(r.analysis?.peptide||r.analysis?.peptides);
+  byId('result-heading').hidden=recorded || (multi && Boolean(r.analysis?.peptide||r.analysis?.peptides));
   provenance.textContent=[entry.provenance,entry.structure.conformer_count>1?'Geometry '+(entry.structure.source_frame??1):'',resultModel(c),r.md?.integrator,r.optimizer??r.periodic?.optimizer,sampling].filter(Boolean).join(' · ');
-  byId('result-title').textContent=entry.structure.name+' · '+taskLabel[c.task];
+  byId('result-title').textContent=entry.structure.name+' · '+(taskLabel[c.task]??'Calculation');
   const metrics=[];
   if(Number.isFinite(r.energy))metrics.push(metric(c.task==='energy'?'Potential energy':'Final potential energy',r.energy.toFixed(5)+' eV'));
   if(!recorded && c.task==='md' && Number.isFinite(r.temperatures?.at(-1)))metrics.push(metric('Final temperature',r.temperatures.at(-1).toFixed(1)+' K'));
@@ -1204,7 +1202,9 @@ async function currentShareContext() {
     } catch {}
   }
   const note = byId('share-note').value.trim();
-  const slug = (entry.structure.id || 'so3lr') + '-' + (entry.config?.task || 'report') + '-report.html';
+  const safeId = String(entry.structure.id || 'so3lr').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'so3lr';
+  const safeTask = String(entry.config?.task || 'report').replace(/[^a-zA-Z0-9._-]+/g, '-') || 'report';
+  const slug = safeId + '-' + safeTask + '-report.html';
   return { entry, view, metrics, dsspCodes, note, reportFilename: slug };
 }
 
@@ -1285,8 +1285,7 @@ async function restoreSharedDoc(doc) {
   if (!doc?.structure || !doc?.result) return false;
   const v = doc.view ?? {};
   paperOverride = typeof v.paper === 'boolean' ? v.paper : null;
-  const vColor = normalizeColorParam(v.color);
-  if (vColor && [...byId('color-mode').options].some(o => o.value === vColor)) byId('color-mode').value = vColor;
+  const vColor = normalizeColorParam(v.color) || 'auto';
   const vStyle = normalizeStyleParam(v.style);
   if (vStyle) {
     startupExplicitStyle = vStyle;
@@ -1302,17 +1301,26 @@ async function restoreSharedDoc(doc) {
   if (!entry.result.analysis && entry.result.frames?.length > 1) {
     try { entry.result.analysis = await analyzeFrames(entry.structure, entry.result.frames); } catch {}
   }
-  loadMolecule(entry.structure, liveConfig(entry));
-  if (Array.isArray(doc.dsspCodes) && doc.dsspCodes.length === entry.result.frames?.length) {
-    calm = { entry, codes: doc.dsspCodes };
-  }
-  const initialFrame = Number.isInteger(v.frame)
-    ? Math.max(0, Math.min(entry.result.frames.length - 1, v.frame))
-    : entry.result.frames.length - 1;
-  addResult(entry, initialFrame);
-  if (v.dipole && byId('dipole-control') && !byId('dipole-control').hidden) {
-    byId('dipole-toggle').checked = true;
-    changeFrame(initialFrame);
+  const structureOnly = entry.config?.task === 'structure'
+    && (entry.result?.frames?.length ?? 0) <= 1
+    && !Number.isFinite(entry.result?.energy);
+  loadMolecule(entry.structure, structureOnly ? undefined : liveConfig(entry));
+  startupExplicitStyle = null;
+  const colorPicker = byId('color-mode');
+  colorPicker.value = [...colorPicker.options].some(o => o.value === vColor && !o.disabled) ? vColor : 'auto';
+  showStyle();
+  if (!structureOnly) {
+    if (Array.isArray(doc.dsspCodes) && doc.dsspCodes.length === entry.result.frames?.length) {
+      calm = { entry, codes: doc.dsspCodes };
+    }
+    const initialFrame = Number.isInteger(v.frame)
+      ? Math.max(0, Math.min(entry.result.frames.length - 1, v.frame))
+      : entry.result.frames.length - 1;
+    addResult(entry, initialFrame);
+    if (v.dipole && byId('dipole-control') && !byId('dipole-control').hidden) {
+      byId('dipole-toggle').checked = true;
+      changeFrame(initialFrame);
+    }
   }
   showCollaboratorNote(doc.note);
   if (doc.note) byId('share-note').value = doc.note;
@@ -1424,6 +1432,7 @@ async function initialize(){
     const online=await engineCheck;
     if(!engine)byId('smiles-help').textContent='Build a 3D starting geometry with explicit hydrogens in your browser. Use @ or @@ to specify a chiral center.';
     await startup;
+    startupExplicitStyle=null;
     if(sharedDoc){
       await restoreSharedDoc(sharedDoc);
     }else{

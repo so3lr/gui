@@ -240,7 +240,7 @@ export async function encodeShareUrl({ entry, view, note = '', dsspCodes = null,
     if (typeof view.paper === 'boolean') url.searchParams.set('paper', view.paper ? '1' : '0');
     if (Number.isInteger(view.frame) && view.frame >= 0) url.searchParams.set('frame', String(view.frame));
     if (cleanNote) url.searchParams.set('note', cleanNote);
-    return { url: url.href, bytes: url.href.length, subsampled: false, keptFrames: entry.result.frames.length };
+    return { url: url.href, bytes: url.href.length, subsampled: false, keptFrames: entry.result.frames.length, totalFrames: entry.result.frames.length };
   }
 
   const slim = slimResult(entry.result, entry.config?.task, true);
@@ -353,6 +353,7 @@ export async function buildInteractiveReportHtml({
   const packed = packTrajectoryPayload(payloadDoc, 3);
   const gz = await gzipBytes(packed);
   const safeJs = js.replace(/<\/script/gi, '<\\/script');
+  const safeCss = anaCss.replace(/<\/style/gi, '<\\/style');
 
   const s = entry.structure;
   const taskNames = {
@@ -433,7 +434,7 @@ button{cursor:pointer}
 .measurements small{display:block;font-size:.75rem;color:var(--soft)}
 .measurements strong{display:block;margin-top:3px;font:650 .98rem/1.25 var(--mono)}
 footer{margin-top:22px;padding-top:12px;border-top:1px solid var(--line);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:.78rem;color:var(--soft)}
-${anaCss}
+${safeCss}
 </style>
 </head>
 <body>
@@ -538,7 +539,7 @@ async function decodePayload() {
 const doc = await decodePayload();
 if (!doc.structure.coordinates && doc.result?.frames?.length) doc.structure.coordinates = doc.result.frames[0];
 const { structure: s, result: r, config: c = {}, view = {}, dsspCodes = null } = doc;
-if (doc.openUrl) byId('open-workbench').href = doc.openUrl;
+if (typeof doc.openUrl === 'string' && (doc.openUrl.startsWith('https://') || doc.openUrl.startsWith('http://'))) byId('open-workbench').href = doc.openUrl;
 if (doc.note) { byId('note-box').hidden = false; byId('note-text').textContent = doc.note; }
 if (doc.createdAt) byId('timestamp').textContent = new Date(doc.createdAt).toLocaleString();
 byId('molecular-info').textContent = [prettyFormula(s.formula), s.elements.length + ' atoms'].filter(Boolean).join(' · ');
@@ -737,7 +738,9 @@ showFrame(Number.isInteger(view.frame) ? view.frame : frames.length - 1);
 }
 
 export async function loadRemoteShared(url) {
-  const res = await fetch(url);
+  const parsed = new URL(url, location.href);
+  if (!['http:', 'https:'].includes(parsed.protocol)) throw Error('Unsupported trajectory URL scheme.');
+  const res = await fetch(parsed.href);
   if (!res.ok) throw Error('Could not fetch shared trajectory (' + res.status + ').');
   const bytes = new Uint8Array(await res.arrayBuffer());
   const raw = await gunzipBytes(bytes);
@@ -746,18 +749,20 @@ export async function loadRemoteShared(url) {
 }
 
 export function makeNotebookSnippet({ reportFilename, shareUrl }) {
+  const fnLit = JSON.stringify(String(reportFilename || 'so3lr-report.html'));
+  const urlLit = JSON.stringify(String(shareUrl || 'https://so3lr.github.io/gui/'));
   return `# JupyterLab / VS Code / Colab — embed the self-contained offline HTML artifact via srcdoc
 import html
 from pathlib import Path
 from IPython.display import HTML, IFrame
 
-doc = html.escape(Path("${reportFilename}").read_text(encoding="utf-8"), quote=True)
+doc = html.escape(Path(${fnLit}).read_text(encoding="utf-8"), quote=True)
 HTML(f'<div><iframe srcdoc="{doc}" width="100%" height="760" style="border:1px solid #dcdfe4;border-radius:10px"></iframe></div>')
 # Or embed the live shared URL directly (no local file needed):
-# IFrame(src="${shareUrl}", width="100%", height=760)
+# IFrame(src=${urlLit}, width="100%", height=760)
 
 # Marimo — drop into a reactive cell:
 # import marimo as mo
 # from pathlib import Path
-# mo.iframe(Path("${reportFilename}").read_text(encoding="utf-8"), width="100%", height="760px")`;
+# mo.iframe(Path(${fnLit}).read_text(encoding="utf-8"), width="100%", height="760px")`;
 }

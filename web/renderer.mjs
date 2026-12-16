@@ -2231,9 +2231,10 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
 
       const inkGroups = new Map();
       const sketchSegs = [];
-      const mids = new Uint8Array(64);
+      let mids = new Uint8Array(64);
       for (const cv of inkCurves) {
         const pts = cv.pts, vis = cv.vis, nSeg = vis.length;
+        if (nSeg > mids.length) mids = new Uint8Array(nSeg);
         for (let s = 0; s < nSeg; s++) {
           if (!vis[s]) { mids[s] = 0; continue; }
           const mx = (pts[s][0] + pts[s + 1][0]) * 0.5, my = (pts[s][1] + pts[s + 1][1]) * 0.5;
