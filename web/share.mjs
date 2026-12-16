@@ -1,0 +1,763 @@
+// Share trajectories, structures, and analysis reports as self-contained interactive HTML
+// artifacts (inspired by OMSF / framejs), compressed #share= URLs, or Jupyter / Marimo embeds.
+
+const REPORT_VERSION = 1;
+
+function toBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function fromBase64(b64) {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+const toBase64Url = bytes => toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function fromBase64Url(str) {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/');
+  return fromBase64(padded + '='.repeat((4 - (padded.length % 4)) % 4));
+}
+
+async function gzipBytes(bytes) {
+  if (typeof CompressionStream === 'undefined') return bytes;
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function gunzipBytes(bytes) {
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  return bytes;
+}
+
+// Pack frames [F][N][3] as byte-plane-split int16 (or int32 when deltas >= 32.767 Å) thousandths
+// of an ångström deltas, matching recording_pack.py while handling arbitrarily large box/diffusion spans.
+export function packTrajectoryPayload(payload, decimals = 3) {
+  const scale = 10 ** decimals;
+  const result = { ...payload.result };
+  const frames = result.frames ?? [];
+  delete result.frames;
+  delete result.velocities;
+  const F = frames.length, N = F ? frames[0].length : 0;
+  let maxAbs = 0;
+  const deltas = [new Int32Array(F * N), new Int32Array(F * N), new Int32Array(F * N)];
+  for (let axis = 0; axis < 3; axis++) {
+    const prev = new Int32Array(N);
+    const dst = deltas[axis];
+    for (let f = 0; f < F; f++) {
+      const frame = frames[f];
+      const base = f * N;
+      for (let i = 0; i < N; i++) {
+        const cur = Math.round(frame[i][axis] * scale);
+        const d = cur - prev[i];
+        prev[i] = cur;
+        dst[base + i] = d;
+        const ad = Math.abs(d);
+        if (ad > maxAbs) maxAbs = ad;
+      }
+    }
+  }
+  const wide = maxAbs >= 32767;
+  const total = 3 * F * N;
+  const planeBytes = new Uint8Array(total * (wide ? 4 : 2));
+  if (!wide) {
+    let k = 0;
+    for (let axis = 0; axis < 3; axis++) {
+      const src = deltas[axis];
+      for (let idx = 0; idx < src.length; idx++, k++) {
+        const u = src[idx] & 0xffff;
+        planeBytes[k] = u & 0xff;
+        planeBytes[total + k] = (u >>> 8) & 0xff;
+      }
+    }
+  } else {
+    let k = 0;
+    for (let axis = 0; axis < 3; axis++) {
+      const src = deltas[axis];
+      for (let idx = 0; idx < src.length; idx++, k++) {
+        const u = src[idx] >>> 0;
+        planeBytes[k] = u & 0xff;
+        planeBytes[total + k] = (u >>> 8) & 0xff;
+        planeBytes[2 * total + k] = (u >>> 16) & 0xff;
+        planeBytes[3 * total + k] = (u >>> 24) & 0xff;
+      }
+    }
+  }
+  result.frames_encoding = { decimals, frames: F, atoms: N, bytes_per_val: wide ? 4 : 2 };
+  const jsonBytes = new TextEncoder().encode(JSON.stringify({ ...payload, result }));
+  const out = new Uint8Array(4 + jsonBytes.length + planeBytes.length);
+  new DataView(out.buffer).setUint32(0, jsonBytes.length, true);
+  out.set(jsonBytes, 4);
+  out.set(planeBytes, 4 + jsonBytes.length);
+  return out;
+}
+
+export function unpackTrajectoryPayload(raw) {
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const jsonLen = view.getUint32(0, true);
+  const doc = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + jsonLen)));
+  const enc = doc.result?.frames_encoding;
+  if (!enc) return doc;
+  delete doc.result.frames_encoding;
+  const { decimals, frames: F, atoms: N, bytes_per_val: bpv = 2 } = enc;
+  const inv = 1 / 10 ** decimals;
+  const total = 3 * F * N;
+  const data = raw.subarray(4 + jsonLen);
+  const frames = Array.from({ length: F }, () => Array.from({ length: N }, () => [0, 0, 0]));
+  let k = 0;
+  for (let axis = 0; axis < 3; axis++) {
+    const acc = new Int32Array(N);
+    for (let f = 0; f < F; f++) {
+      const frame = frames[f];
+      for (let i = 0; i < N; i++, k++) {
+        let d;
+        if (bpv === 4) {
+          d = (data[k] | (data[total + k] << 8) | (data[2 * total + k] << 16) | (data[3 * total + k] << 24)) | 0;
+        } else {
+          const u = data[k] | (data[total + k] << 8);
+          d = (u << 16) >> 16;
+        }
+        acc[i] += d;
+        frame[i][axis] = acc[i] * inv;
+      }
+    }
+  }
+  doc.result.frames = frames;
+  if (!doc.result.coordinates && frames.length) doc.result.coordinates = frames[frames.length - 1];
+  if (!doc.structure?.coordinates && frames.length) doc.structure.coordinates = frames[0];
+  return doc;
+}
+
+const roundArr = (arr, d) => {
+  const p = 10 ** d;
+  return Array.isArray(arr) ? arr.map(v => Number.isFinite(v) ? Math.round(v * p) / p : v) : arr;
+};
+
+function slimResult(r, task, keepForces = false) {
+  const out = { ...r };
+  delete out.coordinates;
+  delete out.velocities;
+  delete out.partial_charges;
+  if (!keepForces || !['energy', 'relax'].includes(task)) delete out.forces;
+  else if (Array.isArray(out.forces)) out.forces = out.forces.map(f => roundArr(f, 4));
+  if (out.energies) out.energies = roundArr(out.energies, 6);
+  if (out.kinetic_energies) out.kinetic_energies = roundArr(out.kinetic_energies, 5);
+  if (out.temperatures) out.temperatures = roundArr(out.temperatures, 2);
+  if (out.times_fs) out.times_fs = roundArr(out.times_fs, 3);
+  if (out.dipoles_debye) out.dipoles_debye = out.dipoles_debye.map(d => roundArr(d, 3));
+  if (out.analysis) {
+    const a = { ...out.analysis };
+    if (a.rmsd) a.rmsd = roundArr(a.rmsd, 4);
+    if (a.displacement) a.displacement = roundArr(a.displacement, 4);
+    out.analysis = a;
+  }
+  return out;
+}
+
+function compactStructure(s, omitCoords = false) {
+  const keep = {
+    id: s.id,
+    name: s.name,
+    formula: s.formula,
+    charge: s.charge ?? 0,
+    elements: s.elements,
+  };
+  if (!omitCoords && s.coordinates) {
+    keep.coordinates = s.coordinates.map(p => p.map(v => Math.round(v * 1000) / 1000));
+  }
+  for (const key of ['cell', 'pbc', 'periodic', 'description', 'source', 'source_url', 'view',
+    'cartoon_coil', 'focus_range', 'focus_indices', 'focus_images', 'focus_label']) {
+    if (s[key] !== undefined) keep[key] = s[key];
+  }
+  return keep;
+}
+
+function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
+  const F = result.frames?.length ?? 0;
+  if (F <= targetFrames || targetFrames < 2) return { result, dsspCodes, mappedFrame: focusFrame };
+  const chosen = new Set([0, F - 1, Math.min(F - 1, Math.max(0, focusFrame))]);
+  for (let k = 1; k < targetFrames - 1; k++) {
+    chosen.add(Math.round((k * (F - 1)) / (targetFrames - 1)));
+  }
+  const idx = [...chosen].sort((a, b) => a - b);
+  const pick = arr => (Array.isArray(arr) && arr.length === F ? idx.map(i => arr[i]) : arr);
+  const sub = { ...result };
+  for (const key of ['frames', 'frame_steps', 'energies', 'times_fs', 'temperatures', 'kinetic_energies',
+    'dipoles_debye', 'cells', 'volumes_A3']) {
+    if (sub[key]) sub[key] = pick(sub[key]);
+  }
+  delete sub.partial_charges;
+  delete sub.velocities;
+  if (sub.analysis) {
+    const a = { ...sub.analysis };
+    if (a.rmsd) a.rmsd = pick(a.rmsd);
+    if (a.displacement) a.displacement = pick(a.displacement);
+    if (a.cell_volumes) a.cell_volumes = pick(a.cell_volumes);
+    const pickPep = p => p?.fractions ? {
+      ...p,
+      fractions: Object.fromEntries(Object.entries(p.fractions).map(([c, v]) => [c, pick(v)])),
+    } : p;
+    if (a.peptide) a.peptide = pickPep(a.peptide);
+    if (a.peptides) a.peptides = a.peptides.map(pickPep);
+    sub.analysis = a;
+  }
+  let mappedFrame = 0, bestDist = Infinity;
+  idx.forEach((orig, pos) => {
+    const d = Math.abs(orig - focusFrame);
+    if (d < bestDist) { bestDist = d; mappedFrame = pos; }
+  });
+  return {
+    result: sub,
+    dsspCodes: Array.isArray(dsspCodes) && dsspCodes.length === F ? pick(dsspCodes) : dsspCodes,
+    mappedFrame,
+  };
+}
+
+// Encode a simulation/structure state into a URL-safe #share=<gzip+base64url> fragment (fitting comfortably
+// inside browser URL limits by subsampling dense frame arrays only when necessary).
+export async function encodeShareUrl({ entry, view, note = '', dsspCodes = null, baseUrl = location.href }) {
+  const url = new URL(baseUrl);
+  url.search = '';
+  url.hash = '';
+  const cleanNote = note.trim();
+
+  // Fast compact query link when sharing an unmodified built-in recorded example
+  const s = entry.structure;
+  const isBuiltinRecording = Boolean(s.recording && entry.result?.recording?.production_duration_fs);
+  if (isBuiltinRecording) {
+    url.searchParams.set('example', s.id);
+    if (view.style) url.searchParams.set('style', view.style);
+    if (view.color && view.color !== 'auto') url.searchParams.set('color', view.color);
+    if (typeof view.paper === 'boolean') url.searchParams.set('paper', view.paper ? '1' : '0');
+    if (Number.isInteger(view.frame) && view.frame >= 0) url.searchParams.set('frame', String(view.frame));
+    if (cleanNote) url.searchParams.set('note', cleanNote);
+    return { url: url.href, bytes: url.href.length, subsampled: false, keptFrames: entry.result.frames.length };
+  }
+
+  const slim = slimResult(entry.result, entry.config?.task, true);
+  const totalFrames = slim.frames?.length ?? 1;
+  const atoms = s.elements.length;
+  // Aim for <= ~26 KB URL hash; start from a generous frame budget for the atom count.
+  let cap = Math.min(totalFrames, Math.max(16, Math.floor(26000 / Math.max(1, atoms))));
+  let encoded = '', subsampled = cap < totalFrames, keptFrames = totalFrames;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { result, dsspCodes: codes, mappedFrame } = subsampleEntry(slim, dsspCodes, cap, view.frame ?? 0);
+    keptFrames = result.frames?.length ?? 1;
+    const doc = {
+      v: REPORT_VERSION,
+      structure: compactStructure(s, keptFrames > 0),
+      config: entry.config,
+      provenance: entry.provenance || 'Shared calculation',
+      note: cleanNote,
+      view: { ...view, frame: mappedFrame },
+      dsspCodes: codes,
+      result,
+    };
+    const packed = packTrajectoryPayload(doc, 3);
+    const gz = await gzipBytes(packed);
+    encoded = toBase64Url(gz);
+    if (encoded.length <= 28000 || cap <= 8) break;
+    cap = Math.max(8, Math.floor(cap * 0.55));
+    subsampled = true;
+  }
+  url.hash = 'share=' + encoded;
+  return { url: url.href, bytes: url.href.length, subsampled, keptFrames, totalFrames };
+}
+
+export async function decodeShareHash(hash = location.hash) {
+  const m = /^#share=([A-Za-z0-9_-]+)$/.exec(hash || '');
+  if (!m) return null;
+  const gz = fromBase64Url(m[1]);
+  const raw = await gunzipBytes(gz);
+  return unpackTrajectoryPayload(raw);
+}
+
+// Strip ES module import/export wrappers so fetched live modules can execute inside isolated IIFE closures
+// in a single offline HTML file (without literal .mjs/.css strings inside regexes so pages.yml asset stamping stays clean).
+function stripModuleSyntax(source, neutralizeDssp = false) {
+  let code = source
+    .replace(/^\s*import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];?\s*$/gm, '')
+    .replace(/^\s*export\s+\{[^}]*\};?\s*$/gm, '')
+    .replace(/^\s*export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, '');
+  if (neutralizeDssp) {
+    code = code.replace(/import\([^)]*dssp[^)]*\)/g, 'Promise.resolve({default:async()=>null})');
+  }
+  return code;
+}
+
+let moduleBundlePromise = null;
+function loadViewerBundleSources() {
+  return (moduleBundlePromise ??= Promise.all([
+    fetch(new URL('./cell.mjs', import.meta.url)).then(r => r.text()),
+    fetch(new URL('./secondary.mjs', import.meta.url)).then(r => r.text()),
+    fetch(new URL('./renderer.mjs', import.meta.url)).then(r => r.text()),
+    fetch(new URL('./alignment.mjs', import.meta.url)).then(r => r.text()),
+    fetch(new URL('./analysis.mjs', import.meta.url)).then(r => r.text()),
+    fetch(new URL('./glyphs.mjs', import.meta.url)).then(r => r.text()),
+    fetch(new URL('./analysis.css', import.meta.url)).then(r => r.text()),
+  ]).then(([cellSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
+    js: [
+      `const __cell = (() => {\n${stripModuleSyntax(cellSrc)}\nreturn { lattice, cellGeometry };\n})();`,
+      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary };\n})();`,
+      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, chainColor }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors };\n})(__cell, __secondary);`,
+      `const __alignment = (() => {\n${stripModuleSyntax(alignSrc)}\nreturn { alignedView };\n})();`,
+      `const __analysis = (({ secondaryClasses: classes }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary);`,
+      `const __glyphs = (() => {\n${stripModuleSyntax(glyphSrc)}\nreturn { glyph, mountGlyphs };\n})();`,
+    ].join('\n\n'),
+    anaCss,
+  })));
+}
+
+const escapeHtml = s => String(s ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;');
+
+// Build a single self-contained, immutable interactive HTML trajectory & analysis report.
+export async function buildInteractiveReportHtml({
+  entry,
+  view,
+  metrics = [],
+  note = '',
+  dsspCodes = null,
+  workbenchUrl = 'https://so3lr.github.io/gui/',
+}) {
+  const [{ js, anaCss }, shareLinkInfo] = await Promise.all([
+    loadViewerBundleSources(),
+    encodeShareUrl({ entry, view, note, dsspCodes, baseUrl: workbenchUrl }).catch(() => ({ url: workbenchUrl })),
+  ]);
+  const cleanResult = slimResult(entry.result, entry.config?.task, true);
+  const payloadDoc = {
+    v: REPORT_VERSION,
+    createdAt: new Date().toISOString(),
+    structure: compactStructure(entry.structure),
+    config: entry.config,
+    provenance: entry.provenance || 'SO3LR calculation',
+    note: note.trim(),
+    metrics,
+    view,
+    dsspCodes,
+    openUrl: shareLinkInfo.url || workbenchUrl,
+    result: cleanResult,
+  };
+  const packed = packTrajectoryPayload(payloadDoc, 3);
+  const gz = await gzipBytes(packed);
+  const safeJs = js.replace(/<\/script/gi, '<\\/script');
+
+  const s = entry.structure;
+  const taskNames = {
+    md: 'Molecular dynamics',
+    relax: 'Geometry optimization',
+    energy: 'Single-point energy',
+    trajectory: 'Trajectory analysis',
+    structure: 'Molecular structure',
+  };
+  const titleText = `${s.name} · ${taskNames[entry.config?.task] || 'SO3LR Report'}`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(titleText)} — SO3LR Interactive Report</title>
+<style>
+:root{--paper:#f4f4f6;--ink:#1b1f24;--soft:#59606a;--line:#dcdfe4;--accent:#c45719;--canvas:#2c3036;--type:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:14px/1.45 var(--type);-webkit-font-smoothing:antialiased}
+a{color:inherit}
+button,select{font:inherit;color:inherit}
+button{cursor:pointer}
+.glyph{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.shell{max-width:1160px;margin:0 auto;padding:16px 20px 36px}
+.mast{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:12px;margin-bottom:14px;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:1.02rem;letter-spacing:-.02em;text-decoration:none}
+.badge{font-size:.73rem;font-weight:600;padding:3px 8px;border-radius:999px;background:#e8ecf2;color:#333c4a}
+.open-link{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:6px;border:1px solid #c9cfd8;background:#fff;text-decoration:none;font-size:.81rem;font-weight:600}
+.open-link:hover{border-color:#8e97a4;background:#f9fafb}
+.note-box{margin:0 0 14px;padding:11px 14px;border-radius:8px;border:1px solid #e4c6b2;background:#fff8f3;color:#3b2314;font-size:.88rem;line-height:1.48}
+.note-box strong{display:block;font-size:.73rem;text-transform:uppercase;letter-spacing:.05em;color:var(--accent);margin-bottom:2px}
+.viewer{border-radius:12px;overflow:hidden;border:1px solid var(--line);background:#fff;color:var(--ink);box-shadow:0 2px 10px rgba(15,20,28,.04)}
+.viewfield{position:relative;height:clamp(340px,54vh,520px);background:#fff;color:var(--ink);user-select:none}
+.viewfield.dark{background:#000;color:#f3f4f6}
+.viewfield.dark .shading,.viewfield.dark .view-pill,.viewfield.dark .camera,.viewfield.dark .atom-pick{background:rgba(24,28,36,.92);border-color:#353d4b;color:#eef1f6}
+.viewfield.dark .camera button:hover{background:#28303d}
+.elements i.rainbow-bar{width:18px;height:7px;border-radius:99px;background:linear-gradient(90deg,#4040ff,#40ffff,#40ff40,#ffff40,#ff4040)}
+.view-heading{position:absolute;inset:14px 16px auto;z-index:2;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;pointer-events:none}
+.view-heading h1{margin:0;font-size:1.35rem;line-height:1.18;letter-spacing:-.03em;color:#1b2028}
+.formula-line{margin-top:3px;font:.8rem var(--mono);color:#5c636f;display:flex;gap:7px;flex-wrap:wrap}
+.viewfield.dark .view-heading h1{color:#f3f4f6}
+.viewfield.dark .formula-line{color:#c3c9d1}
+.view-options{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;pointer-events:auto}
+.selectbox{position:relative;display:inline-flex;align-items:center}
+.selectbox>.glyph:first-child{position:absolute;left:9px;width:14px;pointer-events:none;opacity:.85}
+.selectbox>.glyph:last-child{position:absolute;right:7px;width:13px;pointer-events:none;opacity:.8}
+.shading,.view-pill{height:31px;border-radius:6px;border:1px solid #d5dae2;background:rgba(255,255,255,.92);color:#232830;font-size:.79rem;font-weight:550;box-shadow:0 1px 2px rgba(15,20,28,.04)}
+.shading:hover,.view-pill:hover{background:#f5f7fa;border-color:#b8c1ce}
+.shading select{appearance:none;-webkit-appearance:none;height:100%;border:0;background:transparent;color:inherit;font:inherit;padding:0 24px 0 28px;cursor:pointer;z-index:1}
+.shading option{background:#fff;color:#1e242d}
+.view-pill{display:inline-flex;align-items:center;gap:5px;padding:0 9px}
+.view-pill[aria-pressed=true]{background:#fff3e8;border-color:#c66a2b;color:#9a4312}
+#structure{display:block;width:100%;height:100%;outline:none}
+.atom-pick{position:absolute;left:14px;bottom:12px;padding:4px 9px;border-radius:5px;background:rgba(255,255,255,.94);color:#1d222a;border:1px solid #cfd5df;font:.78rem var(--mono)}
+.camera{position:absolute;right:14px;bottom:12px;z-index:2;display:flex;align-items:center;gap:2px;padding:3px;border-radius:7px;background:rgba(255,255,255,.92);color:#363d48;border:1px solid #d7dce4}
+.camera button{display:grid;place-items:center;width:27px;height:27px;border:0;border-radius:5px;background:transparent;color:inherit}
+.camera button:hover{background:#eef1f6}
+.view-foot{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:7px 16px;background:#fff;border-top:1px solid #eceff4;font-size:.78rem;color:#505864}
+.elements{display:flex;align-items:center;gap:9px;flex-wrap:wrap;font-family:var(--mono)}
+.elements span{display:inline-flex;align-items:center;gap:5px}
+.elements i{width:8px;height:8px;border-radius:99px;display:inline-block;box-shadow:0 0 0 1px rgba(21,27,37,.16)}
+.secondary{margin-right:auto}.secondary i{width:13px;height:6px;border-radius:2px}.secondary b{font-weight:400;color:#717985}
+.player{padding:9px 16px 11px;background:#fafbfc;border-top:1px solid #e6e9ef}
+.player-top{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:6px;font-size:.8rem;font-weight:600;color:#222730}
+.timeline{display:flex;align-items:center;gap:8px}
+.timeline button{display:grid;place-items:center;width:30px;height:28px;border-radius:5px;border:1px solid #cfd5df;background:#fff;color:#bc581e}
+.timeline button:hover{background:#fff4ec;border-color:#d99b72}
+.timeline select{height:28px;border-radius:5px;border:1px solid #cfd5df;background:#fff;color:#2b313b;padding:0 6px;font-size:.78rem}
+.timeline input[type=range]{flex:1;accent-color:#bc581e}
+#frame-index{font:.76rem var(--mono);color:#515966;min-width:108px;text-align:right}
+.meta-head{margin:16px 0 10px}
+.result-meta{font:.73rem var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--soft)}
+.meta-head h2{margin:3px 0 0;font-size:1.15rem;letter-spacing:-.02em}
+.measurements{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:9px;margin:12px 0 14px}
+.measurements>div{padding:11px 13px;border-radius:8px;border:1px solid var(--line);background:#fff}
+.measurements small{display:block;font-size:.75rem;color:var(--soft)}
+.measurements strong{display:block;margin-top:3px;font:650 .98rem/1.25 var(--mono)}
+footer{margin-top:22px;padding-top:12px;border-top:1px solid var(--line);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:.78rem;color:var(--soft)}
+${anaCss}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="mast">
+    <div class="brand"><span>SO3LR</span><span class="badge">Interactive Simulation Report</span></div>
+    <a id="open-workbench" class="open-link" href="${escapeHtml(payloadDoc.openUrl)}" target="_blank" rel="noopener"><em data-glyph="external"></em><span>Open in SO3LR Workbench</span></a>
+  </header>
+  <div id="note-box" class="note-box" hidden><strong>Collaborator note</strong><span id="note-text"></span></div>
+  <section class="viewer">
+    <div class="viewfield" id="viewfield">
+      <div class="view-heading">
+        <div><h1 id="structure-title">${escapeHtml(s.name)}</h1><div class="formula-line" id="molecular-info"></div></div>
+        <div class="view-options">
+          <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
+          <label class="selectbox shading"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="element">Element</option></select><em data-glyph="down"></em></label>
+          <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false"><em data-glyph="pencil"></em><span>Draw</span></button>
+        </div>
+      </div>
+      <canvas id="structure" tabindex="0"></canvas>
+      <div class="atom-pick" id="atom-pick" hidden></div>
+      <div class="camera">
+        <button title="Zoom out" id="smaller" type="button"><em data-glyph="minus"></em></button>
+        <button title="Zoom in" id="larger" type="button"><em data-glyph="plus"></em></button>
+        <button title="Reset camera" id="reset" type="button"><em data-glyph="fit"></em></button>
+      </div>
+    </div>
+    <div class="view-foot">
+      <div id="elements" class="elements"></div>
+      <div id="secondary" class="elements secondary" hidden></div>
+      <span id="cell-info" hidden></span>
+    </div>
+    <div class="player" id="player" hidden>
+      <div class="player-top"><span id="trajectory-name">Saved trajectory</span><span id="frame-count"></span></div>
+      <div class="timeline">
+        <button id="animate" type="button" aria-label="Play trajectory"><em data-glyph="play"></em></button>
+        <select id="playback-speed" aria-label="Playback speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+        <input id="scrub" type="range" min="0" max="0" value="0">
+        <span id="frame-index"></span>
+      </div>
+    </div>
+  </section>
+  <div class="meta-head"><div id="provenance" class="result-meta"></div><h2 id="report-heading">${escapeHtml(titleText)}</h2></div>
+  <div id="measurements" class="measurements" hidden></div>
+  <section id="trajectory-analysis" hidden></section>
+  <footer><span>Generated by SO3LR WebGPU Workbench · Self-contained offline HTML artifact</span><span id="timestamp"></span></footer>
+</div>
+<script id="so3lr-payload" type="application/octet-stream">${toBase64(gz)}</script>
+<script type="module">
+${safeJs}
+
+const { lattice } = __cell;
+const { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, cartoonColor, chainColor } = __secondary;
+const { createScene, tint } = __renderer;
+const { alignedView } = __alignment;
+const { createAnalysis, formatTime } = __analysis;
+const { glyph, mountGlyphs } = __glyphs;
+
+mountGlyphs();
+const byId = id => document.getElementById(id);
+const prettyFormula = t => String(t || '').replace(/\\d/g, n => '₀₁₂₃₄₅₆₇₈₉'[n]);
+const atomNames = {C:'Carbon',H:'Hydrogen',O:'Oxygen',N:'Nitrogen',F:'Fluorine',S:'Sulfur',P:'Phosphorus',Cl:'Chlorine',Na:'Sodium'};
+
+async function decodePayload() {
+  const b64 = byId('so3lr-payload').textContent.trim();
+  const bin = atob(b64);
+  const gz = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i);
+  let raw = gz;
+  if (gz[0] === 0x1f && gz[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
+    const s = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
+    raw = new Uint8Array(await new Response(s).arrayBuffer());
+  }
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const jsonLen = dv.getUint32(0, true);
+  const doc = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + jsonLen)));
+  const enc = doc.result?.frames_encoding;
+  if (enc) {
+    delete doc.result.frames_encoding;
+    const { decimals, frames: F, atoms: N, bytes_per_val: bpv = 2 } = enc;
+    const inv = 1 / 10 ** decimals, total = 3 * F * N, data = raw.subarray(4 + jsonLen);
+    const frames = Array.from({ length: F }, () => Array.from({ length: N }, () => [0, 0, 0]));
+    let k = 0;
+    for (let axis = 0; axis < 3; axis++) {
+      const acc = new Int32Array(N);
+      for (let f = 0; f < F; f++) {
+        const frame = frames[f];
+        for (let i = 0; i < N; i++, k++) {
+          let d;
+          if (bpv === 4) d = (data[k] | (data[total + k] << 8) | (data[2 * total + k] << 16) | (data[3 * total + k] << 24)) | 0;
+          else { const u = data[k] | (data[total + k] << 8); d = (u << 16) >> 16; }
+          acc[i] += d;
+          frame[i][axis] = acc[i] * inv;
+        }
+      }
+    }
+    doc.result.frames = frames;
+  }
+  return doc;
+}
+
+const doc = await decodePayload();
+if (!doc.structure.coordinates && doc.result?.frames?.length) doc.structure.coordinates = doc.result.frames[0];
+const { structure: s, result: r, config: c = {}, view = {}, dsspCodes = null } = doc;
+if (doc.openUrl) byId('open-workbench').href = doc.openUrl;
+if (doc.note) { byId('note-box').hidden = false; byId('note-text').textContent = doc.note; }
+if (doc.createdAt) byId('timestamp').textContent = new Date(doc.createdAt).toLocaleString();
+byId('molecular-info').textContent = [prettyFormula(s.formula), s.elements.length + ' atoms'].filter(Boolean).join(' · ');
+byId('provenance').textContent = [doc.provenance, c.model, r.md?.integrator, r.optimizer].filter(Boolean).join(' · ');
+if (s.cell) { byId('cell-info').hidden = false; byId('cell-info').textContent = 'Unit cell · periodic in 3D'; }
+
+if (doc.metrics?.length) {
+  const host = byId('measurements');
+  host.hidden = false;
+  for (const [label, val] of doc.metrics) {
+    const d = document.createElement('div');
+    const sm = document.createElement('small'); sm.textContent = label;
+    const st = document.createElement('strong'); st.textContent = val;
+    d.append(sm, st); host.append(d);
+  }
+}
+
+const backboneModes = new Set(['tube','richardson','ribbon','3d']);
+const drawModes = new Set(['tube','richardson','ribbon','3d','illustrative']);
+const paperOverride = typeof view.paper === 'boolean' ? view.paper : null;
+let lastCodes = null, playback = 0;
+
+const scene = createScene(byId('structure'), {
+  onSelect: idx => {
+    const p = byId('atom-pick');
+    p.hidden = idx == null;
+    if (idx != null) p.textContent = (atomNames[s.elements[idx]] || s.elements[idx]) + ' ' + (idx + 1);
+  },
+  onDrawDone: () => byId('draw-sketch').setAttribute('aria-pressed', 'false'),
+});
+
+const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given' });
+const mode = byId('mode'), colorMode = byId('color-mode');
+for (const opt of mode.options) opt.disabled = backboneModes.has(opt.value) ? (s.elements.length > 2500 && loaded.residues < 3) : (s.elements.length > 2500 && opt.value !== 'points');
+for (const opt of colorMode.options) if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < 3;
+const vStyle = view.style === 'cartoon' ? 'richardson' : view.style;
+if (vStyle && [...mode.options].some(o => o.value === vStyle && !o.disabled)) mode.value = vStyle;
+else mode.value = loaded.residues >= 3 ? 'richardson' : (s.elements.length > 2500 ? 'points' : 'illustrative');
+const vColor = ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto'}[view.color] ?? view.color);
+if (vColor && [...colorMode.options].some(o => o.value === vColor && !o.disabled)) colorMode.value = vColor;
+
+const isPaper = () => paperOverride !== null ? paperOverride : mode.value !== '3d';
+function renderSecondaryLegend(codes) {
+  lastCodes = codes;
+  const host = byId('secondary');
+  if (!codes || !backboneModes.has(mode.value) || loaded.residues < 3) { host.hidden = true; return; }
+  const counts = {};
+  for (const ch of codes) { const cl = cartoonClass(ch); counts[cl] = (counts[cl] || 0) + 1; }
+  const listed = cartoonClasses.filter(k => k !== 'E' || counts.E > 0);
+  const cVal = colorMode.value;
+  const pal = (cVal === 'auto' || cVal === 'so3lr') ? 'so3lr' : (['pymol','jmol'].includes(cVal) ? cVal : null);
+  const items = [];
+  if (pal === 'so3lr') {
+    for (const k of listed) {
+      const sp = document.createElement('span'), sw = document.createElement('i'), b = document.createElement('b');
+      sw.style.background = cartoonColor(k, 'so3lr');
+      b.textContent = String(counts[k] ?? 0);
+      sp.append(sw, document.createTextNode(secondaryClasses[k].name + ' '), b);
+      items.push(sp);
+    }
+  } else if (pal) {
+    const threeState = [['H', (counts.H ?? 0) + (counts.G ?? 0)], ...(counts.E > 0 ? [['E', counts.E]] : []), ['C', counts.C ?? 0]];
+    for (const [k, n] of threeState) {
+      const sp = document.createElement('span'), sw = document.createElement('i'), b = document.createElement('b');
+      sw.style.background = cartoonColor(k, pal);
+      b.textContent = String(n);
+      sp.append(sw, document.createTextNode(cartoonLabels[k] + ' '), b);
+      items.push(sp);
+    }
+  } else {
+    if (cVal === 'chain' && loaded.chains > 1) {
+      for (let cIdx = 0; cIdx < Math.min(loaded.chains, 6); cIdx++) {
+        const sp = document.createElement('span'), sw = document.createElement('i');
+        sw.style.background = chainColor(cIdx);
+        sp.append(sw, document.createTextNode('Chain ' + String.fromCharCode(65 + cIdx)));
+        items.push(sp);
+      }
+    } else if (cVal === 'rainbow') {
+      const sp = document.createElement('span'), sw = document.createElement('i');
+      sw.className = 'rainbow-bar';
+      sp.append(sw, document.createTextNode('N → C'));
+      items.push(sp);
+    }
+    for (const k of listed) {
+      const sp = document.createElement('span'), b = document.createElement('b');
+      b.textContent = String(counts[k] ?? 0);
+      sp.append(document.createTextNode(secondaryClasses[k].name + ' '), b);
+      items.push(sp);
+    }
+  }
+  host.replaceChildren(...items);
+  host.hidden = !items.length;
+}
+function applyStyle() {
+  const onPaper = isPaper();
+  byId('viewfield').classList.toggle('dark', !onPaper);
+  scene.setPaper(onPaper);
+  scene.setColorMode(colorMode.value);
+  scene.style(mode.value);
+  const isBackbone = backboneModes.has(mode.value) && loaded.residues >= 3;
+  const elHost = byId('elements');
+  const shownSyms = [...new Set(s.elements)].sort().filter(sym => !isBackbone || loaded.otherElements?.has(sym));
+  elHost.replaceChildren(...shownSyms.map(sym => {
+    const sp = document.createElement('span'), sw = document.createElement('i');
+    sw.style.background = tint(sym);
+    sp.append(sw, document.createTextNode(sym));
+    return sp;
+  }));
+  elHost.hidden = !shownSyms.length;
+  renderSecondaryLegend(lastCodes);
+}
+mode.onchange = applyStyle;
+colorMode.onchange = applyStyle;
+byId('draw-sketch').onclick = () => {
+  if (scene.isDrawing()) { scene.stopDraw(true); return; }
+  if (!drawModes.has(mode.value)) {
+    const target = loaded.residues >= 3 ? 'richardson' : 'illustrative';
+    if ([...mode.options].some(o => o.value === target && !o.disabled)) { mode.value = target; applyStyle(); }
+  }
+  byId('draw-sketch').setAttribute('aria-pressed', 'true');
+  scene.animateDraw();
+};
+byId('larger').onclick = () => scene.zoom(1.18);
+byId('smaller').onclick = () => scene.zoom(1 / 1.18);
+byId('reset').onclick = () => scene.reset();
+
+const frames = r.frames ?? [s.coordinates];
+const stabilize = s.id === 'ala15_folded' || r.analysis?.peptide?.residue_count === 15;
+const frameCoords = i => stabilize ? alignedView(frames[i], frames[0], s.elements).positions : frames[i];
+
+const analysis = createAnalysis(byId('trajectory-analysis'), {
+  onFrame: i => { stopPlay(); showFrame(i); },
+});
+analysis.load(r);
+if (frames.length > 1) {
+  byId('player').hidden = false;
+  byId('scrub').max = frames.length - 1;
+  byId('frame-count').textContent = frames.length + ' frames';
+  if (!s.cell) scene.cover(frames.map((_, i) => frameCoords(i)));
+}
+
+function showFrame(i) {
+  const idx = Math.max(0, Math.min(frames.length - 1, i));
+  byId('scrub').value = idx;
+  const cell = r.cells?.[idx] ?? s.cell ?? null;
+  const codes = dsspCodes?.[idx] ?? null;
+  scene.positions(frameCoords(idx), null, cell, codes);
+  renderSecondaryLegend(codes);
+  analysis.frame(idx);
+  const t = r.times_fs?.[idx];
+  byId('frame-index').textContent = Number.isFinite(t)
+    ? formatTime(t) + ' / ' + formatTime(r.times_fs.at(-1))
+    : 'Frame ' + (idx + 1) + ' / ' + frames.length;
+}
+function stopPlay() {
+  cancelAnimationFrame(playback); playback = 0;
+  byId('animate').replaceChildren(glyph('play'));
+}
+byId('scrub').oninput = e => { stopPlay(); showFrame(+e.target.value); };
+byId('animate').onclick = () => {
+  if (playback) { stopPlay(); return; }
+  const end = frames.length - 1;
+  if (+byId('scrub').value >= end) showFrame(0);
+  byId('animate').replaceChildren(glyph('pause'));
+  let pos = +byId('scrub').value, prev = performance.now();
+  const cellLat = !r.cells && s.cell ? lattice(s.cell) : null;
+  function tick(now) {
+    pos += Math.max(0, now - prev) * 30 * Number(byId('playback-speed').value) / 1000;
+    prev = now;
+    const idx = Math.min(end, Math.floor(pos));
+    if (idx !== +byId('scrub').value) showFrame(idx);
+    const alpha = pos - idx;
+    if (idx < end && alpha > 0.001 && !r.cells) {
+      const pA = frameCoords(idx), pB = frameCoords(idx + 1), w = 1 - alpha;
+      const blend = pA.map((a, k) => {
+        const b = pB[k];
+        if (cellLat) {
+          const dp = cellLat.cart(cellLat.fractions([b[0]-a[0], b[1]-a[1], b[2]-a[2]]).map(u => u - Math.round(u)));
+          return [a[0] + alpha*dp[0], a[1] + alpha*dp[1], a[2] + alpha*dp[2]];
+        }
+        return [w*a[0] + alpha*b[0], w*a[1] + alpha*b[1], w*a[2] + alpha*b[2]];
+      });
+      scene.positions(blend, null, s.cell ?? null, dsspCodes?.[idx] ?? null, !s.cell);
+    }
+    if (idx >= end) { showFrame(end); stopPlay(); }
+    else playback = requestAnimationFrame(tick);
+  }
+  playback = requestAnimationFrame(tick);
+};
+
+applyStyle();
+showFrame(Number.isInteger(view.frame) ? view.frame : frames.length - 1);
+<\/script>
+</body>
+</html>`;
+}
+
+export async function loadRemoteShared(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw Error('Could not fetch shared trajectory (' + res.status + ').');
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const raw = await gunzipBytes(bytes);
+  if (raw[0] === 0x7b) return JSON.parse(new TextDecoder().decode(raw));
+  return unpackTrajectoryPayload(raw);
+}
+
+export function makeNotebookSnippet({ reportFilename, shareUrl }) {
+  return `# JupyterLab / VS Code / Colab — embed the self-contained offline HTML artifact via srcdoc
+import html
+from pathlib import Path
+from IPython.display import HTML, IFrame
+
+doc = html.escape(Path("${reportFilename}").read_text(encoding="utf-8"), quote=True)
+HTML(f'<div><iframe srcdoc="{doc}" width="100%" height="760" style="border:1px solid #dcdfe4;border-radius:10px"></iframe></div>')
+# Or embed the live shared URL directly (no local file needed):
+# IFrame(src="${shareUrl}", width="100%", height=760)
+
+# Marimo — drop into a reactive cell:
+# import marimo as mo
+# from pathlib import Path
+# mo.iframe(Path("${reportFilename}").read_text(encoding="utf-8"), width="100%", height="760px")`;
+}

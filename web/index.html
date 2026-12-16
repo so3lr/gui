@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#1e1e1e">
+<meta name="theme-color" content="#ffffff">
 <meta name="description" content="Build molecules from SMILES, inspect peptides, and run SO3LR geometry optimizations and molecular dynamics.">
 <title>SO3LR</title>
 <link rel="icon" href="so3lr-mark.png" type="image/png">
@@ -12,7 +12,7 @@
 <link rel="stylesheet" href="analysis.css">
 <script>
 // The opening recording (workbench.mjs) downloads with the page unless the address opens something else.
-try{if(!/[?&](example|view)=/.test(location.search)&&!sessionStorage.getItem('so3lr-lab-active-job'))
+try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.startsWith('#share=')&&!sessionStorage.getItem('so3lr-lab-active-job'))
   document.head.append(Object.assign(document.createElement('link'),{rel:'preload',as:'fetch',crossOrigin:'anonymous',href:'polyala-trio.recording.gz'}));}catch{}
 </script>
 </head>
@@ -20,9 +20,10 @@ try{if(!/[?&](example|view)=/.test(location.search)&&!sessionStorage.getItem('so
 <header id="top"><div class="shell mast">
   <a class="brand" href="#top" aria-label="SO3LR workbench"><img src="so3lr-mark.png" alt="" width="128" height="128"><strong>SO3LR</strong></a>
   <nav aria-label="Runs"><button id="runs" type="button" aria-haspopup="dialog"><em data-glyph="clock"></em>Run history</button></nav>
-  <div class="references"><a href="https://so3lr.github.io/" target="_blank" rel="noopener" aria-label="SO3LR documentation"><em data-glyph="book"></em><span>Docs</span></a><a href="https://github.com/general-molecular-simulations/so3lr" target="_blank" rel="noopener" aria-label="SO3LR on GitHub"><em data-glyph="github"></em></a></div>
+  <div class="references"><a href="https://so3lr.github.io/" target="_blank" rel="noopener" aria-label="SO3LR documentation"><em data-glyph="book"></em><span>Docs</span></a><a id="github-repo" class="repo-link" href="https://github.com/general-molecular-simulations/so3lr" target="_blank" rel="noopener" aria-label="SO3LR on GitHub"><em data-glyph="github"></em><span class="repo-facts"><span class="repo-fact" title="Latest SO3LR release"><em data-glyph="tag"></em><b id="repo-version">v0.2.0</b></span><span class="repo-fact" title="GitHub stars"><em data-glyph="star"></em><b id="repo-stars">310</b></span><span class="repo-fact" title="GitHub forks"><em data-glyph="fork"></em><b id="repo-forks">47</b></span></span></a></div>
 </div></header>
 <main class="shell">
+  <div id="shared-note" class="shared-note" role="region" aria-label="Shared collaborator note" hidden><div><strong>Collaborator note</strong><p id="shared-note-text"></p></div><button id="dismiss-shared-note" class="close" type="button" aria-label="Dismiss note"><em data-glyph="x"></em></button></div>
   <div class="desk">
     <section class="viewer" id="viewer" aria-labelledby="structure-title">
       <div class="input-bar">
@@ -34,7 +35,9 @@ try{if(!/[?&](example|view)=/.test(location.search)&&!sessionStorage.getItem('so
       <div class="viewfield">
         <div class="view-heading"><div><h1 id="structure-title" aria-live="polite">Ala15, Ala15-LysH⁺ and LysH⁺-Ala15</h1><div class="formula-line" id="molecular-info"></div><p id="view-status" hidden></p></div>
           <div class="view-options">
-            <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="cartoon">Cartoon</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
+            <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
+            <label class="selectbox shading color-select"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme" title="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="element">Element</option></select><em data-glyph="down"></em></label>
+            <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false" title="Hand-drawn build-up: pencil sketch, watercolour wash, then ink"><em data-glyph="pencil"></em><span>Draw</span></button>
           </div>
         </div>
         <canvas id="structure" tabindex="0" aria-label="Interactive molecule. Drag to rotate, scroll to zoom, and click an atom to inspect it. With the viewer focused, use the bracket keys to select the previous or next atom."></canvas>
@@ -58,6 +61,7 @@ try{if(!/[?&](example|view)=/.test(location.search)&&!sessionStorage.getItem('so
         <div class="trajectory-tools">
           <span id="trajectory-name"></span>
           <a id="view-analysis" href="#trajectory-analysis" hidden>View analysis</a>
+          <button id="share-result" type="button" aria-haspopup="dialog" title="Share interactive HTML report, link, or notebook embed"><em data-glyph="share"></em>Share</button>
           <button id="save-trajectory" type="button"><em data-glyph="save"></em>Save trajectory</button>
         </div>
         <div class="timeline">
@@ -106,7 +110,7 @@ try{if(!/[?&](example|view)=/.test(location.search)&&!sessionStorage.getItem('so
     </section>
   </div>
   <section id="result" class="result" hidden aria-label="Calculation results">
-    <div class="row-head" id="result-heading"><div><div id="provenance" class="result-meta"></div><h2 id="result-title">Calculation result</h2></div></div>
+    <div class="row-head" id="result-heading"><div><div id="provenance" class="result-meta"></div><h2 id="result-title">Calculation result</h2></div><button id="share-single" class="outline share-single" type="button" aria-haspopup="dialog" hidden><em data-glyph="share"></em>Share</button></div>
     <div class="measurements" id="measurements"></div>
     <section id="trajectory-analysis" hidden aria-label="Trajectory analysis"></section>
   </section>
@@ -141,6 +145,20 @@ try{if(!/[?&](example|view)=/.test(location.search)&&!sessionStorage.getItem('so
     <p class="input-help">Enter the interval for MD files without timestamps. Optimizations use step numbers. Up to 5,000 frames and 500,000 atom positions.</p>
     <p class="err" id="trajectory-error" role="alert"></p><button class="action" id="analyze-file" type="submit">Analyze trajectory</button>
   </form>
+</dialog>
+<dialog id="share-dialog" aria-labelledby="share-title">
+  <div class="dialog-head"><h2 id="share-title">Share simulation &amp; report</h2><button class="close" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
+  <p class="input-help">Package this structure, visual style, trajectory, and analysis plots as an immutable interactive artifact or shareable link.</p>
+  <label class="field-title" for="share-note">Collaborator note (optional)</label>
+  <textarea id="share-note" rows="3" maxlength="600" placeholder="Add context or observations to highlight in the shared view…"></textarea>
+  <div class="share-actions">
+    <button id="download-report" class="action" type="button"><em data-glyph="save"></em><span>Download interactive HTML report</span></button>
+    <div class="share-row">
+      <button id="copy-share-link" class="outline" type="button"><em data-glyph="share"></em><span>Copy share link</span></button>
+      <button id="copy-notebook-code" class="outline" type="button"><em data-glyph="copy"></em><span>Jupyter / Marimo embed</span></button>
+    </div>
+  </div>
+  <p id="share-hint" class="input-help share-hint" role="status"></p>
 </dialog>
 <div id="notice" role="status" hidden></div>
 <script type="module" src="workbench.mjs"></script>

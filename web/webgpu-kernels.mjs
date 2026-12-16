@@ -3295,10 +3295,32 @@ const makeLrPair = (fullTab) => /* wgsl */ `
     if (cnt == 8u) { e = dd_add(e, vec2f(ec, 0.0)); ec = 0.0; cnt = 0u; }
     gr -= (dEdr * invR) * d;`;
 
+const PBC_MIC = (pbc) => pbc ? /* wgsl */ `
+const BOX_A_HI = vec3f(${fl(pbc.aHi[0])}, ${fl(pbc.aHi[1])}, ${fl(pbc.aHi[2])});
+const BOX_A_LO = vec3f(${fl(pbc.aLo[0])}, ${fl(pbc.aLo[1])}, ${fl(pbc.aLo[2])});
+const BOX_B_HI = vec3f(${fl(pbc.bHi[0])}, ${fl(pbc.bHi[1])}, ${fl(pbc.bHi[2])});
+const BOX_B_LO = vec3f(${fl(pbc.bLo[0])}, ${fl(pbc.bLo[1])}, ${fl(pbc.bLo[2])});
+const BOX_C_HI = vec3f(${fl(pbc.cHi[0])}, ${fl(pbc.cHi[1])}, ${fl(pbc.cHi[2])});
+const BOX_C_LO = vec3f(${fl(pbc.cLo[0])}, ${fl(pbc.cLo[1])}, ${fl(pbc.cLo[2])});
+const INV_A = vec3f(${fl(pbc.invA[0])}, ${fl(pbc.invA[1])}, ${fl(pbc.invA[2])});
+const INV_B = vec3f(${fl(pbc.invB[0])}, ${fl(pbc.invB[1])}, ${fl(pbc.invB[2])});
+const INV_C = vec3f(${fl(pbc.invC[0])}, ${fl(pbc.invC[1])}, ${fl(pbc.invC[2])});
+fn mic(d0: vec3f) -> vec3f {
+  let f = round(vec3f(dot(d0, INV_A), dot(d0, INV_B), dot(d0, INV_C)));
+  return d0 - f.x * BOX_A_HI - f.y * BOX_B_HI - f.z * BOX_C_HI;
+}
+fn mic_hl(dhi: vec3f, dlo: vec3f) -> vec3f {
+  let d0 = dhi + dlo;
+  let f = round(vec3f(dot(d0, INV_A), dot(d0, INV_B), dot(d0, INV_C)));
+  return (dhi - f.x * BOX_A_HI - f.y * BOX_B_HI - f.z * BOX_C_HI) +
+         (dlo - f.x * BOX_A_LO - f.y * BOX_B_LO - f.z * BOX_C_LO);
+}
+` : '';
+
 const LR_COMMON = (c) => {
   const dcut = c.dcut ?? c.rcLr;
   const dstart = c.dstartEff ?? c.dstart;
-  return 'enable subgroups;\n' + LR_HEAD + DD('LU.zero') + /* wgsl */ `
+  return 'enable subgroups;\n' + LR_HEAD + DD('LU.zero') + PBC_MIC(c.pbc) + /* wgsl */ `
 const KE: f32 = ${fl(c.ke)}; const HARTREE: f32 = ${fl(c.hartree)}; const BOHR: f32 = ${fl(c.bohr)};
 const RCL: f32 = ${fl(c.rcLr)}; const RCL2: f32 = ${fl(c.rcLr * c.rcLr)};
 const DCUT: f32 = ${fl(dcut)}; const DCUT2: f32 = ${fl(dcut * dcut)};
@@ -3349,7 +3371,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   var ec = 0.0; var cnt = 0u;
   for (var j = t; j < n; j += 128u) {
     if (j == i) { continue; }
-    let d = POS[j].xyz - pi;
+    let d = ${c.pbc ? 'mic(POS[j].xyz - pi)' : 'POS[j].xyz - pi'};
     let r2 = dot(d, d);
     if (!(r2 < RCL2)) { continue; }
     let qj = QA[j];
@@ -3403,7 +3425,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       for (var q = lane; q < m; q += 32u) {
         let j = base + q;
         if (j == i) { continue; }
-        let d = w_pos[q].xyz - pi;
+        let d = ${c.pbc ? 'mic(w_pos[q].xyz - pi)' : 'w_pos[q].xyz - pi'};
         let r2 = dot(d, d);
         if (!(r2 < RCL2)) { continue; }
         let qj = w_qa[q];
@@ -3836,7 +3858,7 @@ fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }
 // the rows (IDX nbr | rev | cnt, as the attention kernels read them): every atom within the cutoff,
 // ascending, one thread per atom over all atoms in tiles of 64
 export function rowsWGSL(c) {
-  return GEOM_HEAD + /* wgsl */ `
+  return GEOM_HEAD + PBC_MIC(c.pbc) + /* wgsl */ `
 const RC2: f32 = ${fl(c.rc * c.rc)};
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read> XL: array<vec4f>;
@@ -3858,7 +3880,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     if (live) {
       let m = min(64u, n - base);
       for (var q = 0u; q < m; q++) {
-        let d = (w_hi[q].xyz - hi) + (w_lo[q].xyz - lo);
+        let d = ${c.pbc ? 'mic_hl(w_hi[q].xyz - hi, w_lo[q].xyz - lo)' : '(w_hi[q].xyz - hi) + (w_lo[q].xyz - lo)'};
         let r2 = dot(d, d);
         let j = base + q;
         if (r2 < RC2 && j != i) {
@@ -4149,7 +4171,7 @@ fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }
 
 export function rowsVerletWGSL(c) {
   const rcV = c.rc + c.skin;
-  return VERLET_HEAD + /* wgsl */ `
+  return VERLET_HEAD + PBC_MIC(c.pbc) + /* wgsl */ `
 const RCV2: f32 = ${fl(rcV * rcV)};
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read> XL: array<vec4f>;
@@ -4180,7 +4202,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     if (live) {
       let m = min(64u, n - base);
       for (var q = 0u; q < m; q++) {
-        let d = (w_hi[q].xyz - hi) + (w_lo[q].xyz - lo);
+        let d = ${c.pbc ? 'mic_hl(w_hi[q].xyz - hi, w_lo[q].xyz - lo)' : '(w_hi[q].xyz - hi) + (w_lo[q].xyz - lo)'};
         let r2 = dot(d, d);
         let j = base + q;
         if (r2 < RCV2 && j != i) {
@@ -4278,7 +4300,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 }
 
 export function pruneVerletWGSL(c) {
-  return 'enable subgroups;\n' + VERLET_HEAD + /* wgsl */ `
+  return 'enable subgroups;\n' + VERLET_HEAD + PBC_MIC(c.pbc) + /* wgsl */ `
 const RC2: f32 = ${fl(c.rc * c.rc)};
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read> XL: array<vec4f>;
@@ -4300,7 +4322,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       let vbase = i * KV;
       for (var k = 0u; k < ucv; k++) {
         let j = u32(IDX_V[vbase + k]);
-        let d = (POS[j].xyz - hi) + (XL[j].xyz - lo);
+        let d = ${c.pbc ? 'mic_hl(POS[j].xyz - hi, XL[j].xyz - lo)' : '(POS[j].xyz - hi) + (XL[j].xyz - lo)'};
         let r2 = dot(d, d);
         if (r2 < RC2) {
           if (r2 < 1e-8) { close = true; }
@@ -4311,7 +4333,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     } else {
       for (var j = 0u; j < n; j++) {
         if (j == i) { continue; }
-        let d = (POS[j].xyz - hi) + (XL[j].xyz - lo);
+        let d = ${c.pbc ? 'mic_hl(POS[j].xyz - hi, XL[j].xyz - lo)' : '(POS[j].xyz - hi) + (XL[j].xyz - lo)'};
         let r2 = dot(d, d);
         if (r2 < RC2) {
           if (r2 < 1e-8) { close = true; }
@@ -4336,7 +4358,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // repulsion; the repulsion half from each end). SGA is overwritten by the first backward layer.
 // PT per element pair (lower Z first, both from 1): r_min + floor width, a [NK], b [NK].
 export function slotsWGSL(c) {
-  return GEOM_HEAD + /* wgsl */ `
+  return GEOM_HEAD + PBC_MIC(c.pbc) + /* wgsl */ `
 const RC: f32 = ${fl(c.rc)}; const INV_NC: f32 = ${fl(c.invNc)}; const W0: f32 = ${fl(c.w0)};
 const KE: f32 = ${fl(c.ke)}; const NK = ${c.nk}u; const ZM = ${c.zm}u; const PS = ${c.ps}u;
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
@@ -4374,7 +4396,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   var rv = -1;
   if (lo < cj) { if (u32(IDX[j * K + lo]) == i) { rv = i32(lo); } }
   IDX[n * K + a] = rv;
-  let d = (POS[j].xyz - POS[i].xyz) + (XL[j].xyz - XL[i].xyz);
+  let d = ${c.pbc ? 'mic_hl(POS[j].xyz - POS[i].xyz, XL[j].xyz - XL[i].xyz)' : '(POS[j].xyz - POS[i].xyz) + (XL[j].xyz - XL[i].xyz)'};
   let r = length(d); let u = d / r;
   let xr = r / RC; let y = (RC - r) / RC; let y2 = y * y;
   var cut = 0.0; var dcut = 0.0;

@@ -1,71 +1,237 @@
 import {cellGeometry,lattice} from './cell.mjs';
-import {findBackbone,assignSecondary,loadDssp,cartoonClass,cartoonColor} from './secondary.mjs';
+import {findBackbone,assignSecondary,loadDssp,cartoonClass,cartoonColor,ssePalettes,rainbowColor,chainColor} from './secondary.mjs';
 
-// A browser-local molecular viewport. Coordinates and display connectivity use Å.
-const palette = {
-  H: '#f1f1ee', C: '#a3aab5', N: '#718deb', O: '#ed726b', F: '#7fd7b3',
-  S: '#e5be52', P: '#eb9859', Cl: '#87bd74', Br: '#b47d64', I: '#a282ca',
-  Si: '#d3b496', B: '#ddacaa', Fe: '#c08156', Cu: '#b88966', Zn: '#a7bfc6',
-  Na: '#af9acb', Mg: '#a5c57e', K: '#a999c7', Ca: '#afd789'
+// Exact py2Dmol element colours (Pseudo3DRenderer.ELEMENT_COLORS + DEFAULT_GREY = 160,160,160 for carbon).
+const ELEMENT_HEX = {
+  H: '#e6e6e6', C: '#a0a0a0', N: '#3333ff', O: '#ff4c4c', F: '#b3ffff',
+  S: '#e5c640', Se: '#f0a136', P: '#ff8000', Cl: '#1ff01f', Br: '#a62929', I: '#940094',
+  Na: '#ab5cf2', K: '#8f40d4', Mg: '#8aff00', Ca: '#3dff00',
+  Mn: '#9c7ac7', Fe: '#e06633', Co: '#f090a0', Ni: '#50d050', Cu: '#c88033',
+  Zn: '#7d80b0', Mo: '#54b5b5', Cd: '#ffd98f', Pt: '#d0d0e0', Au: '#ffd123', Hg: '#b8b8d0',
+  Si: '#d3b496', B: '#ddacaa',
 };
 export function tint(symbol) {
-  return palette[symbol] ?? '#9db6c2';
+  return ELEMENT_HEX[symbol] ?? '#a0a0a0';
 }
 
 const symbols = 'H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At'.split(' ');
 const radii = [0.31,0.28,1.28,0.96,0.84,0.76,0.71,0.66,0.57,0.58,1.66,1.41,1.21,1.11,1.07,1.05,1.02,1.06,2.03,1.76,1.70,1.60,1.53,1.39,1.39,1.32,1.26,1.24,1.32,1.22,1.22,1.20,1.19,1.20,1.20,1.16,2.20,1.95,1.90,1.75,1.64,1.54,1.47,1.46,1.42,1.39,1.45,1.44,1.42,1.39,1.39,1.38,1.39,1.40,2.44,2.15,2.07,2.04,2.03,2.01,1.99,1.98,1.98,1.96,1.94,1.92,1.92,1.89,1.90,1.87,1.87,1.75,1.70,1.62,1.51,1.44,1.41,1.36,1.36,1.32,1.45,1.46,1.48,1.40,1.50];
 const covalent = new Map(symbols.map((s,i) => [s,radii[i]]));
-const vdw = {H:1.20,C:1.70,N:1.55,O:1.52,F:1.47,P:1.80,S:1.80,Cl:1.75,Br:1.85,I:1.98};
+const vdw = {H:1.20,Li:1.82,C:1.70,N:1.55,O:1.52,F:1.47,Na:2.27,Mg:1.73,Al:2.00,Si:2.10,P:1.80,S:1.80,Cl:1.75,K:2.75,Ca:1.80,Fe:1.80,Cu:1.40,Zn:1.39,Se:1.90,Br:1.85,I:1.98};
 const bondRadius = s => covalent.get(s) ?? 0.88;
-const radius = (s, mode) => mode === 'space' ? (vdw[s] ?? 1 + bondRadius(s)*0.8)
-  : mode === 'wire' ? 0.17 : mode === 'sticks' ? 0.2 : s === 'H' ? 0.26 : 0.35 + 0.11*bondRadius(s);
-// half the width of a bond, Å
-const rodWidth = {ball: 0.096, wire: 0.112, sticks: 0.2, cartoon: 0.096};
+const radius = (s, mode) => mode === 'space' ? (vdw[s] ?? 1.80)
+  : mode === 'wire' ? 0.17 : mode === 'sticks' ? 0.2
+  : mode === 'tube' ? 0.24
+  : mode === 'illustrative' || PY2D_STYLES.has(mode) ? (s === 'H' ? 0.26 : 0.36 + 0.10 * bondRadius(s))
+  : s === 'H' ? 0.26 : 0.35 + 0.11 * bondRadius(s);
+const rodWidth = {ball: 0.096, wire: 0.112, sticks: 0.2, illustrative: 0.115, richardson: 0.115, ribbon: 0.115, '3d': 0.115, tube: 0.2};
 
-const scale = (v, a) => v.map(n => n*a);
-const minus = (a,b) => a.map((v,i) => v-b[i]);
-const plus = (a,b) => a.map((v,i) => v+b[i]);
-const inner = (a,b) => a.reduce((sum,n,i) => sum+n*b[i], 0);
-const unit = v => scale(v, 1/(Math.hypot(...v) || 1));
-const cross = ([a,b,c],[x,y,z]) => [b*z-c*y,c*x-a*z,a*y-b*x];
-const identity = [1,0,0,0];
+// Style aliases & exact LOOK_DEFAULTS from py2Dmol (src/core/mol.js + src/cartoon/geom.js).
+const normalizeStyle = name => name === 'cartoon' ? 'richardson' : name;
+const ALL_STYLES = ['tube','richardson','ribbon','3d','cartoon','illustrative','ball','sticks','space','wire','points'];
+const PY2D_STYLES = new Set(['tube','richardson','ribbon','3d']);
+const BACKBONE_STYLES = new Set(['tube','richardson','ribbon','3d','cartoon']);
+
+const PRESET_WIDTH = 3.0;
+const isHelix = c => c === 'H' || c === 'G' || c === 'I';
+const SS_HALF_A = { H: 1.3, G: 1.3, E: 1.1, C: 0.42 };
+const RICH_HALF_A = { H: 0.9667, G: 0.9667, E: 1.1, C: 0.35 };
+const RICH_TH_REL = { H: 0.2, G: 0.2, E: 1.0, C: 1.0 };
+const RICH_ARROW_W = 1.5;
+const RICH_ARROW_TIP = 0.06;
+const ARROW_LEN_A = 3.8 * 0.65;
+const SHEET_SMOOTH = 3;
+
+const LOOK_DEFAULTS = {
+  richardson: {
+    width: PRESET_WIDTH,
+    outlineWidth: 1.0,
+    thickness: 0.7,
+    outlineTint: 0.8,
+    highlight: 3.0,
+    sheetFlat: 1.0,
+    pencil: 1.0,
+    arrows: true,
+    detail: 4,
+    fade: 0,
+    shade: 0.7,
+    smooth: true,
+    dark: false,
+  },
+  ribbon: {
+    width: PRESET_WIDTH,
+    outlineWidth: 2.0,
+    thickness: 0,
+    outlineTint: 0,
+    highlight: 1.8,
+    sheetFlat: 0,
+    pencil: 0,
+    arrows: true,
+    detail: 4,
+    fade: 0,
+    shade: 1.0,
+    smooth: false,
+    dark: false,
+  },
+  '3d': {
+    width: PRESET_WIDTH,
+    outlineWidth: 0,
+    thickness: 1.0,
+    outlineTint: 0,
+    highlight: 3.0,
+    sheetFlat: 1.0,
+    pencil: 0,
+    arrows: true,
+    detail: 4,
+    fade: 0,
+    shade: 1.0,
+    smooth: true,
+    dark: true,
+  },
+  tube: {
+    width: PRESET_WIDTH,
+    outlineWidth: 3.0,
+    thickness: 0,
+    outlineTint: 1.0,
+    highlight: 1.8,
+    sheetFlat: 0,
+    pencil: 0,
+    arrows: false,
+    detail: 4,
+    fade: 0,
+    shade: 1.0,
+    smooth: false,
+    dark: false,
+  },
+  illustrative: {
+    width: PRESET_WIDTH,
+    outlineWidth: 1.5,
+    thickness: 0.5,
+    outlineTint: 0.35,
+    highlight: 2.0,
+    sheetFlat: 0,
+    pencil: 0,
+    arrows: false,
+    detail: 4,
+    fade: 0,
+    shade: 0.85,
+    smooth: false,
+    dark: false,
+  },
+};
+
+// Exact py2Dmol shading & paper grain constants (src/cartoon/geom.js & paint2d.js).
+const len3 = (x, y, z) => Math.sqrt(x * x + y * y + z * z);
+const LIGHT = (() => {
+  const m = len3(-0.45, 0.60, 0.75);
+  return [-0.45 / m, 0.60 / m, 0.75 / m];
+})();
+const LIGHT_AMB = 0.72;
+const LIGHT_DIFF = 0.28;
+const LIGHT_HI = 0.22;
+const HI_KNEE = 0.55;
+const RICH_HI_KNEE = 0.25;
+const INNER_SHADE = 0.22;
+const BACK_INNER_SHADE = 0.3;
+const RICH_INNER_TINT = 0.68;
+const RICH_TINT_K0 = 0.15;
+const RICH_TINT_K1 = 0.60;
+const FLAT_TONE = 0.72;
+const LUM_NEUTRAL = LIGHT_AMB + LIGHT_DIFF * 0.5;
+const RIBBON_INK_MUL = 0.7;
+const INK_W_MUL = 0.55;
+const INK_W_MIN = 0.35;
+const CEL_LEVELS = 8;
+const SHEET_EDGE_RGB = [244, 246, 240];
+const PENCIL_STRENGTH = 0.54;
+const GRAIN_SCALE = 0.4;
+const PENCIL_TOOTH = 70;
+const PENCIL_GRIT = 26;
+const PENCIL_MOTTLE = 40;
+const SKETCH_ON_WHITE = 'rgb(74, 68, 62)';
+const SKETCH_ON_BLACK = 'rgb(228, 223, 213)';
+const SKETCH_ALPHA = 0.55;
+const SKETCH_PX = 1.3;
+const SKETCH_UNDER = 0.45;
+const SKETCH_WOBBLE_PX = 0.9;
+const WASH_OFF_X = 0.9;
+const WASH_OFF_Y = -0.7;
+const WASH_SMEAR_FRAC = 0.18;
+const WASH_BLEED_ALPHA = 0.30;
+const WASH_BLEED_PX = 3.0;
+
+// Exact py2Dmol Tube 3D ambient-occlusion constants (src/core/mol.js + src/parts/shadow.js).
+const TYPE_BASELINES = { L: 0.4, P: 1.0 };
+const REF_LENGTHS = { L: 1.5, P: 3.8 };
+const SHADOW_CUTOFF_MULTIPLIER = 2.0;
+const TINT_CUTOFF_MULTIPLIER = 0.5;
+const SHADOW_OFFSET_MULTIPLIER = 2.5;
+const TINT_OFFSET_MULTIPLIER = 2.5;
+const MAX_SHADOW_SUM = 12;
+const TUBE_SHADOW_STRENGTH = 0.5;
+const TUBE_SHADOW_INTENSITY = 0.95;
+
+//Exact py2Dmol perspective constants (ortho = 0.5 default).
+const PERSPECTIVE_MIN_MULT = 1.5;
+const PERSPECTIVE_MAX_MULT = 20.0;
+const PERSPECTIVE_STD_DEV_MULT = 2.0;
+const PERSPECTIVE_DEFAULT_SIZE = 30.0;
+const DEFAULT_ORTHO = 0.5;
+
+// Helix-exact cubic Hermite tangent & curvature stencils (src/cartoon/geom.js).
+const HELIX_THETA = (100 * Math.PI) / 180;
+const HSIN1 = Math.sin(HELIX_THETA), HSIN2 = Math.sin(2 * HELIX_THETA);
+const HTAN_B = (HELIX_THETA - HSIN1) / (2 * HSIN2 - 4 * HSIN1);
+const HTAN_A = (1 - 4 * HTAN_B) / 2;
+const HT1_A = 1.82814575, HT1_B = -1.2497675, HT1_C = 0.55712975;
+const HK1_A = -0.39633845, HK1_B = 2.14477528, HK1_C = -1.29773737;
+
+const scale = (v, a) => v.map(n => n * a);
+const minus = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const plus = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const inner = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const unit = v => {
+  const m = len3(v[0], v[1], v[2]) || 1;
+  return [v[0] / m, v[1] / m, v[2] / m];
+};
+const cross = ([a,b,c], [x,y,z]) => [b*z - c*y, c*x - a*z, a*y - b*x];
+const identity = [1, 0, 0, 0];
 
 function quaternion(axis, radians) {
-  return [Math.cos(radians/2), ...scale(unit(axis), Math.sin(radians/2))];
+  return [Math.cos(radians / 2), ...scale(unit(axis), Math.sin(radians / 2))];
 }
-function compose([w,x,y,z],[s,i,j,k]) {
-  return unit([w*s-x*i-y*j-z*k, w*i+x*s+y*k-z*j,
-    w*j-x*k+y*s+z*i, w*k+x*j-y*i+z*s]);
+function compose([w,x,y,z], [s,i,j,k]) {
+  const q = [w*s - x*i - y*j - z*k, w*i + x*s + y*k - z*j, w*j - x*k + y*s + z*i, w*k + x*j - y*i + z*s];
+  const m = Math.hypot(...q) || 1;
+  return q.map(v => v / m);
 }
 function turn([w,x,y,z], [a,b,c]) {
-  const u=2*(y*c-z*b), v=2*(z*a-x*c), t=2*(x*b-y*a);
-  return [a+w*u+y*t-z*v,b+w*v+z*u-x*t,c+w*t+x*v-y*u];
+  const u = 2 * (y*c - z*b), v = 2 * (z*a - x*c), t = 2 * (x*b - y*a);
+  return [a + w*u + y*t - z*v, b + w*v + z*u - x*t, c + w*t + x*v - y*u];
 }
 
-// Use the heavy-atom span and the widest perpendicular dimension to place
-// long molecules diagonally across the viewport, keeping ring faces visible.
 function molecularFrame(elements, coords) {
   let anchors = coords.filter((_, i) => elements[i] !== 'H');
   if (anchors.length < 2) anchors = coords;
   if (anchors.length < 2) return [[1,0,0],[0,1,0],[0,0,1]];
-  const farthest = from => anchors.reduce((best, p) =>
-    inner(minus(p,from),minus(p,from)) > inner(minus(best,from),minus(best,from)) ? p : best);
+  const farthest = from => anchors.reduce((best, p) => {
+    const dp = minus(p, from), db = minus(best, from);
+    return inner(dp, dp) > inner(db, db) ? p : best;
+  });
   const first = farthest(anchors[0]);
-  const horizontal = unit(minus(farthest(first),first));
+  const horizontal = unit(minus(farthest(first), first));
   let vertical = [0,0,0], width = 0;
   for (const atom of anchors) {
-    const v = minus(atom,first);
-    const side = minus(v, scale(horizontal,inner(v,horizontal)));
-    const d = inner(side,side);
+    const v = minus(atom, first);
+    const side = minus(v, scale(horizontal, inner(v, horizontal)));
+    const d = inner(side, side);
     if (d > width) { vertical = side; width = d; }
   }
   if (width < 1e-12) vertical = cross(Math.abs(horizontal[1]) < 0.9 ? [0,1,0] : [0,0,1], horizontal);
   vertical = unit(vertical);
-  return [horizontal,vertical,cross(horizontal,vertical)];
+  return [horizontal, vertical, cross(horizontal, vertical)];
 }
 
-// Bonded pairs [i, j] (j < i) by an integer-keyed grid of cells as wide as the longest possible
-// bond: allocation-free spatial hashing keeps per-frame redraws smooth.
 export function neighbors(elements, coords) {
   const links = [], n = coords.length;
   if (n < 2) return links;
@@ -113,582 +279,2322 @@ export function neighbors(elements, coords) {
   return links;
 }
 
-// The key light, from the upper left in front, in screen axes (y down) for the sprites and in
-// camera axes (y up) for the cartoon.
-const diffuse = [-0.46,-0.61,0.645];
-const softbox = unit([diffuse[0],diffuse[1],diffuse[2]+1]);
-const keyLight = unit([diffuse[0],-diffuse[1],diffuse[2]]);
-const highlight = unit([keyLight[0],keyLight[1],keyLight[2]+1]);
-const sphereCache = new Map();
-function rgb(hex) {
-  return [1,3,5].map(i => parseInt(hex.slice(i,i+2),16));
-}
-const css = ([r,g,b]) => 'rgb('+Math.round(r)+','+Math.round(g)+','+Math.round(b)+')';
-const mix = (a, b, t) => a.map((v,i) => v+(b[i]-v)*t);
+function buildChainLayout(elements, coords, links, protein) {
+  const n = elements.length;
+  const chainOf = new Int32Array(n).fill(-1);
+  const chainT = new Float32Array(n);
+  const drawU = new Float32Array(n);
+  if (!n) return {chainOf, chainT, drawU, chainCount: 0};
 
-// Cache a softly lit, antialiased sphere for each material. Painting sprites
-// keeps rotation smooth and retains a fixed light direction as the atoms turn.
-// A darker rim outlines each sphere against its neighbours.
-function sphere(owner, key, size=160) {
-  const id = key+'|'+size;
-  if (sphereCache.has(id)) return sphereCache.get(id);
-  const half=size/2-1;
-  const tile = owner.createElement('canvas');
-  tile.width=tile.height=size;
-  const ctx=tile.getContext('2d'), pixels=ctx.createImageData(size,size);
-  const base=rgb(key);
-  for (let y=0; y<size; y++) for (let x=0; x<size; x++) {
-    const nx=(x+0.5-size/2)/half, ny=(y+0.5-size/2)/half;
-    const d=nx*nx+ny*ny;
-    if (d > 1.0125) continue;
-    const nz=Math.sqrt(Math.max(0,1-d)), r=Math.sqrt(d);
-    const keyLight=Math.max(0,nx*diffuse[0]+ny*diffuse[1]+nz*diffuse[2]);
-    const sky=Math.max(0,0.65*nx-0.15*ny+0.74*nz);
-    const spec=Math.pow(Math.max(0,nx*softbox[0]+ny*softbox[1]+nz*softbox[2]),20);
-    const rim=Math.max(0,-0.64*nx-0.62*ny-0.45*nz)*(1-nz);
-    const edge=r>0.8?1-0.5*Math.min(1,(r-0.8)/0.2)**1.6:1;
-    const light=(0.34+0.58*keyLight+0.11*sky)*edge;
-    const k=4*(y*size+x);
-    for (let c=0;c<3;c++) pixels.data[k+c]=Math.min(255,base[c]*light+(46*spec+21*rim)*edge+c*1.7*(1-keyLight));
-    pixels.data[k+3]=Math.round(255*Math.max(0,Math.min(1,(1-r)*half+0.5)));
-  }
-  ctx.putImageData(pixels,0,0);
-  sphereCache.set(id,tile);
-  return tile;
-}
-// The same sphere faded toward the background by depth (one of 12 steps).
-const fogSteps = 12;
-function fogged(owner, key, amount, fog, size) {
-  const step = Math.round(amount*fogSteps);
-  if (!step) return sphere(owner, key, size);
-  const id = key+'|'+size+'|'+step+'|'+fog;
-  if (sphereCache.has(id)) return sphereCache.get(id);
-  const tile = owner.createElement('canvas');
-  tile.width=tile.height=size;
-  const ctx=tile.getContext('2d');
-  ctx.drawImage(sphere(owner,key,size),0,0);
-  ctx.globalCompositeOperation='source-atop';ctx.globalAlpha=step/fogSteps;
-  ctx.fillStyle=fog;ctx.fillRect(0,0,size,size);
-  sphereCache.set(id,tile);
-  return tile;
-}
+  const adj = Array.from({length: n}, () => []);
+  for (const [a, b] of links) { adj[a].push(b); adj[b].push(a); }
+  const walkOrder = [];
+  let nextChain = 0;
 
-function rod(ctx, a, b, width, color, fade=0, fog=null) {
-  const dx=b[0]-a[0], dy=b[1]-a[1], distance=Math.hypot(dx,dy);
-  if (distance < 0.1) return;
-  let nx=-dy/distance*width, ny=dx/distance*width;
-  if (0.6*nx+ny<0) {nx=-nx;ny=-ny;}
-  const grad=ctx.createLinearGradient(a[0]-nx,a[1]-ny,a[0]+nx,a[1]+ny);
-  const base=rgb(color);
-  for (const [stop,lit,gloss] of [[0,.42,0],[.2,.84,6],[.36,1.01,12],[.58,.89,2],[.83,.62,0],[1,.4,0]]) {
-    const shade=base.map(v=>Math.min(255,v*lit+gloss));
-    grad.addColorStop(stop,css(fade?mix(shade,fog,fade):shade));
-  }
-  ctx.fillStyle=grad;
-  ctx.beginPath();
-  ctx.moveTo(a[0]-nx,a[1]-ny); ctx.lineTo(b[0]-nx,b[1]-ny);
-  ctx.lineTo(b[0]+nx,b[1]+ny); ctx.lineTo(a[0]+nx,a[1]+ny);
-  ctx.closePath();ctx.fill();
-}
-
-// The cartoon of each chain: a spline through the CA atoms (and the caps' carbons at either
-// end), oriented by each residue's C=O, with an elliptical cross-section: flat ribbons for
-// helices, flat arrows for strands (when the classes include them), thin tubes elsewhere. Returns rings of vertices and normals
-// (K per ring) in the scene's axes; rings marked `back` close an arrow's base.
-const sections = {H:[1.25,.26], G:[1.25,.26], I:[1.25,.26], E:[1.05,.3], T:[.3,.3], C:[.3,.3]};
-const smooth = t => t<=0?0:t>=1?1:t*t*(3-2*t);
-function catmull(p0,p1,p2,p3,t) {
-  const t2=t*t, t3=t2*t;
-  return [0,1,2].map(k=>0.5*(2*p1[k]+(p2[k]-p0[k])*t+(2*p0[k]-5*p1[k]+4*p2[k]-p3[k])*t2+(3*p1[k]-p0[k]-3*p2[k]+p3[k])*t3));
-}
-const ringTrig = new Map();
-function trigTable(K) {
-  let tab = ringTrig.get(K);
-  if (!tab) {
-    const cos = new Float64Array(K), sin = new Float64Array(K);
-    for (let j = 0; j < K; j++) { cos[j] = Math.cos((2 * Math.PI * j) / K); sin[j] = Math.sin((2 * Math.PI * j) / K); }
-    tab = { cos, sin };
-    ringTrig.set(K, tab);
-  }
-  return tab;
-}
-function cartoon(protein, P, codes, S, K, coil=sections.C[0]) {
-  const { cos: cosT, sin: sinT } = trigTable(K);
-  const section=c=>c==='C'||c==='T'?[coil,coil]:sections[c];
-  const tubes=[];
-  let offset=0;
-  for (const chain of protein.chains) {
-    const guide=[], side=[], cls=[];
-    if (chain.head!=null) {guide.push(P[chain.head]);side.push(null);cls.push('C');}
-    chain.residues.forEach((r,i)=>{
-      guide.push(P[r.ca]);side.push(minus(P[r.o],P[r.c]));
-      cls.push(codes?cartoonClass(codes[offset+i]):'C');
-    });
-    offset+=chain.residues.length;
-    if (chain.tail!=null) {guide.push(P[chain.tail]);side.push(null);cls.push('C');}
-    const g=guide.length;
-    for (let k=0;k<g;k++) side[k]??=side[k+1]??side[k-1];
-    const tangent=k=>unit(minus(guide[Math.min(g-1,k+1)],guide[Math.max(0,k-1)]));
-    // A helix's ribbon faces its axis: CA(k-1) + CA(k+1) - 2 CA(k) points inward. Its C=O
-    // directions swing too much from residue to residue, 3₁₀-helices most.
-    for (let k=1;k<g-1;k++) if ('HGI'.includes(cls[k]))
-      side[k]=cross(tangent(k),minus(plus(guide[k-1],guide[k+1]),scale(guide[k],2)));
-    for (let k=0;k<g;k++) {
-      const t=tangent(k);
-      let d=unit(minus(side[k],scale(t,inner(side[k],t))));
-      if (k && inner(d,side[k-1])<0) d=scale(d,-1);
-      side[k]=d;
-    }
-    // smooth the twist, then square it to the trace again
-    const raw=side.slice();
-    for (let k=0;k<g;k++) {
-      const t=tangent(k), d=plus(plus(raw[Math.max(0,k-1)],scale(raw[k],2)),raw[Math.min(g-1,k+1)]);
-      side[k]=unit(minus(d,scale(t,inner(d,t))));
-    }
-    const samples=[];
-    for (let k=0;k<g-1;k++) {
-      const p0=guide[Math.max(0,k-1)], p1=guide[k], p2=guide[k+1], p3=guide[Math.min(g-1,k+2)];
-      const [a0,b0]=section(cls[k]), [a1,b1]=section(cls[k+1]);
-      const arrow=cls[k]==='E' && cls[k+1]!=='E';
-      for (let s=0;s<=S;s++) {
-        if (s===S && k<g-2) break;
-        const t=s/S, X=catmull(p0,p1,p2,p3,t), D=plus(scale(side[k],1-t),scale(side[k+1],t));
-        if (arrow) {
-          if (s===0) samples.push({X,D,a:a0,b:b0,color:cls[k]});
-          samples.push({X,D,a:1.75*(1-t)+a1*t,b:b0+(b1-b0)*t,color:cls[k],back:s===0});
-        } else {
-          const w=cls[k]===cls[k+1]?0:smooth((t-.2)/.6);
-          samples.push({X,D,a:a0+(a1-a0)*w,b:b0+(b1-b0)*w,color:t<.5?cls[k]:cls[k+1]});
+  if (protein) {
+    for (const chain of protein.chains) {
+      const cid = nextChain++;
+      const m = chain.residues.length;
+      const seed = [];
+      if (chain.head != null) {
+        chainOf[chain.head] = cid; chainT[chain.head] = 0; seed.push(chain.head);
+      }
+      chain.residues.forEach((r, idx) => {
+        const t = m > 1 ? idx / (m - 1) : 0.5;
+        for (const a of [r.n, r.ca, r.c, r.o]) {
+          if (chainOf[a] < 0) { chainOf[a] = cid; chainT[a] = t; seed.push(a); }
         }
+      });
+      if (chain.tail != null && chainOf[chain.tail] < 0) {
+        chainOf[chain.tail] = cid; chainT[chain.tail] = 1; seed.push(chain.tail);
       }
-    }
-    const rings=samples.map((q,s)=>{
-      const prev=samples[Math.max(0,s-1)].X, next=samples[Math.min(samples.length-1,s+1)].X;
-      let T=minus(next,prev);
-      if (Math.hypot(...T)<1e-9) T=minus(samples[Math.min(samples.length-1,s+2)].X,samples[Math.max(0,s-2)].X);
-      T=unit(T);
-      const D=unit(minus(q.D,scale(T,inner(q.D,T)))), N=cross(T,D);
-      const points=[], normals=[];
-      for (let j=0;j<K;j++) {
-        const c=cosT[j], s2=sinT[j];
-        points.push([q.X[0]+D[0]*q.a*c+N[0]*q.b*s2, q.X[1]+D[1]*q.a*c+N[1]*q.b*s2, q.X[2]+D[2]*q.a*c+N[2]*q.b*s2]);
-        normals.push(unit([D[0]*q.b*c+N[0]*q.a*s2, D[1]*q.b*c+N[1]*q.a*s2, D[2]*q.b*c+N[2]*q.a*s2]));
-      }
-      return {points,normals,T,color:cartoonColor(q.color),back:q.back};
-    });
-    tubes.push(rings);
-  }
-  return tubes;
-}
-
-export function createScene(canvas, {onSelect,onSecondary,interactive=true,insets=null}={}) {
-  const ctx=canvas.getContext('2d', {alpha:true});
-  let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
-  let picked=null, hover=null, mode='ball', factor=1, disposed=false, dots=[];
-  const initialCamera=compose(quaternion([0,0,1],0.25),compose(quaternion([0,1,0],0.3),quaternion([1,0,0],-0.9)));
-  // the view reset returns to: tilted from the molecule's own frame, or the coordinates' axes as given
-  let home=initialCamera;
-  // The fit: the view's box (home orientation) over every frame shown since the structure loaded,
-  // and frames to come (cover), so a run that turns or stretches the molecule zooms out, never in;
-  // and the canvas edges the heading and the camera buttons cover (insets(), measured on a resize).
-  let span=null, edges=null;
-  // the radius of the cartoon's coil tube (Å), wider for a structure that asks for it
-  let coil=sections.C[0];
-  let camera=identity, dipole=null, cell=null, corners=[], outside=[];
-  // the protein found at load (null without one, or with a cell), its links, and per frame
-  // its DSSP codes and cartoon
-  let protein=null, pureProtein=false, cartoonGuides=null, covered=null, linksDirty=false, topology=[], codes=null, tubes=null, fresh=false;
-  // classes the caller gives for this frame (a smoothed trajectory), in place of its own DSSP
-  let given=null;
-  // the background far atoms fade toward
-  let fog=null;
-  const colorAt=i=>tint(elements[i]);
-  const convert = p => basis.map(axis => inner(minus(p,origin),axis));
-  const drawn=()=>mode==='cartoon'&&protein?'cartoon':mode==='cartoon'?'ball':mode;
-  // The cartoon draws the protein as its trace alone (no side chains) and every other atom as
-  // ball and stick.
-  const shown=i=>drawn()!=='cartoon'||protein.role[i]===0;
-  const radiusAt=i=>radius(elements[i],drawn()==='cartoon'?'ball':mode);
-  const boundPoints=pts=>drawn()==='cartoon'&&cartoonGuides?.length?cartoonGuides.map(i=>pts[i]):pts;
-  const boundPad=()=>drawn()==='cartoon'&&protein
-    ?Math.max(1.45,coil,cartoonGuides.reduce((n,i)=>protein.role[i]===0?Math.max(n,radiusAt(i)):n,0))
-    :sketch.reduce((n,_,i)=>Math.max(n,radiusAt(i)),0);
-  function current(coords, keepLinks=false) {
-    if(cell){
-      const view=cellGeometry(cell,coords,elements,bondRadius,elements.length<=2500);
-      sketch=view.points.map(convert); corners=view.corners.map(convert);links=view.links;
-      outside=view.outside.map(([a,b,i])=>[convert(a),convert(b),i]);
-      linksDirty=false;
-    }else{
-      // A gas-phase trajectory can translate as a whole. Center the current frame
-      // for display while preserving its Cartesian coordinates for analysis/export.
-      origin=[0,1,2].map(i=>coords.reduce((sum,p)=>sum+p[i],0)/coords.length);
-      sketch=coords.map(convert); corners=[];outside=[];
-      if (drawn()==='cartoon' && pureProtein) {
-        links=[];linksDirty=true;
-      } else if (!keepLinks) {
-        links=elements.length<=2500?neighbors(elements,sketch):[];
-        linksDirty=false;
-      }
-    }
-    fresh=true;tubes=null;
-  }
-  function backdrop() {
-    if (interactive) return 'rgb(43,52,68)';
-    for (let el=canvas; el; el=el.parentElement) {
-      const c=getComputedStyle(el).backgroundColor, m=c.match(/[\d.]+/g);
-      if (m && (m.length<4 || +m[3]>0)) return 'rgb('+m.slice(0,3).join(',')+')';
-    }
-    return 'rgb(230,234,240)';
-  }
-  function draw() {
-    if (disposed || !ctx) return;
-    const w=canvas.clientWidth, h=canvas.clientHeight;
-    if (!w || !h) return;
-    const ratio=Math.min(3,window.devicePixelRatio || 1);
-    if (canvas.width!==Math.round(w*ratio)) canvas.width=Math.round(w*ratio);
-    if (canvas.height!==Math.round(h*ratio)) canvas.height=Math.round(h*ratio);
-    ctx.setTransform(ratio,0,0,ratio,0,0);
-    ctx.clearRect(0,0,w,h);
-    dots=[];
-    if (!sketch.length) return;
-    fog??=backdrop();
-    const fogRGB=fog.match(/\d+/g).map(Number), style=drawn();
-    const bounds=cell?corners:reference;
-    const {extent,focal}=depth();
-    // depth cue: from nothing at the front of the bounding sphere to `deepest` at its back,
-    // slight for small molecules, which need little help to read in depth
-    const deepest=Math.min(interactive?.5:.38,.06+.024*extent);
-    const fade=z=>deepest*Math.max(0,Math.min(1,(extent-z)/(2*extent)))**1.4;
-    let box;
-    if(cell)box=extend(null,corners,focal,0.5);
-    else{
-      span=extend(extend(span,boundPoints(reference),focal),boundPoints(sketch),focal);
-      const pad=boundPad();
-      box={left:span.left-pad,right:span.right+pad,bottom:span.bottom-pad,top:span.top+pad};
-    }
-    edges??=insets?.()??{top:0,bottom:0,camWidth:0};
-    const boxW=Math.max(1e-3,box.right-box.left), boxH=Math.max(1e-3,box.top-box.bottom);
-    const above=interactive?Math.min(edges.top,h*.3):0;
-    const floorPad=interactive?14:0, camBelow=interactive?Math.min(edges.bottom,h*.3):0;
-    const fillW=interactive?.9:.9, fillH=interactive?.93:.84;
-    let baseSize=Math.min(65, w*fillW/boxW, Math.max(1,h-above-floorPad)*fillH/boxH);
-    let below=floorPad;
-    if (interactive && edges.camWidth>0 && w/2+0.5*boxW*baseSize > w-edges.camWidth) {
-      below=camBelow;
-      baseSize=Math.min(65, w*fillW/boxW, Math.max(1,h-above-below)*fillH/boxH);
-    }
-    const size=factor*baseSize, room=h-above-below;
-    const ox=w/2-(box.left+box.right)*size/2, oy=above+room/2+(box.bottom+box.top)*size/2;
-    dots=[];
-    sketch.forEach((p,i) => {
-      if (!shown(i)) return;
-      const [x,y,z]=turn(camera,p), f=size*focal/Math.max(focal*0.18,focal-z), r=radiusAt(i);
-      dots[i]={x:ox+x*f,y:oy-y*f,z,r:r*f,f,i,depth:z+0.4*r};
-    });
-    const project=p=>{
-      const [x,y,z]=turn(camera,p), f=size*focal/Math.max(focal*.18,focal-z);
-      return [ox+x*f,oy-y*f,z,f];
-    };
-    if(cell){
-      const vertices=corners.map(project);
-      ctx.save();ctx.lineWidth=1;ctx.strokeStyle=interactive?'#8fa1b1':'#7a899a';ctx.globalAlpha=.78;
-      ctx.beginPath();
-      for(let i=0;i<8;i++)for(const bit of [1,2,4]){
-        if(i&bit)continue;
-        ctx.moveTo(vertices[i][0],vertices[i][1]);ctx.lineTo(vertices[i|bit][0],vertices[i|bit][1]);
-      }
-      ctx.stroke();ctx.restore();
-    }
-    const owner=canvas.ownerDocument;
-    if(style==='points' || (elements.length>2500 && style!=='cartoon')){
-      const ordered=dots.filter(Boolean).sort((a,b)=>a.z-b.z);
-      for(const d of ordered){
-        const r=Math.max(1.1,d.r);
-        ctx.drawImage(fogged(owner,colorAt(d.i),fade(d.z),fog,r>6?64:24),d.x-r,d.y-r,2*r,2*r);
-      }
-      if(picked!=null&&dots[picked]){
-        ctx.strokeStyle='#f3d084';ctx.beginPath();ctx.arc(dots[picked].x,dots[picked].y,5,0,2*Math.PI);ctx.stroke();
-      }
-    }else{
-      const items=dots.filter(Boolean);
-      const bonds=style==='cartoon'&&elements.length>2500?topology:links;
-      if (style!=='space') for (const [i,j] of bonds) {
-        const a=dots[i], b=dots[j];
-        if (!a || !b) continue;
-        const mx=(a.x+b.x)/2, my=(a.y+b.y)/2, mz=(a.z+b.z)/2;
-        for (const end of [a,b]) {
-          const dx=mx-end.x,dy=my-end.y,d=Math.hypot(dx,dy);
-          if (d<0.1) continue;
-          const cut=Math.min(.92,end.r*.70/d);
-          items.push({a:[end.x+dx*cut,end.y+dy*cut],b:[mx+.25*dx/d,my+.25*dy/d],
-            width:end.f*rodWidth[style],color:colorAt(end.i),depth:end.z+(mz-end.z)*(.5+.5*cut)});
-        }
-      }
-      if(style!=='space')for(const [p,q,i] of outside){
-        const a=project(p),b=project(q);
-        items.push({a,b,width:a[3]*rodWidth[style],color:colorAt(i),depth:(a[2]+b[2])/2});
-      }
-      if(style==='cartoon')items.push(...ribbons(project));
-      items.sort((a,b)=>a.depth-b.depth);
-      ctx.lineJoin='round';
-      for (const item of items) {
-        if (item.poly) {
-          const q=item.poly;
-          ctx.beginPath();ctx.moveTo(q[0],q[1]);
-          for(let k=2;k<q.length;k+=2)ctx.lineTo(q[k],q[k+1]);
-          ctx.closePath();
-          ctx.fillStyle=ctx.strokeStyle=item.fill;ctx.lineWidth=.7;ctx.fill();ctx.stroke();
-          continue;
-        }
-        if (item.i===undefined) {rod(ctx,item.a,item.b,item.width,item.color,fade(item.depth),fogRGB);continue;}
-        const {x,y,r,i}=item;
-        if (i===picked || i===hover) {
-          ctx.beginPath();ctx.arc(x,y,r+3,0,2*Math.PI);
-          ctx.strokeStyle=i===picked?'#f3d084':'rgba(236,238,244,.78)';ctx.lineWidth=i===picked?2:1;ctx.stroke();
-        }
-        // a blurred shadow per atom costs GPU time that larger structures' runs need
-        const shadow=interactive && style!=='wire' && style!=='cartoon' && elements.length<=256;
-        if (shadow) {
-          ctx.shadowColor='rgba(3,5,9,.24)';
-          ctx.shadowBlur=r*0.14; ctx.shadowOffsetX=r*0.05; ctx.shadowOffsetY=r*0.10;
-        }
-        ctx.drawImage(fogged(owner,colorAt(i),fade(item.z),fog,r>12?160:64),x-r,y-r,r*2,r*2);
-        if (shadow) {ctx.shadowColor='transparent';ctx.shadowBlur=ctx.shadowOffsetX=ctx.shadowOffsetY=0;}
-      }
-    }
-    if (dipole && Math.hypot(...dipole)>1e-6) {
-      const direction=turn(camera,basis.map(axis=>inner(unit(dipole),axis)));
-      const center=sketch.reduce((sum,p)=>sum.map((v,j)=>v+p[j]/sketch.length),[0,0,0]);
-      const [cx,cy,cz]=turn(camera,center), projection=size*focal/Math.max(.18*focal,focal-cz);
-      const x=ox+cx*projection, y=oy-cy*projection, len=Math.min(w,h)*.23;
-      const dx=direction[0]*len, dy=-direction[1]*len, a=Math.atan2(dy,dx);
-      ctx.save();ctx.strokeStyle=ctx.fillStyle='#ffdb85';ctx.shadowColor='#27221c';ctx.shadowBlur=2;ctx.lineWidth=3;
-      ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+dx,y+dy);ctx.stroke();
-      if(Math.hypot(dx,dy)>5){
-        ctx.beginPath();ctx.moveTo(x+dx,y+dy);
-        for(const side of [-.5,.5])ctx.lineTo(x+dx-10*Math.cos(a+side),y+dy-10*Math.sin(a+side));
-        ctx.closePath();ctx.fill();
-      } else {ctx.beginPath();ctx.arc(x,y,4,0,Math.PI*2);ctx.stroke();}
-      ctx.font='bold 15px system-ui';ctx.fillText('μ',x+dx+7,y+dy-5);ctx.restore();
-    }
-
-    // The cartoon's faces as shaded polygons, each with its depth for the painter's sort.
-    function ribbons(project) {
-      if (fresh) {
-        const next=given?.length===protein.residues?given:assignSecondary(protein,sketch);
-        if (next) {fresh=false;if(next!==codes){codes=next;onSecondary?.(codes);}}
-      }
-      if (!tubes) {
-        // finer for small chains, whose faces are drawn large
-        const r=protein.residues;
-        tubes=cartoon(protein,sketch,codes,r>300?3:r>80?6:10,r>300?6:r>80?10:16,coil);
-      }
-      const out=[];
-      const face=(points,normal,base)=>{
-        const n=turn(camera,normal);
-        if (n[2]<-.3) return;
-        const poly=[];let z=0;
-        for (const p of points) {const v=project(p);poly.push(v[0],v[1]);z+=v[2];}
-        z/=points.length;
-        // a broad highlight: faces are flat, and a sharp one would show each of them
-        const lit=.34+.6*Math.max(0,inner(n,keyLight))+.1*Math.max(0,n[2]);
-        const spec=38*Math.max(0,inner(n,highlight))**10;
-        out.push({poly,depth:z,fill:css(mix(base.map(v=>Math.min(255,v*lit+spec)),fogRGB,fade(z)))});
-      };
-      for (const rings of tubes) {
-        for (let s=0;s+1<rings.length;s++) {
-          const A=rings[s], B=rings[s+1], base=rgb(A.color), K=A.points.length;
-          for (let j=0;j<K;j++) {
-            const k=(j+1)%K;
-            const normal=B.back?scale(B.T,-1):unit(plus(plus(A.normals[j],A.normals[k]),plus(B.normals[j],B.normals[k])));
-            face([A.points[j],A.points[k],B.points[k],B.points[j]],normal,base);
+      for (let q = 0; q < seed.length; q++) {
+        const u = seed[q];
+        walkOrder.push(u);
+        for (const v of adj[u]) {
+          if (chainOf[v] < 0 && protein.role[v] > 0) {
+            chainOf[v] = cid; chainT[v] = chainT[u]; seed.push(v);
           }
         }
-        const first=rings[0], last=rings.at(-1);
-        face(first.points,scale(first.T,-1),rgb(first.color));
-        face(last.points,last.T,rgb(last.color));
       }
-      return out;
     }
   }
 
-  // `given` keeps the coordinates' axes (x to the right, y up, z toward the viewer) without a tilt,
-  // for structures laid out to be seen one way, such as two molecules side by side; `coil` widens
-  // the cartoon's coil tube, so a chain that loses its helices still reads as a cartoon.
-  // the perspective, from the first frame's reach
-  function depth() {
-    const bounds=cell?corners:boundPoints(reference);
-    const pad=cell?0.5:boundPad();
-    const extent=bounds.reduce((n,p) => Math.max(n,Math.hypot(...p)+pad),1);
-    return {extent,focal:Math.max(6,extent*5.5)};
+  const remaining = [];
+  for (let i = 0; i < n; i++) if (chainOf[i] < 0) remaining.push(i);
+  remaining.sort((a, b) => (elements[a] === 'H') - (elements[b] === 'H') || coords[a][0] - coords[b][0]);
+
+  const comps = [];
+  for (const start of remaining) {
+    if (chainOf[start] >= 0) continue;
+    const cid = nextChain++;
+    const seen = [start];
+    chainOf[start] = cid;
+    for (let q = 0; q < seen.length; q++) {
+      for (const v of adj[seen[q]]) if (chainOf[v] < 0) { chainOf[v] = cid; seen.push(v); }
+    }
+    let root = seen[0];
+    for (const v of seen) {
+      if ((elements[v] !== 'H' && elements[root] === 'H') ||
+          ((elements[v] === 'H') === (elements[root] === 'H') && coords[v][0] < coords[root][0])) root = v;
+    }
+    const visited = new Set([root]), order = [root];
+    for (let q = 0; q < order.length; q++) {
+      const u = order[q];
+      const nbrs = adj[u].filter(v => !visited.has(v));
+      nbrs.sort((a, b) => (elements[a] === 'H') - (elements[b] === 'H') || coords[a][0] - coords[b][0]);
+      for (const v of nbrs) { visited.add(v); order.push(v); }
+    }
+    const heavy = order.filter(v => elements[v] !== 'H');
+    const span = Math.max(1, (heavy.length || order.length) - 1);
+    let hIdx = 0;
+    for (const v of order) if (elements[v] !== 'H') chainT[v] = Math.min(1, hIdx++ / span);
+    for (const v of order) {
+      if (elements[v] === 'H') {
+        const parent = adj[v].find(p => elements[p] !== 'H');
+        chainT[v] = parent !== undefined ? chainT[parent] : 0.5;
+      }
+    }
+    const meanX = seen.reduce((s, v) => s + coords[v][0], 0) / seen.length;
+    comps.push({cid, order, meanX});
   }
-  // a box (home orientation, in perspective) grown to hold the points, each of radius r
-  function extend(box,points,focal,r=0) {
-    box??={left:Infinity,right:-Infinity,bottom:Infinity,top:-Infinity};
-    for(const p of points){
-      const [x,y,z]=turn(home,p), f=focal/Math.max(focal*.18,focal-z);
-      box.left=Math.min(box.left,(x-r)*f); box.right=Math.max(box.right,(x+r)*f);
-      box.bottom=Math.min(box.bottom,(y-r)*f); box.top=Math.max(box.top,(y+r)*f);
+  comps.sort((a, b) => a.meanX - b.meanX);
+  comps.forEach((comp, idx) => {
+    const cid = (protein ? protein.chains.length : 0) + idx;
+    for (const v of comp.order) { chainOf[v] = cid; walkOrder.push(v); }
+  });
+
+  const denom = Math.max(1, walkOrder.length - 1);
+  walkOrder.forEach((atom, idx) => { drawU[atom] = idx / denom; });
+  return {chainOf, chainT, drawU, chainCount: nextChain};
+}
+
+const diffuse = [-0.46,-0.61,0.645];
+const softbox = unit([diffuse[0],diffuse[1],diffuse[2]+1]);
+const sphereCache = new Map();
+
+function rgb(hex) {
+  return [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+}
+const css = ([r,g,b]) => `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;
+const mix = (a, b, t) => [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2])*t];
+const clamp01 = v => v <= 0 ? 0 : v >= 1 ? 1 : v;
+const smooth = t => t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t);
+
+function quantize(v, lo, hi, levels = CEL_LEVELS) {
+  if (hi - lo < 1e-9) return v;
+  const t = clamp01((v - lo) / (hi - lo));
+  return lo + (Math.round(t * (levels - 1)) / (levels - 1)) * (hi - lo);
+}
+
+const richTintAmount = k => clamp01((Math.abs(k) - RICH_TINT_K0) / (RICH_TINT_K1 - RICH_TINT_K0));
+const tintWhite = (c, f) => [
+  c[0] + (255 - c[0]) * f,
+  c[1] + (255 - c[1]) * f,
+  c[2] + (255 - c[2]) * f,
+];
+
+// Exact py2Dmol shade() & inkColor() (src/cartoon/geom.js L2889-2943).
+function py2dShade(c, dim = 1, extra = 1, lum = 1, paperRGB = [255, 255, 255], nearFactor = 1) {
+  const f = nearFactor * dim * extra;
+  const mul = lum < 1 ? lum : 1;
+  const hi = lum > 1 ? Math.min(1, lum - 1) : 0;
+  const ch = (v, p) => {
+    const base = (v * f + p * (1 - f)) * mul;
+    return Math.round(hi > 0 ? base + (255 - base) * hi : base);
+  };
+  return `rgb(${ch(c[0], paperRGB[0])},${ch(c[1], paperRGB[1])},${ch(c[2], paperRGB[2])})`;
+}
+
+function py2dInkColor(c, tintAmt, dark = false) {
+  const t = c && tintAmt ? clamp01(tintAmt) : 0;
+  if (t === 0) return dark ? 'rgb(255,255,255)' : 'rgb(0,0,0)';
+  const inkBase = dark ? 255 : 0;
+  const ch = v => Math.round(t === 0 ? inkBase : v * RIBBON_INK_MUL * t);
+  return `rgb(${ch(c[0])},${ch(c[1])},${ch(c[2])})`;
+}
+
+const wobble = (a, b) => {
+  const h = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453;
+  return h - Math.floor(h) - 0.5;
+};
+
+// Exact py2Dmol 128x128 3-octave paper-tooth tile (src/cartoon/geom.js L3109-3177).
+let cachedPaperTile = null;
+function getPaperTile(owner) {
+  if (cachedPaperTile) return cachedPaperTile;
+  if (!owner?.createElement) return null;
+  const TS = 128;
+  const tile = owner.createElement('canvas');
+  tile.width = tile.height = TS;
+  const tc = tile.getContext('2d');
+  if (!tc) return null;
+  let seed = 0x51f2d9a3;
+  const rand = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const mkOctave = G => {
+    const g = new Float32Array(G * G);
+    for (let i = 0; i < g.length; i++) g[i] = rand();
+    return (x, y) => {
+      const gx = (x / TS) * G, gy = (y / TS) * G;
+      const x0 = Math.floor(gx), y0 = Math.floor(gy);
+      const fx = smooth(gx - x0), fy = smooth(gy - y0);
+      const ix = (a, b2) => g[(((b2 % G) + G) % G) * G + (((a % G) + G) % G)];
+      return lerp(lerp(ix(x0, y0), ix(x0 + 1, y0), fx), lerp(ix(x0, y0 + 1), ix(x0 + 1, y0 + 1), fx), fy);
+    };
+  };
+  const mottleAt = mkOctave(8), toothAt = mkOctave(44), gritAt = mkOctave(96);
+  const im = tc.createImageData(TS, TS);
+  for (let y = 0; y < TS; y++) for (let x = 0; x < TS; x++) {
+    const i = (y * TS + x) * 4;
+    let v = Math.round(232 + (toothAt(x, y) - 0.5) * PENCIL_TOOTH + (gritAt(x, y) - 0.5) * PENCIL_GRIT + (mottleAt(x, y) - 0.5) * PENCIL_MOTTLE);
+    v = v < 120 ? 120 : (v > 255 ? 255 : v);
+    im.data[i] = v;
+    im.data[i + 1] = v;
+    im.data[i + 2] = v - 3;
+    im.data[i + 3] = 255;
+  }
+  tc.putImageData(im, 0, 0);
+  cachedPaperTile = tile;
+  return tile;
+}
+
+// Lit 3D sphere sprite for classic all-atom styles (ball, sticks, space, wire, points).
+function sphere(owner, key, size = 160) {
+  const id = key + '|' + size;
+  if (sphereCache.has(id)) return sphereCache.get(id);
+  const half = size / 2 - 1;
+  const tile = owner.createElement('canvas');
+  tile.width = tile.height = size;
+  const ctx = tile.getContext('2d'), pixels = ctx.createImageData(size, size);
+  const base = rgb(key);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const nx = (x + 0.5 - size / 2) / half, ny = (y + 0.5 - size / 2) / half;
+    const d = nx * nx + ny * ny;
+    if (d > 1.0125) continue;
+    const nz = Math.sqrt(Math.max(0, 1 - d)), r = Math.sqrt(d);
+    const keyL = Math.max(0, nx * diffuse[0] + ny * diffuse[1] + nz * diffuse[2]);
+    const sky = Math.max(0, 0.65 * nx - 0.15 * ny + 0.74 * nz);
+    const spec = Math.pow(Math.max(0, nx * softbox[0] + ny * softbox[1] + nz * softbox[2]), 20);
+    const rim = Math.max(0, -0.64 * nx - 0.62 * ny - 0.45 * nz) * (1 - nz);
+    const edge = r > 0.8 ? 1 - 0.5 * Math.min(1, (r - 0.8) / 0.2) ** 1.6 : 1;
+    const light = (0.34 + 0.58 * keyL + 0.11 * sky) * edge;
+    const k = 4 * (y * size + x);
+    for (let c = 0; c < 3; c++) pixels.data[k + c] = Math.min(255, base[c] * light + (46 * spec + 21 * rim) * edge + c * 1.7 * (1 - keyL));
+    pixels.data[k + 3] = Math.round(255 * Math.max(0, Math.min(1, (1 - r) * half + 0.5)));
+  }
+  ctx.putImageData(pixels, 0, 0);
+  sphereCache.set(id, tile);
+  return tile;
+}
+
+const fogSteps = 12;
+function fogged(owner, key, amount, fog, size) {
+  const step = Math.round(amount * fogSteps);
+  if (!step) return sphere(owner, key, size);
+  const id = key + '|' + size + '|' + step + '|' + fog;
+  if (sphereCache.has(id)) return sphereCache.get(id);
+  const tile = owner.createElement('canvas');
+  tile.width = tile.height = size;
+  const ctx = tile.getContext('2d');
+  ctx.drawImage(sphere(owner, key, size), 0, 0);
+  ctx.globalCompositeOperation = 'source-atop'; ctx.globalAlpha = step / fogSteps;
+  ctx.fillStyle = fog; ctx.fillRect(0, 0, size, size);
+  sphereCache.set(id, tile);
+  return tile;
+}
+
+function rod(ctx, a, b, width, color, fade = 0, fog = null) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], distance = Math.hypot(dx, dy);
+  if (distance < 0.1) return;
+  let nx = -dy / distance * width, ny = dx / distance * width;
+  if (0.6 * nx + ny < 0) { nx = -nx; ny = -ny; }
+  const grad = ctx.createLinearGradient(a[0] - nx, a[1] - ny, a[0] + nx, a[1] + ny);
+  const base = rgb(color);
+  for (const [stop, lit, gloss] of [[0,.42,0],[.2,.84,6],[.36,1.01,12],[.58,.89,2],[.83,.62,0],[1,.4,0]]) {
+    const shade = base.map(v => Math.min(255, v * lit + gloss));
+    grad.addColorStop(stop, css(fade ? mix(shade, fog, fade) : shade));
+  }
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(a[0] - nx, a[1] - ny); ctx.lineTo(b[0] - nx, b[1] - ny);
+  ctx.lineTo(b[0] + nx, b[1] + ny); ctx.lineTo(a[0] + nx, a[1] + ny);
+  ctx.closePath(); ctx.fill();
+}
+
+// py2Dmol-styled atom & half-bond helpers for non-protein atoms / small molecules / water box.
+const INK_RING_FRAC = 0.105;
+function py2dAtomSprite(owner, key, lookKey, withInk, dark, size = 128) {
+  const id = `py2a|${key}|${lookKey}|${withInk ? 1 : 0}|${dark ? 1 : 0}|${size}`;
+  if (sphereCache.has(id)) return sphereCache.get(id);
+  const look = LOOK_DEFAULTS[lookKey] ?? LOOK_DEFAULTS.illustrative;
+  const half = size / 2 - 1.25;
+  const tile = owner.createElement('canvas');
+  tile.width = tile.height = size;
+  const ctx = tile.getContext('2d'), pixels = ctx.createImageData(size, size);
+  const base = rgb(key);
+  const inkRGB = look.outlineTint > 0
+    ? base.map(v => Math.round(v * RIBBON_INK_MUL * look.outlineTint))
+    : (dark ? [255, 255, 255] : [0, 0, 0]);
+  const hasRing = withInk && look.outlineWidth > 0;
+  const ringFrac = INK_RING_FRAC * Math.min(1.35, Math.max(0.65, look.outlineWidth * 0.72));
+  const innerR = hasRing ? (1 - ringFrac) : 1.0;
+  const aa = 1.05 / half;
+  const cel = !look.smooth;
+  const soft = v => 1 + (v - 1) * look.shade;
+  const knee = lookKey === 'richardson' ? RICH_HI_KNEE : HI_KNEE;
+
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const nx = (x + 0.5 - size / 2) / half, ny = (y + 0.5 - size / 2) / half;
+    const d = nx * nx + ny * ny;
+    if (d > (1 + aa) * (1 + aa)) continue;
+    const r = Math.sqrt(d);
+    const alpha = clamp01((1 - r) / aa + 0.5);
+    if (alpha <= 0) continue;
+    const snx = nx / Math.max(innerR, 1e-3), sny = ny / Math.max(innerR, 1e-3);
+    const sd = Math.min(1, snx * snx + sny * sny);
+    const snz = Math.sqrt(Math.max(0, 1 - sd));
+    // Screen y is down, LIGHT y is up -> flip y dot.
+    const nl = snx * LIGHT[0] - sny * LIGHT[1] + snz * LIGHT[2];
+    let q = soft(LIGHT_AMB + LIGHT_DIFF * Math.max(0, nl));
+    if (look.highlight > 0 && nl > knee) {
+      q += LIGHT_HI * look.highlight * 0.48 * ((nl - knee) / (1 - knee));
+    }
+    if (cel) {
+      q = quantize(q, soft(LIGHT_AMB), soft(1) + LIGHT_HI * look.highlight * 0.48, 4);
+    }
+    const mul = q < 1 ? q : 1;
+    const hi = q > 1 ? Math.min(1, q - 1) : 0;
+    let col = base.map(v => {
+      const c = v * mul;
+      return hi > 0 ? c + (255 - c) * hi : c;
+    });
+    if (hasRing) {
+      const inkW = smooth((r - (innerR - aa * 0.5)) / aa);
+      if (inkW > 0) col = mix(col, inkRGB, inkW);
+    }
+    const k = 4 * (y * size + x);
+    pixels.data[k] = Math.round(col[0]);
+    pixels.data[k + 1] = Math.round(col[1]);
+    pixels.data[k + 2] = Math.round(col[2]);
+    pixels.data[k + 3] = Math.round(255 * alpha);
+  }
+  ctx.putImageData(pixels, 0, 0);
+  sphereCache.set(id, tile);
+  return tile;
+}
+
+function py2dHalfBond(ctx, item, look, dark, zoomW, phase = 'both', washShift = null) {
+  const {endX, endY, endR, mx, my, width, color} = item;
+  const dx = mx - endX, dy = my - endY, d = Math.hypot(dx, dy);
+  if (d < 0.15) return;
+  const ux = dx / d, uy = dy / d;
+  const base = rgb(color);
+  const hasOutline = look.outlineWidth > 0;
+  const inkPx = hasOutline ? Math.max(INK_W_MIN, look.outlineWidth * zoomW * INK_W_MUL * 1.35) : 0;
+  const ringFrac = hasOutline ? INK_RING_FRAC * Math.min(1.35, Math.max(0.65, look.outlineWidth * 0.72)) : 0;
+  const rInner = Math.max(0, endR * (1 - ringFrac));
+  const halfOut = width + inkPx;
+  const inkStart = Math.min(d, Math.sqrt(Math.max(0, rInner * rInner - halfOut * halfOut)));
+  const fillStart = hasOutline ? Math.min(inkStart, rInner * 0.58) : Math.min(d, endR * 0.65);
+
+  if (hasOutline && (phase === 'both' || phase === 'ink') && d > inkStart + 0.15) {
+    const ax = endX + ux * inkStart, ay = endY + uy * inkStart;
+    const bx = mx + ux * 0.3, by = my + uy * 0.3;
+    const nx = -uy * halfOut, ny = ux * halfOut;
+    ctx.fillStyle = py2dInkColor(base, look.outlineTint, dark);
+    ctx.beginPath();
+    ctx.moveTo(ax - nx, ay - ny); ctx.lineTo(bx - nx, by - ny);
+    ctx.lineTo(bx + nx, by + ny); ctx.lineTo(ax + nx, ay + ny);
+    ctx.closePath(); ctx.fill();
+  }
+  if (phase === 'both' || phase === 'fill') {
+    const sx = washShift ? washShift[0] : 0, sy = washShift ? washShift[1] : 0;
+    const ax = endX + ux * fillStart + sx, ay = endY + uy * fillStart + sy;
+    const bx = mx + ux * 0.42 + sx, by = my + uy * 0.42 + sy;
+    let nx = -uy * width, ny = ux * width;
+    if (nx * LIGHT[0] - ny * LIGHT[1] < 0) { nx = -nx; ny = -ny; }
+    const soft = v => 1 + (v - 1) * look.shade;
+    const paperRGB = dark ? [0, 0, 0] : [255, 255, 255];
+    const hi = py2dShade(base, 1, 1, soft(1) + LIGHT_HI * look.highlight * 0.38, paperRGB);
+    const mid = py2dShade(base, 1, 1, soft(LUM_NEUTRAL + 0.08), paperRGB);
+    const sh = py2dShade(base, 1, 1, soft(LIGHT_AMB), paperRGB);
+    if (width > 1.8) {
+      const grad = ctx.createLinearGradient(ax + nx, ay + ny, ax - nx, ay - ny);
+      if (look.smooth) {
+        grad.addColorStop(0, hi); grad.addColorStop(0.45, mid); grad.addColorStop(1, sh);
+      } else {
+        grad.addColorStop(0, hi); grad.addColorStop(0.30, hi);
+        grad.addColorStop(0.34, mid); grad.addColorStop(0.72, mid);
+        grad.addColorStop(0.76, sh); grad.addColorStop(1, sh);
+      }
+      ctx.fillStyle = grad;
+    } else {
+      ctx.fillStyle = mid;
+    }
+    ctx.beginPath(); ctx.arc(ax, ay, width, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(ax - nx, ay - ny); ctx.lineTo(bx - nx, by - ny);
+    ctx.lineTo(bx + nx, by + ny); ctx.lineTo(ax + nx, ay + ny);
+    ctx.closePath(); ctx.fill();
+  }
+}
+
+function hermite(p1, p2, m1, m2, u) {
+  const t2 = u * u, t3 = t2 * u;
+  const h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + u, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
+  return [
+    h00 * p1[0] + h10 * m1[0] + h01 * p2[0] + h11 * m2[0],
+    h00 * p1[1] + h10 * m1[1] + h01 * p2[1] + h11 * m2[1],
+    h00 * p1[2] + h10 * m1[2] + h01 * p2[2] + h11 * m2[2],
+  ];
+}
+
+// Precompute per-chain raw trace, 3-state sec, raw curvature side vectors, sheet flattening, and tangents
+// matching py2Dmol src/cartoon/geom.js drawRun() (L6874, L7363-8835).
+function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMode, uRangeAt) {
+  const look = LOOK_DEFAULTS[lookKey] ?? LOOK_DEFAULTS.richardson;
+  const rich = lookKey === 'richardson';
+  const WIDTHS = rich ? RICH_HALF_A : SS_HALF_A;
+  const widthScale = (look.width || PRESET_WIDTH) / 3.0;
+  const thickScale = (look.thickness ?? 0) / 2;
+  const arrowsOn = look.arrows !== false;
+  const nsub0 = Math.max(2, Math.round(8 * ((look.detail || 4) / 8)));
+
+  const chains = [];
+  let offset = 0;
+
+  protein.chains.forEach((chain, chainIdx) => {
+    const m = chain.residues.length;
+    if (m < 2) { offset += m; return; }
+    const [u0, u1] = uRangeAt(chainIdx);
+    const uAt = t => u0 + (u1 - u0) * clamp01(t);
+
+    const rawPts = [], sec = [], resCols = [], uNodes = [];
+    if (chain.head != null) {
+      rawPts.push(P[chain.head]);
+      sec.push('C');
+      resCols.push(rgb(residueColorAt(chainIdx, 0, m, 'C')));
+      uNodes.push(uAt(0));
+    }
+    for (let i = 0; i < m; i++) {
+      const r = chain.residues[i];
+      const cls = codes ? cartoonClass(codes[offset + i]) : 'C';
+      rawPts.push(P[r.ca]);
+      sec.push(cls);
+      resCols.push(rgb(residueColorAt(chainIdx, i, m, cls)));
+      uNodes.push(uAt(m > 1 ? i / (m - 1) : 0.5));
+    }
+    offset += m;
+    if (chain.tail != null) {
+      rawPts.push(P[chain.tail]);
+      sec.push('C');
+      resCols.push(rgb(residueColorAt(chainIdx, m - 1, m, 'C')));
+      uNodes.push(uAt(1));
+    }
+
+    // Drop single-residue strand runs (py2Dmol SS.minStrand = 2).
+    const g = rawPts.length;
+    for (let i = 0; i < g; ) {
+      if (sec[i] !== 'E') { i++; continue; }
+      let j = i;
+      while (j < g && sec[j] === 'E') j++;
+      if (j - i < 2) for (let k = i; k < j; k++) sec[k] = 'C';
+      i = j;
+    }
+
+    // Side vectors from UNFLATTENED trace (src/cartoon/geom.js sideOf, L6874-6914).
+    const sideOf = idx => {
+      const oneSided = (j, dir) => {
+        const p0 = rawPts[j], pa = rawPts[j + dir], pb = rawPts[j + 2 * dir], pc = rawPts[j + 3 * dir];
+        const tx = dir * (HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0]));
+        const ty = dir * (HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1]));
+        const tz = dir * (HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2]));
+        const kx = HK1_A * (pa[0] - p0[0]) + HK1_B * (pb[0] - p0[0]) + HK1_C * (pc[0] - p0[0]);
+        const ky = HK1_A * (pa[1] - p0[1]) + HK1_B * (pb[1] - p0[1]) + HK1_C * (pc[1] - p0[1]);
+        const kz = HK1_A * (pa[2] - p0[2]) + HK1_B * (pb[2] - p0[2]) + HK1_C * (pc[2] - p0[2]);
+        const sx = ty * kz - tz * ky, sy = tz * kx - tx * kz, sz = tx * ky - ty * kx;
+        const ml = len3(sx, sy, sz);
+        return ml > 1e-9 ? [sx / ml, sy / ml, sz / ml] : null;
+      };
+      if (idx === 0 && g >= 4) return oneSided(0, 1);
+      if (idx === g - 1 && g >= 4) return oneSided(g - 1, -1);
+      const a = rawPts[Math.max(0, idx - 1)], b = rawPts[idx], c = rawPts[Math.min(g - 1, idx + 1)];
+      const tx = c[0] - a[0], ty = c[1] - a[1], tz = c[2] - a[2];
+      const kx = a[0] + c[0] - 2 * b[0], ky = a[1] + c[1] - 2 * b[1], kz = a[2] + c[2] - 2 * b[2];
+      const sx = ty * kz - tz * ky, sy = tz * kx - tx * kz, sz = tx * ky - ty * kx;
+      const ml = len3(sx, sy, sz);
+      return ml > 1e-9 ? [sx / ml, sy / ml, sz / ml] : null;
+    };
+
+    const rawSides = new Array(g);
+    for (let i = 0; i < g; i++) rawSides[i] = sideOf(i);
+    let firstDef = rawSides.findIndex(Boolean);
+    if (firstDef < 0) firstDef = 0;
+    for (let i = 0; i < firstDef; i++) rawSides[i] = rawSides[firstDef];
+
+    const sides = new Array(g);
+    let prevSide = null;
+    for (let i = 0; i < g; i++) {
+      let sv = rawSides[i] || prevSide || [0, 0, 1];
+      if (prevSide && inner(sv, prevSide) < 0) sv = [-sv[0], -sv[1], -sv[2]];
+      sides[i] = sv;
+      prevSide = sv;
+    }
+
+    // Smooth strand side vectors over ±SHEET_SMOOTH so β-strands form flat blades instead of twisting with pleat.
+    const preSmooth = sides.slice();
+    for (let i = 0; i < g; i++) {
+      if (sec[i] !== 'E') continue;
+      let sx = 0, sy = 0, sz = 0;
+      for (let j = Math.max(0, i - SHEET_SMOOTH); j <= Math.min(g - 1, i + SHEET_SMOOTH); j++) {
+        if (sec[j] !== 'E') continue;
+        sx += preSmooth[j][0]; sy += preSmooth[j][1]; sz += preSmooth[j][2];
+      }
+      const ml = len3(sx, sy, sz);
+      if (ml > 1e-9) sides[i] = [sx / ml, sy / ml, sz / ml];
+    }
+
+    // Sheet centreline flattening (look.sheetFlat = 1.0 on richardson & 3d, 0 on ribbon).
+    let pts = rawPts;
+    if (look.sheetFlat > 0) {
+      pts = rawPts.slice();
+      for (let pass = 0; pass < 2; pass++) {
+        const src = pts.slice();
+        for (let i = 1; i < g - 1; i++) {
+          if (sec[i] === 'E' && (sec[i - 1] === 'E' || sec[i + 1] === 'E')) {
+            const avg = [
+              0.25 * src[i - 1][0] + 0.5 * src[i][0] + 0.25 * src[i + 1][0],
+              0.25 * src[i - 1][1] + 0.5 * src[i][1] + 0.25 * src[i + 1][1],
+              0.25 * src[i - 1][2] + 0.5 * src[i][2] + 0.25 * src[i + 1][2],
+            ];
+            pts[i] = mix(src[i], avg, look.sheetFlat);
+          }
+        }
+      }
+    }
+
+    const wrap = k => Math.min(g - 1, Math.max(0, k));
+    const tanAt = j => {
+      if (j - 2 < 0 && j + 3 <= g - 1) {
+        const p0 = pts[j], pa = pts[j + 1], pb = pts[j + 2], pc = pts[j + 3];
+        return [
+          HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0]),
+          HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1]),
+          HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2]),
+        ];
+      }
+      if (j + 2 > g - 1 && j - 3 >= 0) {
+        const p0 = pts[j], pa = pts[j - 1], pb = pts[j - 2], pc = pts[j - 3];
+        return [
+          -(HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0])),
+          -(HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1])),
+          -(HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2])),
+        ];
+      }
+      const q1 = pts[wrap(j - 1)], q2 = pts[wrap(j + 1)], q0w = pts[wrap(j - 2)], q3w = pts[wrap(j + 2)];
+      return [
+        HTAN_A * (q2[0] - q1[0]) + HTAN_B * (q3w[0] - q0w[0]),
+        HTAN_A * (q2[1] - q1[1]) + HTAN_B * (q3w[1] - q0w[1]),
+        HTAN_A * (q2[2] - q1[2]) + HTAN_B * (q3w[2] - q0w[2]),
+      ];
+    };
+
+    const sideTanAt = (j, t0) => {
+      const q1 = sides[wrap(j - 1)], q2 = sides[wrap(j + 1)];
+      if (isHelix(t0)) {
+        if (j - 2 < 0 && j + 3 <= g - 1) {
+          const p0 = sides[j], pa = sides[j + 1], pb = sides[j + 2], pc = sides[j + 3];
+          return [
+            HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0]),
+            HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1]),
+            HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2]),
+          ];
+        }
+        if (j + 2 > g - 1 && j - 3 >= 0) {
+          const p0 = sides[j], pa = sides[j - 1], pb = sides[j - 2], pc = sides[j - 3];
+          return [
+            -(HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0])),
+            -(HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1])),
+            -(HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2])),
+          ];
+        }
+        const q0w = sides[wrap(j - 2)], q3w = sides[wrap(j + 2)];
+        return [
+          HTAN_A * (q2[0] - q1[0]) + HTAN_B * (q3w[0] - q0w[0]),
+          HTAN_A * (q2[1] - q1[1]) + HTAN_B * (q3w[1] - q0w[1]),
+          HTAN_A * (q2[2] - q1[2]) + HTAN_B * (q3w[2] - q0w[2]),
+        ];
+      }
+      return [0.5 * (q2[0] - q1[0]), 0.5 * (q2[1] - q1[1]), 0.5 * (q2[2] - q1[2])];
+    };
+
+    const halfW = j => (WIDTHS[sec[wrap(j)]] || WIDTHS.C) * widthScale;
+    const halfT = j => {
+      if (!rich) return thickScale;
+      const t = sec[wrap(j)];
+      return thickScale * (RICH_TH_REL[t] ?? RICH_TH_REL.C);
+    };
+    const isArrowInterval = j => arrowsOn && j >= 0 && j + 1 < g
+      && sec[j] === 'E' && sec[j + 1] === 'E' && (j + 2 >= g || sec[j + 2] !== 'E');
+
+    const intervals = [];
+    for (let i = 0; i < g - 1; i++) {
+      const iN = i + 1;
+      const t0 = sec[i], t1 = sec[iN];
+      const bothHelix = isHelix(t0) && isHelix(t1);
+      const anyHelix = isHelix(t0) || isHelix(t1);
+      const ssCls = t0 === t1 ? t0 : (bothHelix ? 'H' : (anyHelix ? (isHelix(t0) ? t0 : t1) : 'C'));
+      const isElem = bothHelix || (t0 === 'E' && t1 === 'E');
+      const squareLoop = !isElem;
+      let col = resCols[i], colFar = resCols[iN];
+      if (ssMode) {
+        if (bothHelix && t0 !== t1) {
+          col = rgb(cartoonColor(t0, ssMode));
+          colFar = rgb(cartoonColor(t1, ssMode));
+        } else {
+          const palCol = rgb(cartoonColor(ssCls, ssMode));
+          col = palCol; colFar = palCol;
+        }
+      }
+
+      const afterArrow = isArrowInterval(i - 1);
+      const beforeStrand = arrowsOn && sec[iN] === 'E' && sec[i] !== 'E';
+      const startStep = arrowsOn && sec[i] === 'E' && i > 0 && sec[i - 1] !== 'E';
+      const tipStep = afterArrow && !startStep && nsub0 >= 3 && halfT(i) > 1e-6;
+      const hwA = halfW(afterArrow ? iN : i), hwB = halfW(beforeStrand ? i : iN);
+      const htA = halfT(afterArrow ? iN : i), htB = halfT(beforeStrand ? i : iN);
+      const hwRim = startStep ? halfW(i - 1) : (tipStep ? RICH_ARROW_TIP * widthScale : 0);
+      const htRim = startStep ? halfT(i - 1) : (tipStep ? halfT(i) : 0);
+      const arrowHead = isArrowInterval(i);
+      const arrowBase = (WIDTHS.E || SS_HALF_A.E) * widthScale;
+      const tipHW = RICH_ARROW_TIP * widthScale;
+
+      const pa = pts[i], pb = pts[iN];
+      const mA = tanAt(i), mB = tanAt(iN);
+      const s1 = sides[i];
+      let s2 = sides[iN];
+      if (inner(s1, s2) < 0) s2 = [-s2[0], -s2[1], -s2[2]];
+      const nTanA = sideTanAt(i, t0), nTanB = sideTanAt(iN, t0);
+
+      let dupSeam = arrowHead && nsub0 >= 3;
+      let dupRim = (startStep && nsub0 >= (dupSeam ? 4 : 2)) || tipStep;
+      if (arrowHead && startStep && !(dupSeam && dupRim)) {
+        dupSeam = false;
+        dupRim = true;
+      }
+      const headFillsInterval = !dupSeam;
+      let arrowU = 0.5;
+      if (arrowHead) {
+        const SN = 16;
+        const cum = new Float64Array(SN + 1);
+        let prev = pa;
+        for (let k = 1; k <= SN; k++) {
+          const cur = hermite(pa, pb, mA, mB, k / SN);
+          cum[k] = cum[k - 1] + len3(cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2]);
+          prev = cur;
+        }
+        const total = cum[SN];
+        if (total > 1e-6) {
+          if (headFillsInterval) arrowU = 0;
+          else {
+            const headLen = Math.min(total * 0.85, ARROW_LEN_A);
+            const target = total - headLen;
+            let k = SN;
+            while (k > 0 && cum[k - 1] > target) k--;
+            const c0 = cum[Math.max(0, k - 1)], c1 = cum[k];
+            const f = c1 > c0 ? (target - c0) / (c1 - c0) : 0;
+            arrowU = Math.min(0.98, Math.max(0.02, (k - 1 + f) / SN));
+          }
+        }
+      }
+
+      const us = [];
+      let seamIdx = -1, rimIdx = -1;
+      if (dupSeam || dupRim) {
+        const dups = (dupSeam ? 1 : 0) + (dupRim ? 1 : 0);
+        const seg = nsub0 - dups;
+        const list = [];
+        let seamPos = -1;
+        if (dupSeam) {
+          const shaftN = Math.max(1, Math.floor(seg / 2)), barbN = seg - shaftN;
+          for (let k = 0; k <= shaftN; k++) list.push(arrowU * k / shaftN);
+          seamPos = list.length - 1;
+          for (let k = 1; k <= barbN; k++) list.push(arrowU + (1 - arrowU) * k / barbN);
+        } else {
+          for (let k = 0; k <= seg; k++) list.push(k / seg);
+        }
+        for (let k = 0; k < list.length; k++) {
+          if (k === 0 && dupRim) { rimIdx = us.length; us.push(0); }
+          us.push(list[k]);
+          if (k === seamPos) { seamIdx = us.length - 1; us.push(list[k]); }
+        }
+        if (arrowHead && seamIdx < 0 && rimIdx >= 0) seamIdx = rimIdx;
+      } else {
+        for (let k = 0; k <= nsub0; k++) us.push(k / nsub0);
+      }
+
+      // Concavity vector in model space (src/cartoon/geom.js L8815-8835).
+      const qm = pts[wrap(i - 1)], q1 = pts[i], q2 = pts[iN], qp = pts[wrap(i + 2)];
+      let kvx = (qm[0] + q2[0] - 2 * q1[0] + q1[0] + qp[0] - 2 * q2[0]) / 2;
+      let kvy = (qm[1] + q2[1] - 2 * q1[1] + q1[1] + qp[1] - 2 * q2[1]) / 2;
+      let kvz = (qm[2] + q2[2] - 2 * q1[2] + q1[2] + qp[2] - 2 * q2[2]) / 2;
+      const km = len3(kvx, kvy, kvz);
+      const kw = clamp01((km - 0.5) / 1.5);
+      const kv = km > 1e-9 ? [(kvx / km) * kw, (kvy / km) * kw, (kvz / km) * kw] : [0, 0, 0];
+
+      const stations = [];
+      for (let k = 0; k < us.length; k++) {
+        const u = us[k];
+        const afterSeam = arrowHead && k > seamIdx;
+        const atRim = rimIdx >= 0 && k === rimIdx;
+        const pos = hermite(pa, pb, mA, mB, u);
+        const t2 = u * u, t3 = t2 * u;
+        const h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + u, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
+        const nVec = unit([
+          h00 * s1[0] + h10 * nTanA[0] + h01 * s2[0] + h11 * nTanB[0],
+          h00 * s1[1] + h10 * nTanA[1] + h01 * s2[1] + h11 * nTanB[1],
+          h00 * s1[2] + h10 * nTanA[2] + h01 * s2[2] + h11 * nTanB[2],
+        ]);
+        const d00 = 6 * t2 - 6 * u, d10 = 3 * t2 - 4 * u + 1, d01 = -6 * t2 + 6 * u, d11 = 3 * t2 - 2 * u;
+        const tVec = unit([
+          d00 * pa[0] + d10 * mA[0] + d01 * pb[0] + d11 * mB[0],
+          d00 * pa[1] + d10 * mA[1] + d01 * pb[1] + d11 * mB[1],
+          d00 * pa[2] + d10 * mA[2] + d01 * pb[2] + d11 * mB[2],
+        ]);
+        const bVec = unit(cross(tVec, nVec));
+        const uu = u * u * (3 - 2 * u);
+        let hwU = hwA + (hwB - hwA) * uu;
+        let htU = htA + (htB - htA) * uu;
+        if (arrowHead) {
+          const v = afterSeam ? (u - arrowU) / Math.max(1e-6, 1 - arrowU) : 0;
+          hwU = afterSeam ? arrowBase * RICH_ARROW_W + (tipHW - arrowBase * RICH_ARROW_W) * v : arrowBase;
+        }
+        if (atRim) { hwU = hwRim; htU = htRim; }
+        else if (startStep && !dupRim) {
+          const uv = Math.min(1, u * nsub0);
+          const u2 = uv * uv * (3 - 2 * uv);
+          hwU = hwRim + (hwU - hwRim) * u2;
+          htU = htRim + (htU - htRim) * u2;
+        }
+        stations.push({
+          pos, nVec, bVec, tVec,
+          hw: hwU, ht: htU,
+          oK: inner(bVec, kv),
+        });
+      }
+
+      intervals.push({
+        stations,
+        seamIdx,
+        ssCls,
+        squareLoop,
+        arrowHead,
+        col,
+        colFar,
+        capStart: i === 0,
+        capEnd: iN === g - 1,
+        u0: uNodes[i],
+        u1: uNodes[iN],
+      });
+    }
+    chains.push(intervals);
+  });
+  return chains;
+}
+
+// Convex-hull + crease silhouette emitter from py2Dmol (src/cartoon/geom.js emitSlabInk, L5532-5742).
+const _hx = new Float64Array(8), _hy = new Float64Array(8);
+const _idx8 = [0, 1, 2, 3, 4, 5, 6, 7], _hull = [];
+const _v0 = new Float64Array(4), _v1 = new Float64Array(4);
+
+function emitSlabInk(inkCurves, Lp, Lm, Rp, Rm, oN, oB, oK, col, colFar, midStation, u0, u1, outerOnly) {
+  const nsF = Lp.length;
+  const curves = [Lp, Lm, Rp, Rm];
+  const visC = [new Uint8Array(nsF - 1), new Uint8Array(nsF - 1), new Uint8Array(nsF - 1), new Uint8Array(nsF - 1)];
+  const cross2 = (ox, oy, ax, ay, bx, by) => (ax - ox) * (by - oy) - (ay - oy) * (bx - ox);
+  const TOL2 = 1.5 * 1.5;
+
+  for (let s = 0; s + 1 < nsF; s++) {
+    for (let c = 0; c < 4; c++) {
+      _hx[c * 2] = curves[c][s][0]; _hy[c * 2] = curves[c][s][1];
+      _hx[c * 2 + 1] = curves[c][s + 1][0]; _hy[c * 2 + 1] = curves[c][s + 1][1];
+    }
+    for (let k = 0; k < 8; k++) _idx8[k] = k;
+    for (let i = 1; i < 8; i++) {
+      const key = _idx8[i], kx = _hx[key], ky = _hy[key];
+      let j = i - 1;
+      while (j >= 0) {
+        const ik = _idx8[j], dx = _hx[ik] - kx;
+        if (dx > 0 || (dx === 0 && _hy[ik] > ky)) { _idx8[j + 1] = ik; j--; }
+        else break;
+      }
+      _idx8[j + 1] = key;
+    }
+    _hull.length = 0;
+    for (let ii = 0; ii < 8; ii++) {
+      const iP = _idx8[ii];
+      while (_hull.length >= 2 && cross2(
+        _hx[_hull[_hull.length - 2]], _hy[_hull[_hull.length - 2]],
+        _hx[_hull[_hull.length - 1]], _hy[_hull[_hull.length - 1]],
+        _hx[iP], _hy[iP]) <= 0) _hull.pop();
+      _hull.push(iP);
+    }
+    const lower = _hull.length + 1;
+    for (let k = 6; k >= 0; k--) {
+      const iP = _idx8[k];
+      while (_hull.length >= lower && cross2(
+        _hx[_hull[_hull.length - 2]], _hy[_hull[_hull.length - 2]],
+        _hx[_hull[_hull.length - 1]], _hy[_hull[_hull.length - 1]],
+        _hx[iP], _hy[iP]) <= 0) _hull.pop();
+      _hull.push(iP);
+    }
+    _hull.pop();
+    const hLen = _hull.length;
+    for (let c8 = 0; c8 < 8; c8++) {
+      let on = false;
+      for (let h = 0; h < hLen && !on; h++) {
+        const a = _hull[h];
+        if (a === c8) { on = true; break; }
+        const b = _hull[(h + 1) % hLen];
+        const abx = _hx[b] - _hx[a], aby = _hy[b] - _hy[a];
+        const L2 = abx * abx + aby * aby;
+        const t = L2 > 1e-9 ? clamp01(((_hx[c8] - _hx[a]) * abx + (_hy[c8] - _hy[a]) * aby) / L2) : 0;
+        const ex = _hx[a] + t * abx - _hx[c8], ey = _hy[a] + t * aby - _hy[c8];
+        if (ex * ex + ey * ey <= TOL2) on = true;
+      }
+      if (on) visC[c8 >> 1][s] = 1;
+    }
+
+    const nMid = (oN[s] + oN[s + 1]) * 0.5;
+    const bMid = (oB[s] + oB[s + 1]) * 0.5;
+    const kMid = (oK[s] + oK[s + 1]) * 0.5;
+    const CE = 0.25;
+    const topOuter = bMid > CE && kMid <= 0.15;
+    const botOuter = bMid < -CE && kMid >= -0.15;
+    if (nMid > CE || topOuter) visC[0][s] = 1;
+    if (nMid > CE || botOuter) visC[1][s] = 1;
+    if (nMid < -CE || topOuter) visC[2][s] = 1;
+    if (nMid < -CE || botOuter) visC[3][s] = 1;
+
+    if (outerOnly) {
+      let mx0 = 0, my0 = 0, mx1 = 0, my1 = 0;
+      for (let c = 0; c < 4; c++) {
+        mx0 += curves[c][s][0]; my0 += curves[c][s][1];
+        mx1 += curves[c][s + 1][0]; my1 += curves[c][s + 1][1];
+      }
+      const perpX = (my0 - my1) * 0.25, perpY = (mx1 - mx0) * 0.25;
+      if (perpX * perpX + perpY * perpY > 1e-4) {
+        let hi0 = -Infinity, lo0 = Infinity, hi1 = -Infinity, lo1 = Infinity;
+        for (let c = 0; c < 4; c++) {
+          const a = curves[c][s][0] * perpX + curves[c][s][1] * perpY;
+          const b = curves[c][s + 1][0] * perpX + curves[c][s + 1][1] * perpY;
+          _v0[c] = a; _v1[c] = b;
+          if (a > hi0) hi0 = a; if (a < lo0) lo0 = a;
+          if (b > hi1) hi1 = b; if (b < lo1) lo1 = b;
+        }
+        for (let c = 0; c < 4; c++) {
+          if (!(_v0[c] >= hi0 || _v1[c] >= hi1 || _v0[c] <= lo0 || _v1[c] <= lo1)) visC[c][s] = 0;
+        }
+      }
+    }
+  }
+
+  for (let c = 0; c < 4; c++) {
+    let any = false;
+    for (let s = 0; s < visC[c].length; s++) if (visC[c][s]) { any = true; break; }
+    if (any) {
+      inkCurves.push({
+        id: inkCurves.length,
+        pts: curves[c],
+        vis: visC[c],
+        col,
+        colFar,
+        midStation,
+        u0,
+        u1,
+      });
+    }
+  }
+}
+
+// Exact py2Dmol Tube 3D ambient-occlusion shadows & depth-separation tints (src/parts/shadow.js).
+function computeTubeShadows(segs, order) {
+  const n = order.length;
+  const shadows = new Float32Array(segs.length).fill(1.0);
+  const tints = new Float32Array(segs.length).fill(1.0);
+  if (!n) return {shadows, tints};
+
+  for (let ii = n - 1; ii >= 0; ii--) {
+    const i = order[ii], s1 = segs[i];
+    let shadowSum = 0, maxTint = 0;
+    const refLen1 = REF_LENGTHS[s1.type] ?? REF_LENGTHS.P;
+    const effLen1 = s1.isPos ? refLen1 : s1.len;
+    const shadowOffset = refLen1 * SHADOW_OFFSET_MULTIPLIER;
+    const tintOffset = refLen1 * TINT_OFFSET_MULTIPLIER;
+
+    for (let jj = ii + 1; jj < n; jj++) {
+      if (shadowSum >= MAX_SHADOW_SUM) break;
+      const j = order[jj], s2 = segs[j];
+      if (s1.group !== s2.group) continue;
+      const dx = s1.mx - s2.mx, dy = s1.my - s2.my;
+      const dist2D_sq = dx * dx + dy * dy;
+      const effLen2 = s2.isPos ? (REF_LENGTHS[s2.type] ?? REF_LENGTHS.P) : s2.len;
+      const avgLen = (effLen1 + effLen2) * 0.5;
+      const shadowCutoff = avgLen * SHADOW_CUTOFF_MULTIPLIER;
+      const maxCutoff = shadowCutoff + shadowOffset;
+      const maxCutoffSq = maxCutoff * maxCutoff;
+      if (dist2D_sq > maxCutoffSq) continue;
+
+      const dz = s1.mz - s2.mz;
+      const dist3D_sq = dist2D_sq + dz * dz;
+      let shadow = 0, tintVal = 0;
+      if (dist3D_sq < maxCutoffSq) {
+        const sc2 = shadowCutoff * shadowCutoff;
+        shadow = sc2 / (sc2 + dist3D_sq * 2.0);
+      }
+      const tintCutoff = avgLen * TINT_CUTOFF_MULTIPLIER;
+      const tintMax = tintCutoff + tintOffset;
+      if (dist2D_sq < tintMax * tintMax) {
+        const tc2 = tintCutoff * tintCutoff;
+        tintVal = tc2 / (tc2 + dist2D_sq * 2.0);
+      }
+      let mult = s2.type === 'L' ? (REF_LENGTHS.L / REF_LENGTHS.P) : 1.0;
+      if (s2.isPos) mult *= 0.5;
+      mult *= TUBE_SHADOW_STRENGTH;
+      shadowSum = Math.min(shadowSum + shadow * mult, MAX_SHADOW_SUM);
+      const tv = tintVal * mult;
+      if (tv > maxTint) maxTint = tv;
+    }
+    shadows[i] = Math.pow(TUBE_SHADOW_INTENSITY, shadowSum);
+    tints[i] = 1 - maxTint;
+  }
+  return {shadows, tints};
+}
+
+export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive=true,insets=null}={}) {
+  const ctx = canvas.getContext('2d', {alpha: true});
+  let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
+  let picked=null, hover=null, mode='richardson', colorMode='auto', paper=true, factor=1, disposed=false, dots=[];
+  const initialCamera = compose(quaternion([0,0,1],0.25), compose(quaternion([0,1,0],0.3), quaternion([1,0,0],-0.9)));
+  let home = initialCamera;
+  let span=null, edges=null;
+  let camera=identity, dipole=null, cell=null, corners=[], outside=[];
+  let protein=null, pureProtein=false, cartoonGuides=null, covered=null, linksDirty=false, topology=[], codes=null;
+  let cartoonCache=null, cartoonCacheKey='', fresh=false;
+  let chainLayout = {chainOf:new Int32Array(0), chainT:new Float32Array(0), drawU:new Float32Array(0), chainCount:0};
+  let given=null, fog=null;
+  let offCv=null, grainCv=null, grainPat=null, grainPatTile=null;
+  let drawAnim=null, drawRaf=0;
+  const occPool = [];
+  let occGrid = [];
+
+  const isBackboneMode = m => BACKBONE_STYLES.has(m);
+  const drawn = () => {
+    const m = normalizeStyle(mode);
+    if (isBackboneMode(m) && !protein && m !== 'tube') return m; // allow richardson/ribbon/3d look on atoms too
+    return m;
+  };
+  const isBackboneDrawn = () => Boolean(protein) && isBackboneMode(mode);
+  const shown = i => !isBackboneDrawn() || protein.role[i] === 0;
+  const radiusAt = i => radius(elements[i], isBackboneDrawn() ? 'illustrative' : drawn());
+  const boundPoints = pts => isBackboneDrawn() && cartoonGuides?.length ? cartoonGuides.map(i => pts[i]) : pts;
+  const boundPad = () => isBackboneDrawn() && protein
+    ? Math.max(1.6, cartoonGuides.reduce((n,i) => protein.role[i] === 0 ? Math.max(n, radiusAt(i)) : n, 0))
+    : sketch.reduce((n,_,i) => Math.max(n, radiusAt(i)), 0);
+
+  // Default ('auto') keeps SO3LR's α-helix (#c95715) / 3₁₀-helix (#2879b3) secondary-structure colours on peptides.
+  function effectivePolymerColorMode() {
+    return colorMode === 'auto' ? 'so3lr' : colorMode;
+  }
+  function ssePaletteName() {
+    if (colorMode === 'auto' || colorMode === 'so3lr') return 'so3lr';
+    if (colorMode === 'jmol') return 'jmol';
+    if (colorMode === 'pymol') return 'pymol';
+    return null;
+  }
+  function residueColor(chainIdx, resIdx, resCount, ssCode) {
+    const eff = effectivePolymerColorMode();
+    if (eff === 'rainbow') return rainbowColor(resCount > 1 ? resIdx / (resCount - 1) : 0.5);
+    if (eff === 'chain') return chainColor(chainIdx);
+    if (eff === 'element') return ELEMENT_HEX.C;
+    return cartoonColor(ssCode, ssePaletteName() ?? 'so3lr');
+  }
+  function atomColor(i) {
+    const el = elements[i];
+    if (colorMode === 'element' || colorMode === 'auto' || colorMode === 'so3lr') return tint(el);
+    if (colorMode === 'rainbow') return rainbowColor(chainLayout.chainT[i] ?? 0);
+    if (colorMode === 'chain') {
+      return (el === 'C' || !protein) ? chainColor(chainLayout.chainOf[i] ?? 0) : tint(el);
+    }
+    if (colorMode === 'pymol' || colorMode === 'jmol') {
+      if (el !== 'C') return tint(el);
+      return (ssePalettes[colorMode] ?? ssePalettes.pymol).L;
+    }
+    return tint(el);
+  }
+  function chainURange(chainIdx) {
+    if (!protein?.chains.length) return [0, 1];
+    const chain = protein.chains[chainIdx];
+    const first = chain.head ?? chain.residues[0].n;
+    const last = chain.tail ?? chain.residues.at(-1).o;
+    const u0 = chainLayout.drawU[first] ?? (chainIdx / protein.chains.length);
+    const u1 = chainLayout.drawU[last] ?? ((chainIdx + 1) / protein.chains.length);
+    return [Math.min(u0, u1), Math.max(u0, u1)];
+  }
+
+  const convert = p => basis.map(axis => inner(minus(p, origin), axis));
+  function current(coords, keepLinks = false) {
+    if (cell) {
+      const view = cellGeometry(cell, coords, elements, bondRadius, elements.length <= 2500);
+      sketch = view.points.map(convert); corners = view.corners.map(convert); links = view.links;
+      outside = view.outside.map(([a,b,i]) => [convert(a), convert(b), i]);
+      linksDirty = false;
+    } else {
+      origin = [0,1,2].map(i => coords.reduce((sum,p) => sum + p[i], 0) / coords.length);
+      sketch = coords.map(convert); corners = []; outside = [];
+      if (isBackboneDrawn() && pureProtein) {
+        links = []; linksDirty = true;
+      } else if (!keepLinks) {
+        links = elements.length <= 2500 ? neighbors(elements, sketch) : [];
+        linksDirty = false;
+      }
+    }
+    fresh = true; cartoonCache = null;
+  }
+
+  function backdrop(darkLook) {
+    if (interactive) return darkLook ? 'rgb(0,0,0)' : 'rgb(255,255,255)';
+    for (let el = canvas; el; el = el.parentElement) {
+      const c = getComputedStyle(el).backgroundColor, m = c.match(/[\d.]+/g);
+      if (m && (m.length < 4 || +m[3] > 0)) return 'rgb(' + m.slice(0,3).join(',') + ')';
+    }
+    return darkLook ? 'rgb(0,0,0)' : 'rgb(255,255,255)';
+  }
+
+  function ensureSecondary() {
+    if (fresh && protein) {
+      const next = given?.length === protein.residues ? given : assignSecondary(protein, sketch);
+      if (next) {
+        fresh = false;
+        if (next !== codes) { codes = next; onSecondary?.(codes); }
+      }
+    }
+  }
+
+  function draw() {
+    if (disposed || !ctx) return;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!w || !h) return;
+    const ratio = Math.min(3, window.devicePixelRatio || 1);
+    const dw = Math.round(w * ratio), dh = Math.round(h * ratio);
+    if (canvas.width !== dw) canvas.width = dw;
+    if (canvas.height !== dh) canvas.height = dh;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    dots = [];
+    if (!sketch.length) return;
+
+    const styleName = drawn();
+    const isPy2d = PY2D_STYLES.has(styleName) || styleName === 'illustrative' || Boolean(drawAnim);
+    const lookKey = PY2D_STYLES.has(styleName) ? styleName : (protein && drawAnim ? 'richardson' : 'illustrative');
+    const look = LOOK_DEFAULTS[lookKey] ?? LOOK_DEFAULTS.richardson;
+    const dark = !paper;
+    const paperRGB = dark ? [0, 0, 0] : [255, 255, 255];
+    fog ??= backdrop(dark);
+    const fogRGB = fog.match(/\d+/g).map(Number);
+
+    const {extent, focal} = depth();
+    const classicFade = z => Math.min(interactive ? 0.45 : 0.36, 0.06 + 0.022 * extent) * clamp01((extent - z) / (2 * extent)) ** 1.35;
+
+    let box;
+    if (cell) box = extend(null, corners, focal, 0.5);
+    else {
+      span = extend(extend(span, boundPoints(reference), focal), boundPoints(sketch), focal);
+      const pad = boundPad();
+      box = {left: span.left - pad, right: span.right + pad, bottom: span.bottom - pad, top: span.top + pad};
+    }
+    edges ??= insets?.() ?? {top: 0, bottom: 0, camWidth: 0};
+    const boxW = Math.max(1e-3, box.right - box.left), boxH = Math.max(1e-3, box.top - box.bottom);
+    const above = interactive ? Math.min(edges.top, h * 0.3) : 0;
+    const floorPad = interactive ? 14 : 0, camBelow = interactive ? Math.min(edges.bottom, h * 0.3) : 0;
+    const fillW = 0.9, fillH = interactive ? 0.93 : 0.84;
+    let baseSize = Math.min(65, w * fillW / boxW, Math.max(1, h - above - floorPad) * fillH / boxH);
+    let below = floorPad;
+    if (interactive && edges.camWidth > 0 && w / 2 + 0.5 * boxW * baseSize > w - edges.camWidth) {
+      below = camBelow;
+      baseSize = Math.min(65, w * fillW / boxW, Math.max(1, h - above - below) * fillH / boxH);
+    }
+    const size = factor * baseSize, room = h - above - below;
+    const ox = w / 2 - (box.left + box.right) * size / 2, oy = above + room / 2 + (box.bottom + box.top) * size / 2;
+    const zoomW = Math.max(0.35, Math.min(1.5, factor));
+
+    dots = [];
+    sketch.forEach((p, i) => {
+      if (!shown(i)) return;
+      const [x, y, z] = turn(camera, p), pe = focal / Math.max(focal * 0.18, focal - z), f = size * pe, r = radiusAt(i);
+      dots[i] = {x: ox + x * f, y: oy - y * f, z, pe, r: r * f, f, i, depth: z + 0.4 * r, u: chainLayout.drawU[i] ?? 0};
+    });
+    const projectCam = ([x, y, z]) => {
+      const dz = focal - z;
+      if (dz <= 0.1) return null;
+      const pe = focal / dz;
+      return [ox + x * size * pe, oy - y * size * pe, z, pe];
+    };
+    const project = p => projectCam(turn(camera, p));
+
+    if (cell) {
+      const vertices = corners.map(project);
+      ctx.save(); ctx.lineWidth = 1; ctx.strokeStyle = dark ? '#7e8896' : '#6f7784'; ctx.globalAlpha = 0.78;
+      ctx.beginPath();
+      for (let i = 0; i < 8; i++) for (const bit of [1,2,4]) {
+        if (i & bit || !vertices[i] || !vertices[i | bit]) continue;
+        ctx.moveTo(vertices[i][0], vertices[i][1]); ctx.lineTo(vertices[i | bit][0], vertices[i | bit][1]);
+      }
+      ctx.stroke(); ctx.restore();
+    }
+
+    const owner = canvas.ownerDocument;
+    if (styleName === 'points' || (elements.length > 2500 && !isBackboneDrawn())) {
+      const ordered = dots.filter(Boolean).sort((a, b) => a.z - b.z);
+      for (const d of ordered) {
+        const r = Math.max(1.1, d.r);
+        ctx.drawImage(fogged(owner, atomColor(d.i), classicFade(d.z), fog, r > 6 ? 64 : 24), d.x - r, d.y - r, 2 * r, 2 * r);
+      }
+      if (picked != null && dots[picked]) {
+        ctx.strokeStyle = dark ? '#f3d084' : '#c45719'; ctx.beginPath(); ctx.arc(dots[picked].x, dots[picked].y, 5, 0, 2 * Math.PI); ctx.stroke();
+      }
+    } else if (!isPy2d) {
+      // Classic all-atom modes (ball, sticks, space, wire).
+      const items = dots.filter(Boolean);
+      if (styleName !== 'space') for (const [i, j] of links) {
+        const a = dots[i], b = dots[j];
+        if (!a || !b) continue;
+        const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, mz = (a.z + b.z) / 2;
+        for (const end of [a, b]) {
+          const dx = mx - end.x, dy = my - end.y, d = Math.hypot(dx, dy);
+          if (d < 0.1) continue;
+          const cut = Math.min(0.92, end.r * 0.70 / d);
+          items.push({
+            a: [end.x + dx * cut, end.y + dy * cut],
+            b: [mx + 0.25 * dx / d, my + 0.25 * dy / d],
+            width: end.f * rodWidth[styleName],
+            color: atomColor(end.i),
+            depth: end.z + (mz - end.z) * (0.5 + 0.5 * cut),
+          });
+        }
+      }
+      if (styleName !== 'space') for (const [p, q, i] of outside) {
+        const a = project(p), b = project(q);
+        if (!a || !b) continue;
+        items.push({a, b, width: a[3] * size * rodWidth[styleName], color: atomColor(i), depth: (a[2] + b[2]) / 2});
+      }
+      items.sort((a, b) => a.depth - b.depth);
+      ctx.lineJoin = 'round';
+      for (const item of items) {
+        if (item.i === undefined) { rod(ctx, item.a, item.b, item.width, item.color, classicFade(item.depth), fogRGB); continue; }
+        const {x, y, r, i} = item;
+        if (i === picked || i === hover) {
+          ctx.beginPath(); ctx.arc(x, y, r + 3, 0, 2 * Math.PI);
+          ctx.strokeStyle = i === picked ? (dark ? '#f3d084' : '#c45719') : (dark ? 'rgba(236,238,244,.78)' : 'rgba(32,38,48,.55)');
+          ctx.lineWidth = i === picked ? 2 : 1; ctx.stroke();
+        }
+        const shadow = interactive && styleName !== 'wire' && elements.length <= 256;
+        if (shadow) {
+          ctx.shadowColor = dark ? 'rgba(3,5,9,.24)' : 'rgba(20,25,35,.18)';
+          ctx.shadowBlur = r * 0.14; ctx.shadowOffsetX = r * 0.05; ctx.shadowOffsetY = r * 0.10;
+        }
+        ctx.drawImage(fogged(owner, atomColor(i), classicFade(item.z), fog, r > 12 ? 160 : 64), x - r, y - r, r * 2, r * 2);
+        if (shadow) { ctx.shadowColor = 'transparent'; ctx.shadowBlur = ctx.shadowOffsetX = ctx.shadowOffsetY = 0; }
+      }
+    } else if (lookKey === 'tube') {
+      // Exact py2Dmol Tube painter (src/core/mol.js _paintTubeSegments + src/parts/shadow.js).
+      if (protein) ensureSecondary();
+      paintPy2dTube(ctx, w, h, size, focal, projectCam, dark);
+    } else {
+      // Exact py2Dmol Cartoon & Illustrative 2D painter (src/cartoon/geom.js + src/cartoon/paint2d.js).
+      paintPy2dCartoonAndAtoms(ctx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB);
+    }
+
+    if (dipole && Math.hypot(...dipole) > 1e-6) {
+      const direction = turn(camera, basis.map(axis => inner(unit(dipole), axis)));
+      const center = sketch.reduce((sum,p) => sum.map((v,j) => v + p[j] / sketch.length), [0,0,0]);
+      const [cx,cy,cz] = turn(camera, center), projection = size * focal / Math.max(0.18 * focal, focal - cz);
+      const x = ox + cx * projection, y = oy - cy * projection, len = Math.min(w, h) * 0.23;
+      const dx = direction[0] * len, dy = -direction[1] * len, a = Math.atan2(dy, dx);
+      ctx.save();
+      ctx.strokeStyle = ctx.fillStyle = dark ? '#ffdb85' : '#b85418';
+      ctx.shadowColor = dark ? '#27221c' : 'rgba(255,255,255,.7)'; ctx.shadowBlur = 2; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + dx, y + dy); ctx.stroke();
+      if (Math.hypot(dx, dy) > 5) {
+        ctx.beginPath(); ctx.moveTo(x + dx, y + dy);
+        for (const side of [-0.5, 0.5]) ctx.lineTo(x + dx - 10 * Math.cos(a + side), y + dy - 10 * Math.sin(a + side));
+        ctx.closePath(); ctx.fill();
+      } else { ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.stroke(); }
+      ctx.font = 'bold 15px system-ui'; ctx.fillText('μ', x + dx + 7, y + dy - 5); ctx.restore();
+    }
+  }
+
+  // Exact py2Dmol Tube painter: CA-CA (and ligand half-bond) segments with 3D ambient-occlusion
+  // shadows, white depth-separation tints, and 0.7x gap-filler outlines at lineWidth + 3.0 px.
+  function paintPy2dTube(targetCtx, w, h, size, focal, projectCam, dark) {
+    const segs = [];
+    const baseLineWidthPx = PRESET_WIDTH * size;
+    const outlineWidthPx = LOOK_DEFAULTS.tube.outlineWidth;
+    let jointSeq = 1;
+
+    if (protein) {
+      const ssMode = ssePaletteName();
+      let offset = 0;
+      protein.chains.forEach((chain, chainIdx) => {
+        const m = chain.residues.length;
+        const [u0, u1] = chainURange(chainIdx);
+        const uAt = t => u0 + (u1 - u0) * clamp01(t);
+        const nodes = [], cols = [], clsArr = [], uArr = [];
+        if (chain.head != null) {
+          nodes.push(turn(camera, sketch[chain.head]));
+          clsArr.push('C');
+          cols.push(rgb(residueColor(chainIdx, 0, m, 'C')));
+          uArr.push(uAt(0));
+        }
+        for (let i = 0; i < m; i++) {
+          const cls = codes ? cartoonClass(codes[offset + i]) : 'C';
+          nodes.push(turn(camera, sketch[chain.residues[i].ca]));
+          clsArr.push(cls);
+          cols.push(rgb(residueColor(chainIdx, i, m, cls)));
+          uArr.push(uAt(m > 1 ? i / (m - 1) : 0.5));
+        }
+        offset += m;
+        if (chain.tail != null) {
+          nodes.push(turn(camera, sketch[chain.tail]));
+          clsArr.push('C');
+          cols.push(rgb(residueColor(chainIdx, m - 1, m, 'C')));
+          uArr.push(uAt(1));
+        }
+        const joints = nodes.map(() => jointSeq++);
+        for (let i = 0; i + 1 < nodes.length; i++) {
+          const A = nodes[i], B = nodes[i + 1];
+          const pA = projectCam(A), pB = projectCam(B);
+          if (!pA || !pB) continue;
+          let segCol = cols[i];
+          if (ssMode) {
+            const t0 = clsArr[i], t1 = clsArr[i + 1];
+            const ssCls = t0 === t1 ? t0 : ((isHelix(t0) && isHelix(t1)) ? t0 : (isHelix(t0) ? t0 : isHelix(t1) ? t1 : 'C'));
+            segCol = rgb(cartoonColor(ssCls, ssMode));
+          }
+          const len = len3(B[0] - A[0], B[1] - A[1], B[2] - A[2]);
+          segs.push({
+            pA, pB,
+            mx: (A[0] + B[0]) * 0.5, my: (A[1] + B[1]) * 0.5, mz: (A[2] + B[2]) * 0.5,
+            len, type: 'P', isPos: false, mult: TYPE_BASELINES.P,
+            col: segCol,
+            j0: joints[i], j1: joints[i + 1],
+            term0: i === 0, term1: i + 1 === nodes.length - 1,
+            group: chainIdx,
+            u: (uArr[i] + uArr[i + 1]) * 0.5,
+          });
+        }
+      });
+    }
+
+    // Any visible non-protein atoms / small molecules / periodic bonds in Tube mode.
+    const activeBonds = isBackboneDrawn() && elements.length > 2500 ? topology : links;
+    const atomJoints = new Int32Array(elements.length);
+    const deg = new Uint16Array(elements.length);
+    const getJoint = i => (atomJoints[i] || (atomJoints[i] = jointSeq++));
+    for (const [i, j] of activeBonds) {
+      if (!shown(i) || !shown(j)) continue;
+      deg[i]++; deg[j]++;
+      const A = turn(camera, sketch[i]), B = turn(camera, sketch[j]);
+      const M = [(A[0] + B[0]) * 0.5, (A[1] + B[1]) * 0.5, (A[2] + B[2]) * 0.5];
+      const pA = projectCam(A), pM = projectCam(M), pB = projectCam(B);
+      if (!pA || !pM || !pB) continue;
+      const jm = jointSeq++;
+      const halfLen = len3(B[0] - A[0], B[1] - A[1], B[2] - A[2]) * 0.5;
+      const grp = 1000 + (chainLayout.chainOf[i] ?? 0);
+      segs.push({
+        pA, pB: pM,
+        mx: (A[0] + M[0]) * 0.5, my: (A[1] + M[1]) * 0.5, mz: (A[2] + M[2]) * 0.5,
+        len: halfLen, type: 'L', isPos: false, mult: TYPE_BASELINES.L,
+        col: rgb(atomColor(i)),
+        j0: getJoint(i), j1: jm, term0: false, term1: false,
+        group: grp, u: chainLayout.drawU[i] ?? 0,
+      });
+      segs.push({
+        pA: pM, pB,
+        mx: (M[0] + B[0]) * 0.5, my: (M[1] + B[1]) * 0.5, mz: (M[2] + B[2]) * 0.5,
+        len: halfLen, type: 'L', isPos: false, mult: TYPE_BASELINES.L,
+        col: rgb(atomColor(j)),
+        j0: jm, j1: getJoint(j), term0: false, term1: false,
+        group: grp, u: chainLayout.drawU[j] ?? 0,
+      });
+    }
+    for (const [p, q, i] of outside) {
+      if (!shown(i)) continue;
+      deg[i]++;
+      const A = turn(camera, p), B = turn(camera, q);
+      const pA = projectCam(A), pB = projectCam(B);
+      if (!pA || !pB) continue;
+      segs.push({
+        pA, pB,
+        mx: (A[0] + B[0]) * 0.5, my: (A[1] + B[1]) * 0.5, mz: (A[2] + B[2]) * 0.5,
+        len: len3(B[0] - A[0], B[1] - A[1], B[2] - A[2]),
+        type: 'L', isPos: false, mult: TYPE_BASELINES.L,
+        col: rgb(atomColor(i)),
+        j0: jointSeq++, j1: jointSeq++, term0: true, term1: true,
+        group: 1000 + (chainLayout.chainOf[i] ?? 0), u: chainLayout.drawU[i] ?? 0,
+      });
+    }
+    for (let i = 0; i < elements.length; i++) {
+      if (!shown(i) || deg[i] > 0) continue;
+      const A = turn(camera, sketch[i]);
+      const pA = projectCam(A);
+      if (!pA) continue;
+      segs.push({
+        pA, pB: pA,
+        mx: A[0], my: A[1], mz: A[2],
+        len: 0, type: 'L', isPos: true, mult: 0.5,
+        col: rgb(atomColor(i)),
+        j0: 0, j1: 0, term0: true, term1: true,
+        group: 1000 + (chainLayout.chainOf[i] ?? 0), u: chainLayout.drawU[i] ?? 0,
+      });
+    }
+
+    const order = Array.from({length: segs.length}, (_, i) => i).sort((a, b) => segs[a].mz - segs[b].mz);
+    const {shadows, tints} = computeTubeShadows(segs, order);
+
+    const jointMin = new Map();
+    const jointDeg = new Map();
+    for (let rank = 0; rank < order.length; rank++) {
+      const s = segs[order[rank]];
+      s.rank = rank;
+      for (const jid of [s.j0, s.j1]) {
+        if (!jid) continue;
+        if (!jointMin.has(jid)) jointMin.set(jid, rank);
+        jointDeg.set(jid, (jointDeg.get(jid) || 0) + 1);
+      }
+    }
+
+    const anim = drawAnim;
+    const sketchFront = anim ? anim.sketch : 1;
+    const washFront = anim ? anim.wash : 1;
+    const sketchCss = dark ? SKETCH_ON_BLACK : SKETCH_ON_WHITE;
+
+    for (let k = 0; k < order.length; k++) {
+      const idx = order[k], s = segs[idx];
+      if (anim && s.u > sketchFront) continue;
+      const x1 = s.pA[0], y1 = s.pA[1], x2 = s.pB[0], y2 = s.pB[1];
+      const avgPe = (s.pA[3] + s.pB[3]) * 0.5;
+      const lw = Math.max(0.5, baseLineWidthPx * s.mult * avgPe);
+      const m = (lw + outlineWidthPx) * 0.5 + 2;
+      if ((x1 < -m && x2 < -m) || (x1 > w + m && x2 > w + m) || (y1 < -m && y2 < -m) || (y1 > h + m && y2 > h + m)) continue;
+
+      let r = s.col[0] / 255, g = s.col[1] / 255, b = s.col[2] / 255;
+      const tintFactor = (0.50 * tints[idx]) / 3;
+      r = r + (1 - r) * tintFactor;
+      g = g + (1 - g) * tintFactor;
+      b = b + (1 - b) * tintFactor;
+      const shadowFactor = 0.20 + 0.80 * shadows[idx];
+      r *= shadowFactor; g *= shadowFactor; b *= shadowFactor;
+      const rInt = (r * 255) | 0, gInt = (g * 255) | 0, bInt = (b * 255) | 0;
+      const fillCss = `rgb(${rInt},${gInt},${bInt})`;
+      const outCss = `rgb(${(rInt * RIBBON_INK_MUL) | 0},${(gInt * RIBBON_INK_MUL) | 0},${(bInt * RIBBON_INK_MUL) | 0})`;
+      const totalOutW = lw + outlineWidthPx;
+
+      const hasWash = !anim || (washFront > 0 && s.u <= washFront);
+      if (!anim) {
+        if (s.isPos) {
+          targetCtx.fillStyle = outCss;
+          targetCtx.beginPath(); targetCtx.arc(x1, y1, totalOutW * 0.5, 0, Math.PI * 2); targetCtx.fill();
+          targetCtx.fillStyle = fillCss;
+          targetCtx.beginPath(); targetCtx.arc(x1, y1, lw * 0.5, 0, Math.PI * 2); targetCtx.fill();
+        } else {
+          targetCtx.strokeStyle = outCss;
+          targetCtx.lineWidth = totalOutW;
+          targetCtx.lineCap = 'butt';
+          targetCtx.beginPath(); targetCtx.moveTo(x1, y1); targetCtx.lineTo(x2, y2); targetCtx.stroke();
+          const round0 = s.term0 || (s.j0 && (jointDeg.get(s.j0) === 1 || jointMin.get(s.j0) === s.rank));
+          const round1 = s.term1 || (s.j1 && (jointDeg.get(s.j1) === 1 || jointMin.get(s.j1) === s.rank));
+          if (round0 || round1) {
+            targetCtx.fillStyle = outCss;
+            const outR = totalOutW * 0.5;
+            if (round0) { targetCtx.beginPath(); targetCtx.arc(x1, y1, outR, 0, Math.PI * 2); targetCtx.fill(); }
+            if (round1) { targetCtx.beginPath(); targetCtx.arc(x2, y2, outR, 0, Math.PI * 2); targetCtx.fill(); }
+          }
+          targetCtx.strokeStyle = fillCss;
+          targetCtx.lineWidth = lw;
+          targetCtx.lineCap = 'round';
+          targetCtx.beginPath(); targetCtx.moveTo(x1, y1); targetCtx.lineTo(x2, y2); targetCtx.stroke();
+        }
+      } else {
+        if (hasWash) {
+          targetCtx.strokeStyle = fillCss;
+          targetCtx.lineWidth = lw;
+          targetCtx.lineCap = 'round';
+          targetCtx.beginPath();
+          targetCtx.moveTo(x1 + WASH_OFF_X, y1 + WASH_OFF_Y);
+          targetCtx.lineTo(x2 + WASH_OFF_X, y2 + WASH_OFF_Y);
+          targetCtx.stroke();
+        }
+        const dx = x2 - x1, dy = y2 - y1, dl = Math.hypot(dx, dy) || 1;
+        const nx = (-dy / dl) * lw * 0.5, ny = (dx / dl) * lw * 0.5;
+        targetCtx.save();
+        targetCtx.strokeStyle = sketchCss;
+        targetCtx.lineWidth = SKETCH_PX;
+        targetCtx.globalAlpha = SKETCH_ALPHA * (hasWash ? SKETCH_UNDER : 1);
+        targetCtx.beginPath();
+        targetCtx.moveTo(x1 - nx + SKETCH_WOBBLE_PX * wobble(idx, 1), y1 - ny + SKETCH_WOBBLE_PX * wobble(1, idx));
+        targetCtx.lineTo(x2 - nx + SKETCH_WOBBLE_PX * wobble(idx, 2), y2 - ny + SKETCH_WOBBLE_PX * wobble(2, idx));
+        targetCtx.moveTo(x1 + nx + SKETCH_WOBBLE_PX * wobble(idx, 3), y1 + ny + SKETCH_WOBBLE_PX * wobble(3, idx));
+        targetCtx.lineTo(x2 + nx + SKETCH_WOBBLE_PX * wobble(idx, 4), y2 + ny + SKETCH_WOBBLE_PX * wobble(4, idx));
+        targetCtx.stroke();
+        targetCtx.restore();
+      }
+    }
+
+    for (const i of [picked, hover]) {
+      if (i == null || !dots[i]) continue;
+      const d = dots[i];
+      targetCtx.beginPath(); targetCtx.arc(d.x, d.y, Math.max(5, d.r + 3), 0, Math.PI * 2);
+      targetCtx.strokeStyle = i === picked ? 'rgb(255, 190, 0)' : (dark ? 'rgba(238,238,244,0.6)' : 'rgba(40,42,55,0.55)');
+      targetCtx.lineWidth = i === picked ? 2.4 : 1.4;
+      targetCtx.stroke();
+    }
+  }
+
+  // Exact py2Dmol Cartoon (Richardson, Ribbon, 3D) + Illustrative 2D painter with CAD hidden-line ink pass
+  // and 0.4x fine paper-tooth grain (src/cartoon/geom.js + src/cartoon/paint2d.js).
+  function paintPy2dCartoonAndAtoms(realCtx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB) {
+    const rich = lookKey === 'richardson';
+    const cel = !look.smooth;
+    const soft = v => 1 + (v - 1) * look.shade;
+    const edgeTone = soft(FLAT_TONE);
+    const hiGain = look.highlight;
+    const outlineW = look.outlineWidth > 0 ? look.outlineWidth * zoomW : 0;
+    const inkW = outlineW > 0 ? Math.max(INK_W_MIN, outlineW * INK_W_MUL) : 0;
+    const anim = drawAnim;
+    const paintInkW = anim ? 0 : outlineW;
+    const inkWanted = outlineW > 0 || Boolean(anim);
+    const pencilWanted = !dark ? (look.pencil || 0) : 0;
+    const useOffscreen = pencilWanted > 0.001 && owner?.createElement;
+
+    let pCtx = realCtx;
+    if (useOffscreen) {
+      offCv ??= owner.createElement('canvas');
+      if (offCv.width !== dw) offCv.width = dw;
+      if (offCv.height !== dh) offCv.height = dh;
+      pCtx = offCv.getContext('2d');
+      pCtx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      pCtx.clearRect(0, 0, w, h);
+    }
+
+    const prims = [];
+    const inkCurves = [];
+
+    // 1. Collect visible non-protein / small-molecule atoms & bonds.
+    for (const d of dots) {
+      if (!d) continue;
+      prims.push({kind: 'atom', ...d, color: atomColor(d.i), z: d.depth, id: 100000 + d.i});
+    }
+    const activeBonds = isBackboneDrawn() && elements.length > 2500 ? topology : links;
+    let bondSeq = 200000;
+    for (const [i, j] of activeBonds) {
+      const a = dots[i], b = dots[j];
+      if (!a || !b) continue;
+      const mx = (a.x + b.x) * 0.5, my = (a.y + b.y) * 0.5, mz = (a.z + b.z) * 0.5;
+      const rw = rodWidth[lookKey] ?? rodWidth.illustrative;
+      for (const end of [a, b]) {
+        prims.push({
+          kind: 'bond',
+          endX: end.x, endY: end.y, endR: end.r, mx, my,
+          p0: [end.x, end.y, end.z, end.pe],
+          p1: [mx, my, mz, (a.pe + b.pe) * 0.5],
+          width: end.f * rw,
+          color: atomColor(end.i),
+          z: end.z + (mz - end.z) * 0.62,
+          u: end.u,
+          id: bondSeq++,
+        });
+      }
+    }
+    for (const [p, q, i] of outside) {
+      const a = project(p), b = project(q), d = dots[i];
+      if (!a || !b) continue;
+      const atAtom = d && Math.hypot(a[0] - d.x, a[1] - d.y) < 0.75;
+      const rw = rodWidth[lookKey] ?? rodWidth.illustrative;
+      prims.push({
+        kind: 'bond',
+        endX: a[0], endY: a[1], endR: atAtom ? d.r : 0, mx: b[0], my: b[1],
+        p0: a, p1: b,
+        width: a[3] * size * rw,
+        color: atomColor(i),
+        z: (a[2] + b[2]) * 0.5,
+        u: chainLayout.drawU[i] ?? 0,
+        id: bondSeq++,
+      });
+    }
+
+    // 2. Build & project continuous profiled ribbon intervals + quarter/sign-fold pieces + silhouette curves.
+    if (protein && isBackboneMode(mode)) {
+      ensureSecondary();
+      const ssMode = ssePaletteName();
+      const cacheKey = `${lookKey}|${effectivePolymerColorMode()}|${codes || ''}`;
+      if (!cartoonCache || cartoonCacheKey !== cacheKey) {
+        cartoonCache = buildPy2dCartoonChains(protein, sketch, codes, lookKey, residueColor, ssMode, chainURange);
+        cartoonCacheKey = cacheKey;
+      }
+
+      for (const intervals of cartoonCache) {
+        for (const iv of intervals) {
+          const stList = iv.stations;
+          const ns = stList.length;
+          const Lp = new Array(ns), Lm = new Array(ns), Rp = new Array(ns), Rm = new Array(ns);
+          const oN = new Float64Array(ns), oB = new Float64Array(ns), oT = new Float64Array(ns);
+          const oK = new Float64Array(ns), oLb = new Float64Array(ns), oLn = new Float64Array(ns);
+          let ok = true;
+
+          for (let k = 0; k < ns; k++) {
+            const st = stList[k];
+            const q0 = turn(camera, st.pos);
+            const nV = turn(camera, st.nVec);
+            const bV = turn(camera, st.bVec);
+            const tV = turn(camera, st.tVec);
+            const wx = nV[0] * st.hw, wy = nV[1] * st.hw, wz = nV[2] * st.hw;
+            const bx = bV[0] * st.ht, by = bV[1] * st.ht, bz = bV[2] * st.ht;
+            const c0 = projectCam([q0[0] + wx + bx, q0[1] + wy + by, q0[2] + wz + bz]);
+            const c1 = projectCam([q0[0] + wx - bx, q0[1] + wy - by, q0[2] + wz - bz]);
+            const c2 = projectCam([q0[0] - wx + bx, q0[1] - wy + by, q0[2] - wz + bz]);
+            const c3 = projectCam([q0[0] - wx - bx, q0[1] - wy - by, q0[2] - wz - bz]);
+            if (!c0 || !c1 || !c2 || !c3) { ok = false; break; }
+            Lp[k] = c0; Lm[k] = c1; Rp[k] = c2; Rm[k] = c3;
+
+            const vx = -q0[0], vy = -q0[1], vz = focal - q0[2];
+            const vm = len3(vx, vy, vz) || 1;
+            const evx = vx / vm, evy = vy / vm, evz = vz / vm;
+            oN[k] = nV[0] * evx + nV[1] * evy + nV[2] * evz;
+            oB[k] = bV[0] * evx + bV[1] * evy + bV[2] * evz;
+            oT[k] = tV[0] * evx + tV[1] * evy + tV[2] * evz;
+            oK[k] = st.oK;
+            oLb[k] = inner(bV, LIGHT);
+            oLn[k] = inner(nV, LIGHT);
+          }
+          if (!ok) continue;
+
+          const nsub = ns - 1;
+          const q1 = Math.max(1, Math.floor(nsub / 4));
+          const q2c = Math.max(q1 + 1, Math.floor(nsub / 2));
+          const q3 = Math.max(q2c + 1, Math.floor((3 * nsub) / 4));
+          const cutSet = nsub < 4 ? [0, Math.max(1, Math.floor(nsub / 2)), nsub] : [0, q1, q2c, q3, nsub];
+          for (let k = 1; k < nsub; k++) {
+            if ((oB[k - 1] < 0) !== (oB[k] < 0) || (oN[k - 1] < 0) !== (oN[k] < 0)) cutSet.push(k);
+          }
+          if (iv.seamIdx > 0) cutSet.push(iv.seamIdx);
+          let midCut = -1, bestD = Infinity;
+          for (let ci = 0; ci < cutSet.length; ci++) {
+            const c = cutSet[ci];
+            if (c <= 0 || c >= nsub) continue;
+            const d = Math.abs(c - nsub / 2);
+            if (d < bestD) { bestD = d; midCut = c; }
+          }
+          if (midCut < 0) { midCut = Math.max(1, Math.min(nsub - 1, Math.round(nsub / 2))); cutSet.push(midCut); }
+          cutSet.sort((a, b) => a - b);
+
+          for (let ci = 0; ci + 1 < cutSet.length; ci++) {
+            const a0 = cutSet[ci], e0 = cutSet[ci + 1];
+            if (e0 <= a0) continue;
+            let zSeg = 0;
+            for (let k = a0; k <= e0; k++) zSeg += (Lp[k][2] + Lm[k][2] + Rp[k][2] + Rm[k][2]) * 0.25;
+            const zSort = zSeg / (e0 - a0 + 1);
+            const far = a0 >= midCut;
+            const uMid = iv.u0 + (iv.u1 - iv.u0) * ((a0 + e0) * 0.5 / Math.max(1, nsub));
+            prims.push({
+              kind: 'rib',
+              ss: iv.ssCls,
+              arrow: iv.arrowHead,
+              c: far ? iv.colFar : iv.col,
+              Lp: Lp.slice(a0, e0 + 1),
+              Lm: Lm.slice(a0, e0 + 1),
+              Rp: Rp.slice(a0, e0 + 1),
+              Rm: Rm.slice(a0, e0 + 1),
+              oN: oN.subarray(a0, e0 + 1),
+              oB: oB.subarray(a0, e0 + 1),
+              oT: oT.subarray(a0, e0 + 1),
+              oK: oK.subarray(a0, e0 + 1),
+              oLb: oLb.subarray(a0, e0 + 1),
+              oLn: oLn.subarray(a0, e0 + 1),
+              capStart: iv.capStart && a0 === 0,
+              capEnd: iv.capEnd && e0 === nsub,
+              z: zSort,
+              u: uMid,
+              gs0: iv.u0 * 1000 + ci,
+            });
+          }
+
+          if (inkWanted) {
+            emitSlabInk(inkCurves, Lp, Lm, Rp, Rm, oN, oB, oK, iv.col, iv.colFar, midCut, iv.u0, iv.u1, iv.squareLoop || !rich);
+          }
+        }
+      }
+    }
+
+    // 3. Sort primitives back-to-front by centroid z.
+    prims.sort((a, b) => a.z - b.z);
+    pCtx.lineJoin = 'round';
+
+    const animWash = anim ? anim.wash : 1;
+    const sketchMax = anim ? anim.sketch : 0;
+    const sketching = Boolean(anim && anim.sketch > 0);
+    const sketchCss = dark ? SKETCH_ON_BLACK : SKETCH_ON_WHITE;
+
+    // Optional watercolour bleed during hand-drawn Draw animation (src/cartoon/paint2d.js L475-496).
+    if (anim && animWash > 0) {
+      pCtx.save();
+      pCtx.translate(WASH_OFF_X * 2 + WASH_BLEED_PX * 0.4, WASH_OFF_Y * 2 + WASH_BLEED_PX);
+      pCtx.globalAlpha = WASH_BLEED_ALPHA;
+      for (const g of prims) {
+        if (g.u > animWash || (wobble(g.gs0 ?? g.id ?? 0, 3.7) + 0.5) >= WASH_SMEAR_FRAC) continue;
+        if (g.kind === 'rib' && g.Lp.length >= 2) {
+          pCtx.fillStyle = css(g.c);
+          pCtx.beginPath();
+          pCtx.moveTo(g.Lp[0][0], g.Lp[0][1]);
+          for (let s = 1; s < g.Lp.length; s++) pCtx.lineTo(g.Lp[s][0], g.Lp[s][1]);
+          for (let s = g.Rp.length - 1; s >= 0; s--) pCtx.lineTo(g.Rp[s][0], g.Rp[s][1]);
+          pCtx.closePath(); pCtx.fill();
+        }
+      }
+      pCtx.restore();
+    }
+    if (anim) {
+      pCtx.save();
+      pCtx.translate(WASH_OFF_X, WASH_OFF_Y);
+    }
+
+    const faceTone = (b, isTop) => {
+      if (look.shade <= 0.001) return 1;
+      const a = isTop ? b : -b;
+      return soft(0.72 + 0.28 * clamp01(a / 0.4));
+    };
+    const faceLum = (lb, k, isTop, a, t, innerMul = 1) => {
+      const nL = isTop ? lb : -lb;
+      const innerVal = isTop ? k : -k;
+      let q = LIGHT_AMB + LIGHT_DIFF * Math.max(0, nL);
+      const shadowF = innerVal > 0 ? 1 - INNER_SHADE * innerMul * Math.min(1, innerVal) : 1;
+      q *= shadowF;
+      const wConv = Math.min(1, Math.max(0, a) / 0.35) * Math.min(1, Math.max(0, (1 - Math.abs(t)) / 0.3));
+      const base = soft(LUM_NEUTRAL + (q - LUM_NEUTRAL) * wConv);
+      const knee = rich ? RICH_HI_KNEE : HI_KNEE;
+      if (hiGain > 0 && nL > knee) {
+        return base + LIGHT_HI * hiGain * ((nL - knee) / (1 - knee)) * wConv * shadowF;
+      }
+      return base;
+    };
+
+    const fillQuad = (a0x, a0y, a1x, a1y, b1x, b1y, b0x, b0y, style) => {
+      pCtx.fillStyle = style;
+      pCtx.strokeStyle = style;
+      pCtx.lineWidth = 1;
+      pCtx.beginPath();
+      pCtx.moveTo(a0x, a0y);
+      pCtx.lineTo(a1x, a1y);
+      pCtx.lineTo(b1x, b1y);
+      pCtx.lineTo(b0x, b0y);
+      pCtx.closePath();
+      pCtx.fill();
+      pCtx.stroke();
+    };
+
+    // 4. Paint opaque surfaces back-to-front (src/cartoon/paint2d.js L510-1554).
+    for (const g of prims) {
+      if (anim && (animWash <= 0 || g.u > animWash)) continue;
+
+      if (g.kind === 'atom') {
+        const sz = g.r > 12 ? 128 : 64;
+        pCtx.drawImage(py2dAtomSprite(owner, g.color, lookKey, !anim, dark, sz), g.x - g.r, g.y - g.r, g.r * 2, g.r * 2);
+        if (!anim && (g.i === picked || g.i === hover)) {
+          pCtx.beginPath(); pCtx.arc(g.x, g.y, g.r + 3.2, 0, Math.PI * 2);
+          pCtx.strokeStyle = g.i === picked ? 'rgb(255, 190, 0)' : (dark ? 'rgba(238,238,244,0.75)' : 'rgba(40,42,55,0.55)');
+          pCtx.lineWidth = g.i === picked ? 2.2 : 1.2;
+          pCtx.stroke();
+        }
+        continue;
+      }
+
+      if (g.kind === 'bond') {
+        py2dHalfBond(pCtx, g, look, dark, zoomW, anim ? 'fill' : 'both', null);
+        continue;
+      }
+
+      if (g.kind === 'rib') {
+        const {Lp, Lm, Rp, Rm} = g;
+        const ns = Lp.length;
+        const nSub = Math.max(1, ns - 1);
+        let bAvg = 0, nAvg = 0, kAvg = 0, lbAvg = 0, tAvg = 0;
+        let nMax = -2, nMin = 2, bMax = -2, bMin = 2;
+        for (let s = 0; s < ns; s++) {
+          if (g.oN[s] > nMax) nMax = g.oN[s];
+          if (g.oN[s] < nMin) nMin = g.oN[s];
+          if (g.oB[s] > bMax) bMax = g.oB[s];
+          if (g.oB[s] < bMin) bMin = g.oB[s];
+          kAvg += g.oK[s]; lbAvg += g.oLb[s]; tAvg += g.oT[s];
+          if (s + 1 < ns) {
+            bAvg += (g.oB[s] + g.oB[s + 1]) * 0.5;
+            nAvg += (g.oN[s] + g.oN[s + 1]) * 0.5;
+          }
+        }
+        bAvg /= nSub; nAvg /= nSub;
+        kAvg /= ns; lbAvg /= ns; tAvg /= ns;
+
+        const CULL_EPS = 0.12;
+        let showL = nMax > -CULL_EPS;
+        let showR = nMin < CULL_EPS;
+        let showTop = bMax > -CULL_EPS;
+        let showBot = bMin < CULL_EPS;
+
+        let flatSlab = true;
+        for (let s2 = 0; s2 < ns; s2++) {
+          const dx2 = Lp[s2][0] - Lm[s2][0], dy2 = Lp[s2][1] - Lm[s2][1];
+          if (dx2 * dx2 + dy2 * dy2 > 0.0625) { flatSlab = false; break; }
+        }
+        if (flatSlab) {
+          showL = false; showR = false;
+          let bSum = 0;
+          for (let s2 = 0; s2 < ns; s2++) bSum += g.oB[s2];
+          showTop = bSum >= 0;
+          showBot = !showTop;
+        }
+
+        if (paintInkW > 0 && (g.capStart || g.capEnd)) {
+          pCtx.strokeStyle = py2dInkColor(g.c, look.outlineTint, dark);
+          pCtx.lineWidth = outlineW;
+          pCtx.lineCap = 'butt';
+          pCtx.lineJoin = 'round';
+          pCtx.beginPath();
+          if (g.capStart) {
+            pCtx.moveTo(Lp[0][0], Lp[0][1]); pCtx.lineTo(Lm[0][0], Lm[0][1]);
+            pCtx.lineTo(Rm[0][0], Rm[0][1]); pCtx.lineTo(Rp[0][0], Rp[0][1]);
+            pCtx.closePath();
+          }
+          if (g.capEnd) {
+            const e = ns - 1;
+            pCtx.moveTo(Lp[e][0], Lp[e][1]); pCtx.lineTo(Lm[e][0], Lm[e][1]);
+            pCtx.lineTo(Rm[e][0], Rm[e][1]); pCtx.lineTo(Rp[e][0], Rp[e][1]);
+            pCtx.closePath();
+          }
+          pCtx.stroke();
+        }
+
+        const capCol = py2dShade(rich && g.ss === 'E' ? SHEET_EDGE_RGB : g.c, 1, edgeTone, soft(LUM_NEUTRAL), paperRGB);
+        const showCapStart = !flatSlab && g.capStart && g.oT[0] < CULL_EPS;
+        const showCapEnd = !flatSlab && g.capEnd && g.oT[ns - 1] > -CULL_EPS;
+
+        const quad = (a, b, c2, d) => {
+          pCtx.beginPath();
+          pCtx.moveTo(a[0], a[1]); pCtx.lineTo(b[0], b[1]);
+          pCtx.lineTo(c2[0], c2[1]); pCtx.lineTo(d[0], d[1]);
+          pCtx.closePath(); pCtx.fill();
+        };
+        if (!flatSlab && Math.abs(g.oT[0]) > 0.85) { pCtx.fillStyle = capCol; quad(Lp[0], Lm[0], Rm[0], Rp[0]); }
+        if (!flatSlab && Math.abs(g.oT[ns - 1]) > 0.85) { pCtx.fillStyle = capCol; quad(Lp[ns - 1], Lm[ns - 1], Rm[ns - 1], Rp[ns - 1]); }
+
+        const pathStrip = (A, B, colCss) => {
+          pCtx.fillStyle = colCss;
+          pCtx.strokeStyle = colCss;
+          pCtx.lineWidth = 1;
+          pCtx.lineJoin = 'round';
+          pCtx.beginPath();
+          pCtx.moveTo(A[0][0], A[0][1]);
+          for (let s = 1; s < ns; s++) pCtx.lineTo(A[s][0], A[s][1]);
+          for (let s = ns - 1; s >= 0; s--) pCtx.lineTo(B[s][0], B[s][1]);
+          pCtx.closePath();
+          pCtx.fill();
+          pCtx.stroke();
+        };
+
+        const paintFace = isTop => {
+          const A = isTop ? Lp : Lm, B = isTop ? Rp : Rm;
+          const inward = (isTop ? kAvg : -kAvg) > 0;
+          const kDec = richTintAmount(kAvg);
+          let fc = g.c;
+          if (inward && kDec > 0 && rich && isHelix(g.ss)) {
+            fc = tintWhite(g.c, RICH_INNER_TINT * kDec);
+          }
+          const iMul = fc === g.c ? 1 : 1 - (1 - BACK_INNER_SHADE) * kDec;
+
+          if (cel) {
+            const tv = quantize(faceTone(bAvg, isTop), edgeTone, 1);
+            const lv = quantize(
+              faceLum(lbAvg, kAvg, isTop, isTop ? bAvg : -bAvg, tAvg, iMul),
+              soft(LIGHT_AMB * (1 - INNER_SHADE * Math.max(0, iMul))),
+              soft(1 + INNER_SHADE * Math.max(0, -iMul)) + LIGHT_HI * hiGain,
+            );
+            pathStrip(A, B, py2dShade(fc, 1, tv, lv, paperRGB));
+            return;
+          }
+
+          let prevT = faceTone(g.oB[0], isTop);
+          let prevL = faceLum(g.oLb[0], g.oK[0], isTop, isTop ? g.oB[0] : -g.oB[0], g.oT[0], iMul);
+          for (let s = 0; s + 1 < ns; s++) {
+            const t0v = prevT, l0v = prevL;
+            const t1v = faceTone(g.oB[s + 1], isTop);
+            const l1v = faceLum(g.oLb[s + 1], g.oK[s + 1], isTop, isTop ? g.oB[s + 1] : -g.oB[s + 1], g.oT[s + 1], iMul);
+            prevT = t1v; prevL = l1v;
+            let st = null;
+            if (Math.abs(t0v * l0v - t1v * l1v) * 255 > 3) {
+              const x0 = (A[s][0] + B[s][0]) * 0.5, y0 = (A[s][1] + B[s][1]) * 0.5;
+              const x1 = (A[s + 1][0] + B[s + 1][0]) * 0.5, y1 = (A[s + 1][1] + B[s + 1][1]) * 0.5;
+              if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) >= 1) {
+                const gr = pCtx.createLinearGradient(x0, y0, x1, y1);
+                gr.addColorStop(0, py2dShade(fc, 1, t0v, l0v, paperRGB));
+                gr.addColorStop(1, py2dShade(fc, 1, t1v, l1v, paperRGB));
+                st = gr;
+              }
+            }
+            st ??= py2dShade(fc, 1, (t0v + t1v) * 0.5, (l0v + l1v) * 0.5, paperRGB);
+            fillQuad(A[s][0], A[s][1], A[s + 1][0], A[s + 1][1], B[s + 1][0], B[s + 1][1], B[s][0], B[s][1], st);
+          }
+        };
+
+        const paintSide = (A, B, outward, cullWind = false) => {
+          const gc = rich && g.ss === 'E' ? SHEET_EDGE_RGB : g.c;
+          const isPos = outward > 0;
+          if (cel) {
+            let lnA = 0, nA = 0, tA = 0;
+            for (let s = 0; s < ns; s++) { lnA += g.oLn[s]; nA += g.oN[s]; tA += g.oT[s]; }
+            lnA /= ns; nA /= ns; tA /= ns;
+            const lv = quantize(faceLum(lnA, 0, isPos, isPos ? nA : -nA, tA), soft(LIGHT_AMB), soft(1) + LIGHT_HI * hiGain);
+            pathStrip(A, B, py2dShade(gc, 1, edgeTone, lv, paperRGB));
+            return;
+          }
+          let prevL = faceLum(g.oLn[0], 0, isPos, isPos ? g.oN[0] : -g.oN[0], g.oT[0]);
+          for (let s = 0; s + 1 < ns; s++) {
+            const l0v = prevL;
+            const l1v = faceLum(g.oLn[s + 1], 0, isPos, isPos ? g.oN[s + 1] : -g.oN[s + 1], g.oT[s + 1]);
+            prevL = l1v;
+            if (cullWind) {
+              const ax = A[s][0], ay = A[s][1], bx2 = A[s + 1][0], by2 = A[s + 1][1];
+              const cx2 = B[s + 1][0], cy2 = B[s + 1][1], dx2 = B[s][0], dy2 = B[s][1];
+              const t1 = (bx2 - ax) * (cy2 - ay) - (cx2 - ax) * (by2 - ay);
+              const t2 = (cx2 - ax) * (dy2 - ay) - (dx2 - ax) * (cy2 - ay);
+              if (t1 * outward >= 0 && t2 * outward >= 0) continue;
+            }
+            let st = null;
+            if (Math.abs(l0v - l1v) * edgeTone * 255 > 3) {
+              const x0 = (A[s][0] + B[s][0]) * 0.5, y0 = (A[s][1] + B[s][1]) * 0.5;
+              const x1 = (A[s + 1][0] + B[s + 1][0]) * 0.5, y1 = (A[s + 1][1] + B[s + 1][1]) * 0.5;
+              if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) >= 1) {
+                const gr = pCtx.createLinearGradient(x0, y0, x1, y1);
+                gr.addColorStop(0, py2dShade(gc, 1, edgeTone, l0v, paperRGB));
+                gr.addColorStop(1, py2dShade(gc, 1, edgeTone, l1v, paperRGB));
+                st = gr;
+              }
+            }
+            st ??= py2dShade(gc, 1, edgeTone, (l0v + l1v) * 0.5, paperRGB);
+            fillQuad(A[s][0], A[s][1], A[s + 1][0], A[s + 1][1], B[s + 1][0], B[s + 1][1], B[s][0], B[s][1], st);
+          }
+        };
+
+        const surfaces = [];
+        if (showTop) surfaces.push([bAvg, () => paintFace(true)]);
+        if (showBot) surfaces.push([-bAvg, () => paintFace(false)]);
+        const windSides = g.arrow && !flatSlab;
+        if (showL || windSides) surfaces.push([nAvg, () => paintSide(Lp, Lm, 1, windSides)]);
+        if (showR || windSides) surfaces.push([-nAvg, () => paintSide(Rp, Rm, -1, windSides)]);
+        if (showCapStart) surfaces.push([-g.oT[0], () => { pCtx.fillStyle = capCol; quad(Lp[0], Lm[0], Rm[0], Rp[0]); }]);
+        if (showCapEnd) surfaces.push([g.oT[ns - 1], () => { pCtx.fillStyle = capCol; quad(Lp[ns - 1], Lm[ns - 1], Rm[ns - 1], Rp[ns - 1]); }]);
+        surfaces.sort((s1, s2) => s1[0] - s2[0]);
+        for (const s of surfaces) s[1]();
+      }
+    }
+    if (anim) pCtx.restore();
+
+    // 5. CAD-style exact vector Hidden-Line Silhouette Ink Pass (src/cartoon/paint2d.js L1570-2335).
+    if (inkWanted && inkCurves.length) {
+      let occN = 0;
+      for (const g of prims) {
+        if (g.kind === 'rib') occN += 4 * Math.max(0, g.Lp.length - 1) + (g.capStart ? 1 : 0) + (g.capEnd ? 1 : 0);
+        else if (g.kind === 'atom' || g.kind === 'bond') occN++;
+      }
+      const CELL = Math.max(4, Math.min(24, Math.round(Math.sqrt((w * h * 3) / Math.max(1, occN))) || 24));
+      const gw = Math.max(1, Math.ceil(w / CELL)), gh = Math.max(1, Math.ceil(h / CELL));
+      const gridLen = gw * gh;
+      if (occGrid.length < gridLen) occGrid = new Array(gridLen);
+      for (let k = 0; k < gridLen; k++) if (occGrid[k]) occGrid[k].length = 0;
+      let poolUsed = 0;
+      const allocOcc = () => {
+        let o = occPool[poolUsed++];
+        if (!o) {
+          o = {isSeg: false, q0: null, q1: null, q2: null, q3: null, r: 0, x0: 0, y0: 0, x1: 0, y1: 0, zM: 0};
+          occPool[poolUsed - 1] = o;
+        }
+        return o;
+      };
+      const invCell = 1 / CELL;
+      const addToGrid = (o, x0, y0, x1, y1) => {
+        const c0 = Math.max(0, Math.floor(x0 * invCell)), r0 = Math.max(0, Math.floor(y0 * invCell));
+        const c1 = Math.min(gw - 1, Math.floor(x1 * invCell)), r1 = Math.min(gh - 1, Math.floor(y1 * invCell));
+        for (let r = r0; r <= r1; r++) {
+          const rowOff = r * gw;
+          for (let c = c0; c <= c1; c++) (occGrid[rowOff + c] ||= []).push(o);
+        }
+      };
+      const addQuad4 = (q0, q1, q2, q3) => {
+        const x0 = Math.min(q0[0], q1[0], q2[0], q3[0]), x1 = Math.max(q0[0], q1[0], q2[0], q3[0]);
+        const y0 = Math.min(q0[1], q1[1], q2[1], q3[1]), y1 = Math.max(q0[1], q1[1], q2[1], q3[1]);
+        const zM = Math.max(q0[2], q1[2], q2[2], q3[2]);
+        const o = allocOcc();
+        o.isSeg = false; o.q0 = q0; o.q1 = q1; o.q2 = q2; o.q3 = q3;
+        o.x0 = x0; o.y0 = y0; o.x1 = x1; o.y1 = y1; o.zM = zM;
+        addToGrid(o, x0, y0, x1, y1);
+      };
+      const addCapsule = (a, b, rr) => {
+        if (rr <= 0.5) return;
+        const x0 = Math.min(a[0], b[0]) - rr, y0 = Math.min(a[1], b[1]) - rr;
+        const x1 = Math.max(a[0], b[0]) + rr, y1 = Math.max(a[1], b[1]) + rr;
+        const o = allocOcc();
+        o.isSeg = true; o.q0 = a; o.q1 = b; o.r = rr;
+        o.x0 = x0; o.y0 = y0; o.x1 = x1; o.y1 = y1; o.zM = Math.max(a[2], b[2]);
+        addToGrid(o, x0, y0, x1, y1);
+      };
+
+      const reached = Math.max(animWash > 0 ? animWash : -1, sketchMax);
+      for (const g of prims) {
+        if (anim && g.u > reached) continue;
+        if (g.kind === 'rib') {
+          const nsO = g.Lp.length;
+          if (g.capStart) addQuad4(g.Lp[0], g.Lm[0], g.Rm[0], g.Rp[0]);
+          if (g.capEnd) addQuad4(g.Lp[nsO - 1], g.Lm[nsO - 1], g.Rm[nsO - 1], g.Rp[nsO - 1]);
+          for (const [A, B] of [[g.Lp, g.Rp], [g.Lm, g.Rm], [g.Lp, g.Lm], [g.Rp, g.Rm]]) {
+            for (let s = 0; s + 1 < nsO; s++) addQuad4(A[s], A[s + 1], B[s + 1], B[s]);
+          }
+        } else if (g.kind === 'atom') {
+          const pt = [g.x, g.y, g.z, g.pe];
+          addCapsule(pt, pt, Math.max(0, g.r - 0.8));
+        } else if (g.kind === 'bond') {
+          addCapsule(g.p0, g.p1, Math.max(0, g.width - 0.5));
+        }
+      }
+
+      for (let k = 0; k < gridLen; k++) {
+        const cellList = occGrid[k];
+        if (cellList && cellList.length > 1) cellList.sort((a, b) => b.zM - a.zM);
+      }
+
+      const EPS_OCC = 0.15;
+      const zOf = D => focal - focal / D;
+      const triHides = (p0, p1, p2, x, y, z) => {
+        const dy12 = p1[1] - p2[1], dx21 = p2[0] - p1[0];
+        const d = dy12 * (p0[0] - p2[0]) + dx21 * (p0[1] - p2[1]);
+        if (d > -1e-9 && d < 1e-9) return false;
+        const dx = x - p2[0], dy = y - p2[1], invD = 1 / d;
+        const w0 = (dy12 * dx + dx21 * dy) * invD;
+        if (w0 < 0 || w0 > 1) return false;
+        const w1 = ((p2[1] - p0[1]) * dx + (p0[0] - p2[0]) * dy) * invD;
+        if (w1 < 0 || w0 + w1 > 1) return false;
+        const w2 = 1 - w0 - w1;
+        const zo = focal - focal / (w0 * p0[3] + w1 * p1[3] + w2 * p2[3]);
+        return zo > z + EPS_OCC;
+      };
+      const hidden = (x, y, z) => {
+        const c = Math.floor(x * invCell), r = Math.floor(y * invCell);
+        if (c < 0 || r < 0 || c >= gw || r >= gh) return false;
+        const list = occGrid[r * gw + c];
+        if (!list) return false;
+        const zCut = z + EPS_OCC;
+        for (let i = 0; i < list.length; i++) {
+          const o = list[i];
+          if (o.zM <= zCut) break;
+          if (x < o.x0 || x > o.x1 || y < o.y0 || y > o.y1) continue;
+          if (!o.isSeg) {
+            if (triHides(o.q0, o.q1, o.q2, x, y, z)) return true;
+            if (o.q3 !== o.q0 && triHides(o.q0, o.q2, o.q3, x, y, z)) return true;
+          } else {
+            const a = o.q0, b = o.q1, dx = b[0] - a[0], dy = b[1] - a[1];
+            const L2 = dx * dx + dy * dy;
+            const t = L2 > 1e-9 ? clamp01(((x - a[0]) * dx + (y - a[1]) * dy) / L2) : 0;
+            const ex = a[0] + t * dx - x, ey = a[1] + t * dy - y;
+            if (ex * ex + ey * ey < o.r * o.r) {
+              if (zOf(a[3] + t * (b[3] - a[3])) > zCut) return true;
+            }
+          }
+        }
+        return false;
+      };
+
+      const inkGroups = new Map();
+      const sketchSegs = [];
+      const mids = new Uint8Array(64);
+      for (const cv of inkCurves) {
+        const pts = cv.pts, vis = cv.vis, nSeg = vis.length;
+        for (let s = 0; s < nSeg; s++) {
+          if (!vis[s]) { mids[s] = 0; continue; }
+          const mx = (pts[s][0] + pts[s + 1][0]) * 0.5, my = (pts[s][1] + pts[s + 1][1]) * 0.5;
+          const mz = zOf((pts[s][3] + pts[s + 1][3]) * 0.5);
+          mids[s] = hidden(mx, my, mz) ? 1 : 0;
+        }
+        const okAt = s => vis[s] && !mids[s];
+        for (let s = 0; s < nSeg; s++) {
+          let visible = Boolean(okAt(s));
+          if (visible && (s === 0 || !okAt(s - 1) || s + 1 >= nSeg || !okAt(s + 1))) {
+            if (hidden(pts[s][0], pts[s][1], pts[s][2]) || hidden(pts[s + 1][0], pts[s + 1][1], pts[s + 1][2])) visible = false;
+          }
+          if (!visible) continue;
+          const uSeg = cv.u0 + (cv.u1 - cv.u0) * ((s + 0.5) / Math.max(1, nSeg));
+          if (sketching && uSeg <= sketchMax) {
+            sketchSegs.push(pts[s][0], pts[s][1], pts[s + 1][0], pts[s + 1][1], uSeg, cv.id, s);
+          }
+          if (!anim && outlineW > 0) {
+            const segCol = s >= cv.midStation ? cv.colFar : cv.col;
+            const key = py2dInkColor(segCol, look.outlineTint, dark);
+            let arr = inkGroups.get(key);
+            if (!arr) { arr = []; inkGroups.set(key, arr); }
+            arr.push(pts[s][0], pts[s][1], pts[s + 1][0], pts[s + 1][1]);
+          }
+        }
+      }
+
+      if (!anim && outlineW > 0) {
+        pCtx.lineWidth = inkW;
+        pCtx.lineCap = 'round';
+        pCtx.lineJoin = 'round';
+        for (const [strokeCss, segCoords] of inkGroups) {
+          pCtx.strokeStyle = strokeCss;
+          pCtx.beginPath();
+          for (let k = 0; k < segCoords.length; k += 4) {
+            pCtx.moveTo(segCoords[k], segCoords[k + 1]);
+            pCtx.lineTo(segCoords[k + 2], segCoords[k + 3]);
+          }
+          pCtx.stroke();
+        }
+      }
+
+      // Graphite pencil under-drawing during Draw animation (src/cartoon/paint2d.js L2295-2334).
+      if (sketching) {
+        for (const g of prims) {
+          if (g.u > sketchMax) continue;
+          if (g.kind === 'bond') {
+            const dx = g.mx - g.endX, dy = g.my - g.endY, dl = Math.hypot(dx, dy);
+            if (dl > g.endR * 0.75) {
+              const ux = dx / dl, uy = dy / dl, nx = -uy * g.width, ny = ux * g.width;
+              const ax = g.endX + ux * g.endR * 0.8, ay = g.endY + uy * g.endR * 0.8;
+              sketchSegs.push(ax - nx, ay - ny, g.mx - nx, g.my - ny, g.u, g.id, 0);
+              sketchSegs.push(ax + nx, ay + ny, g.mx + nx, g.my + ny, g.u, g.id + 17, 1);
+            }
+          } else if (g.kind === 'atom') {
+            const segs = 10;
+            for (let s = 0; s < segs; s++) {
+              const a0 = (2 * Math.PI * s) / segs, a1 = (2 * Math.PI * (s + 1)) / segs;
+              sketchSegs.push(
+                g.x + Math.cos(a0) * g.r * 0.95, g.y + Math.sin(a0) * g.r * 0.95,
+                g.x + Math.cos(a1) * g.r * 0.95, g.y + Math.sin(a1) * g.r * 0.95,
+                g.u, g.id, s,
+              );
+            }
+          }
+        }
+        if (sketchSegs.length) {
+          pCtx.save();
+          pCtx.strokeStyle = sketchCss;
+          pCtx.lineCap = 'round';
+          pCtx.lineJoin = 'round';
+          pCtx.lineWidth = SKETCH_PX;
+          for (const [isBehind, alphaMul] of [[true, SKETCH_UNDER], [false, 1.0]]) {
+            pCtx.globalAlpha = SKETCH_ALPHA * alphaMul;
+            pCtx.beginPath();
+            for (let k = 0; k < sketchSegs.length; k += 7) {
+              const u = sketchSegs[k + 4];
+              if ((u <= animWash) !== isBehind) continue;
+              const id = sketchSegs[k + 5], st = sketchSegs[k + 6];
+              pCtx.moveTo(sketchSegs[k] + SKETCH_WOBBLE_PX * wobble(st, id), sketchSegs[k + 1] + SKETCH_WOBBLE_PX * wobble(id, st));
+              pCtx.lineTo(sketchSegs[k + 2] + SKETCH_WOBBLE_PX * wobble(st + 1, id), sketchSegs[k + 3] + SKETCH_WOBBLE_PX * wobble(id, st + 1));
+            }
+            pCtx.stroke();
+          }
+          pCtx.restore();
+        }
+      }
+    }
+
+    // 6. Coloured-pencil paper-tooth grain pass (PENCIL_STRENGTH = 0.54, GRAIN_SCALE = 0.4).
+    if (pCtx !== realCtx && offCv) {
+      const tile = getPaperTile(owner);
+      if (tile) {
+        grainCv ??= owner.createElement('canvas');
+        if (grainCv.width !== dw) grainCv.width = dw;
+        if (grainCv.height !== dh) grainCv.height = dh;
+        const g2 = grainCv.getContext('2d');
+        if (g2) {
+          g2.setTransform(1, 0, 0, 1, 0, 0);
+          g2.globalCompositeOperation = 'source-over';
+          g2.globalAlpha = 1;
+          g2.clearRect(0, 0, dw, dh);
+          if (!grainPat || grainPatTile !== tile) {
+            grainPat = g2.createPattern(tile, 'repeat');
+            grainPatTile = tile;
+            if (grainPat?.setTransform && typeof DOMMatrix !== 'undefined') {
+              try {
+                const cx = dw / 2, cy = dh / 2;
+                grainPat.setTransform(new DOMMatrix([GRAIN_SCALE, 0, 0, GRAIN_SCALE, cx - GRAIN_SCALE * cx, cy - GRAIN_SCALE * cy]));
+              } catch {}
+            }
+          }
+          if (grainPat) {
+            g2.fillStyle = grainPat;
+            g2.fillRect(0, 0, dw, dh);
+            g2.globalCompositeOperation = 'destination-in';
+            g2.drawImage(offCv, 0, 0);
+            pCtx.save();
+            pCtx.setTransform(1, 0, 0, 1, 0, 0);
+            pCtx.globalCompositeOperation = 'multiply';
+            pCtx.globalAlpha = PENCIL_STRENGTH * pencilWanted;
+            pCtx.drawImage(grainCv, 0, 0);
+            pCtx.restore();
+          }
+        }
+      }
+      realCtx.save();
+      realCtx.setTransform(1, 0, 0, 1, 0, 0);
+      realCtx.drawImage(offCv, 0, 0);
+      realCtx.restore();
+    }
+  }
+
+  // Exact py2Dmol focalLengthFor(stats, ortho = 0.5) perspective.
+  function depth() {
+    const bounds = cell ? corners : boundPoints(reference);
+    const pad = cell ? 0.5 : boundPad();
+    let maxExtent = 1, sumSq = 0;
+    for (const p of bounds) {
+      const r2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+      sumSq += r2;
+      const r = Math.sqrt(r2) + pad;
+      if (r > maxExtent) maxExtent = r;
+    }
+    const stdDev = bounds.length > 0 ? Math.sqrt(sumSq / bounds.length) : 0;
+    const baseSize = stdDev > 0 ? stdDev * PERSPECTIVE_STD_DEV_MULT : (maxExtent || PERSPECTIVE_DEFAULT_SIZE);
+    const mult = PERSPECTIVE_MIN_MULT + (PERSPECTIVE_MAX_MULT - PERSPECTIVE_MIN_MULT) * DEFAULT_ORTHO;
+    return {extent: maxExtent, focal: Math.max(10, baseSize * mult)};
+  }
+
+  function extend(box, points, focal, r = 0) {
+    box ??= {left: Infinity, right: -Infinity, bottom: Infinity, top: -Infinity};
+    for (const p of points) {
+      const [x, y, z] = turn(home, p), f = focal / Math.max(focal * 0.18, focal - z);
+      box.left = Math.min(box.left, (x - r) * f); box.right = Math.max(box.right, (x + r) * f);
+      box.bottom = Math.min(box.bottom, (y - r) * f); box.top = Math.max(box.top, (y + r) * f);
     }
     return box;
   }
   function fitCovered() {
-    if(!covered || cell || !reference.length)return;
-    const kept=origin, {focal}=depth();
-    for(const coords of covered){
-      if(coords.length!==elements.length)continue;
-      origin=[0,1,2].map(i=>coords.reduce((sum,p)=>sum+p[i],0)/coords.length);
-      span=extend(span,boundPoints(coords).map(convert),focal);
+    if (!covered || cell || !reference.length) return;
+    const kept = origin, {focal} = depth();
+    for (const coords of covered) {
+      if (coords.length !== elements.length) continue;
+      origin = [0,1,2].map(i => coords.reduce((sum,p) => sum + p[i], 0) / coords.length);
+      span = extend(span, boundPoints(coords).map(convert), focal);
     }
-    origin=kept;
+    origin = kept;
   }
-  // frames to be shown (positions as they will be given), so their playback keeps one zoom
   function cover(frames) {
-    if(cell || !reference.length)return;
-    covered=frames;
+    if (cell || !reference.length) return;
+    covered = frames;
     fitCovered();
     draw();
   }
-  function load(nextElements, coords, nextCell=null, {given=false, coil:coilRadius=null}={}) {
-    if (nextElements.length!==coords.length) throw new Error('Expected one position per atom.');
-    elements=Array.from(nextElements);
-    cell=nextCell;
-    basis=cell || given || elements.length>2500?[[1,0,0],[0,1,0],[0,0,1]]:molecularFrame(elements,coords);
-    home=given?identity:initialCamera;
-    coil=coilRadius??sections.C[0];
-    origin=[0,1,2].map(i=>coords.reduce((s,p)=>s+p[i],0)/(coords.length || 1));
-    if(cell)origin=lattice(cell).cart([.5,.5,.5]);
-    topology=cell?[]:neighbors(elements,coords);
-    protein=cell?null:findBackbone(elements,topology);
-    cartoonGuides=protein?[
-      ...protein.chains.flatMap(c=>[c.head,...c.residues.map(r=>r.ca),c.tail].filter(i=>i!=null)),
-      ...elements.map((_,i)=>i).filter(i=>protein.role[i]===0),
-    ]:null;
-    const otherSet=new Set(elements.filter((_,i)=>!protein?.role[i]));
-    pureProtein=Boolean(protein) && otherSet.size===0;
-    codes=null;fog=null;given=null;covered=null;
-    if (protein) loadDssp().then(()=>{if(!disposed){fresh=true;tubes=null;draw();}}).catch(()=>{});
-    current(coords);
-    reference=sketch;span=null;edges=null;
-    picked=hover=null;dipole=null;
-    reset();
-    // the elements of the atoms the cartoon still draws: those outside the protein
-    return {residues:protein?.residues??0, otherElements:otherSet};
+  function stopDraw(redraw = false) {
+    if (drawRaf) { cancelAnimationFrame(drawRaf); drawRaf = 0; }
+    const was = Boolean(drawAnim);
+    drawAnim = null;
+    if (was) onDrawDone?.();
+    if (redraw && was) draw();
   }
-  function positions(coords, vector=null, nextCell=cell, classes=null, keepLinks=false) {
-    cell=nextCell;dipole=vector;given=classes;
-    if(cell)origin=lattice(cell).cart([.5,.5,.5]);
-    if (coords.length!==elements.length) throw new Error('The atom count changed between frames.');
+  function animateDraw({duration = 2350} = {}) {
+    stopDraw(false);
+    if (!sketch.length || disposed) return;
+    const start = performance.now();
+    drawAnim = {sketch: 0.02, wash: 0};
+    draw();
+    const tick = now => {
+      if (disposed || !drawAnim) return;
+      const t = clamp01((now - start) / duration);
+      drawAnim = {
+        sketch: clamp01(t / 0.55),
+        wash: clamp01((t - 0.18) / 0.64),
+      };
+      draw();
+      if (t >= 1) {
+        drawRaf = 0;
+        drawAnim = null;
+        onDrawDone?.();
+        draw();
+      } else {
+        drawRaf = requestAnimationFrame(tick);
+      }
+    };
+    drawRaf = requestAnimationFrame(tick);
+  }
+  function load(nextElements, coords, nextCell = null, {given:isGiven = false} = {}) {
+    if (nextElements.length !== coords.length) throw new Error('Expected one position per atom.');
+    stopDraw(false);
+    elements = Array.from(nextElements);
+    cell = nextCell;
+    basis = cell || isGiven || elements.length > 2500 ? [[1,0,0],[0,1,0],[0,0,1]] : molecularFrame(elements, coords);
+    home = isGiven ? identity : initialCamera;
+    origin = [0,1,2].map(i => coords.reduce((s,p) => s + p[i], 0) / (coords.length || 1));
+    if (cell) origin = lattice(cell).cart([0.5, 0.5, 0.5]);
+    topology = cell ? [] : neighbors(elements, coords);
+    protein = cell ? null : findBackbone(elements, topology);
+    cartoonGuides = protein ? [
+      ...protein.chains.flatMap(c => [c.head, ...c.residues.map(r => r.ca), c.tail].filter(i => i != null)),
+      ...elements.map((_,i) => i).filter(i => protein.role[i] === 0),
+    ] : null;
+    const otherSet = new Set(elements.filter((_,i) => !protein?.role[i]));
+    pureProtein = Boolean(protein) && otherSet.size === 0;
+    codes = null; fog = null; given = null; covered = null;
+    if (protein) loadDssp().then(() => { if (!disposed) { fresh = true; cartoonCache = null; draw(); } }).catch(() => {});
+    current(coords);
+    chainLayout = buildChainLayout(elements, sketch, topology, protein);
+    reference = sketch; span = null; edges = null;
+    picked = hover = null; dipole = null;
+    reset();
+    return {residues: protein?.residues ?? 0, chains: protein?.chains.length ?? chainLayout.chainCount, otherElements: otherSet};
+  }
+  function positions(coords, vector = null, nextCell = cell, classes = null, keepLinks = false) {
+    cell = nextCell; dipole = vector; given = classes;
+    if (cell) origin = lattice(cell).cart([0.5, 0.5, 0.5]);
+    if (coords.length !== elements.length) throw new Error('The atom count changed between frames.');
     current(coords, keepLinks);
     draw();
   }
-  // DSSP codes of each frame (coordinates as given to load), or null without a protein
   async function secondarySeries(frames) {
-    const chain=protein;
+    const chain = protein;
     if (!chain) return null;
     await loadDssp();
-    return frames.map(f=>assignSecondary(chain,f));
+    return frames.map(f => assignSecondary(chain, f));
   }
   function style(name) {
-    if (!['ball','sticks','space','wire','points','cartoon'].includes(name)) return;
-    const wasCartoon=drawn()==='cartoon';
-    mode=name;
-    if ((drawn()==='cartoon')!==wasCartoon) { span=null; fitCovered(); }
-    if (linksDirty && drawn()!=='cartoon' && !cell && sketch.length) {
-      links=elements.length<=2500?neighbors(elements,sketch):[];
-      linksDirty=false;
+    if (!ALL_STYLES.includes(name)) return;
+    const wasBackbone = isBackboneDrawn();
+    mode = normalizeStyle(name);
+    cartoonCache = null;
+    if (isBackboneDrawn() !== wasBackbone) { span = null; fitCovered(); }
+    if (linksDirty && !isBackboneDrawn() && !cell && sketch.length) {
+      links = elements.length <= 2500 ? neighbors(elements, sketch) : [];
+      linksDirty = false;
     }
+    edges = null;
+    draw();
+  }
+  function setColorMode(next) {
+    if (!['auto','so3lr','pymol','jmol','rainbow','chain','element'].includes(next)) return;
+    colorMode = next;
+    cartoonCache = null;
+    draw();
+  }
+  function setPaper(nextPaper) {
+    const want = Boolean(nextPaper);
+    if (paper === want) return;
+    paper = want;
+    fog = null;
+    cartoonCache = null;
     draw();
   }
   function zoom(amount) {
-    if (!(amount>0) || !Number.isFinite(amount)) return;
-    factor=Math.max(.22,Math.min(6,factor*amount)); draw();
+    if (!(amount > 0) || !Number.isFinite(amount)) return;
+    factor = Math.max(0.22, Math.min(6, factor * amount)); draw();
   }
   function reset() {
-    camera=home; factor=1; draw();
+    camera = home; factor = 1; draw();
   }
-  function at(x,y) {
-    let index=null, nearest=-Infinity;
-    for(const p of dots){
+  function at(x, y) {
+    let index = null, nearest = -Infinity;
+    for (const p of dots) {
       if (!p) continue;
-      const inside=p.r*p.r-(x-p.x)**2-(y-p.y)**2;
-      if (inside<0) continue;
-      const front=p.z+Math.sqrt(inside)/p.f;
-      if (front>nearest) {nearest=front;index=p.i;}
+      const inside = p.r * p.r - (x - p.x) ** 2 - (y - p.y) ** 2;
+      if (inside < 0) continue;
+      const front = p.z + Math.sqrt(inside) / p.f;
+      if (front > nearest) { nearest = front; index = p.i; }
     }
     return index;
   }
-  const orbit=(dx,dy) => {
-    const angle=Math.hypot(dx,dy);
+  const orbit = (dx, dy) => {
+    const angle = Math.hypot(dx, dy);
     if (!angle) return;
-    camera=compose(quaternion([dy,dx,0],angle),camera);
+    camera = compose(quaternion([dy, dx, 0], angle), camera);
     draw();
   };
-  const events=new AbortController();
+  const events = new AbortController();
   if (interactive) {
-    const active=new Map();let dragging=false, start;
-    canvas.style.touchAction='none';
-    canvas.style.cursor='grab';
-    if (!canvas.hasAttribute('tabindex')) canvas.tabIndex=0;
-    if (!canvas.hasAttribute('aria-label')) canvas.setAttribute('aria-label','Molecule. Arrow keys rotate, plus and minus zoom, Home resets.');
-    const on=(type,fn,extra={}) => canvas.addEventListener(type,fn,{signal:events.signal,...extra});
-    const point=e=>{const r=canvas.getBoundingClientRect();return [e.clientX-r.left,e.clientY-r.top];};
-    const spread=()=>{const [a,b]=active.values();return Math.hypot(a[0]-b[0],a[1]-b[1]);};
-    on('pointerdown',e=>{
-      if (e.button!==0) return;
-      canvas.focus({preventScroll:true}); canvas.setPointerCapture(e.pointerId);
-      start=point(e); active.set(e.pointerId,start); dragging=active.size>1;
-      hover=null;canvas.style.cursor='grabbing';draw();
+    const active = new Map(); let dragging = false, start;
+    canvas.style.touchAction = 'none';
+    canvas.style.cursor = 'grab';
+    if (!canvas.hasAttribute('tabindex')) canvas.tabIndex = 0;
+    if (!canvas.hasAttribute('aria-label')) canvas.setAttribute('aria-label', 'Molecule. Arrow keys rotate, plus and minus zoom, Home resets.');
+    const on = (type, fn, extra = {}) => canvas.addEventListener(type, fn, {signal: events.signal, ...extra});
+    const point = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+    const spread = () => { const [a, b] = active.values(); return Math.hypot(a[0] - b[0], a[1] - b[1]); };
+    on('pointerdown', e => {
+      if (e.button !== 0) return;
+      canvas.focus({preventScroll: true}); canvas.setPointerCapture(e.pointerId);
+      start = point(e); active.set(e.pointerId, start); dragging = active.size > 1;
+      hover = null; canvas.style.cursor = 'grabbing'; draw();
     });
-    on('pointermove',e=>{
-      const p=point(e), prev=active.get(e.pointerId);
+    on('pointermove', e => {
+      const p = point(e), prev = active.get(e.pointerId);
       if (!prev) {
-        if (active.size || e.pointerType==='touch') return;
-        const hit=at(...p);
-        if (hover!==hit) {hover=hit;canvas.style.cursor=hover===null?'grab':'pointer';draw();}
+        if (active.size || e.pointerType === 'touch') return;
+        const hit = at(...p);
+        if (hover !== hit) { hover = hit; canvas.style.cursor = hover === null ? 'grab' : 'pointer'; draw(); }
         return;
       }
-      const old=active.size===2?spread():0;
-      active.set(e.pointerId,p);
-      if (active.size===2 && old>1) { zoom(spread()/old);return; }
-      if (active.size!==1) return;
-      if (Math.hypot(p[0]-start[0],p[1]-start[1])>3) dragging=true;
-      if (dragging) orbit((p[0]-prev[0])*.009,(p[1]-prev[1])*.009);
+      const old = active.size === 2 ? spread() : 0;
+      active.set(e.pointerId, p);
+      if (active.size === 2 && old > 1) { zoom(spread() / old); return; }
+      if (active.size !== 1) return;
+      if (Math.hypot(p[0] - start[0], p[1] - start[1]) > 3) dragging = true;
+      if (dragging) orbit((p[0] - prev[0]) * 0.009, (p[1] - prev[1]) * 0.009);
     });
-    const finish=e=>{
+    const finish = e => {
       if (!active.has(e.pointerId)) return;
       active.delete(e.pointerId);
       if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
-      if (e.type==='pointerup' && !dragging) {
-        picked=at(...point(e));onSelect?.(picked);draw();
+      if (e.type === 'pointerup' && !dragging) {
+        picked = at(...point(e)); onSelect?.(picked); draw();
       }
-      if (active.size) start=active.values().next().value;
-      canvas.style.cursor=active.size?'grabbing':'grab';
+      if (active.size) start = active.values().next().value;
+      canvas.style.cursor = active.size ? 'grabbing' : 'grab';
     };
-    on('pointerup',finish);on('pointercancel',finish);on('lostpointercapture',finish);
-    on('pointerleave',()=>{if(hover!==null){hover=null;draw();}});
-    on('wheel',e=>{
+    on('pointerup', finish); on('pointercancel', finish); on('lostpointercapture', finish);
+    on('pointerleave', () => { if (hover !== null) { hover = null; draw(); } });
+    on('wheel', e => {
       e.preventDefault();
-      const pixels=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?canvas.clientHeight:1);
-      zoom(Math.exp(-Math.max(-200,Math.min(200,pixels))*.002));
-    },{passive:false});
-    on('keydown',e=>{
-      const rotations={ArrowLeft:[-.12,0],ArrowRight:[.12,0],ArrowUp:[0,-.12],ArrowDown:[0,.12]};
+      const pixels = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1);
+      zoom(Math.exp(-Math.max(-200, Math.min(200, pixels)) * 0.002));
+    }, {passive: false});
+    on('keydown', e => {
+      const rotations = {ArrowLeft:[-0.12,0], ArrowRight:[0.12,0], ArrowUp:[0,-0.12], ArrowDown:[0,0.12]};
       if (rotations[e.key]) orbit(...rotations[e.key]);
-      else if (e.key==='+' || e.key==='=') zoom(1.18);
-      else if (e.key==='-') zoom(1/1.18);
-      else if ((e.key==='[' || e.key===']') && elements.length) {
-        const direction=e.key===']'?1:-1;
-        picked=picked===null?(direction===1?0:elements.length-1):(picked+direction+elements.length)%elements.length;
-        onSelect?.(picked);draw();
-      } else if (e.key==='Home') reset();
+      else if (e.key === '+' || e.key === '=') zoom(1.18);
+      else if (e.key === '-') zoom(1 / 1.18);
+      else if ((e.key === '[' || e.key === ']') && elements.length) {
+        const direction = e.key === ']' ? 1 : -1;
+        picked = picked === null ? (direction === 1 ? 0 : elements.length - 1) : (picked + direction + elements.length) % elements.length;
+        onSelect?.(picked); draw();
+      } else if (e.key === 'Home') reset();
       else return;
       e.preventDefault();
     });
   }
-  const resize=new ResizeObserver(()=>{edges=null;draw();});
+  const resize = new ResizeObserver(() => { edges = null; draw(); });
   resize.observe(canvas);
-  function dispose() {disposed=true;resize.disconnect();events.abort();dots=[];}
-  return {load,positions,cover,secondarySeries,style,zoom,reset,dispose};
+  function dispose() { stopDraw(false); disposed = true; resize.disconnect(); events.abort(); dots = []; offCv = null; grainCv = null; }
+  return {load,positions,cover,secondarySeries,style,setColorMode,setPaper,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
 }

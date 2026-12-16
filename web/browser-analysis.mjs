@@ -42,6 +42,16 @@ export async function analyzeFrames(structure, frames) {
   const heavy = structure.elements.flatMap((el, i) => (el === 'H' ? [] : [i]));
   if (!heavy.length) return {};
   const reference = frames[0];
+  if (structure.cell) {
+    // Unwrapped diffusive root-mean-square displacement for periodic liquids/crystals.
+    const displacement = frames.map((frame) => {
+      let squared = 0;
+      for (const i of heavy)
+        for (let k = 0; k < 3; k++) squared += (frame[i][k] - reference[i][k]) ** 2;
+      return Math.sqrt(squared / heavy.length);
+    });
+    return { displacement, heavy_atom_count: heavy.length };
+  }
   const rmsd = frames.map((frame) => {
     const rotated = alignedView(frame, reference, structure.elements).positions;
     const mean = [0, 0, 0];

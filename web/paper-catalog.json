@@ -114,5 +114,32 @@
       false,
       false
     ]
+  },
+  {
+    "id": "water-box-501",
+    "name": "Liquid water box",
+    "group": "Liquids",
+    "category": "Liquid water · 300 K",
+    "formula": "H334O167",
+    "atom_count": 501,
+    "charge": 0,
+    "source": "SO3LR Tauri · 300 K equilibrated",
+    "source_url": "https://arxiv.org/abs/2611.06237",
+    "description": "167 water molecules (501 atoms) in a 17.114 Å 3D periodic cubic box at 0.997 g/cm³ (300 K).",
+    "structure_file": "paper-data/water-box-501.json",
+    "structure_kind": "Periodic liquid cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "periodic": true,
+    "cell": [
+      [17.114, 0.0, 0.0],
+      [0.0, 17.114, 0.0],
+      [0.0, 0.0, 17.114]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
   }
 ]
