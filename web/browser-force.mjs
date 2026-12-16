@@ -150,6 +150,9 @@ export function createForceEvaluator(model, species, charge, options = {}) {
   if (!Number.isInteger(unpaired) || unpaired < 0) throw Error('Choose a multiplicity of 1 or more.');
   if (unpaired && requested === 'iree')
     throw Error('The IREE force kernels take closed-shell molecules only (multiplicity 1).');
+  const pbcCell = options.cell ?? null;
+  if (pbcCell && requested !== 'webgpu')
+    throw Error('Periodic cells in the browser require a GPU with WebGPU.');
   let gpu = null,
     iree = null,
     kernels = null,
@@ -157,13 +160,13 @@ export function createForceEvaluator(model, species, charge, options = {}) {
   const evaluate = async (x) => {
     if (engine === 'webgpu') {
       gpu ??= import('./webgpu-force.mjs').then((m) =>
-        m.createWebGPUEvaluator(key, species, charge, unpaired),
+        m.createWebGPUEvaluator(key, species, charge, unpaired, { cell: pbcCell }),
       );
       let out;
       try {
         out = await (await gpu)(x);
       } catch (error) {
-        if (/same position/.test(error.message)) throw error;
+        if (/same position|periodic cell/i.test(error.message) || pbcCell) throw error;
         console.warn('SO3LR: WebGPU cannot serve (' + error.message + '); using the CPU kernels.');
         engine = 'kernels';
         gpu.then((g) => g.free()).catch(() => {});

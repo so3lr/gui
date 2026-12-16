@@ -212,6 +212,8 @@ export function createAnalysis(host,{onFrame}={}) {
     const plots=[
       {name:'Heavy-atom RMSD',values:!peptides.length && !result.cells && data.heavy_atom_count?data.rmsd:null,unit:'Å',color:'#516da1',
        caption:'Å · Aligned to frame 1 · '+data.heavy_atom_count+' heavy atoms',zero:true},
+      {name:'Diffusive displacement',values:data.displacement,unit:'Å',color:'#3c7a89',
+       caption:'Å · Root-mean-square unwrapped displacement from frame 1 · '+data.heavy_atom_count+' heavy atoms',zero:true},
       {name:'Unit cell volume',values:cellVolumes(result),unit:'Å³',color:'#32769a',caption:'Å³ · Volume of the periodic cell'},
       {name:'Potential energy',values:result.energies,unit:'eV',color:'#795d98',caption:'eV · Potential energy of the structure'},
       {name:'Kinetic energy',values:result.kinetic_energies,unit:'eV',color:classes.H.color,caption:'eV · Sum over all atoms'},

@@ -17,7 +17,15 @@ const marks={
  play:'<path d="m7 4 13 8-13 8z" fill="currentColor" stroke-width="1"/>',pause:'<path d="M8 4v16m8-16v16" stroke-width="4"/>',
  code:'<path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-14-2 18"/>',
  library:'<path d="M3 4h4v16H3zm6 0h4v16H9zm6 1 4-1 3 15-4 1z"/>',
- external:'<path d="M13 4h7v7m-1-6-9 9m-2-9H5v14h14v-3"/>',x:'<path d="m5 5 14 14M19 5 5 19"/>',check:'<path d="m4 12 5 5L20 6"/>'
+ external:'<path d="M13 4h7v7m-1-6-9 9m-2-9H5v14h14v-3"/>',x:'<path d="m5 5 14 14M19 5 5 19"/>',check:'<path d="m4 12 5 5L20 6"/>',
+ palette:'<circle cx="13.5" cy="6.5" r=".9" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".9" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".9" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".9" fill="currentColor"/><path d="M12 2a10 10 0 1 0 0 20 1.8 1.8 0 0 0 1.8-1.8c0-.5-.2-.9-.5-1.2a1.8 1.8 0 0 1 1.3-3h2.1A5.3 5.3 0 0 0 22 10.7C22 5.8 17.5 2 12 2Z"/>',
+ pencil:'<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>',
+ sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+ tag:'<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8Z"/><circle cx="7" cy="7" r="1.3" fill="currentColor"/>',
+ star:'<path d="m12 2.5 2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4 6.1 20.5l1.2-6.5-4.8-4.6 6.6-.9Z"/>',
+ fork:'<circle cx="6" cy="5" r="2.3"/><circle cx="18" cy="5" r="2.3"/><circle cx="12" cy="19" r="2.3"/><path d="M6 7.3V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.3M12 12v4.7"/>',
+ share:'<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4m0-11-6.8 4"/>',
+ copy:'<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'
 };
 export function glyph(id){const fragment=document.createElement('template');fragment.innerHTML='<svg class="glyph" aria-hidden="true" viewBox="0 0 24 24">'+marks[id]+'</svg>';return fragment.content.firstChild;}
 export function mountGlyphs(){document.querySelectorAll('[data-glyph]').forEach(el=>el.replaceWith(glyph(el.dataset.glyph)));}

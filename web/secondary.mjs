@@ -10,11 +10,72 @@ export const secondaryClasses = {
   E: {name:'β-strand', color:'#25868c'}, B: {name:'β-bridge', color:'#ac5878'},
 };
 
-// The cartoon's classes and colours: it shows α- and 3₁₀-helices and draws everything else as
-// coil, lighter than in the analysis plots because the viewer's background is dark.
-export const cartoonClasses = ['H', 'G'];
+// SO3LR default secondary-structure classes keep α-helix ('H') and 3₁₀-helix ('G') distinct,
+// while also supporting β-strands ('E') and optional PyMOL / Jmol 3-state palettes from py2Dmol.
+export const cartoonClasses = ['H', 'G', 'E'];
+export const cartoonLabels = { H: 'Helix', E: 'Sheet', C: 'Loop' };
 export const cartoonClass = code => cartoonClasses.includes(code) ? code : 'C';
-export const cartoonColor = code => code === 'C' ? '#a3a8b0' : secondaryClasses[code].color;
+
+export const ssePalettes = {
+  so3lr: { H: '#c95715', G: '#2879b3', E: '#25868c', C: '#a3a8b0', L: '#a0a0a0' },
+  pymol: { H: '#e06060', G: '#e06060', E: '#f0d060', C: '#7ec87e', N: '#f0a05a', L: '#c878c8' },
+  jmol:  { H: '#e864aa', G: '#e864aa', E: '#f0d060', C: '#ebebe6', N: '#96beeb', L: '#969696' },
+};
+
+export function cartoonColor(code, palette = 'so3lr') {
+  const cls = cartoonClass(code);
+  const table = ssePalettes[palette] ?? ssePalettes.so3lr;
+  return table[cls] ?? table.C;
+}
+
+const LIGHTEN_FACTOR = 0.25;
+const toHex2 = v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+const lightenRgb = (r, g, b, factor = LIGHTEN_FACTOR) => [
+  Math.round(r * (1 - factor) + 255 * factor),
+  Math.round(g * (1 - factor) + 255 * factor),
+  Math.round(b * (1 - factor) + 255 * factor),
+];
+const lightenHex = (hex, factor = LIGHTEN_FACTOR) => {
+  const [r, g, b] = lightenRgb(
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+    factor,
+  );
+  return '#' + toHex2(r) + toHex2(g) + toHex2(b);
+};
+
+function hsvToRgb(h, s, v) {
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+}
+
+// Exact py2Dmol getRainbowColor: N-term blue (240°) to C-term red (0°), lightened by 0.25.
+export function rainbowColor(t) {
+  const u = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+  const [r, g, b] = lightenRgb(...hsvToRgb(240 * (1 - u), 1.0, 1.0));
+  return '#' + toHex2(r) + toHex2(g) + toHex2(b);
+}
+
+// Exact py2Dmol pymolColors lightened by LIGHTEN_FACTOR = 0.25.
+const pymolColors = [
+  '#33ff33', '#00ffff', '#ff33cc', '#ffff00', '#ff9999', '#e5e5e5', '#7f7fff', '#ff7f00',
+  '#7fff7f', '#199999', '#ff007f', '#ffdd5e', '#8c3f99', '#b2b2b2', '#007fff', '#c4b200',
+  '#8cb266', '#00bfbf', '#b27f7f', '#fcd1a5', '#ff7f7f', '#ffbfdd', '#7fffff', '#ffff7f',
+  '#00ff7f', '#337fcc', '#d8337f', '#bfff3f', '#ff7fff', '#d8d8ff', '#3fffbf', '#b78c4c',
+  '#339933', '#66b2b2', '#ba8c84', '#84bf00', '#b24c66', '#7f7f7f', '#3f3fa5', '#a5512b',
+];
+export const chainPalette = pymolColors.map(hex => lightenHex(hex));
+export const chainColor = index => chainPalette[((index % chainPalette.length) + chainPalette.length) % chainPalette.length];
 
 // Residues are N–CA–C(=O): CA an sp3 carbon bonded to one nitrogen and one carbonyl carbon (a
 // carbon with three neighbours, one of them a terminal oxygen). Peptide bonds C→N chain them;

@@ -95,7 +95,6 @@ export function repartitionHydrogenMasses(z, x, mass, targetH = 3.024) {
 }
 
 export async function simulate(structure, config, onFrame, control) {
-  if (structure.cell) throw Error('Periodic cells need the local engine.');
   validate({ ...structure, charge: config.charge }, atomLimits.gpu);
   const z = structure.elements.map((el) => symbols.indexOf(el));
   const x = Float64Array.from(structure.coordinates.flat());
@@ -106,13 +105,13 @@ export async function simulate(structure, config, onFrame, control) {
   const forces = createForceEvaluator(config.model, z, config.charge, {
     engine: config.engine,
     multiplicity: config.multiplicity,
+    cell: structure.cell ?? null,
   });
-  // over 256 atoms only the WebGPU engine serves (the others would take minutes per run): stop
-  // if it cannot, or hands over to another mid-run
+  // over 256 atoms (or with a periodic cell) only the WebGPU engine serves: stop if it cannot
   const evaluate = async (positions) => {
     const out = await forces(positions);
-    if (z.length > atomLimits.browser && out.engine !== 'webgpu')
-      throw Error('Structures over 256 atoms run only on this device’s GPU (WebGPU).');
+    if ((z.length > atomLimits.browser || structure.cell) && out.engine !== 'webgpu')
+      throw Error('Periodic cells and structures over 256 atoms run on this device’s GPU (WebGPU).');
     return out;
   };
   evaluate.free = forces.free;
@@ -122,6 +121,7 @@ export async function simulate(structure, config, onFrame, control) {
     energies: [],
     model: config.model,
     precision: 'float32',
+    ...(structure.cell ? { cell: structure.cell, pbc: [true, true, true] } : {}),
   };
   const maxFrames = Math.max(100, Math.floor(frameBudget / z.length));
   let step = 0,
