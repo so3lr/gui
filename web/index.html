@@ -35,7 +35,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
       <div class="viewfield">
         <div class="view-heading"><div><h1 id="structure-title" aria-live="polite">Ala15, Ala15-LysH⁺ and LysH⁺-Ala15</h1><div class="formula-line" id="molecular-info"></div><p id="view-status" hidden></p></div>
           <div class="view-options">
-            <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
+            <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="cartoon">Cartoon</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
             <label class="selectbox shading color-select"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme" title="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="element">Element</option></select><em data-glyph="down"></em></label>
             <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false" title="Hand-drawn build-up: pencil sketch, watercolour wash, then ink"><em data-glyph="pencil"></em><span>Draw</span></button>
           </div>
@@ -84,6 +84,8 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
           <label data-method="md">Time step (fs)<input id="md-dt" type="number" min="0.05" max="2" step="any" value="1.0" required></label>
           <label data-method="md">MD steps<input id="md-steps" type="number" min="1" max="1000000" step="1" value="10000" required></label>
           <label>Total charge (e)<input id="charge" type="number" step="1" min="-10" max="10" value="0" required></label>
+          <label id="ensemble-field" hidden>Ensemble<select id="md-ensemble"><option value="nvt" selected>NVT (fixed cell)</option><option value="npt">NPT (isobaric)</option></select></label>
+          <label id="pressure-field" hidden>Pressure (bar)<input id="md-pressure" type="number" min="-1000" max="50000" step="any" value="1.0" required></label>
         </div>
         <div id="md-settings" data-method="md">
           <div class="md-duration"><span>Simulated time</span><output id="duration" for="md-dt md-steps">10 ps</output></div>

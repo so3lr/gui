@@ -160,7 +160,7 @@ export function createForceEvaluator(model, species, charge, options = {}) {
   const evaluate = async (x) => {
     if (engine === 'webgpu') {
       gpu ??= import('./webgpu-force.mjs').then((m) =>
-        m.createWebGPUEvaluator(key, species, charge, unpaired, { cell: pbcCell }),
+        m.createWebGPUEvaluator(key, species, charge, unpaired, { cell: pbcCell, barostat: Boolean(options.barostat) }),
       );
       let out;
       try {
@@ -174,7 +174,12 @@ export function createForceEvaluator(model, species, charge, options = {}) {
       if (out) {
         if (!Number.isFinite(out.energy) || !out.forces.every(Number.isFinite))
           throw Error('Non-finite model output. Check the geometry and time step.');
-        return { energy: out.energy, forces: out.forces, engine };
+        return {
+          energy: out.energy,
+          forces: out.forces,
+          ...(out.virial !== undefined ? { virial: out.virial, virial_pressure_bar: out.virial_pressure_bar } : {}),
+          engine,
+        };
       }
     }
     if (engine === 'kernels') {

@@ -71,7 +71,8 @@ fieldset{border:0;margin:10px 0;min-width:0}
 .charge{font: .84rem var(--mono)}
 .charge input{width:49px;height:26px;border:1px solid #d5dae2;background:#f6f8fa;border-radius:4px;text-align:center;font:inherit}
 .extra{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:9px}
-.extra label{font-size:.78rem}.extra input{margin-top:4px;width:100%;height:32px;border:1px solid #c9cdd4;border-radius:5px;padding:0 7px}
+.extra label{font-size:.78rem}.extra input,.extra select{margin-top:4px;width:100%;height:32px;border:1px solid #c9cdd4;border-radius:5px;padding:0 7px;background:#fff}
+.extra input:disabled,.extra select:disabled{background:#f3f5f8;color:#8b93a0;cursor:not-allowed}
 .execute{margin-top:auto;padding-top:11px}
 #run-input-note,#part-note{color:var(--soft);font-size:.8rem;margin-bottom:5px}
 .part-buttons{display:grid;gap:6px}.part-buttons .action{height:36px}
@@ -146,6 +147,7 @@ textarea{width:100%;border:1px solid #c6ccd5;border-radius:6px;padding:9px;font:
 .view-pill:hover{background:#f5f7fa;border-color:#b8c1ce}
 .view-pill[aria-pressed="true"]{border-color:#c66a2b;background:#fff3e8;color:#9a4312}
 .viewfield.dark{background:#000;color:#f5f7fa}
+.viewfield.slate{background:radial-gradient(circle,#d7e5fb22 .8px,transparent 1px) center/19px 19px,radial-gradient(ellipse at 52% 54%,#3b4556 0%,#2b3444 54%,#232b38 100%);color:#f5f7fa}
 .viewfield.dark .view-heading h1{color:#f5f7fa}.viewfield.dark .formula-line{color:#b8c0cc}
 .viewfield.dark .shading{background:#181c24e8;border-radius:6px}
 .viewfield.dark .shading select{background:transparent;border-color:#353d4b;color:#eef1f6}

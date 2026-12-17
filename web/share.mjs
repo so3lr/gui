@@ -152,6 +152,8 @@ function slimResult(r, task, keepForces = false) {
   if (out.energies) out.energies = roundArr(out.energies, 6);
   if (out.kinetic_energies) out.kinetic_energies = roundArr(out.kinetic_energies, 5);
   if (out.temperatures) out.temperatures = roundArr(out.temperatures, 2);
+  if (out.pressures_bar) out.pressures_bar = roundArr(out.pressures_bar, 1);
+  if (out.cells) out.cells = out.cells.map(c => c.map(row => roundArr(row, 4)));
   if (out.times_fs) out.times_fs = roundArr(out.times_fs, 3);
   if (out.dipoles_debye) out.dipoles_debye = out.dipoles_debye.map(d => roundArr(d, 3));
   if (out.analysis) {
@@ -192,7 +194,7 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
   const pick = arr => (Array.isArray(arr) && arr.length === F ? idx.map(i => arr[i]) : arr);
   const sub = { ...result };
   for (const key of ['frames', 'frame_steps', 'energies', 'times_fs', 'temperatures', 'kinetic_energies',
-    'dipoles_debye', 'cells', 'volumes_A3']) {
+    'dipoles_debye', 'cells', 'volumes_A3', 'pressures_bar']) {
     if (sub[key]) sub[key] = pick(sub[key]);
   }
   delete sub.partial_charges;
@@ -208,6 +210,15 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
     } : p;
     if (a.peptide) a.peptide = pickPep(a.peptide);
     if (a.peptides) a.peptides = a.peptides.map(pickPep);
+    if (a.water?.density?.series_g_cm3?.length === F) {
+      a.water = {
+        ...a.water,
+        density: {
+          ...a.water.density,
+          series_g_cm3: pick(a.water.density.series_g_cm3),
+        },
+      };
+    }
     sub.analysis = a;
   }
   let mappedFrame = 0, bestDist = Infinity;
@@ -390,6 +401,7 @@ button{cursor:pointer}
 .viewer{border-radius:12px;overflow:hidden;border:1px solid var(--line);background:#fff;color:var(--ink);box-shadow:0 2px 10px rgba(15,20,28,.04)}
 .viewfield{position:relative;height:clamp(340px,54vh,520px);background:#fff;color:var(--ink);user-select:none}
 .viewfield.dark{background:#000;color:#f3f4f6}
+.viewfield.slate{background:radial-gradient(circle,#d7e5fb22 .8px,transparent 1px) center/19px 19px,radial-gradient(ellipse at 52% 54%,#3b4556 0%,#2b3444 54%,#232b38 100%);color:#f3f4f6}
 .viewfield.dark .shading,.viewfield.dark .view-pill,.viewfield.dark .camera,.viewfield.dark .atom-pick{background:rgba(24,28,36,.92);border-color:#353d4b;color:#eef1f6}
 .viewfield.dark .camera button:hover{background:#28303d}
 .elements i.rainbow-bar{width:18px;height:7px;border-radius:99px;background:linear-gradient(90deg,#4040ff,#40ffff,#40ff40,#ffff40,#ff4040)}
@@ -449,7 +461,7 @@ ${safeCss}
       <div class="view-heading">
         <div><h1 id="structure-title">${escapeHtml(s.name)}</h1><div class="formula-line" id="molecular-info"></div></div>
         <div class="view-options">
-          <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
+          <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="cartoon">Cartoon</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
           <label class="selectbox shading"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="element">Element</option></select><em data-glyph="down"></em></label>
           <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false"><em data-glyph="pencil"></em><span>Draw</span></button>
         </div>
@@ -557,7 +569,9 @@ if (doc.metrics?.length) {
   }
 }
 
-const backboneModes = new Set(['tube','richardson','ribbon','3d']);
+const MIN_CARTOON_RESIDUES = 10;
+const backboneModes = new Set(['tube','richardson','ribbon','3d','cartoon']);
+const ribbonOnlyModes = new Set(['richardson','ribbon','3d','cartoon']);
 const drawModes = new Set(['tube','richardson','ribbon','3d','illustrative']);
 const paperOverride = typeof view.paper === 'boolean' ? view.paper : null;
 let lastCodes = null, playback = 0;
@@ -571,21 +585,21 @@ const scene = createScene(byId('structure'), {
   onDrawDone: () => byId('draw-sketch').setAttribute('aria-pressed', 'false'),
 });
 
-const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given' });
+const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given', coil: s.cartoon_coil });
 const mode = byId('mode'), colorMode = byId('color-mode');
-for (const opt of mode.options) opt.disabled = backboneModes.has(opt.value) ? (s.elements.length > 2500 && loaded.residues < 3) : (s.elements.length > 2500 && opt.value !== 'points');
-for (const opt of colorMode.options) if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < 3;
-const vStyle = view.style === 'cartoon' ? 'richardson' : view.style;
+for (const opt of mode.options) opt.disabled = ribbonOnlyModes.has(opt.value) ? loaded.residues < MIN_CARTOON_RESIDUES : (opt.value === 'tube' ? (s.elements.length > 3000 && loaded.residues < MIN_CARTOON_RESIDUES) : (s.elements.length > 3000 && opt.value !== 'points'));
+for (const opt of colorMode.options) if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < MIN_CARTOON_RESIDUES;
+const vStyle = view.style;
 if (vStyle && [...mode.options].some(o => o.value === vStyle && !o.disabled)) mode.value = vStyle;
-else mode.value = loaded.residues >= 3 ? 'richardson' : (s.elements.length > 2500 ? 'points' : 'illustrative');
+else mode.value = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : (s.elements.length > 3000 ? 'points' : 'illustrative');
 const vColor = ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto'}[view.color] ?? view.color);
 if (vColor && [...colorMode.options].some(o => o.value === vColor && !o.disabled)) colorMode.value = vColor;
 
-const isPaper = () => paperOverride !== null ? paperOverride : mode.value !== '3d';
+const isPaper = () => paperOverride !== null ? paperOverride : !['3d','cartoon'].includes(mode.value);
 function renderSecondaryLegend(codes) {
   lastCodes = codes;
   const host = byId('secondary');
-  if (!codes || !backboneModes.has(mode.value) || loaded.residues < 3) { host.hidden = true; return; }
+  if (!codes || !backboneModes.has(mode.value) || loaded.residues < MIN_CARTOON_RESIDUES) { host.hidden = true; return; }
   const counts = {};
   for (const ch of codes) { const cl = cartoonClass(ch); counts[cl] = (counts[cl] || 0) + 1; }
   const listed = cartoonClasses.filter(k => k !== 'E' || counts.E > 0);
@@ -634,12 +648,13 @@ function renderSecondaryLegend(codes) {
   host.hidden = !items.length;
 }
 function applyStyle() {
-  const onPaper = isPaper();
-  byId('viewfield').classList.toggle('dark', !onPaper);
+  const onPaper = isPaper(), vf = byId('viewfield');
+  vf.classList.toggle('dark', !onPaper);
+  vf.classList.toggle('slate', !onPaper && mode.value === 'cartoon');
   scene.setPaper(onPaper);
   scene.setColorMode(colorMode.value);
   scene.style(mode.value);
-  const isBackbone = backboneModes.has(mode.value) && loaded.residues >= 3;
+  const isBackbone = (ribbonOnlyModes.has(mode.value) || (mode.value === 'tube' && loaded.residues >= MIN_CARTOON_RESIDUES)) && loaded.residues >= MIN_CARTOON_RESIDUES;
   const elHost = byId('elements');
   const shownSyms = [...new Set(s.elements)].sort().filter(sym => !isBackbone || loaded.otherElements?.has(sym));
   elHost.replaceChildren(...shownSyms.map(sym => {
@@ -656,7 +671,7 @@ colorMode.onchange = applyStyle;
 byId('draw-sketch').onclick = () => {
   if (scene.isDrawing()) { scene.stopDraw(true); return; }
   if (!drawModes.has(mode.value)) {
-    const target = loaded.residues >= 3 ? 'richardson' : 'illustrative';
+    const target = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : 'illustrative';
     if ([...mode.options].some(o => o.value === target && !o.disabled)) { mode.value = target; applyStyle(); }
   }
   byId('draw-sketch').setAttribute('aria-pressed', 'true');
