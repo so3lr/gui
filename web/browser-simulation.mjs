@@ -102,10 +102,19 @@ export async function simulate(structure, config, onFrame, control) {
   const hmrTarget = typeof config.hmr === 'number' && config.hmr > 1 ? config.hmr : 3.024;
   const hmrCount = config.task === 'md' && config.hmr ? repartitionHydrogenMasses(z, x, mass, hmrTarget) : 0;
   const massSum = mass.reduce((a, b) => a + b, 0);
+  const isNpt = config.task === 'md' && Boolean(structure.cell) && String(config.ensemble || 'nvt').toLowerCase() === 'npt';
+  const targetPressureBar = Number.isFinite(Number(config.pressure)) ? Number(config.pressure) : 1.0;
+  let currentCell = structure.cell ?? null;
+  const cellVol = (c) => {
+    if (!c) return 1;
+    const [[a0, a1, a2], [b0, b1, b2], [c0, c1, c2]] = c;
+    return Math.abs(a0 * (b1 * c2 - b2 * c1) - a1 * (b0 * c2 - b2 * c0) + a2 * (b0 * c1 - b1 * c0));
+  };
   const forces = createForceEvaluator(config.model, z, config.charge, {
     engine: config.engine,
     multiplicity: config.multiplicity,
-    cell: structure.cell ?? null,
+    cell: currentCell,
+    barostat: isNpt,
   });
   // over 256 atoms (or with a periodic cell) only the WebGPU engine serves: stop if it cannot
   const evaluate = async (positions) => {
@@ -136,29 +145,38 @@ export async function simulate(structure, config, onFrame, control) {
     stepStart !== null
       ? Math.max(0, (performance.now() - stepStart - ((control ? control.pausedMs() : 0) - basePausedMs)) / 1000)
       : 0;
-  function record(ke) {
+  function record(ke, frameCell = currentCell, pressureBar = undefined) {
     const frame = triples(x);
     result.frames.push(frame);
     result.frame_steps.push(step);
     result.energies.push(state.energy);
+    if (isNpt && frameCell) result.cells.push(frameCell);
+    if (Number.isFinite(pressureBar)) (result.pressures_bar ??= []).push(Math.round(pressureBar * 10) / 10);
     if (ke !== undefined) {
       result.times_fs.push(step * config.timestep);
       result.kinetic_energies.push(ke);
       result.temperatures.push((2 * ke) / ((x.length - 3) * kB));
     }
     if (stepStart !== null) lastProgress = performance.now();
-    onFrame(step, frame, stepStart !== null && step > 0 ? activeElapsedS() : undefined);
+    onFrame(
+      step,
+      frame,
+      stepStart !== null && step > 0 ? activeElapsedS() : undefined,
+      isNpt && frameCell ? { cell: frameCell } : undefined,
+    );
   }
-  const reportProgress = (s, xp, settled = false) => {
+  const reportProgress = (s, xp, settled = false, prevCell = undefined) => {
+    if (prevCell) currentCell = prevCell;
     const now = performance.now();
+    const cellExtra = isNpt && currentCell ? { cell: currentCell } : {};
     if (settled) {
       lastProgress = now;
-      onFrame(s, triples(xp ?? x), stepStart !== null && s > 0 ? activeElapsedS() : undefined, { paused: true });
+      onFrame(s, triples(xp ?? x), stepStart !== null && s > 0 ? activeElapsedS() : undefined, { paused: true, ...cellExtra });
       return;
     }
     if (stepStart !== null && s > 0 && now - lastProgress >= 28) {
       lastProgress = now;
-      onFrame(s, xp ? triples(xp) : null, activeElapsedS());
+      onFrame(s, xp ? triples(xp) : null, activeElapsedS(), Object.keys(cellExtra).length ? cellExtra : undefined);
     }
   };
   const checkpoint = async (s) => {
@@ -203,15 +221,17 @@ export async function simulate(structure, config, onFrame, control) {
       times_fs: [],
       temperatures: [],
       kinetic_energies: [],
+      ...(isNpt ? { cells: [] } : {}),
       md: {
-        integrator: 'BAOAB Langevin',
+        integrator: isNpt ? 'BAOAB Langevin + C-rescale' : 'BAOAB Langevin',
         engine: 'wasm',
-        ensemble: 'NVT',
+        ensemble: isNpt ? 'NPT' : 'NVT',
         thermostat: 'Langevin',
         friction_per_fs: 0.01,
         temperature: config.temperature,
         temperature_dof: x.length - 3,
         force_backend: result.force_backend,
+        ...(isNpt ? { barostat: 'C-rescale', pressure_bar: targetPressureBar, tau_p_fs: config.tau_p_fs ?? 1000 } : {}),
         ...(hmrCount > 0 ? { hmr_amu: hmrTarget, hmr_hydrogens: hmrCount } : {}),
       },
     });
@@ -221,7 +241,11 @@ export async function simulate(structure, config, onFrame, control) {
       velocity.set(config.start.velocities.flat());
       removeCOM(velocity);
     } else draw(velocity);
-    record(kinetic());
+    const ke0 = kinetic();
+    const p0Bar = currentCell && state.virial !== undefined
+      ? ((2 * ke0 - state.virial) / (3 * cellVol(currentCell))) * 1602176.634
+      : undefined;
+    record(ke0, currentCell, p0Bar);
     let stride = Math.max(1, Math.ceil(config.steps / (config.steps > 2000 ? 1000 : 100)),
       Math.ceil(config.steps / maxFrames));
     // a continued run keeps the earlier frames' grid: a multiple of their interval
@@ -238,15 +262,23 @@ export async function simulate(structure, config, onFrame, control) {
       try {
         const last = await gpu.md({
           x, v: velocity, mass, thermal, dt, decay, noiseScale, seed: config.seed, from: 0, to: config.steps,
+          barostat: isNpt ? {
+            pressure_bar: targetPressureBar,
+            temperature_K: config.temperature,
+            timestep_fs: config.timestep,
+            tau_p_fs: config.tau_p_fs ?? 1000,
+            compressibility_per_bar: 4.5e-5,
+          } : null,
           record: (s) => s % stride === 0,
           isPaused: () => Boolean(control?.isPaused()),
           waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
-        }, (s, xs, vs, energy, ke) => {
+        }, (s, xs, vs, energy, ke, frameCell, pressureBar) => {
           x.set(xs);
           velocity.set(vs);
+          if (frameCell) currentCell = frameCell;
           step = from = s;
           state = { energy, forces: state.forces, engine: 'webgpu' };
-          record(ke);
+          record(ke, currentCell, pressureBar);
         }, reportProgress);
         state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
         result.md.engine = 'webgpu';
@@ -314,8 +346,15 @@ export async function simulate(structure, config, onFrame, control) {
   // the system's buffers back now (a failed or cancelled run ends its worker instead)
   await evaluate.free();
   result.coordinates = triples(x);
+  if (isNpt && currentCell) result.cell = currentCell;
   result.energy = state.energy;
   result.forces = triples(state.forces);
-  result.analysis = config.analysis === false ? {} : await analyzeFrames(structure, result.frames);
+  result.analysis = config.analysis === false
+    ? {}
+    : await analyzeFrames(structure, result.frames, {
+        times_fs: result.times_fs,
+        cells: result.cells,
+        temperature_K: config.temperature,
+      });
   return result;
 }

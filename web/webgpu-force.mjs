@@ -15,7 +15,7 @@ import {
   attn0BwdWGSL, attn0FwdWGSL, attn0PairBwdWGSL, attn0PairFwdWGSL, attnBwdWGSL, pairTablesWGSL, attnFwdLoWGSL, attnFwdWGSL, attnOffsets,
   headsBwd2DWGSL, headsBwdWGSL, headsFwd2DWGSL, headsFwdWGSL, postBwd2DWGSL, postBwd2x4WGSL, postBwd4x8WGSL, postBwdWGSL,
   postFwd2DWGSL, postFwd2x4WGSL, postFwd4x8WGSL, postFwdWGSL, harmonicsWGSL, lrFinishWGSL, lrPrepWGSL, lrSg4WGSL,
-  lrSumWGSL, lrSymWGSL, lrTile8WGSL, lrWGSL,
+  lrSumWGSL, lrSymWGSL, lrTile8WGSL, lrWGSL, ewaldStructWGSL, ewaldForceWGSL,
   packPolyWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL, rowsCellWGSL,
   cellBoundWGSL, cellBoundVerletWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL,
   rowsVerletWGSL, rowsCellVerletWGSL, pruneVerletWGSL, slotsWGSL, assembleWGSL, mdWGSL,
@@ -114,11 +114,15 @@ function bernstein(end, n, nb) {
   return { basis, dbasis };
 }
 
-// engine._phi_table: phi(r) = V(r) - V(rc) - (1 - f) V'(rc) (r - rc), V = erf(r / sigma) / r and phi'
-function phiTable(rc, sigma, n, end) {
+// engine._phi_table: phi(r) = V(r) - V(rc) - (1 - f) V'(rc) (r - rc), V = erf(r / sigma) / r
+// (minus erf(r / (sqrt(2) * smearing)) / r for periodic Ewald real-space splitting) and phi'
+function phiTable(rc, sigma, n, end, smearing = 0) {
   const sp = Math.sqrt(Math.PI);
-  const V = (x) => (x > 0 ? erf(x / sigma) / x : 2 / (sp * sigma));
-  const dV = (x) => (x > 0 ? ((2 * x * Math.exp(-((x / sigma) ** 2))) / (sp * sigma) - erf(x / sigma)) / (x * x) : 0);
+  const sk = smearing > 0 ? smearing * Math.SQRT2 : 0;
+  const V1 = (x, s) => (x > 0 ? erf(x / s) / x : 2 / (sp * s));
+  const dV1 = (x, s) => (x > 0 ? ((2 * x * Math.exp(-((x / s) ** 2))) / (sp * s) - erf(x / s)) / (x * x) : 0);
+  const V = (x) => (sk > 0 ? V1(x, sigma) - V1(x, sk) : V1(x, sigma));
+  const dV = (x) => (sk > 0 ? dV1(x, sigma) - dV1(x, sk) : dV1(x, sigma));
   const vc = V(rc), dvc = dV(rc);
   const phi = new Float64Array(n + 1), dphi = new Float64Array(n + 1);
   for (let i = 0; i <= n; i++) {
@@ -698,6 +702,7 @@ async function buildModel(key) {
     cellBound: cellBoundWGSL(), cellBoundVerlet: cellBoundVerletWGSL(),
     cellCount: cellCountWGSL(), cellScan: cellScanWGSL(), cellScatter: cellScatterWGSL(),
     slots: slotsWGSL(gc), assemble: assembleWGSL(), mdA: mdWGSL('A', VERLET_SKIN), mdB: mdWGSL('B', VERLET_SKIN),
+    ewaldStruct: ewaldStructWGSL(KE), ewaldForce: ewaldForceWGSL(KE),
   }).map(async ([name, src]) => { pipes[name] = await compile(device, src, name); }));
   const pt = new Float32Array(zm * zm * ps);
   {
@@ -833,18 +838,79 @@ function parsePeriodicCell(cell, minHalfRequired) {
       fa * a[2] + fb * b[2] + fc * c[2],
     ];
   };
-  return { a, b, c, aHi, aLo, bHi, bLo, cHi, cLo, invA, invB, invC, minHalfSpan, mic, fracWrap,
+  return { a, b, c, vol, maxEdge: Math.max(Math.hypot(...a), Math.hypot(...b), Math.hypot(...c)),
+    aHi, aLo, bHi, bLo, cHi, cLo, invA, invB, invC, minHalfSpan, mic, fracWrap,
+    scaleCell: (s) => [a.map((v) => v * s), b.map((v) => v * s), c.map((v) => v * s)],
     key: [...a, ...b, ...c].map((v) => v.toFixed(6)).join(',') };
 }
 
-async function getPbcBundle(model, pbc) {
-  if (model.pbcCache.has(pbc.key)) return model.pbcCache.get(pbc.key);
+function packPbcState(pbc, { barostat = null, scaleMin = 0.90, scaleMax = 1.25 } = {}) {
+  const f = new Float32Array(84);
+  f.set(pbc.aHi, 0);  f.set(pbc.aLo, 4);
+  f.set(pbc.bHi, 8);  f.set(pbc.bLo, 12);
+  f.set(pbc.cHi, 16); f.set(pbc.cLo, 20);
+  f.set(pbc.invA, 24); f.set(pbc.invB, 28); f.set(pbc.invC, 32);
+  f.set([1.0, 0.0, pbc.vol, 1.0], 36);
+  f.set(pbc.aHi, 40); f.set(pbc.aLo, 44);
+  f.set(pbc.bHi, 48); f.set(pbc.bLo, 52);
+  f.set(pbc.cHi, 56); f.set(pbc.cLo, 60);
+  f.set(pbc.invA, 64); f.set(pbc.invB, 68); f.set(pbc.invC, 72);
+  const BAR_TO_EV_A3 = 6.241509074e-7;
+  const KB_EV_K = 8.617333262e-5;
+  const p0 = (barostat?.pressure_bar ?? 1) * BAR_TO_EV_A3;
+  const kT = KB_EV_K * (barostat?.temperature_K ?? 300);
+  const beta = (barostat?.compressibility_per_bar ?? 4.5e-5) / BAR_TO_EV_A3;
+  const dtFs = barostat?.timestep_fs ?? 1;
+  const tauFs = Math.max(50, barostat?.tau_p_fs ?? 1000);
+  f.set([pbc.vol, p0, kT, (beta * dtFs) / tauFs], 76);
+  f.set([scaleMin, scaleMax, 2.2 * pbc.maxEdge, barostat ? 1.0 : 0.0], 80);
+  return f;
+}
+
+function buildEwaldKvecs(pbc, eta, spacing, minCellScale = 1) {
+  const twoPi = 2 * Math.PI;
+  const recA = pbc.invA.map((v) => v * twoPi);
+  const recB = pbc.invB.map((v) => v * twoPi);
+  const recC = pbc.invC.map((v) => v * twoPi);
+  const na = Math.max(1, Math.ceil(Math.hypot(...pbc.a) / spacing));
+  const nb = Math.max(1, Math.ceil(Math.hypot(...pbc.b) / spacing));
+  const nc = Math.max(1, Math.ceil(Math.hypot(...pbc.c) / spacing));
+  const loA = -Math.floor(na / 2), hiA = Math.floor((na - 1) / 2);
+  const loB = -Math.floor(nb / 2), hiB = Math.floor((nb - 1) / 2);
+  const loC = -Math.floor(nc / 2), hiC = Math.floor((nc - 1) / 2);
+  const etaMin2 = (eta * Math.min(1, minCellScale)) ** 2;
+  const out = [];
+  for (let ma = loA; ma <= hiA; ma++) {
+    for (let mb = loB; mb <= hiB; mb++) {
+      for (let mc = loC; mc <= hiC; mc++) {
+        if (ma === 0 && mb === 0 && mc === 0) continue;
+        const hasNeg = -ma >= loA && -ma <= hiA && -mb >= loB && -mb <= hiB && -mc >= loC && -mc <= hiC;
+        if (hasNeg && !(ma > 0 || (ma === 0 && mb > 0) || (ma === 0 && mb === 0 && mc > 0))) continue;
+        const kx = ma * recA[0] + mb * recB[0] + mc * recC[0];
+        const ky = ma * recA[1] + mb * recB[1] + mc * recC[1];
+        const kz = ma * recA[2] + mb * recB[2] + mc * recC[2];
+        const k2 = kx * kx + ky * ky + kz * kz;
+        if (0.5 * etaMin2 * k2 > 13.5) continue;
+        out.push(kx, ky, kz, hasNeg ? 2.0 : 1.0);
+      }
+    }
+  }
+  return new Float32Array(out);
+}
+
+async function getPbcBundle(model, pbc, minCellScale = 1) {
+  const rawCap = pbc.minHalfSpan * minCellScale * 0.985;
+  const rcLrEff = minCellScale < 1
+    ? Math.min(model.rcLr, Math.floor(rawCap * 20) / 20)
+    : Math.min(model.rcLr, rawCap);
   const { device, W, rc, d } = model;
-  const rcLrEff = Math.min(model.rcLr, pbc.minHalfSpan * 0.985);
   const sigma = W.num('electrostatic_energy_scale');
   const elec = sigma !== 0, disp = W.num('dispersion_energy_scale') !== 0;
-  const phi = phiTable(rcLrEff, elec ? sigma : 1, PAIR_INTERVALS, rcLrEff);
-  const phiGpu = phiTable(rcLrEff, elec ? sigma : 1, GPU_PHI_INTERVALS, rcLrEff);
+  const ewaldEta = elec ? rcLrEff / 3.85 : 0;
+  const cacheKey = rcLrEff.toFixed(6) + ':' + ewaldEta.toFixed(6);
+  if (model.pbcCache.has(cacheKey)) return model.pbcCache.get(cacheKey);
+  const phi = phiTable(rcLrEff, elec ? sigma : 1, PAIR_INTERVALS, rcLrEff, ewaldEta);
+  const phiGpu = phiTable(rcLrEff, elec ? sigma : 1, GPU_PHI_INTERVALS, rcLrEff, ewaldEta);
   const phiNodes = new Float32Array(4 * GPU_PHI_INTERVALS);
   const hp = phiGpu.spacing;
   for (let i = 0; i < GPU_PHI_INTERVALS; i++) {
@@ -857,20 +923,22 @@ async function getPbcBundle(model, pbc) {
   const lc = {
     ke: KE, hartree: HARTREE, bohr: BOHR, rcLr: rcLrEff, rTab: rcLrEff, phs: phiGpu.spacing,
     intervals: GPU_PHI_INTERVALS, dstart, dcut: rcLrEff, dstartEff: dstart,
-    fs, gsc, gamma: GAMMA_FIT, elec, disp, pbc,
+    fs, gsc, gamma: GAMMA_FIT, elec, disp, pbc: true,
   };
   const sa = W.shape('nlh/a');
   const zm = sa[0], nk = sa[2], ps = Math.ceil((1 + 2 * nk) / 4) * 4;
   const gc = { rc, skin: VERLET_SKIN, invNc: Math.fround(1 / W.num('avg_num_neighbors')),
-    w0: W.num('pair_floor_width'), ke: KE, nk, zm, ps, sgs: d.M + 2, pbc };
+    w0: W.num('pair_floor_width'), ke: KE, nk, zm, ps, sgs: d.M + 2, pbc: true };
   const pbcPipes = {};
   await Promise.all([
     ['lr', lrWGSL(lc)], ['lrSg4', lrSg4WGSL(lc)],
     ['rows', rowsWGSL(gc)], ['rowsVerlet', rowsVerletWGSL(gc)],
     ['pruneVerlet', pruneVerletWGSL(gc)], ['slots', slotsWGSL(gc)],
+    ['assemble', assembleWGSL(true)],
+    ['mdA', mdWGSL('A', VERLET_SKIN, true)], ['mdB', mdWGSL('B', VERLET_SKIN, true)],
   ].map(async ([name, src]) => { pbcPipes[name] = await compile(device, src, name + ' (pbc)'); }));
-  const bundle = { pipes: pbcPipes, phiNodes: upload(device, phiNodes), phi, rcLrEff, dstart };
-  model.pbcCache.set(pbc.key, bundle);
+  const bundle = { pipes: pbcPipes, phiNodes: upload(device, phiNodes), phi, rcLrEff, dstart, ewaldEta };
+  model.pbcCache.set(cacheKey, bundle);
   return bundle;
 }
 
@@ -878,8 +946,11 @@ async function getPbcBundle(model, pbc) {
 // GPU buffers. Throws when WebGPU cannot serve the model.
 export async function createWebGPUEvaluator(key, species, charge = 0, unpaired = 0, evalOptions = {}) {
   const model = await loadWebGPUModel(key);
-  const pbc = parsePeriodicCell(evalOptions?.cell ?? null, model.rc + VERLET_SKIN * 0.52);
-  const pbcBundle = pbc ? await getPbcBundle(model, pbc) : null;
+  const minCellScale = evalOptions?.barostat
+    ? Math.max(0.86, Math.min(0.95, evalOptions.minCellScale ?? 0.92))
+    : 1;
+  const pbc = parsePeriodicCell(evalOptions?.cell ?? null, (model.rc + VERLET_SKIN * 0.52) / minCellScale);
+  const pbcBundle = pbc ? await getPbcBundle(model, pbc, minCellScale) : null;
   const { device, pipes, d, F, M, NH, L, layers, useF16 } = model;
   const n = species.length;
   const z = Int32Array.from(species);
@@ -940,6 +1011,25 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     XE: keep(upload(device, XE)), EL: keep(upload(device, Uint32Array.from({ length: 2 * n }, (_, k) => (k % 2 ? elem[k >> 1] : elem[k >> 1] * NT)))),
     PT0: keep(zeros(device, pairs ? NT * NT * (d.nodes - 1) * NH * 8 : 4)),
     U0: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
+    ...(pbc ? (() => {
+      const kvecs = model.lr.elec
+        ? buildEwaldKvecs(pbc, pbcBundle.ewaldEta, 0.77 * pbcBundle.ewaldEta, minCellScale)
+        : new Float32Array(0);
+      const nk = kvecs.length >> 2;
+      const eu = new ArrayBuffer(32);
+      new Uint32Array(eu, 0, 4).set([n, nk, 0, 0]);
+      new Float32Array(eu, 16, 4).set([pbcBundle.ewaldEta || 1, charge, 0, 0]);
+      return {
+        PBCS: keep(upload(device, packPbcState(pbc, { scaleMin: minCellScale }))),
+        VIR: keep(zeros(device, n)),
+        ewaldNk: nk,
+        ...(nk > 0 ? {
+          EU: keep(upload(device, new Uint32Array(eu), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
+          KVEC: keep(upload(device, kvecs)),
+          KSF: keep(zeros(device, 4 * nk)),
+        } : {}),
+      };
+    })() : {}),
   };
   // GPU 3D spatial cell list buffers for medium/large N (replaces O(N^2) rows with O(N))
   const MAX_CELLS = 16384;
@@ -983,8 +1073,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     U: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
   }));
   const hoRead = keep(device.createBuffer({ size: Math.max(16, 16 * n), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
-  // FE [n 4] | ST [8]: one read per evaluation
-  const feRead = keep(device.createBuffer({ size: 16 * n + 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
+  // FE [n 4] | ST [8] (| VIR [n] under PBC): one read per evaluation
+  const feRead = keep(device.createBuffer({ size: 16 * n + 32 + (pbc ? 4 * n : 0), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
   // the per-element energy offsets (float64, constant)
   let offsetSum = 0;
   for (let i = 0; i < n; i++) offsetSum += model.perElement.offset[z[i]];
@@ -1119,6 +1209,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       ? (n >= 48 ? effPipes.lrSg4 : effPipes.lr)
       : (n >= 1024 ? pipes.lrTile8 : n >= 48 ? pipes.lrSg4 : pipes.lr);
     const lrDims = !pbc && n >= 1024 ? grid(16) : n >= 48 ? grid(4) : undefined;
+    const kGrid = (kItems) => { const w = Math.ceil(kItems / 4); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
     const l = useLrSym ? [
       [pipes.lrPrep, bg(pipes.lrPrep, [buf.LU, buf.HO, buf.PA, buf.QA]), one],
       [pipes.lrSym, bg(pipes.lrSym, [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRP]), [Math.min(nPairsLr, 65535), Math.ceil(nPairsLr / 65535)]],
@@ -1126,7 +1217,11 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       [pipes.lrFinish, bg(pipes.lrFinish, [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH]), one],
     ] : [
       [pipes.lrPrep, bg(pipes.lrPrep, [buf.LU, buf.HO, buf.PA, buf.QA]), one],
-      [lrPipe, bg(lrPipe, [buf.LU, buf.POS, buf.QA, effPhi, buf.LRO]), lrDims],
+      [lrPipe, bg(lrPipe, pbc ? [buf.LU, buf.POS, buf.QA, effPhi, buf.LRO, buf.PBCS, buf.VIR] : [buf.LU, buf.POS, buf.QA, effPhi, buf.LRO]), lrDims],
+      ...(pbc && buf.ewaldNk > 0 ? [
+        [pipes.ewaldStruct, bg(pipes.ewaldStruct, [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF]), kGrid(buf.ewaldNk)],
+        [pipes.ewaldForce, bg(pipes.ewaldForce, [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.KSF, buf.PBCS, buf.LRO, buf.VIR]), grid(4)],
+      ] : []),
       [pipes.lrFinish, bg(pipes.lrFinish, [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH]), one],
     ];
     // the rows and pair geometry before the model, the force sums after it
@@ -1136,7 +1231,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       [pipes.cellScan, bg(pipes.cellScan, [cell.META, cell.CNT, cell.OFF, cell.CUR]), one],
       [pipes.cellScatter, bg(pipes.cellScatter, [cell.U, buf.POS, buf.XL, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S, cell.XL_S]), wide(n)],
       [pipes.rowsCell, bg(pipes.rowsCell, [per[0].U, cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S, cell.XL_S, IDX, buf.ST]), wide(n)],
-    ] : [[effPipes.rows, bg(effPipes.rows, [per[0].U, buf.POS, buf.XL, IDX, buf.ST]), wide(n)]];
+    ] : [[effPipes.rows, bg(effPipes.rows, pbc ? [per[0].U, buf.POS, buf.XL, IDX, buf.ST, buf.PBCS] : [per[0].U, buf.POS, buf.XL, IDX, buf.ST]), wide(n)]];
     const mdRowPass = cell ? [
       [pipes.cellBoundVerlet, bg(pipes.cellBoundVerlet, [cell.U, buf.POS, cell.META, cell.CNT, buf.ST]), one],
       [pipes.cellCount, bg(pipes.cellCount, [cell.U, buf.POS, cell.META, cell.CNT, cell.CID]), wide(n)],
@@ -1145,12 +1240,12 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       [pipes.rowsCellVerlet, bg(pipes.rowsCellVerlet, [buf.VU, cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S, cell.XL_S, buf.POS_REF, buf.XL_REF, IDX_V]), wide(n)],
       [pipes.pruneVerlet, bg(pipes.pruneVerlet, [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST]), wide(n)],
     ] : [
-      [effPipes.rowsVerlet, bg(effPipes.rowsVerlet, [buf.VU, buf.POS, buf.XL, buf.POS_REF, buf.XL_REF, IDX_V, buf.ST]), wide(n)],
-      [effPipes.pruneVerlet, bg(effPipes.pruneVerlet, [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST]), wide(n)],
+      [effPipes.rowsVerlet, bg(effPipes.rowsVerlet, pbc ? [buf.VU, buf.POS, buf.XL, buf.POS_REF, buf.XL_REF, IDX_V, buf.ST, buf.PBCS] : [buf.VU, buf.POS, buf.XL, buf.POS_REF, buf.XL_REF, IDX_V, buf.ST]), wide(n)],
+      [effPipes.pruneVerlet, bg(effPipes.pruneVerlet, pbc ? [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST, buf.PBCS] : [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST]), wide(n)],
     ];
-    const slots = [effPipes.slots, bg(effPipes.slots, [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT]),
+    const slots = [effPipes.slots, bg(effPipes.slots, pbc ? [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT, buf.PBCS] : [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT]),
       wide(n * K)];
-    const sums = [pipes.assemble, bg(pipes.assemble, [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST]),
+    const sums = [effPipes.assemble, bg(effPipes.assemble, pbc ? [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST, buf.VIR] : [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST]),
       wide(n)];
     return {
       f, b, l, all: [...f, ...l, ...b],
@@ -1622,6 +1717,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (!IDX) rows(x);
       if (debug) { if (perm) applyOrder(null); }
       else if (!perm && n >= 64) applyOrder(mortonOrder(x));
+      if (pbc) device.queue.writeBuffer(buf.PBCS, 0, packPbcState(pbc, { scaleMin: minCellScale }));
       putPositions(x, pbc ? [0, 0, 0] : centroid(x), Boolean(pbc));
       let data;
       for (;;) {
@@ -1629,6 +1725,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         encode(groups.gpu, null, (enc) => {
           enc.copyBufferToBuffer(buf.FE, 0, feRead, 0, 16 * n);
           enc.copyBufferToBuffer(buf.ST, 0, feRead, 16 * n, 32);
+          if (pbc) enc.copyBufferToBuffer(buf.VIR, 0, feRead, 16 * n + 32, 4 * n);
         });
         t.push(performance.now());
         await feRead.mapAsync(GPUMapMode.READ);
@@ -1649,11 +1746,18 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         energy += fe[4 * i + 3];
         for (let a = 0; a < 3; a++) forces[3 * oi + a] = fe[4 * i + a];
       }
+      let virial;
+      if (pbc) {
+        const vr = new Float32Array(data, 16 * n + 32, n);
+        let vsum = 0;
+        for (let i = 0; i < n; i++) vsum += vr[i];
+        virial = vsum;
+      }
       t.push(performance.now());
       let host = t[1] - t[0], wait = 0;
       for (let k = 1; k + 1 < t.length; k += 2) { wait += t[k + 1] - t[k]; host += t[k + 2] - t[k + 1]; }
       evaluate.timing = { host, wait, total: t[t.length - 1] - t[0] };
-      if (!debug) return { energy, forces };
+      if (!debug) return { energy, forces, ...(pbc ? { virial, virial_pressure_bar: (-virial / (3 * pbc.vol)) * 1602176.634 } : {}) };
       // the energy's parts and the long range's inputs, read again (checks)
       const ho = await readBack(buf.HO, 4 * n), lro = await readBack(buf.LRO, 8 * n);
       const sl = await readBack(SLOT, n * K * 8), ix = new Int32Array((await readBack(IDX, 2 * n * K + n)).buffer);
@@ -1695,8 +1799,15 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (options.mdRows) sizeRows(options.mdRows, 1);
       else if (K < rowWidth(most, MD_HEADROOM)) sizeRows(most, MD_HEADROOM);
       if (n >= 64) applyOrder(mortonOrder(x0));
-      const c = centroid(x0);
+      const c = pbc ? [0, 0, 0] : centroid(x0);
       putPositions(x0, c);
+      if (pbc) {
+        device.queue.writeBuffer(buf.PBCS, 0, packPbcState(pbc, {
+          barostat: run.barostat ?? null,
+          scaleMin: minCellScale,
+          scaleMax: 1.25,
+        }));
+      }
       const v4 = new Float32Array(4 * n), am = new Float32Array(4 * n), amU = new Uint32Array(am.buffer);
       let massSum = 0;
       for (let i = 0; i < n; i++) {
@@ -1713,13 +1824,22 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       new Float32Array(mu, 16, 4).set([0.5 * run.dt, run.decay, run.noiseScale, 1 / massSum]);
       device.queue.writeBuffer(buf.MU, 0, mu);
       clearStatus(from);
+      if (pbc) {
+        const oneBits = new Uint32Array(new Float32Array([1.0]).buffer)[0];
+        device.queue.writeBuffer(buf.ST, 20, new Uint32Array([oneBits, 0, 0]));
+      }
       const group = (pipe, entries) => device.createBindGroup({
         layout: pipe.getBindGroupLayout(0),
         entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
       });
-      const stepA = [pipes.mdA, group(pipes.mdA, [[0, buf.MU], [1, buf.POS], [2, buf.XL], [3, buf.V], [4, buf.FE],
-        [5, buf.AM], [6, buf.ST], [7, buf.POS_REF], [8, buf.XL_REF]]), [1, 1]];
-      const stepB = [pipes.mdB, group(pipes.mdB, [[0, buf.MU], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST]]), [1, 1]];
+      const mdAPipe = pbc ? pbcBundle.pipes.mdA : pipes.mdA;
+      const mdBPipe = pbc ? pbcBundle.pipes.mdB : pipes.mdB;
+      const stepA = [mdAPipe, group(mdAPipe, pbc
+        ? [[0, buf.MU], [1, buf.POS], [2, buf.XL], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST], [7, buf.POS_REF], [8, buf.XL_REF], [9, buf.PBCS]]
+        : [[0, buf.MU], [1, buf.POS], [2, buf.XL], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST], [7, buf.POS_REF], [8, buf.XL_REF]]), [1, 1]];
+      const stepB = [mdBPipe, group(mdBPipe, pbc
+        ? [[0, buf.MU], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST], [7, buf.VIR], [8, buf.PBCS]]
+        : [[0, buf.MU], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST]]), [1, 1]];
       const frameBytes = 64 * n + 32;
       const kept = (s) => s > from && (s === to || run.record(s));
       // interactive UI runs use ~28 ms submissions (~35 Hz live preview); headless batches use ~50 ms
@@ -1800,12 +1920,18 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
             }
           }
           if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
-          last = { step: b.frames[f], x: xs, v: vs, energy, forces: fs };
+          const stF = new Float32Array(data, so, 8);
+          const cellScale = pbc ? (stF[5] + stF[6] || 1) : 1;
+          const frameCell = pbc ? pbc.scaleCell(cellScale) : undefined;
+          const pressureBar = pbc ? stF[7] : undefined;
+          last = { step: b.frames[f], x: xs, v: vs, energy, forces: fs, ...(frameCell ? { cell: frameCell, pressure_bar: pressureBar } : {}) };
           lastStep = last.step;
           lastPos = xs;
-          onFrame(last.step, xs, vs, energy, new Float32Array(data, so + 12, 1)[0]);
+          onFrame(last.step, xs, vs, energy, stF[3], frameCell, pressureBar);
         }
         if (!fault && b.preview) {
+          const stEndF = new Float32Array(data, b.frames.length * frameBytes, 8);
+          const prevCell = pbc ? pbc.scaleCell(stEndF[5] + stEndF[6] || 1) : undefined;
           const hi = new Float32Array(data, b.frames.length * frameBytes + 32, 4 * n);
           const xp = new Float64Array(3 * n);
           for (let i = 0; i < n; i++) {
@@ -1814,7 +1940,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           }
           lastStep = b.end;
           lastPos = xp;
-          if (!b.frames.length) onProgress(b.end, xp);
+          if (!b.frames.length) onProgress(b.end, xp, false, prevCell);
         }
         if (fault) {
           // void from the faulty step on: the submission in flight ends first

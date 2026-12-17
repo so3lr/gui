@@ -1,10 +1,46 @@
 import {secondaryClasses as classes} from './secondary.mjs';
 const svgNS = 'http://www.w3.org/2000/svg';
+
+// Ambient liquid water X-ray diffraction g_OO(r) at 295 K (APS sector 11-ID-C, Q_max = 20.8 Å^-1),
+// L. B. Skinner et al., J. Chem. Phys. 138, 074506 (2013): r = 2.00..8.00 Å in 0.05 Å steps.
+const SKINNER_2013_GOO = {
+  r0: 2.0,
+  dr: 0.05,
+  g: [
+    0.0835, 0.1104, 0.1243, 0.1203, 0.1101, 0.1086, 0.1153, 0.1150, 0.1013, 0.1066,
+    0.2048, 0.4719, 0.9279, 1.5022, 2.0548, 2.4402, 2.5752, 2.4685, 2.2020, 1.8808,
+    1.5855, 1.3518, 1.1794, 1.0540, 0.9644, 0.9046, 0.8692, 0.8510, 0.8423, 0.8386,
+    0.8394, 0.8461, 0.8589, 0.8759, 0.8945, 0.9129, 0.9308, 0.9492, 0.9683, 0.9876,
+    1.0062, 1.0234, 1.0393, 1.0546, 1.0696, 1.0838, 1.0961, 1.1057, 1.1121, 1.1156,
+    1.1168, 1.1163, 1.1140, 1.1097, 1.1027, 1.0927, 1.0796, 1.0641, 1.0474, 1.0307,
+    1.0147, 0.9993, 0.9838, 0.9677, 0.9511, 0.9349, 0.9202, 0.9075, 0.8973, 0.8894,
+    0.8840, 0.8813, 0.8812, 0.8834, 0.8875, 0.8931, 0.9003, 0.9092, 0.9197, 0.9315,
+    0.9436, 0.9557, 0.9680, 0.9807, 0.9939, 1.0069, 1.0184, 1.0276, 1.0347, 1.0409,
+    1.0473, 1.0539, 1.0596, 1.0632, 1.0641, 1.0629, 1.0612, 1.0597, 1.0585, 1.0566,
+    1.0532, 1.0482, 1.0422, 1.0360, 1.0302, 1.0246, 1.0189, 1.0130, 1.0071, 1.0015,
+    0.9966, 0.9924, 0.9889, 0.9860, 0.9837, 0.9818, 0.9802, 0.9789, 0.9780, 0.9777,
+    0.9779,
+  ],
+};
+
 function element(tag,cls,text) {
   const el=document.createElement(tag);
   if(cls)el.className=cls;
   if(text!==undefined)el.textContent=text;
   return el;
+}
+function refLink(label, href, title) {
+  const a = element('a', 'pa-ref', label + ' ↗');
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  if (title) a.title = title;
+  return a;
+}
+function subtitle(...parts) {
+  const p = element('p', 'pa-sub');
+  p.append(...parts.map((part) => (typeof part === 'string' ? document.createTextNode(part) : part)));
+  return p;
 }
 function vector(tag,attributes,text) {
   const el=document.createElementNS(svgNS,tag);
@@ -21,10 +57,10 @@ function timeAxis(result,n) {
   if(valid(result.times_fs)){
     const span=result.times_fs.at(-1)-result.times_fs[0];
     const scale=span>=1e6?1e6:span>=1000?1000:1;
-    return {x:result.times_fs.map(v=>v/scale),label:'Time',unit:scale===1e6?'ns':scale===1000?'ps':'fs'};
+    return {x:result.times_fs.map(v=>v/scale),scale,label:'Time',unit:scale===1e6?'ns':scale===1000?'ps':'fs'};
   }
-  if(valid(result.frame_steps))return {x:result.frame_steps,label:'Step',unit:''};
-  return {x:Array.from({length:n},(_,i)=>i+1),label:'Frame',unit:''};
+  if(valid(result.frame_steps))return {x:result.frame_steps,scale:1,label:'Step',unit:''};
+  return {x:Array.from({length:n},(_,i)=>i+1),scale:1,label:'Frame',unit:''};
 }
 function cellVolumes(result){
   return result.volumes_A3??result.analysis?.cell_volumes??result.cells?.map(([[a,b,c],[d,e,f],[g,h,i]])=>
@@ -37,7 +73,57 @@ function closest(xs,target) {
   return lo>0&&target-xs[lo-1]<xs[lo]-target?lo-1:lo;
 }
 
-function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,step=false,small=false}) {
+function niceScale(min, max, { zero = false, divs = 3, minSpan = 1e-3 } = {}) {
+  const lo0 = zero ? 0 : min;
+  const hi0 = Math.max(lo0 + minSpan, max);
+  const span = Math.max(hi0 - lo0, Math.abs(hi0) * 1e-6, minSpan);
+  const power = 10 ** Math.floor(Math.log10(span / divs));
+  const increment = ([1, 2, 2.5, 5, 10].find((m) => m * power >= span / divs) ?? 10) * power;
+  const low = zero ? 0 : Math.floor(lo0 / increment) * increment;
+  const high = Math.max(low + increment, Math.ceil(hi0 / increment) * increment);
+  const count = Math.min(10, Math.max(2, Math.round((high - low) / increment) + 1));
+  const ticks = Array.from({ length: count }, (_, i) => Number((low + i * increment).toPrecision(10)));
+  return { range: [low, ticks.at(-1)], ticks };
+}
+
+function logScale(minPos, maxPos) {
+  const loVal = Math.max(1e-6, minPos);
+  const hiVal = Math.max(loVal * 1.5, maxPos);
+  let eMin = Math.floor(Math.log10(loVal) + 1e-6);
+  let eMax = Math.ceil(Math.log10(hiVal) - 1e-6);
+  if (eMax <= eMin) eMax = eMin + 1;
+  const step = eMax - eMin > 5 ? 2 : 1;
+  if (step === 2 && (eMax - eMin) % 2 === 1) eMax += 1;
+  const ticks = [];
+  for (let e = eMin; e <= eMax; e += step) ticks.push(Number((10 ** e).toPrecision(6)));
+  const minor = [];
+  if (eMax - eMin <= 5) {
+    for (let e = eMin; e < eMax; e++) {
+      for (const m of [2, 5]) minor.push(Number((m * 10 ** e).toPrecision(6)));
+    }
+  }
+  return { range: [10 ** eMin, 10 ** eMax], ticks, minor };
+}
+
+function formatLogTick(v) {
+  if (v >= 1e4 || v < 1e-3) {
+    const e = Math.round(Math.log10(v));
+    const sup = String(e).replace('-', '⁻').replace(/\d/g, (d) => '⁰¹²³⁴⁵⁶⁷⁸⁹'[d]);
+    return '10' + sup;
+  }
+  return Number(v.toPrecision(4)).toString();
+}
+
+function sampleAt(xs, ys, x) {
+  if (!xs?.length || !ys?.length || x < xs[0] - 1e-6 || x > xs.at(-1) + 1e-6) return null;
+  if (xs.length === 2) {
+    const t = (x - xs[0]) / (xs[1] - xs[0] || 1);
+    return ys[0] + Math.max(0, Math.min(1, t)) * (ys[1] - ys[0]);
+  }
+  return ys[closest(xs, x)];
+}
+
+function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,step=false,small=false}) {
   const xs=axis.x,n=xs.length,lo=xs[0],hi=xs.at(-1);
   const svg=vector('svg',{class:'pa-chart',role:'slider',tabindex:0,'aria-label':name+' · choose a trajectory frame',
     'aria-valuemin':1,'aria-valuemax':n,'aria-keyshortcuts':'ArrowLeft ArrowRight Home End'});
@@ -65,6 +151,12 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,step=fals
     width=Math.max(150,Math.floor(host.clientWidth));end=width-12;
     svg.setAttribute('viewBox','0 0 '+width+' '+height);
     svg.replaceChildren();points=[];
+    if(Number.isFinite(eqEnd) && eqEnd>lo && eqEnd<hi){
+      const xEq=px(eqEnd);
+      const band=vector('rect',{x:start,y:top,width:Math.max(0,xEq-start),height:bottom-top,fill:'#94a3b8','fill-opacity':0.10});
+      band.append(vector('title',{},'Initial 25% equilibration discarded from ensemble averages'));
+      svg.append(band,vector('line',{x1:xEq,y1:top,x2:xEq,y2:bottom,stroke:'#8b95a5','stroke-width':1.1,'stroke-dasharray':'3 3'}));
+    }
     for(const tick of yTicks) {
       const y=py(tick);
       svg.append(vector('line',{x1:start,y1:y,x2:end,y2:y,class:'pa-grid'}),
@@ -72,7 +164,7 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,step=fals
     }
     if(Number.isFinite(reference)){
       const guide=vector('line',{x1:start,y1:py(reference),x2:end,y2:py(reference),class:'pa-reference'});
-      guide.append(vector('title',{},'Target '+numeric(reference)+' K'));svg.append(guide);
+      guide.append(vector('title',{},'Target '+numeric(reference)));svg.append(guide);
     }
     let ticks=width<330?[lo,(lo+hi)/2,hi]:[lo,lo+(hi-lo)*0.25,(lo+hi)/2,lo+(hi-lo)*0.75,hi];
     if(!axis.unit)ticks=[...new Set(ticks.map(Math.round))];
@@ -124,6 +216,216 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,step=fals
   return {move,render,dispose:()=>resize.disconnect()};
 }
 
+// Static/hoverable equilibrium curve & distribution chart (supports both linear and log10 axes + shaded fit bands).
+function curveChart(host, {
+  xRange, xTicks, xMinorTicks = [], yRange, yTicks, yMinorTicks = [], xLabel, yLabel = '',
+  logX = false, logY = false, shadeX = null,
+  series, hGuides = [], vGuides = [], markers = [], small = false, onHover,
+}) {
+  const [lo, hi] = xRange;
+  const logLoX = logX ? Math.log10(Math.max(1e-9, lo)) : 0;
+  const logHiX = logX ? Math.log10(Math.max(1e-8, hi)) : 1;
+  const logLoY = logY ? Math.log10(Math.max(1e-9, yRange[0])) : 0;
+  const logHiY = logY ? Math.log10(Math.max(1e-8, yRange[1])) : 1;
+  const svg = vector('svg', { class: 'pa-chart pa-static-chart', 'aria-label': xLabel });
+  host.append(svg);
+  let width = 0, end = 0, hoverLine = null, hoverDots = [];
+  const height = small ? 166 : 204, top = 12, bottom = height - 38;
+  const fmtY = logY ? formatLogTick : (t) => Number(t.toPrecision(6)).toString();
+  const fmtX = logX ? formatLogTick : (t) => numeric(t, 2);
+  const start = Math.max(32, Math.max(...yTicks.map((t) => fmtY(t).length)) * 7.3 + 11);
+  const px = (v) => logX
+    ? start + ((Math.log10(Math.max(1e-12, v)) - logLoX) / (logHiX - logLoX || 1)) * (end - start)
+    : start + ((v - lo) / (hi - lo || 1)) * (end - start);
+  const py = (v) => logY
+    ? bottom - ((Math.log10(Math.max(1e-12, v)) - logLoY) / (logHiY - logLoY || 1)) * (bottom - top)
+    : bottom - ((v - yRange[0]) / (yRange[1] - yRange[0] || 1)) * (bottom - top);
+
+  function render() {
+    width = Math.max(160, Math.floor(host.clientWidth));
+    end = width - 12;
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.replaceChildren();
+    hoverDots = [];
+
+    const clipId = 'pa-clip-' + Math.random().toString(36).slice(2, 9);
+    const defs = vector('defs', {});
+    const clip = vector('clipPath', { id: clipId });
+    clip.append(vector('rect', { x: start, y: top - 2, width: Math.max(1, end - start), height: bottom - top + 4 }));
+    defs.append(clip);
+    svg.append(defs);
+
+    if (shadeX && shadeX.visible !== false && shadeX.x1 > shadeX.x0) {
+      const sx0 = Math.max(start, px(Math.max(lo, shadeX.x0)));
+      const sx1 = Math.min(end, px(Math.min(hi, shadeX.x1)));
+      if (sx1 > sx0) {
+        const band = vector('rect', {
+          x: sx0, y: top, width: sx1 - sx0, height: bottom - top,
+          fill: shadeX.color ?? '#1f6f8b', 'fill-opacity': shadeX.opacity ?? 0.08,
+        });
+        if (shadeX.label) band.append(vector('title', {}, shadeX.label));
+        svg.append(band);
+      }
+    }
+
+    for (const mt of yMinorTicks) {
+      if (mt <= yRange[0] || mt >= yRange[1]) continue;
+      const y = py(mt);
+      svg.append(vector('line', { x1: start, y1: y, x2: end, y2: y, class: 'pa-grid-minor' }));
+    }
+    for (const mt of xMinorTicks) {
+      if (mt <= lo || mt >= hi) continue;
+      const x = px(mt);
+      svg.append(vector('line', { x1: x, y1: top, x2: x, y2: bottom, class: 'pa-grid-minor' }));
+    }
+    if (logX && xTicks?.length) {
+      for (const xt of xTicks) {
+        if (xt < lo - 1e-9 || xt > hi + 1e-9) continue;
+        const x = px(xt);
+        svg.append(vector('line', { x1: x, y1: top, x2: x, y2: bottom, class: 'pa-grid' }));
+      }
+    }
+    for (const tick of yTicks) {
+      const y = py(tick);
+      svg.append(
+        vector('line', { x1: start, y1: y, x2: end, y2: y, class: 'pa-grid' }),
+        vector('text', { x: start - 6, y: y + 4, 'text-anchor': 'end' }, fmtY(tick)),
+      );
+    }
+    for (const g of hGuides) {
+      if (g.y < yRange[0] || g.y > yRange[1]) continue;
+      const line = vector('line', {
+        x1: start, y1: py(g.y), x2: end, y2: py(g.y),
+        stroke: g.color ?? '#8b93a1', 'stroke-width': 1.1, 'stroke-dasharray': g.dash ?? '3 3', opacity: 0.85,
+      });
+      if (g.label) line.append(vector('title', {}, g.label));
+      svg.append(line);
+    }
+    for (const g of vGuides) {
+      if (g.visible === false || g.x < lo || g.x > hi) continue;
+      const x = px(g.x);
+      const hasTag = Boolean(g.tag && x > start + 24 && x < end - 24);
+      const line = vector('line', {
+        x1: x, y1: hasTag ? top + 14 : top, x2: x, y2: bottom,
+        stroke: g.color ?? '#647082', 'stroke-width': 1.15, 'stroke-dasharray': g.dash ?? '4 3', opacity: 0.85,
+      });
+      if (g.label) line.append(vector('title', {}, g.label));
+      svg.append(line);
+      if (hasTag) {
+        svg.append(vector('text', {
+          x, y: top + 9, 'text-anchor': 'middle', class: 'pa-guide-tag', fill: g.color ?? '#586273',
+        }, g.tag));
+      }
+    }
+
+    const ticks = xTicks ?? (width < 320
+      ? [lo, (lo + hi) / 2, hi]
+      : [lo, lo + (hi - lo) * 0.25, (lo + hi) / 2, lo + (hi - lo) * 0.75, hi]);
+    for (const v of ticks) {
+      if (v < lo - 1e-9 || v > hi + 1e-9) continue;
+      const pos = px(v);
+      const align = Math.abs(pos - start) < 3 ? 'start' : Math.abs(pos - end) < 3 ? 'end' : 'middle';
+      svg.append(vector('text', { x: pos, y: bottom + 18, 'text-anchor': align }, fmtX(v)));
+    }
+    svg.append(vector('text', {
+      x: (start + end) / 2, y: height - 2, 'text-anchor': 'middle', class: 'pa-axis-title',
+    }, yLabel ? `${xLabel} · ${yLabel}` : xLabel));
+
+    const plotLayer = vector('g', { 'clip-path': `url(#${clipId})` });
+    svg.append(plotLayer);
+
+    for (const s of series.filter((item) => item.visible !== false)) {
+      let d = '', firstX = null, lastX = null;
+      for (let i = 0; i < s.x.length; i++) {
+        const xv = s.x[i], yv = s.y[i];
+        if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+        if ((logX && xv <= 0) || (logY && yv <= 0)) continue;
+        const sx = numeric(px(xv), 2), sy = numeric(py(yv), 2);
+        if (firstX === null) { d += `M${sx},${sy}`; firstX = sx; }
+        else d += `L${sx},${sy}`;
+        lastX = sx;
+      }
+      if (!d) continue;
+      if (s.fill && !logY) {
+        const base = numeric(py(Math.max(0, yRange[0])), 2);
+        plotLayer.append(vector('path', {
+          d: `${d}L${lastX},${base}L${firstX},${base}Z`,
+          fill: s.color, 'fill-opacity': s.fillOpacity ?? 0.14, stroke: 'none',
+        }));
+      }
+      const attrs = {
+        d, stroke: s.color, fill: 'none', 'stroke-width': s.width ?? 1.85,
+        'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke',
+      };
+      if (s.dash) attrs['stroke-dasharray'] = s.dash;
+      plotLayer.append(vector('path', attrs));
+    }
+
+    for (const m of markers) {
+      if (!Number.isFinite(m.x) || !Number.isFinite(m.y)) continue;
+      const mx = px(m.x), my = py(m.y);
+      plotLayer.append(
+        vector('circle', { cx: mx, cy: my, r: 7, fill: m.color ?? '#32769a', 'fill-opacity': 0.2 }),
+        vector('circle', { cx: mx, cy: my, r: 4.1, fill: m.color ?? '#32769a', stroke: '#fff', 'stroke-width': 1.5 }),
+      );
+      if (m.tag && mx > start + 26 && mx < end - 26) {
+        svg.append(vector('text', {
+          x: mx, y: Math.max(top + 11, my - 9), 'text-anchor': 'middle', class: 'pa-guide-tag', fill: m.color ?? '#32769a',
+        }, m.tag));
+      }
+    }
+
+    hoverLine = vector('line', { y1: top, y2: bottom, class: 'pa-marker', visibility: 'hidden' });
+    svg.append(hoverLine);
+    for (const s of series.filter((item) => item.visible !== false && !item.noDot)) {
+      const dot = vector('circle', { r: 3.1, fill: s.color, stroke: '#fff', 'stroke-width': 1, visibility: 'hidden' });
+      hoverDots.push([dot, s]);
+      svg.append(dot);
+    }
+  }
+
+  svg.onpointermove = (e) => {
+    if (!width || !hoverLine) return;
+    const bounds = svg.getBoundingClientRect();
+    const xSvg = ((e.clientX - bounds.left) / (bounds.width || 1)) * width;
+    if (xSvg < start - 4 || xSvg > end + 4) {
+      hoverLine.setAttribute('visibility', 'hidden');
+      for (const [dot] of hoverDots) dot.setAttribute('visibility', 'hidden');
+      onHover?.(null);
+      return;
+    }
+    const frac = Math.max(0, Math.min(1, (xSvg - start) / (end - start || 1)));
+    const xVal = logX ? 10 ** (logLoX + frac * (logHiX - logLoX)) : lo + frac * (hi - lo);
+    const cx = px(xVal);
+    hoverLine.setAttribute('x1', cx);
+    hoverLine.setAttribute('x2', cx);
+    hoverLine.setAttribute('visibility', 'visible');
+    const sampled = {};
+    for (const [dot, s] of hoverDots) {
+      const yVal = sampleAt(s.x, s.y, xVal);
+      if (Number.isFinite(yVal) && (!logY || yVal > 0) && yVal >= yRange[0] && yVal <= yRange[1]) {
+        dot.setAttribute('cx', cx);
+        dot.setAttribute('cy', py(yVal));
+        dot.setAttribute('visibility', 'visible');
+        sampled[s.key ?? s.label] = yVal;
+      } else {
+        dot.setAttribute('visibility', 'hidden');
+      }
+    }
+    onHover?.(xVal, sampled);
+  };
+  svg.onpointerleave = () => {
+    if (hoverLine) hoverLine.setAttribute('visibility', 'hidden');
+    for (const [dot] of hoverDots) dot.setAttribute('visibility', 'hidden');
+    onHover?.(null);
+  };
+
+  const resize = new ResizeObserver(() => { if (Math.floor(host.clientWidth) !== width) render(); });
+  resize.observe(host);
+  render();
+  return { move() {}, render, dispose: () => resize.disconnect() };
+}
+
 export function createAnalysis(host,{onFrame}={}) {
   host.hidden=true;
   let graphs=[],data,peptides=[],axis,n;
@@ -143,7 +445,6 @@ export function createAnalysis(host,{onFrame}={}) {
     for(const {output,values,unit,digits} of readouts)output.textContent=numeric(values[i],digits)+' '+unit;
     for(const graph of graphs)graph.move(i);
   }
-  // one section per peptide; a recording of several names each (label)
   function populations(result,peptide) {
     const section=element('div','pa-group pa-population');
     const head=element('div','pa-heading');
@@ -184,46 +485,293 @@ export function createAnalysis(host,{onFrame}={}) {
       }
     }
   }
-  function scalarGraph(grid,{name,values,unit,color,caption,digits=3,zero=false,reference}) {
+
+  function waterAnalysis(result, water) {
+    const { rdf, msd } = water;
+    const span = result.times_fs?.length > 1 ? result.times_fs.at(-1) - result.times_fs[0] : 0;
+    const prodStart = water.production_start_frame ?? 0;
+    const eqSpan = Number.isFinite(water.equilibration_duration_fs) && water.equilibration_duration_fs > 0
+      ? water.equilibration_duration_fs
+      : (msd?.equilibration_discarded_ps > 0 ? msd.equilibration_discarded_ps * 1000 : 0);
+    const prodSpan = Number.isFinite(water.production_duration_fs) && water.production_duration_fs > 0
+      ? water.production_duration_fs
+      : (prodStart > 0 && result.times_fs?.length > prodStart
+          ? result.times_fs.at(-1) - result.times_fs[prodStart]
+          : span);
+    const eqNote = prodStart > 0
+      ? (eqSpan > 0 ? ` (first ${formatTime(eqSpan)} equilibration discarded)` : ' (initial 25% equilibration discarded)')
+      : '';
+    const sampleDesc = n > 1
+      ? (prodSpan > 0
+          ? `Production ${formatTime(prodSpan)}${eqNote} · ${water.frames_analyzed} frames`
+          : `Averaged over ${water.frames_analyzed} frames${eqNote}`)
+      : (result.snapshot_preview ? 'Equilibrated 300 K snapshot · run dynamics for self-diffusion & linearity analysis' : 'Single configuration');
+
+    const topCards = [];
+
+    // 1. Half-Width Partial RDF Card (1.2–5.0 Å): g_OO, g_OH, g_HH + Skinner 2013 X-ray g_OO
+    if (rdf?.r?.length) {
+      const section = element('section', 'pa-group pa-water-rdf');
+      const head = element('div', 'pa-heading');
+      const defaultReadout = `CN(O–O) = ${rdf.oo_cn.toFixed(2)} (< ${rdf.oo_min_r.toFixed(2)} Å)`;
+      const readout = element('output', 'pa-current', defaultReadout);
+      head.append(element('h3', '', 'Radial distribution functions g(r)'), readout);
+      section.append(
+        head,
+        subtitle(
+          `${water.molecules} H₂O · ${water.density_g_cm3.toFixed(3)} g/cm³ (L = ${water.box_L_A.toFixed(2)} Å) · ${sampleDesc} · `,
+          refLink('Skinner et al. 2013', 'https://doi.org/10.1063/1.4790861', 'Benchmark ambient water X-ray g_OO(r), J. Chem. Phys. 138, 074506 (2013)'),
+          ' · ',
+          refLink('Soper 2013', 'https://doi.org/10.1155/2013/279463', 'Water partial radial distribution functions, ISRN Phys. Chem. 279463 (2013)'),
+        ),
+      );
+
+      const rMax = Math.min(5.0, Math.ceil(rdf.r.at(-1) * 10) / 10);
+      const rSub = [], gOOSub = [], gOHSub = [], gHHSub = [];
+      for (let i = 0; i < rdf.r.length; i++) {
+        if (rdf.r[i] <= rMax + 1e-6) {
+          rSub.push(rdf.r[i]);
+          gOOSub.push(rdf.g_OO[i]);
+          gOHSub.push(rdf.g_OH[i]);
+          gHHSub.push(rdf.g_HH[i]);
+        }
+      }
+      const expR = [], expG = [];
+      for (let i = 0; i < SKINNER_2013_GOO.g.length; i++) {
+        const rv = Number((SKINNER_2013_GOO.r0 + i * SKINNER_2013_GOO.dr).toFixed(3));
+        if (rv <= rMax + 1e-6) { expR.push(rv); expG.push(SKINNER_2013_GOO.g[i]); }
+      }
+      const rdfSeries = [
+        { key: 'g_OO', label: 'O–O', badge: `${rdf.oo_peak_g.toFixed(2)} @ ${rdf.oo_peak_r.toFixed(2)}Å`, x: rSub, y: gOOSub, color: '#c95715', width: 2.1, visible: true },
+        { key: 'exp_OO', label: 'Exp', badge: '2.58 @ 2.80Å', x: expR, y: expG, color: '#5f6775', dash: '5 3.5', width: 1.65, visible: true },
+        { key: 'g_OH', label: 'O–H', badge: `${rdf.oh_peak_g.toFixed(2)} @ ${rdf.oh_peak_r.toFixed(2)}Å`, x: rSub, y: gOHSub, color: '#2879b3', width: 1.85, visible: true },
+        { key: 'g_HH', label: 'H–H', badge: `${rdf.hh_peak_g.toFixed(2)} @ ${rdf.hh_peak_r.toFixed(2)}Å`, x: rSub, y: gHHSub, color: '#2e8b67', width: 1.8, visible: true },
+      ];
+
+      let rdfGraph = null;
+      const legend = element('div', 'pa-legend pa-compact-legend');
+      section.append(legend);
+      for (const s of rdfSeries) {
+        const btn = element('button', 'pa-legend-item');
+        btn.type = 'button';
+        btn.setAttribute('aria-pressed', 'true');
+        btn.title = 'Toggle ' + s.label;
+        btn.style.setProperty('--ss-color', s.color);
+        const swatch = element('i', s.dash ? 'pa-swatch pa-swatch-dashed' : 'pa-swatch');
+        btn.append(swatch, document.createTextNode(s.label), element('span', 'pa-value', s.badge));
+        btn.onclick = () => {
+          s.visible = !s.visible;
+          btn.setAttribute('aria-pressed', String(s.visible));
+          rdfGraph?.render();
+        };
+        legend.append(btn);
+      }
+
+      const topG = Math.max(2.65, ...gOOSub, ...gOHSub, ...gHHSub);
+      const { range: yRange, ticks: yTicks } = niceScale(0, topG * 1.06, { zero: true, divs: 4, minSpan: 1 });
+      const cleanXTicks = [];
+      for (let x = 1.5; x <= rMax + 1e-6; x += 0.5) cleanXTicks.push(Number(x.toFixed(1)));
+
+      const surface = element('div', 'pa-surface pa-scalar');
+      section.append(surface);
+      rdfGraph = curveChart(surface, {
+        xRange: [1.2, rMax],
+        xTicks: cleanXTicks,
+        yRange,
+        yTicks,
+        xLabel: 'Pair distance r (Å)',
+        yLabel: 'g(r)',
+        series: rdfSeries,
+        hGuides: [{ y: 1.0, label: 'Bulk ideal-gas limit g(r) = 1' }],
+        vGuides: [{ x: rdf.oo_min_r, dash: '2 3', color: '#9aa3b0', label: `1st O–O shell cutoff ${rdf.oo_min_r.toFixed(2)} Å` }],
+        onHover: (rVal, vals) => {
+          if (rVal === null) { readout.textContent = defaultReadout; return; }
+          const parts = [`r = ${rVal.toFixed(2)} Å`];
+          if (vals.g_OO !== undefined) parts.push(`O–O ${vals.g_OO.toFixed(2)}`);
+          if (vals.exp_OO !== undefined) parts.push(`Exp ${vals.exp_OO.toFixed(2)}`);
+          if (vals.g_OH !== undefined) parts.push(`O–H ${vals.g_OH.toFixed(2)}`);
+          if (vals.g_HH !== undefined) parts.push(`H–H ${vals.g_HH.toFixed(2)}`);
+          readout.textContent = parts.join(' · ');
+        },
+      });
+      graphs.push(rdfGraph);
+      topCards.push(section);
+    }
+
+    // 2. Half-Width Single-Panel Self-Diffusion Card (Linear Einstein Fit + Linearity R² / α & Equilibration Discard)
+    if (msd?.tau_ps?.length >= 4) {
+      const group = element('section', 'pa-group pa-water-msd');
+      const head = element('div', 'pa-heading');
+      const hasYh = Number.isFinite(msd.D_yh_1e5_cm2_s);
+      const dMain = hasYh ? msd.D_yh_1e5_cm2_s : msd.D_1e5_cm2_s;
+      const defaultText = hasYh
+        ? `D(+YH) = ${dMain.toFixed(2)} (raw ${msd.D_1e5_cm2_s.toFixed(2)}) × 10⁻⁵ cm²/s`
+        : `D = ${msd.D_1e5_cm2_s.toFixed(2)} × 10⁻⁵ cm²/s`;
+      const out = element('output', 'pa-current', defaultText);
+      head.append(element('h3', '', 'Self-diffusion · COM MSD(τ)'), out);
+
+      const tauEnd = msd.tau_ps.at(-1);
+      const r2Val = Number.isFinite(msd.r2) ? msd.r2 : 1;
+      const r2Str = r2Val >= 0.9995 ? '1.000' : r2Val.toFixed(3);
+      const alphaVal = Number.isFinite(msd.alpha) ? msd.alpha : null;
+      const linInfo = alphaVal !== null
+        ? ` · R² = ${r2Str}, α = ${alphaVal.toFixed(2)}${alphaVal < 0.90 || tauEnd < 5 ? ' (pre-diffusive)' : ''}`
+        : ` · R² = ${r2Str}`;
+
+      const yhText = hasYh
+        ? `${msd.D_yh_A2_ns.toFixed(0)} Å²/ns (+YH) / ${msd.D_A2_ns.toFixed(0)} raw vs exp 230 Å²/ns`
+        : `${msd.D_A2_ns.toFixed(0)} Å²/ns vs exp 230 Å²/ns`;
+      const eqPs = Number.isFinite(msd.equilibration_discarded_ps) && msd.equilibration_discarded_ps > 0
+        ? msd.equilibration_discarded_ps
+        : (eqSpan > 0 ? eqSpan / 1000 : 0);
+      const prodPs = Number.isFinite(msd.production_ps) && msd.production_ps > 0
+        ? msd.production_ps
+        : (prodSpan > 0 ? prodSpan / 1000 : 0);
+      const eqDetail = eqPs > 0
+        ? ` · First ${formatTime(eqPs * 1000)} equilibration discarded (${formatTime(prodPs * 1000)} production)`
+        : (prodStart > 0 ? ' · Initial 25% equilibration discarded' : '');
+      group.append(
+        head,
+        subtitle(
+          `${yhText}${eqDetail}${linInfo} · `,
+          refLink('Mills 1973', 'https://doi.org/10.1021/j100624a025', 'Self-diffusion in normal and heavy water (2.30 × 10^-5 cm^2/s at 298.15 K), J. Phys. Chem. 77, 685 (1973)'),
+          ' · ',
+          refLink('Yeh & Hummer 2004', 'https://doi.org/10.1021/jp0477147', 'System-size dependence of diffusion coefficients in periodic simulations, J. Phys. Chem. B 108, 15873 (2004)'),
+        ),
+      );
+
+      const fitFmt = (v) => v >= 10 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2);
+      const fitLabel = `${fitFmt(msd.fit_start_ps)}–${fitFmt(msd.fit_end_ps)} ps`;
+      const fitX = [msd.fit_start_ps, msd.fit_end_ps];
+      const fitY = fitX.map((t) => msd.fit_slope_A2_ps * t + msd.fit_intercept_A2);
+      const expSlope = 6 * (msd.exp_D_1e5_cm2_s / 10);
+      const expX = [0, tauEnd];
+      const expY = [0, expSlope * tauEnd];
+
+      const linMsdSeries = { key: 'msd', label: 'COM MSD(τ)', x: msd.tau_ps, y: msd.msd_A2, color: '#1f6f8b', width: 2.1, visible: true };
+      const linFitSeries = { key: 'fit', label: `Einstein fit (${fitLabel})`, x: fitX, y: fitY, color: '#c95715', dash: '5 3', width: 1.95, noDot: true, visible: true };
+      const linExpSeries = { key: 'exp', label: '298 K exp (230 Å²/ns)', x: expX, y: expY, color: '#6b7280', dash: '4 3.5', width: 1.45, noDot: true, visible: true };
+      const shadeBand = { x0: msd.fit_start_ps, x1: msd.fit_end_ps, color: '#1f6f8b', opacity: 0.085, visible: true, label: `Diffusive fitting window (${fitLabel})` };
+
+      let linGraph = null;
+      const msdLegend = element('div', 'pa-legend pa-compact-legend');
+      const toggles = [
+        { label: 'COM MSD(τ)', color: '#1f6f8b', targets: [linMsdSeries] },
+        { label: `Einstein fit (${fitLabel})`, color: '#c95715', dashed: true, targets: [linFitSeries] },
+        { label: 'Exp (230 Å²/ns)', color: '#6b7280', dashed: true, targets: [linExpSeries] },
+        { label: 'Fit window', band: true, targets: [shadeBand] },
+      ];
+      for (const item of toggles) {
+        const btn = element('button', 'pa-legend-item');
+        btn.type = 'button';
+        btn.setAttribute('aria-pressed', 'true');
+        if (item.color) btn.style.setProperty('--ss-color', item.color);
+        const sw = item.band
+          ? element('i', 'pa-swatch-band')
+          : element('i', item.dashed ? 'pa-swatch pa-swatch-dashed' : 'pa-swatch');
+        btn.append(sw, document.createTextNode(item.label));
+        btn.onclick = () => {
+          const next = btn.getAttribute('aria-pressed') !== 'true';
+          btn.setAttribute('aria-pressed', String(next));
+          for (const t of item.targets) t.visible = next;
+          linGraph?.render();
+        };
+        msdLegend.append(btn);
+      }
+      group.append(msdLegend);
+
+      const surface = element('div', 'pa-surface pa-scalar');
+      group.append(surface);
+
+      const simMaxY = Math.max(0.05, ...msd.msd_A2, ...fitY);
+      const { range: linYRange, ticks: linYTicks } = niceScale(0, simMaxY * 1.12, { zero: true, divs: 4, minSpan: 0.02 });
+      const linGuides = [
+        { x: msd.fit_start_ps, color: '#647082', dash: '3.5 3', label: `Fit window start ${msd.fit_start_ps} ps` },
+        ...(msd.fit_end_ps < tauEnd * 0.985 ? [{ x: msd.fit_end_ps, color: '#647082', dash: '3.5 3', label: `Fit window end ${msd.fit_end_ps} ps` }] : []),
+      ];
+      linGraph = curveChart(surface, {
+        xRange: [0, tauEnd],
+        yRange: linYRange,
+        yTicks: linYTicks,
+        xLabel: 'Lag time τ (ps)',
+        yLabel: 'MSD = 6Dτ + c (Å²)',
+        shadeX: shadeBand,
+        vGuides: linGuides,
+        series: [linExpSeries, linMsdSeries, linFitSeries],
+        onHover: (tau, vals) => {
+          if (tau === null) { out.textContent = defaultText; return; }
+          const sim = vals.msd !== undefined ? `${vals.msd.toFixed(2)} Å²` : '';
+          out.textContent = `τ = ${tau.toFixed(tauEnd >= 100 ? 0 : 2)} ps` + (sim ? ` · MSD ${sim}` : '');
+        },
+      });
+      graphs.push(linGraph);
+      topCards.push(group);
+    }
+
+    if (topCards.length) {
+      const topGrid = element('div', 'pa-plots pa-water-top');
+      topGrid.append(...topCards);
+      host.append(topGrid);
+    }
+  }
+
+  function scalarGraph(grid,{name,values,unit,color,caption,captionRef,digits=3,zero=false,reference,eqEnd}) {
     if(n<2 || values?.length!==n || !values.every(Number.isFinite))return;
     const group=element('section','pa-group'),head=element('div','pa-heading');
     const output=element('output','pa-current');
     readouts.push({output,values,unit,digits});
     head.append(element('h3','',name),output);
-    group.append(head,element('p','pa-sub',caption));
+    group.append(head,captionRef?subtitle(caption+' · ',refLink(captionRef.label,captionRef.href,captionRef.title)):element('p','pa-sub',caption));
     const surface=element('div','pa-surface pa-scalar');group.append(surface);grid.append(group);
     const min=Math.min(...values,reference??Infinity),max=Math.max(...values,reference??-Infinity);
     const span=Math.max(max-(zero?0:min),Math.abs(max)*1e-6,unit==='K'?1:.001);
-    // Round bounds to readable values without losing small energy changes around a large offset.
     const power=10**Math.floor(Math.log10(span/3));
     const increment=([1,2,2.5,5,10].find(m=>m*power>=span/3)??10)*power;
     const low=zero?0:Math.floor(min/increment)*increment;
     const high=Math.max(low+increment,Math.ceil(max/increment)*increment);
     const ticks=Array.from({length:Math.round((high-low)/increment)+1},(_,i)=>low+i*increment);
     graphs.push(chart(surface,{axis,yRange:[low,high],yTicks:ticks,series:[{values,color}],
-      name:name+' ('+unit+')',onFrame:go,reference,small:true}));
+      name:name+' ('+unit+')',onFrame:go,reference,eqEnd,small:true}));
   }
+
   function load(result) {
     clear();data=result?.analysis??{};n=result?.frames?.length||0;
     if(!n){data=null;return;}
     const candidate=data.peptide;
     const fits=p=>Object.keys(classes).every(code=>p?.fractions?.[code]?.length===n);
     peptides=(candidate?.residue_count??candidate?.residues?.length)===15?[candidate]:(data.peptides??[]).filter(fits);
+    const water=data.water;
+    const vols=cellVolumes(result);
+    const varyingVolumes=!water && vols?.length===n && Math.max(...vols)-Math.min(...vols)>1e-4;
+    axis=timeAxis(result,n);
+    const eqFs = water?.equilibration_duration_fs ?? ((water?.msd?.equilibration_discarded_ps ?? 0) * 1000);
+    const waterEqEnd = water && axis.unit && eqFs > 0 && result.times_fs?.length === n
+      ? (result.times_fs[0] + eqFs) / axis.scale
+      : undefined;
     const plots=[
-      {name:'Heavy-atom RMSD',values:!peptides.length && !result.cells && data.heavy_atom_count?data.rmsd:null,unit:'Å',color:'#516da1',
+      ...(water?.density?.is_npt ? [
+        {name:'Mass density ρ',values:water.density.series_g_cm3,unit:'g/cm³',color:'#32769a',digits:4,
+         caption:`g/cm³ · Mean ${water.density.mean_g_cm3.toFixed(3)} ± ${water.density.std_g_cm3.toFixed(3)} g/cm³ (${water.density.deviation_pct>=0?'+':''}${water.density.deviation_pct.toFixed(1)}%) · Target ${water.density.exp_g_cm3.toFixed(3)} g/cm³`,
+         captionRef:{label:'Wagner & Pruß 2002',href:'https://doi.org/10.1063/1.1461829',title:'The IAPWS Formulation 1995 for the Thermodynamic Properties of Ordinary Water Substance, J. Phys. Chem. Ref. Data 31, 387 (2002)'},
+         reference:water.density.exp_g_cm3,eqEnd:waterEqEnd},
+      ] : []),
+      {name:'Heavy-atom RMSD',values:!peptides.length && !result.cells && !result.cell && data.heavy_atom_count?data.rmsd:null,unit:'Å',color:'#516da1',
        caption:'Å · Aligned to frame 1 · '+data.heavy_atom_count+' heavy atoms',zero:true},
-      {name:'Diffusive displacement',values:data.displacement,unit:'Å',color:'#3c7a89',
+      {name:'Diffusive displacement',values:!water?data.displacement:null,unit:'Å',color:'#3c7a89',
        caption:'Å · Root-mean-square unwrapped displacement from frame 1 · '+data.heavy_atom_count+' heavy atoms',zero:true},
-      {name:'Unit cell volume',values:cellVolumes(result),unit:'Å³',color:'#32769a',caption:'Å³ · Volume of the periodic cell'},
-      {name:'Potential energy',values:result.energies,unit:'eV',color:'#795d98',caption:'eV · Potential energy of the structure'},
-      {name:'Kinetic energy',values:result.kinetic_energies,unit:'eV',color:classes.H.color,caption:'eV · Sum over all atoms'},
+      {name:'Unit cell volume',values:varyingVolumes?vols:null,unit:'Å³',color:'#32769a',caption:'Å³ · Volume of the periodic cell'},
+      {name:'Potential energy',values:result.energies,unit:'eV',color:'#795d98',caption:'eV · Potential energy of the structure',eqEnd:waterEqEnd},
+      {name:'Kinetic energy',values:result.kinetic_energies,unit:'eV',color:classes.H.color,caption:'eV · Sum over all atoms',eqEnd:waterEqEnd},
       {name:'Temperature',values:result.temperatures,unit:'K',color:classes.G.color,digits:1,reference:Number.isFinite(result.md?.temperature)?result.md.temperature:undefined,
-       caption:'K · Instantaneous kinetic temperature'+(Number.isFinite(result.md?.temperature)?' · Target '+result.md.temperature+' K':'')},
+       caption:'K · Instantaneous kinetic temperature'+(Number.isFinite(result.md?.temperature)?' · Target '+result.md.temperature+' K':''),eqEnd:waterEqEnd},
     ];
-    if(!peptides.length && (n<2 || !plots.some(p=>p.values?.length===n && p.values.every(Number.isFinite)))){data=null;return;}
-    axis=timeAxis(result,n);host.hidden=false;
+    const hasScalars = n >= 2 && plots.some(p=>p.values?.length===n && p.values.every(Number.isFinite));
+    if(!peptides.length && !water && !hasScalars){data=null;return;}
+    host.hidden=false;
     for(const peptide of peptides)populations(result,peptide);
-    if(n>1){
+    if(water)waterAnalysis(result,water);
+    if(hasScalars){
+      if(water)host.append(element('div','pa-section-label','Trajectory time series · click or drag to scrub frames'));
       const grid=element('div','pa-plots');host.append(grid);
       for(const plot of plots)scalarGraph(grid,plot);
     }
