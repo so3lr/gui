@@ -145,7 +145,7 @@ const scene = createScene(byId('structure'),{
     const top=Math.max(0,box(byId('structure-title')).bottom-c.top,box(byId('molecular-info')).bottom-c.top,
       box(document.querySelector('.view-options')).bottom-c.top);
     const cam=box(document.querySelector('.camera'));
-    return {top:top+10,bottom:Math.max(0,c.bottom-cam.top)+10,camWidth:Math.max(0,c.right-cam.left)+12};
+    return {top:top+4,bottom:Math.max(0,c.bottom-cam.top)+6,camWidth:Math.max(0,c.right-cam.left)+8};
   }});
 // Residues in each secondary-structure class (and active py2Dmol colour legend) of the frame shown.
 function showSecondary(codes){

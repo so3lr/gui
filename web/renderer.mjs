@@ -1314,7 +1314,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
   const boundPad = () => drawn() === 'cartoon' && protein
     ? Math.max(1.45, coil, cartoonGuides.reduce((n,i) => protein.role[i] === 0 ? Math.max(n, radiusAt(i)) : n, 0))
     : isBackboneDrawn() && protein
-      ? Math.max(1.6, cartoonGuides.reduce((n,i) => protein.role[i] === 0 ? Math.max(n, radiusAt(i)) : n, 0))
+      ? Math.max(1.1, cartoonGuides.reduce((n,i) => protein.role[i] === 0 ? Math.max(n, radiusAt(i)) : n, 0))
       : sketch.reduce((n,_,i) => Math.max(n, radiusAt(i)), 0);
 
   // Default ('auto') keeps SO3LR's α-helix (#c95715) / 3₁₀-helix (#2879b3) secondary-structure colours on peptides.
@@ -1444,8 +1444,8 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     edges ??= insets?.() ?? {top: 0, bottom: 0, camWidth: 0};
     const boxW = Math.max(1e-3, box.right - box.left), boxH = Math.max(1e-3, box.top - box.bottom);
     const above = interactive ? Math.min(edges.top, h * 0.3) : 0;
-    const floorPad = interactive ? 14 : 0, camBelow = interactive ? Math.min(edges.bottom, h * 0.3) : 0;
-    const fillW = 0.9, fillH = interactive ? 0.93 : 0.84;
+    const floorPad = interactive ? 6 : 0, camBelow = interactive ? Math.min(edges.bottom, h * 0.3) : 0;
+    const fillW = 0.94, fillH = interactive ? 0.98 : 0.84;
     let baseSize = Math.min(65, w * fillW / boxW, Math.max(1, h - above - floorPad) * fillH / boxH);
     let below = floorPad;
     if (interactive && edges.camWidth > 0 && w / 2 + 0.5 * boxW * baseSize > w - edges.camWidth) {
@@ -2606,12 +2606,29 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
   function fitCovered() {
     if (!covered || cell || !reference.length) return;
     const kept = origin, {focal} = depth();
+    const samples = [];
     for (const coords of covered) {
       if (coords.length !== elements.length) continue;
       origin = [0,1,2].map(i => coords.reduce((sum,p) => sum + p[i], 0) / coords.length);
-      span = extend(span, boundPoints(coords).map(convert), focal);
+      samples.push(extend(null, boundPoints(coords).map(convert), focal));
     }
     origin = kept;
+    if (!samples.length) return;
+    const pick = (vals, q) => {
+      vals.sort((a, b) => a - b);
+      const i = Math.max(0, Math.min(vals.length - 1, Math.round((vals.length - 1) * q)));
+      return vals[i];
+    };
+    const trim = samples.length >= 40 ? 0.05 : 0;
+    const next = {
+      left: pick(samples.map(b => b.left), trim),
+      right: pick(samples.map(b => b.right), 1 - trim),
+      bottom: pick(samples.map(b => b.bottom), trim),
+      top: pick(samples.map(b => b.top), 1 - trim),
+    };
+    span = span
+      ? {left: Math.min(span.left, next.left), right: Math.max(span.right, next.right), bottom: Math.min(span.bottom, next.bottom), top: Math.max(span.top, next.top)}
+      : next;
   }
   function cover(frames) {
     if (cell || !reference.length) return;
