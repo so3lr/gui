@@ -20,6 +20,7 @@ from ase.data import atomic_masses, atomic_numbers
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from peptide_analysis import analyze_trajectory
+import recording_pack
 
 
 def build_recording(directory):
@@ -87,6 +88,7 @@ def build_recording(directory):
                  "sampling": "The first thermal frame is at 0.5 ps, followed by 1 ps, 2 ps and every 1 ps through 500 ps.",
                  "source": "Gas-phase paper replica 1 (r2), the first 500 ps of the initial 10 ns segment. The first 11 relaxation geometries are excluded.",
                  "observables": "Kinetic energy and temperature use the archived momenta. Whole-peptide DSSP and heavy-atom RMSD use the saved positions. The trajectory files contain no potential energies."}
+    display = np.round(display, 3)
     result = {"frames": display.tolist(), "coordinates": display[-1].tolist(), "frame_steps": steps,
               "times_fs": [s // 2 for s in steps], "kinetic_energies": np.round(energies, 8).tolist(),
               "temperatures": temperatures.tolist(), "model": "so3lr-tauri-m", "precision": "float32",
@@ -104,6 +106,6 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     args = parser.parse_args()
     data = build_recording(args.source)
-    destination = ROOT / "web/ala15-paper.json"
-    destination.write_text(json.dumps(data, separators=(",", ":"), allow_nan=False, ensure_ascii=False) + "\n")
+    destination = ROOT / "web/ala15-paper.recording.gz"
+    recording_pack.write(destination, data)
     print(f"Wrote {len(data['result']['frames'])} frames to {destination.name}")

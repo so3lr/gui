@@ -1,6 +1,6 @@
 // Time the GUI's two browser force engines (browser-force.mjs: the so3lr CPU engine's kernels and
 // the IREE kernels) on its library molecules, one thread, in Node or a browser page:
-//   node benchmarks/engine-speed.mjs [models=s,m,l] [engines=kernels,iree] [ids] [seconds=2]
+//   node benchmarks/engine-speed.mjs [models=s,m,l] [engines=kernels] [ids] [seconds=2]
 // Per molecule: the first evaluation of a new evaluator (in a fresh process the first one of each
 // model also loads its module and weights and builds its tables) and the median of the
 // evaluations after three warm-up calls, the whole force call (the IREE path's pair lists in
@@ -72,7 +72,7 @@ if (inNode && process.argv[1] && (await isMain())) {
     if (u.protocol !== 'file:') return realFetch(url);
     return new Response(fs.readFileSync(fileURLToPath(u)));
   };
-  const [models = 's,m,l', engines = 'kernels,iree', ids = '', seconds = '2'] = process.argv.slice(2);
+  const [models = 's,m,l', engines = 'kernels', ids = '', seconds = '2'] = process.argv.slice(2);
   await timeEngines({
     web: new URL('../web/', import.meta.url),
     models: models.split(','),

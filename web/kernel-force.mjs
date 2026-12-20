@@ -11,6 +11,31 @@ async function fetchBytes(url) {
   if (!response.ok) throw Error('Could not load the browser model (' + response.status + ').');
   // Some static hosts deliver .gz as a file; others set Content-Encoding
   // and Fetch has already decompressed the response.
+  if (response.body && typeof DecompressionStream === 'function') {
+    const reader = response.body.getReader();
+    const { value: first, done } = await reader.read();
+    if (done || !first?.byteLength) return new ArrayBuffer(0);
+    let head = first;
+    if (head.byteLength === 1) {
+      const next = await reader.read();
+      if (!next.done && next.value?.byteLength) {
+        head = new Uint8Array(1 + next.value.byteLength);
+        head[0] = first[0];
+        head.set(next.value, 1);
+      }
+    }
+    const stream = new ReadableStream({
+      start(controller) { controller.enqueue(head); },
+      async pull(controller) {
+        const { value, done: d } = await reader.read();
+        if (d) controller.close();
+        else controller.enqueue(value);
+      },
+      cancel(reason) { return reader.cancel(reason); },
+    });
+    const isGzip = head.byteLength >= 2 && head[0] === 0x1f && head[1] === 0x8b;
+    return new Response(isGzip ? stream.pipeThrough(new DecompressionStream('gzip')) : stream).arrayBuffer();
+  }
   const bytes = await response.arrayBuffer();
   const header = new Uint8Array(bytes, 0, Math.min(2, bytes.byteLength));
   if (header[0] !== 0x1f || header[1] !== 0x8b) return bytes;

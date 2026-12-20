@@ -17,19 +17,33 @@ export function validate({ elements, coordinates, charge }, maxAtoms = atomLimit
     throw new Error('Choose an integer charge from −10 to +10.');
   }
   const composition = new Map();
-  elements.forEach((atom, i) => {
+  const n = elements.length;
+  for (let i = 0; i < n; i++) {
+    const atom = elements[i];
     if (!supported.has(atom)) throw new Error(`Atom ${i + 1} must use an element symbol from H through At.`);
     const point = coordinates[i];
     if (!Array.isArray(point) || point.length !== 3 || !point.every(Number.isFinite)) {
       throw new Error(`Atom ${i + 1} needs three finite coordinates in ångströms.`);
     }
-    for (let k = 0; k < i; ++k) {
-      const prior = coordinates[k];
-      const dx = prior[0] - point[0], dy = prior[1] - point[1], dz = prior[2] - point[2];
-      if (dx * dx + dy * dy + dz * dz < 1e-8) throw new Error(`Atoms ${k + 1} and ${i + 1} overlap. Check their coordinates.`);
-    }
     composition.set(atom, (composition.get(atom) ?? 0) + 1);
-  });
+  }
+  // X-sorted sweep-and-prune overlap check: O(N log N) instead of O(N^2) (exact 1e-4 Å threshold).
+  const order = new Int32Array(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  order.sort((a, b) => coordinates[a][0] - coordinates[b][0]);
+  for (let a = 0; a < n; a++) {
+    const ia = order[a], pa = coordinates[ia], ax = pa[0], ay = pa[1], az = pa[2];
+    for (let b = a + 1; b < n; b++) {
+      const ib = order[b], pb = coordinates[ib];
+      const dx = pb[0] - ax;
+      if (dx >= 1e-4) break;
+      const dy = pb[1] - ay, dz = pb[2] - az;
+      if (dx * dx + dy * dy + dz * dz < 1e-8) {
+        const lo = Math.min(ia, ib), hi = Math.max(ia, ib);
+        throw new Error(`Atoms ${lo + 1} and ${hi + 1} overlap. Check their coordinates.`);
+      }
+    }
+  }
   const alphabetic = [...composition.keys()].sort();
   const hill = composition.has('C')
     ? ['C', ...alphabetic.filter(x => x === 'H'), ...alphabetic.filter(x => x !== 'H' && x !== 'C')]

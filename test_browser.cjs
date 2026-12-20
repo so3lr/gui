@@ -38,10 +38,9 @@ async function main() {
     assert.equal(await page.locator('#md-steps').inputValue(), '10000');
     assert.equal(await page.locator('#duration').textContent(), '10 ps');
 
-    // The force engines against the float32 references: the so3lr CPU engine's kernels and the
-    // IREE kernels. FORCE_ENGINES=kernels (or iree) checks one; FORCE_ENGINES=webgpu checks the
-    // WebGPU engine (the default where the browser has a GPU it can use).
-    const engines = (process.env.FORCE_ENGINES || 'kernels,iree').split(',');
+    // The force engines against the float32 references: the so3lr CPU engine's kernels and WebGPU.
+    // FORCE_ENGINES=kernels checks the CPU kernels; FORCE_ENGINES=webgpu checks WebGPU.
+    const engines = (process.env.FORCE_ENGINES || 'kernels').split(',');
     for (const engine of engines) for (const { id, model, e, f } of reference) {
       const actual = await page.evaluate(
         async ({ id, model, engine }) => {
@@ -76,22 +75,15 @@ async function main() {
     }
 
     // Open shells: the CPU kernels take the multiplicity (CH3 radical, Tauri S; the reference is
-    // the so3lr CPU engine's float64 energy), the IREE kernels refuse it.
+    // the so3lr CPU engine's float64 energy).
     const radical = await page.evaluate(async () => {
       const { createForceEvaluator } = await import('./browser-force.mjs');
       const x = [0, 0, 0, 1.08, 0, 0, -0.54, 0.935, 0, -0.54, -0.935, 0];
       const doublet = await createForceEvaluator('so3lr-tauri-s', [6, 1, 1, 1], 0, { multiplicity: 2 })(x);
-      let refused = false;
-      try {
-        createForceEvaluator('so3lr-tauri-s', [6, 1, 1, 1], 0, { engine: 'iree', multiplicity: 2 });
-      } catch {
-        refused = true;
-      }
-      return { energy: doublet.energy, engine: doublet.engine, refused };
+      return { energy: doublet.energy, engine: doublet.engine };
     });
     assert.equal(radical.engine, 'kernels');
     assert.ok(Math.abs(radical.energy - -14.5726252) < 0.002, 'CH3 doublet energy (eV)');
-    assert.ok(radical.refused, 'IREE kernels refuse open shells');
 
     for (const engine of engines) {
       const promotion = await page.evaluate(async (engine) => {
@@ -116,9 +108,25 @@ async function main() {
     }
 
     const populationError = await page.evaluate(async () => {
-      const { result } = await (await fetch('ala15-paper.json')).json();
+      const resp = await fetch('ala15-paper.recording.gz');
+      let bytes = new Uint8Array(await resp.arrayBuffer());
+      if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+        bytes = new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+      }
+      const size = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
+      const saved = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + size)));
+      const { frames_encoding: { decimals, frames: count, atoms }, ...result } = saved.result;
+      const data = bytes.subarray(4 + size), n = 3 * count * atoms, scale = 10 ** decimals;
+      const frames = Array.from({ length: count }, () => Array.from({ length: atoms }, () => [0, 0, 0]));
+      for (let axis = 0, i = 0; axis < 3; axis++) {
+        const sum = new Int32Array(atoms);
+        for (let f = 0; f < count; f++) for (let a = 0; a < atoms; a++, i++) {
+          sum[a] += (data[i] | (data[n + i] << 8)) << 16 >> 16;
+          frames[f][a][axis] = sum[a] / scale;
+        }
+      }
       const { analyzeFrames } = await import('./browser-analysis.mjs');
-      const { peptide } = await analyzeFrames({ id: 'ala15_folded' }, result.frames);
+      const { peptide } = await analyzeFrames({ id: 'ala15_folded' }, frames);
       return Math.max(
         ...Object.entries(peptide.fractions).flatMap(([code, values]) =>
           values.map((v, i) => Math.abs(result.analysis.peptide.fractions[code][i] - v)),

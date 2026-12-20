@@ -3,7 +3,7 @@
     python benchmarks/prepare_polyala_trio.py [OUT]
 
 Writes web/polyala-trio.recording.gz (or OUT), the opening recording (packed as recording_pack.py describes), and adds the entry
-`polyala_trio` to web/molecules.json. Reads web/ala15-paper.json (Ac-(Ala)15-NHMe, paper replica r2, seed 43), the two
+`polyala_trio` to web/molecules.json. Reads web/ala15-paper.recording.gz (Ac-(Ala)15-NHMe, paper replica r2, seed 43), the two
 recordings benchmarks/prepare_lys_recordings.py writes and the three structures from web/molecules.json. The lysine
 peptides go side by side along x, Ac-(Ala)15-LysH+ left of Ac-LysH+-(Ala)15, at the smallest distance that keeps GAP
 between them in every frame. Ala15 is turned so that its 15 CA atoms lie on the 15 Ala CA atoms of Ac-(Ala)15-LysH+,
@@ -28,7 +28,7 @@ out = Path(sys.argv[1]) if len(sys.argv) > 1 else web / "polyala-trio.recording.
 GAP = 1.5
 KB = 8.617333262e-5
 
-a = json.load(open(f"{web}/ala15-paper.json"))
+a = recording_pack.read(f"{web}/ala15-paper.recording.gz")
 lys = [recording_pack.read(f"{web}/{name}") for name in ("ala15-lys-last.recording.gz", "ala15-lys-first.recording.gz")]
 molecules = json.load(open(f"{web}/molecules.json"))
 mol_a = next(m for m in molecules if m["id"] == "ala15_folded")

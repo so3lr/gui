@@ -1,6 +1,6 @@
 // The browser force engines against test_data/browser_forces.json in Node, with each fixture's
 // margin (test_browser.cjs checks the same in a browser, pass or fail):
-//   node browser-engine/fixtures.mjs [engines=kernels,iree]   (webgpu: in a browser, Tauri M only)
+//   node browser-engine/fixtures.mjs [engines=kernels]   (webgpu: in a browser, Tauri M only)
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -17,7 +17,7 @@ const { symbols } = await import(new URL('atomic-data.mjs', web).href);
 const reference = JSON.parse(fs.readFileSync(new URL('../test_data/browser_forces.json', import.meta.url)));
 const items = [...read('molecules.json'), ...read('paper-catalog.json')];
 let failed = 0;
-for (const engine of (process.argv[2] || 'kernels,iree').split(',')) {
+for (const engine of (process.argv[2] || 'kernels').split(',')) {
   let worstE = 0, worstF = 0;
   for (const { id, model, e, f } of reference) {
     if (engine === 'webgpu' && model !== 'm') continue;

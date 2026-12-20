@@ -1,7 +1,7 @@
 // Time to a run's first forces in a fresh Node process (as a new GUI worker): import
 // browser-force.mjs, build an evaluator and evaluate Ala4 once; then a second evaluator in the
 // same process (the GUI's later runs, which share a worker).
-//   node benchmarks/first-forces.mjs <model s|m|l> <engine kernels|iree>
+//   node benchmarks/first-forces.mjs <model s|m|l> <engine kernels>
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 

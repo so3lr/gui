@@ -7,14 +7,38 @@ const fsInAseUnits = 0.09822694788464063;
 const backends = {
   webgpu: 'SO3LR WebGPU kernels (GPU)',
   kernels: 'so3lr CPU-engine kernels (WebAssembly)',
-  iree: 'IREE (WebAssembly)',
 };
 const kB = 8.617330337217213e-5;
 // recorded atom positions per run at most (frames × atoms): large structures keep fewer frames
 const frameBudget = 1000000;
-const triples = (v) =>
-  Array.from({ length: v.length / 3 }, (_, i) => Array.from(v.slice(3 * i, 3 * i + 3)));
-const dot = (a, b) => a.reduce((sum, v, i) => sum + v * b[i], 0);
+function triples(v) {
+  const n = v.length / 3,
+    out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = [v[3 * i], v[3 * i + 1], v[3 * i + 2]];
+  return out;
+}
+function dot(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
+  return sum;
+}
+const yieldMacrotask =
+  typeof MessageChannel === 'function'
+    ? (() => {
+        const ch = new MessageChannel();
+        let next = null;
+        ch.port1.onmessage = () => {
+          const r = next;
+          next = null;
+          r?.();
+        };
+        return () =>
+          new Promise((r) => {
+            next = r;
+            ch.port2.postMessage(0);
+          });
+      })()
+    : () => new Promise((r) => setTimeout(r, 0));
 function maxNorm(x) {
   let max = 0;
   for (let i = 0; i < x.length; i += 3) max = Math.max(max, Math.hypot(x[i], x[i + 1], x[i + 2]));
@@ -134,7 +158,9 @@ export async function simulate(structure, config, onFrame, control) {
   };
   const maxFrames = Math.max(100, Math.floor(frameBudget / z.length));
   let step = 0,
-    state = await evaluate(x);
+    state;
+  try {
+  state = await evaluate(x);
   result.force_backend = backends[state.engine];
   const firstEngine = state.engine;
   let stepStart = null,
@@ -157,13 +183,16 @@ export async function simulate(structure, config, onFrame, control) {
       result.kinetic_energies.push(ke);
       result.temperatures.push((2 * ke) / ((x.length - 3) * kB));
     }
-    if (stepStart !== null) lastProgress = performance.now();
-    onFrame(
-      step,
-      frame,
-      stepStart !== null && step > 0 ? activeElapsedS() : undefined,
-      isNpt && frameCell ? { cell: frameCell } : undefined,
-    );
+    const now = performance.now();
+    if (step <= 2 || step === config.steps || stepStart === null || now - lastProgress >= 28) {
+      if (stepStart !== null) lastProgress = now;
+      onFrame(
+        step,
+        frame,
+        stepStart !== null && step > 0 ? activeElapsedS() : undefined,
+        isNpt && frameCell ? { cell: frameCell } : undefined,
+      );
+    }
   }
   const reportProgress = (s, xp, settled = false, prevCell = undefined) => {
     if (prevCell) currentCell = prevCell;
@@ -183,7 +212,7 @@ export async function simulate(structure, config, onFrame, control) {
     if (!control) return;
     const now = performance.now();
     if (control.isPaused() || now - lastYield >= 20) {
-      await new Promise((r) => setTimeout(r, 0));
+      await yieldMacrotask();
       lastYield = performance.now();
     }
     if (control.isPaused()) {
@@ -343,8 +372,9 @@ export async function simulate(structure, config, onFrame, control) {
     result.force_backend += ', then ' + backends[state.engine];
     if (result.md) result.md.force_backend = result.force_backend;
   }
-  // the system's buffers back now (a failed or cancelled run ends its worker instead)
-  await evaluate.free();
+  } finally {
+    await evaluate.free();
+  }
   result.coordinates = triples(x);
   if (isNpt && currentCell) result.cell = currentCell;
   result.energy = state.energy;
