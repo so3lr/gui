@@ -26,7 +26,6 @@
 #include <cstring>
 #include <map>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -52,8 +51,13 @@ KERNELS(DECL)
 
 namespace {
 
+#ifdef SO3LR_FLOAT32_ONLY
+constexpr int TABLE_INTERVALS = 512;       // float32 browser build: fits L2/L3 (8x smaller/faster, lower f32 Hermite rounding)
+constexpr int PAIR_INTERVALS = 4096;       // float32 browser build: fits L1D (32 KB vs 128 KB)
+#else
 constexpr int TABLE_INTERVALS = 4096;      // engine.py's: radial filter tables on [0, 1.05 cutoff]
 constexpr int PAIR_INTERVALS = 16384;      // engine.py's: long-range pair tables on [0, their end]
+#endif
 constexpr double ROW_HEADROOM = 1.10;      // cpu.py's: partners per row over the most found
 constexpr int ROW_MULTIPLE = 4;
 constexpr double KE = 14.399645351950548, HARTREE = 27.211386024367243, BOHR = 0.5291772105638411;
@@ -209,25 +213,37 @@ struct Weights {
     if (12 + (size_t)hl > len) return fail("truncated weights file");
     blob.assign(p, p + len);
     data0 = 12 + hl;
-    std::istringstream in(std::string(reinterpret_cast<const char*>(p + 12), hl));
-    std::string line;
-    while (std::getline(in, line)) {
-      std::istringstream ls(line);
-      std::string kind, name;
-      if (!(ls >> kind >> name)) continue;
+    const char* cur = reinterpret_cast<const char*>(p + 12);
+    const char* end = cur + hl;
+    auto skip_ws = [](const char*& s, const char* e) {
+      while (s < e && (*s == ' ' || *s == '\t' || *s == '\r')) ++s;
+    };
+    auto next_tok = [&](const char*& s, const char* e, std::string& out) -> bool {
+      skip_ws(s, e);
+      const char* t0 = s;
+      while (s < e && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') ++s;
+      if (s == t0) return false;
+      out.assign(t0, (size_t)(s - t0));
+      return true;
+    };
+    std::string kind, name, tok;
+    while (cur < end) {
+      const char* nl = static_cast<const char*>(std::memchr(cur, '\n', (size_t)(end - cur)));
+      const char* le = nl ? nl : end;
+      const char* ls = cur;
+      cur = nl ? nl + 1 : end;
+      if (!next_tok(ls, le, kind) || !next_tok(ls, le, name)) continue;
       if (kind == "s") {
-        std::string v;
-        ls >> v;
-        statics[name] = v;
+        if (next_tok(ls, le, tok)) statics[name] = tok;
       } else if (kind == "a") {
-        std::string t;
-        size_t off;
-        int rank;
-        ls >> t >> off >> rank;
+        std::string t, off_s, rank_s;
+        if (!next_tok(ls, le, t) || !next_tok(ls, le, off_s) || !next_tok(ls, le, rank_s)) continue;
+        const size_t off = (size_t)std::strtoull(off_s.c_str(), nullptr, 10);
+        const int rank = std::atoi(rank_s.c_str());
         Arr a{t == "f8" ? F64 : F32, off, 1, {}};
         for (int k = 0; k < rank; ++k) {
-          int64_t d;
-          ls >> d;
+          if (!next_tok(ls, le, tok)) return fail("truncated shape for " + name);
+          const int64_t d = std::strtoll(tok.c_str(), nullptr, 10);
           a.shape.push_back(d);
           a.count *= (size_t)d;
         }
@@ -346,12 +362,14 @@ void bernstein(const std::vector<double>& r, int nb, std::vector<double>& basis,
     const double x = std::exp(-GAMMA * r[i]);
     const bool ok = x != 0.0 && x != 1.0;
     if (!ok) continue;
+    const double logx = std::log(x), log1mx = std::log1p(-x);
+    const double invx = 1.0 / x, inv1mx = 1.0 / (1.0 - x);
     for (int k = 0; k < nb; ++k) {
       const int kr = nb - 1 - k;
-      const double lx = k != 0 ? k * std::log(x) : 0.0;
-      const double l1x = kr != 0 ? kr * std::log1p(-x) : 0.0;
+      const double lx = k != 0 ? k * logx : 0.0;
+      const double l1x = kr != 0 ? kr * log1mx : 0.0;
       const double v = std::exp(b[k] + lx + l1x);
-      const double dlog = (k != 0 ? k / x : 0.0) - (kr != 0 ? kr / (1.0 - x) : 0.0);
+      const double dlog = (k != 0 ? k * invx : 0.0) - (kr != 0 ? kr * inv1mx : 0.0);
       basis[i * nb + k] = v;
       dbasis[i * nb + k] = v * dlog * (-GAMMA * x);
     }
@@ -363,11 +381,18 @@ void bernstein(const std::vector<double>& r, int nb, std::vector<double>& basis,
 void phi_table(double rc, double sigma, int n, double end, std::vector<double>& phi, std::vector<double>& dphi,
                double* phs) {
   const std::vector<double> r = linspace(end, n);
-  const double sp = std::sqrt(M_PI);
-  auto V = [&](double x) { return x > 0 ? std::erf(x / sigma) / x : 2.0 / (sp * sigma); };
-  auto dV = [&](double x) {
-    return x > 0 ? (2.0 * x * std::exp(-(x / sigma) * (x / sigma)) / (sp * sigma) - std::erf(x / sigma)) / (x * x)
-                 : 0.0;
+  const double sp = std::sqrt(M_PI), inv_sigma = 1.0 / sigma, inv_sp_sigma = 1.0 / (sp * sigma);
+  auto VdV = [&](double x, double* vo, double* dvo) {
+    if (x > 0.0) {
+      const double xs = x * inv_sigma;
+      const double er = std::erf(xs);
+      const double inv_x = 1.0 / x;
+      *vo = er * inv_x;
+      *dvo = (2.0 * x * std::exp(-xs * xs) * inv_sp_sigma - er) * (inv_x * inv_x);
+    } else {
+      *vo = 2.0 * inv_sp_sigma;
+      *dvo = 0.0;
+    }
   };
   const double on = 0.45 * rc, off = rc;
   auto sw = [&](double x, double* f, double* df) {
@@ -380,15 +405,22 @@ void phi_table(double rc, double sigma, int n, double end, std::vector<double>& 
     *f = sa / den;
     *df = (da * sb - sa * db) / (den * den);
   };
-  const double vc = V(rc), dvc = dV(rc), v0 = V(0.0);
+  double vc = 0.0, dvc = 0.0, v0 = 0.0, dv0 = 0.0;
+  VdV(rc, &vc, &dvc);
+  VdV(0.0, &v0, &dv0);
   phi.resize(n + 1);
   dphi.resize(n + 1);
   for (int i = 0; i <= n; ++i) {
-    double f, df;
+    double f, df, vr, dvr;
     sw(r[i], &f, &df);
-    const double vr = r[i] > 0 ? V(r[i]) : 0.0;
-    phi[i] = ((vr + (r[i] == 0 ? v0 : 0.0)) - vc) - (1.0 - f) * dvc * (r[i] - rc);
-    dphi[i] = (dV(r[i]) - (1.0 - f) * dvc) + df * dvc * (r[i] - rc);
+    if (r[i] > 0.0) {
+      VdV(r[i], &vr, &dvr);
+    } else {
+      vr = v0;
+      dvr = dv0;
+    }
+    phi[i] = (vr - vc) - (1.0 - f) * dvc * (r[i] - rc);
+    dphi[i] = (dvr - (1.0 - f) * dvc) + df * dvc * (r[i] - rc);
   }
   *phs = r[n] / n;
 }
@@ -459,9 +491,14 @@ template <typename T> struct Model : ModelBase {
     NH = (int)W.num("num_heads");
     NRBF = (int)W.num("num_radial_basis_fn");
     {
-      std::stringstream ss(W.str("degrees"));
-      std::string t;
-      while (std::getline(ss, t, ',')) degrees.push_back(std::atoi(t.c_str()));
+      const std::string ds = W.str("degrees");
+      const char* s = ds.c_str();
+      while (*s) {
+        char* next = nullptr;
+        degrees.push_back((int)std::strtol(s, &next, 10));
+        if (next == s) break;
+        s = *next == ',' ? next + 1 : next;
+      }
     }
     if (!g_error.empty()) return false;
     if ((int)degrees.size() != NH || L < 2 || F % NH) return Weights::fail("the weights' widths are not the engine's");
@@ -826,32 +863,41 @@ template <typename T, typename P> struct System : SystemBase {
           for (int k = 0; k < m.SH; ++k) a += silu(b1[k]) * w2[(size_t)k * F + f];
           cst[f] = (double)(T)(a + b2[f]);
         }
-        std::vector<double> Cc((size_t)NT * NT * NH), Pv((size_t)NT * NT * NODES * NH), Pd(Pv.size());
-        std::vector<double> qk(F);
+        const size_t nPairs = (size_t)NT * NT;
+        std::vector<double> Cc(nPairs * NH), Pv(nPairs * NODES * NH), Pd(Pv.size());
+        std::vector<double> qk_all(nPairs * F);
         const T* tb = m.tab[0].data();
         for (int a = 0; a < NT; ++a)
           for (int b = 0; b < NT; ++b) {
             const size_t ab = (size_t)a * NT + b;
+            double* qk = qk_all.data() + ab * F;
             for (int f = 0; f < F; ++f) qk[f] = qq[(size_t)a * F + f] * kk[(size_t)b * F + f];
             for (int h = 0; h < NH; ++h) {
               double s = 0.0;
               for (int g = 0; g < G; ++g) s += qk[h * G + g] * cst[h * G + g];
               Cc[ab * NH + h] = s;
             }
-            for (int sn = 0; sn < NODES; ++sn) {
-              const T* tv = tb + ((size_t)sn * 4 + 2 * c) * F;
-              const T* td = tv + F;
-              for (int h = 0; h < NH; ++h) {
-                double sv = 0.0, sd = 0.0;
-                for (int g = 0; g < G; ++g) {
-                  sv += qk[h * G + g] * (double)tv[h * G + g];
-                  sd += qk[h * G + g] * (double)td[h * G + g];
-                }
-                Pv[(ab * NODES + sn) * NH + h] = sv;
-                Pd[(ab * NODES + sn) * NH + h] = sd;
+          }
+        // Stream m.tab[0] once sequentially (sn outer) instead of re-reading it NT^2 times.
+        for (int sn = 0; sn < NODES; ++sn) {
+          const T* tv = tb + ((size_t)sn * 4 + 2 * c) * F;
+          const T* td = tv + F;
+          for (size_t ab = 0; ab < nPairs; ++ab) {
+            const double* qk = qk_all.data() + ab * F;
+            double* pv = Pv.data() + (ab * NODES + sn) * NH;
+            double* pd = Pd.data() + (ab * NODES + sn) * NH;
+            for (int h = 0; h < NH; ++h) {
+              double sv = 0.0, sd = 0.0;
+              for (int g = 0; g < G; ++g) {
+                const double qkg = qk[h * G + g];
+                sv += qkg * (double)tv[h * G + g];
+                sd += qkg * (double)td[h * G + g];
               }
+              pv[h] = sv;
+              pd[h] = sd;
             }
           }
+        }
         put<T>(*outs[c][0], Cc, {(int64_t)NT * NT, NH});
         put<T>(*outs[c][1], Pv, {(int64_t)NT * NT, NODES, NH});
         put<T>(*outs[c][2], Pd, {(int64_t)NT * NT, NODES, NH});
@@ -1078,11 +1124,13 @@ enum Precision { PREC_F32 = 0, PREC_F64 = 1, PREC_MIXED = 2 };
 template <typename T> struct ModelP : Model<T> {
   int prec = PREC_F32;
   SystemBase* system(const int32_t* z, int n, double charge, double unpaired) override {
+#ifndef SO3LR_FLOAT32_ONLY
     if (prec == PREC_MIXED) {
       auto* s = new System<T, double>(*this);
       if (!s->init(z, n, charge, unpaired)) { delete s; return nullptr; }
       return s;
     }
+#endif
     auto* s = new System<T, T>(*this);
     if (!s->init(z, n, charge, unpaired)) { delete s; return nullptr; }
     return s;
@@ -1117,6 +1165,12 @@ API void* so3lr_model_load(const uint8_t* data, int len, int precision) {
     m = x;
 #endif
   } else {
+#ifdef SO3LR_FLOAT32_ONLY
+    if (precision == PREC_MIXED) {
+      g_error = "this build has float32 positions only";
+      return nullptr;
+    }
+#endif
     auto* x = new ModelP<float>();
     x->prec = precision;
     m = x;

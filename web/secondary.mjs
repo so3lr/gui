@@ -60,10 +60,17 @@ function hsvToRgb(h, s, v) {
 }
 
 // Exact py2Dmol getRainbowColor: N-term blue (240°) to C-term red (0°), lightened by 0.25.
-export function rainbowColor(t) {
-  const u = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+// Pre-quantized to 128 bins so rainbow mode shares cached atom sprites instead of generating
+// thousands of unique 24-bit hex sprites.
+const RAINBOW_BINS = 128;
+const rainbowTable = Array.from({length: RAINBOW_BINS}, (_, i) => {
+  const u = i / (RAINBOW_BINS - 1);
   const [r, g, b] = lightenRgb(...hsvToRgb(240 * (1 - u), 1.0, 1.0));
   return '#' + toHex2(r) + toHex2(g) + toHex2(b);
+});
+export function rainbowColor(t) {
+  const u = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+  return rainbowTable[Math.round(u * (RAINBOW_BINS - 1))];
 }
 
 // Exact py2Dmol pymolColors lightened by LIGHTEN_FACTOR = 0.25.
@@ -115,9 +122,10 @@ export function findBackbone(elements, links) {
   const backbone = new Set(chains.flatMap(({residues}) => residues.flatMap(r => [r.n, r.ca, r.c, r.o])));
   // atoms reachable from `from` without entering `stop`, or null past `limit` atoms
   const flood = (from, stop, limit) => {
-    const out = [from], mark = new Set([from, ...stop]);
+    const stopSet = stop instanceof Set ? stop : new Set(stop);
+    const out = [from], mark = new Set([from]);
     for (let k = 0; k < out.length; k++) for (const a of adj[out[k]]) {
-      if (mark.has(a)) continue;
+      if (mark.has(a) || stopSet.has(a)) continue;
       mark.add(a); out.push(a);
       if (out.length > limit) return null;
     }

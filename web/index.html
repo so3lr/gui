@@ -8,12 +8,19 @@
 <title>SO3LR</title>
 <link rel="icon" href="so3lr-mark.png" type="image/png">
 <link rel="preload" href="dm-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="modulepreload" href="workbench.mjs">
+<link rel="modulepreload" href="renderer.mjs">
+<link rel="modulepreload" href="secondary.mjs">
+<link rel="modulepreload" href="analysis.mjs">
+<link rel="modulepreload" href="glyphs.mjs">
+<link rel="modulepreload" href="cell.mjs">
+<link rel="modulepreload" href="alignment.mjs">
 <link rel="stylesheet" href="lab.css">
 <link rel="stylesheet" href="analysis.css">
 <script>
 // The opening recording (workbench.mjs) downloads with the page unless the address opens something else.
 try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.startsWith('#share=')&&!sessionStorage.getItem('so3lr-lab-active-job'))
-  document.head.append(Object.assign(document.createElement('link'),{rel:'preload',as:'fetch',crossOrigin:'anonymous',href:'polyala-trio.recording.gz'}));}catch{}
+  document.head.append(Object.assign(document.createElement('link'),{rel:'preload',as:'fetch',crossOrigin:'anonymous',fetchPriority:'low',href:'polyala-trio.recording.gz'}));}catch{}
 </script>
 </head>
 <body>

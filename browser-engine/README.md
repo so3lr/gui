@@ -2,7 +2,7 @@
 
 `web/kernel-force.mjs` computes SO3LR energies and forces in the browser with the C++ kernels of so3lr's CPU engine (`so3lr/flash/cpp`), compiled to WebAssembly with SIMD and one thread. `engine.cc` replaces the Python half of that engine (`so3lr/flash/cpu.py`): it fills each kernel's XLA FFI call frame and calls the kernels in the order of JAX's `value_and_grad`, with no JAX or XLA at run time. It builds the tables CpuSO3LR builds in Python from the model's weights when they load: the radial filters' cubic Hermite tables, the long-range electrostatic table and the dense layers' panels per model, and per molecule the embedding per element, layer 0's element-pair tables and the heads' per-element table. The neighbour rows widen when an atom gains partners. Charge and multiplicity are inputs. The engine takes isolated molecules (no periodic cells) and runs the float32 model in the browser.
 
-`web/browser-force.mjs` uses the WebGPU engine (below) where it can run, these kernels otherwise, and keeps the IREE kernels (`browser-build/`) as the alternative: `createForceEvaluator(model, species, charge, {engine: 'kernels'})` or `{engine: 'iree'}`, or `?engine=kernels` or `?engine=iree` on the page. Each engine serves when the one before it cannot load. Each result names the engine that computed it, and saved trajectories record it as `force_backend`.
+`web/browser-force.mjs` uses the WebGPU engine (below) where it can run and falls back to these CPU kernels otherwise: `createForceEvaluator(model, species, charge, {engine: 'kernels'})` or `?engine=kernels` on the page forces the CPU kernels. Each result names the engine that computed it, and saved trajectories record it as `force_backend`.
 
 ## Rebuilding
 

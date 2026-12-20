@@ -44,18 +44,19 @@ W32=$B/ffi_include_wasm32
 rm -rf "$W32" && mkdir -p "$W32" && cp -r "$INC/xla" "$W32/"
 sed -i 's/static_assert(alignof(std::max_align_t) >= 8 \&\& sizeof(Waiter\*) == 8);/static_assert(alignof(std::max_align_t) >= 8);/; s/static_assert(sizeof(uintptr_t) == sizeof(int64_t));//' "$W32/xla/ffi/api/ffi.h"
 
-COMMON="-O3 -std=c++17 -fno-math-errno -fno-trapping-math -Wno-unknown-pragmas -Wno-psabi -fopenmp-simd"
+COMMON="-O3 -std=c++17 -DNDEBUG -fno-exceptions -fno-rtti -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -Wno-unknown-pragmas -Wno-psabi -fopenmp-simd"
 # no build-machine paths in the binaries (the FFI headers' file names reach their messages)
 COMMON="$COMMON -ffile-prefix-map=$B/= -ffile-prefix-map=$HERE/=browser-engine/ -ffile-prefix-map=${EMSDK:-/emsdk}/=emsdk/"
 widths() { case $1 in sm) echo "-DVF=128 -DVNH=4 -DVM=24 -DVSH=32";; l) echo "-DVF=256 -DVNH=8 -DVM=48 -DVSH=64";; esac; }
+init_mem() { case $1 in sm) echo "32MB";; l) echo "64MB";; esac; }
 TILE="-DPOST_MR=2 -DHEADS_MR=2 -DPROJ_MR=2"
 EMXX="${EMSDK:-}/upstream/emscripten/em++"
 EXPORTS='["_malloc","_free","_so3lr_model_load","_so3lr_model_free","_so3lr_model_info","_so3lr_system","_so3lr_system_free","_so3lr_evaluate","_so3lr_system_info","_so3lr_error"]'
 pids=()
 for v in sm l; do
   case $WHAT in web|all)
-    "$EMXX" $COMMON $(widths $v) $TILE -DSO3LR_FLOAT32_ONLY -I"$W32" -msimd128 $SRC -o "$B/so3lr-engine-$v.mjs" \
-      -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB \
+    "$EMXX" $COMMON -flto $(widths $v) $TILE -DSO3LR_FLOAT32_ONLY -I"$W32" -msimd128 $SRC -o "$B/so3lr-engine-$v.mjs" \
+      -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=$(init_mem $v) -sMAXIMUM_MEMORY=4GB \
       -sSTACK_SIZE=8MB -sFILESYSTEM=0 -sEXPORTED_FUNCTIONS="$EXPORTS" \
       -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAP32","HEAPF64","UTF8ToString"]' >"$B/log_web_$v.txt" 2>&1 & pids+=($!);;
   esac

@@ -7,14 +7,38 @@ const fsInAseUnits = 0.09822694788464063;
 const backends = {
   webgpu: 'SO3LR WebGPU kernels (GPU)',
   kernels: 'so3lr CPU-engine kernels (WebAssembly)',
-  iree: 'IREE (WebAssembly)',
 };
 const kB = 8.617330337217213e-5;
 // recorded atom positions per run at most (frames × atoms): large structures keep fewer frames
 const frameBudget = 1000000;
-const triples = (v) =>
-  Array.from({ length: v.length / 3 }, (_, i) => Array.from(v.slice(3 * i, 3 * i + 3)));
-const dot = (a, b) => a.reduce((sum, v, i) => sum + v * b[i], 0);
+function triples(v) {
+  const n = v.length / 3,
+    out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = [v[3 * i], v[3 * i + 1], v[3 * i + 2]];
+  return out;
+}
+function dot(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
+  return sum;
+}
+const yieldMacrotask =
+  typeof MessageChannel === 'function'
+    ? (() => {
+        const ch = new MessageChannel();
+        let next = null;
+        ch.port1.onmessage = () => {
+          const r = next;
+          next = null;
+          r?.();
+        };
+        return () =>
+          new Promise((r) => {
+            next = r;
+            ch.port2.postMessage(0);
+          });
+      })()
+    : () => new Promise((r) => setTimeout(r, 0));
 function maxNorm(x) {
   let max = 0;
   for (let i = 0; i < x.length; i += 3) max = Math.max(max, Math.hypot(x[i], x[i + 1], x[i + 2]));
@@ -115,6 +139,7 @@ export async function simulate(structure, config, onFrame, control) {
     multiplicity: config.multiplicity,
     cell: currentCell,
     barostat: isNpt,
+    task: config.task,
   });
   // over 256 atoms (or with a periodic cell) only the WebGPU engine serves: stop if it cannot
   const evaluate = async (positions) => {
@@ -133,8 +158,15 @@ export async function simulate(structure, config, onFrame, control) {
     ...(structure.cell ? { cell: structure.cell, pbc: [true, true, true] } : {}),
   };
   const maxFrames = Math.max(100, Math.floor(frameBudget / z.length));
+  const checkCancelled = () => {
+    if (control?.isCancelled?.()) throw Object.assign(Error('Run cancelled.'), { cancelled: true });
+  };
   let step = 0,
-    state = await evaluate(x);
+    state;
+  try {
+  checkCancelled();
+  state = await evaluate(x);
+  checkCancelled();
   result.force_backend = backends[state.engine];
   const firstEngine = state.engine;
   let stepStart = null,
@@ -157,13 +189,16 @@ export async function simulate(structure, config, onFrame, control) {
       result.kinetic_energies.push(ke);
       result.temperatures.push((2 * ke) / ((x.length - 3) * kB));
     }
-    if (stepStart !== null) lastProgress = performance.now();
-    onFrame(
-      step,
-      frame,
-      stepStart !== null && step > 0 ? activeElapsedS() : undefined,
-      isNpt && frameCell ? { cell: frameCell } : undefined,
-    );
+    const now = performance.now();
+    if (step <= 2 || step === config.steps || stepStart === null || now - lastProgress >= 28) {
+      if (stepStart !== null) lastProgress = now;
+      onFrame(
+        step,
+        frame,
+        stepStart !== null && step > 0 ? activeElapsedS() : undefined,
+        isNpt && frameCell ? { cell: frameCell } : undefined,
+      );
+    }
   }
   const reportProgress = (s, xp, settled = false, prevCell = undefined) => {
     if (prevCell) currentCell = prevCell;
@@ -181,14 +216,17 @@ export async function simulate(structure, config, onFrame, control) {
   };
   const checkpoint = async (s) => {
     if (!control) return;
+    checkCancelled();
     const now = performance.now();
     if (control.isPaused() || now - lastYield >= 20) {
-      await new Promise((r) => setTimeout(r, 0));
+      await yieldMacrotask();
       lastYield = performance.now();
+      checkCancelled();
     }
     if (control.isPaused()) {
       await control.waitIfPaused(() => reportProgress(s, x, true));
       lastYield = performance.now();
+      checkCancelled();
     }
   };
   if (config.task === 'md') {
@@ -271,6 +309,7 @@ export async function simulate(structure, config, onFrame, control) {
           } : null,
           record: (s) => s % stride === 0,
           isPaused: () => Boolean(control?.isPaused()),
+          isCancelled: () => Boolean(control?.isCancelled?.()),
           waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
         }, (s, xs, vs, energy, ke, frameCell, pressureBar) => {
           x.set(xs);
@@ -283,7 +322,7 @@ export async function simulate(structure, config, onFrame, control) {
         state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
         result.md.engine = 'webgpu';
       } catch (error) {
-        if (/same position|Non-finite/.test(error.message)) throw error;
+        if (error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;
         console.warn('SO3LR: the MD run left the GPU (' + error.message + '); going on step by step.');
         result.md.engine = 'webgpu-then-wasm';
         step = from;
@@ -319,13 +358,45 @@ export async function simulate(structure, config, onFrame, control) {
     await checkpoint(0);
     basePausedMs = control ? control.pausedMs() : 0;
     stepStart = performance.now();
-    while (step < config.steps && maxNorm(state.forces) > config.fmax) {
-      advance(x, state.forces);
-      state = await evaluate(x);
-      step++;
-      if (step % stride === 0) record();
-      else reportProgress(step, x);
-      if (step < config.steps && maxNorm(state.forces) > config.fmax) await checkpoint(step);
+    const gpu = state.engine === 'webgpu' && config.gpuLoop !== false && config.steps > 0 && maxNorm(state.forces) > config.fmax
+      ? await forces.webgpu() : null;
+    let doneOnGpu = false;
+    if (gpu?.optimize) {
+      try {
+        const last = await gpu.optimize({
+          x, forces: state.forces, steps: config.steps, fmax: config.fmax,
+          record: (s) => s % stride === 0,
+          isPaused: () => Boolean(control?.isPaused()),
+          isCancelled: () => Boolean(control?.isCancelled?.()),
+          waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
+        }, (s, xs, energy, fs) => {
+          x.set(xs);
+          step = s;
+          state = { energy, forces: fs, engine: 'webgpu' };
+          record();
+        }, reportProgress);
+        if (last) {
+          x.set(last.x);
+          step = last.step;
+          state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
+        }
+        doneOnGpu = true;
+      } catch (error) {
+        if (error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;
+        console.warn('SO3LR: the optimization left the GPU (' + error.message + '); going on step by step.');
+        state = await evaluate(x);
+      }
+    }
+    if (!doneOnGpu) {
+      while (step < config.steps && maxNorm(state.forces) > config.fmax) {
+        advance(x, state.forces);
+        state = await evaluate(x);
+        checkCancelled();
+        step++;
+        if (step % stride === 0) record();
+        else reportProgress(step, x);
+        if (step < config.steps && maxNorm(state.forces) > config.fmax) await checkpoint(step);
+      }
     }
     const elapsed_s = activeElapsedS();
     if (result.frame_steps.at(-1) !== step) record();
@@ -343,8 +414,9 @@ export async function simulate(structure, config, onFrame, control) {
     result.force_backend += ', then ' + backends[state.engine];
     if (result.md) result.md.force_backend = result.force_backend;
   }
-  // the system's buffers back now (a failed or cancelled run ends its worker instead)
-  await evaluate.free();
+  } finally {
+    await evaluate.free();
+  }
   result.coordinates = triples(x);
   if (isNpt && currentCell) result.cell = currentCell;
   result.energy = state.energy;

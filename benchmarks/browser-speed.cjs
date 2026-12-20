@@ -1,9 +1,9 @@
 // With Playwright available, pass one or more GUI URLs to compare on the same browser.
-// ENGINES picks the browser force engines to time (default kernels,iree).
+// ENGINES picks the browser force engines to time (default webgpu,kernels).
 const {chromium, webkit} = require('playwright');
 
 async function main() {
-  const engines = (process.env.ENGINES || 'kernels,iree').split(',');
+  const engines = (process.env.ENGINES || 'webgpu,kernels').split(',');
   const browser = process.env.BROWSER === 'webkit'
     ? await webkit.launch()
     : await chromium.launch({executablePath:process.env.CHROME_PATH});

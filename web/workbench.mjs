@@ -2,11 +2,15 @@ import {createScene,tint} from './renderer.mjs';
 import {lattice} from './cell.mjs';
 import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,chainColor,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
-import {parseXYZ,makePython,atomLimits} from './chemistry.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
-import {analyzeFrames,analyzeWater} from './browser-analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
-import {encodeShareUrl,decodeShareHash,buildInteractiveReportHtml,loadRemoteShared,makeNotebookSnippet} from './share.mjs';
+
+// Match chemistry.mjs atomLimits inline so initial boot does not pull chemistry.mjs + atomic-data.mjs.
+const atomLimits = { browser: 256, gpu: 10000 };
+let chemistryMod = null, browserAnalysisMod = null, shareMod = null;
+const loadChemistry = () => (chemistryMod ??= import('./chemistry.mjs'));
+const loadBrowserAnalysis = () => (browserAnalysisMod ??= import('./browser-analysis.mjs'));
+const loadShare = () => (shareMod ??= import('./share.mjs'));
 
 const byId = name => document.getElementById(name);
 const taskLabel = {energy:'Single-point energy',relax:'Geometry optimization',md:'Molecular dynamics',trajectory:'Imported trajectory',structure:'Molecular structure'};
@@ -17,8 +21,8 @@ let activeJob=null;
 let cancelBrowserRun=null, toggleBrowserPause=null;
 let molecule, engine = false, working = false, shown = null;
 // Browser forces: SO3LR on the GPU through WebGPU where it can run, else the so3lr CPU engine's
-// kernels (browser-force.mjs); ?engine=kernels or ?engine=iree picks one.
-const browserForces = {kernels:'kernels', iree:'iree'}[new URLSearchParams(location.search).get('engine')] ?? 'webgpu';
+// kernels (browser-force.mjs); ?engine=kernels picks the CPU kernels.
+const browserForces = new URLSearchParams(location.search).get('engine') === 'kernels' ? 'kernels' : 'webgpu';
 let focusIndices=null;
 // the examples in the menu (a page made of separate peptides runs each on its example's page)
 let exampleItems=[];
@@ -66,10 +70,29 @@ async function request(route,options) {
 async function loadRecording(route) {
   const response=await fetch(route);
   if(!response.ok)throw new Error('Request failed ('+response.status+').');
-  let bytes=new Uint8Array(await response.arrayBuffer());
-  if(bytes[0]===0x1f && bytes[1]===0x8b){
-    if(typeof DecompressionStream!=='function')throw new Error('This browser cannot open the saved recording.');
-    bytes=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+  let bytes;
+  if(response.body && typeof DecompressionStream==='function'){
+    const reader=response.body.getReader();
+    const {value:first,done}=await reader.read();
+    if(done||!first?.byteLength)throw new Error('The saved recording is empty.');
+    let head=first;
+    if(head.byteLength===1){
+      const next=await reader.read();
+      if(!next.done&&next.value?.byteLength){head=new Uint8Array(1+next.value.byteLength);head[0]=first[0];head.set(next.value,1);}
+    }
+    const stream=new ReadableStream({
+      start(c){c.enqueue(head);},
+      async pull(c){const {value,done:d}=await reader.read();if(d)c.close();else c.enqueue(value);},
+      cancel(r){return reader.cancel(r);},
+    });
+    const isGzip=head.byteLength>=2&&head[0]===0x1f&&head[1]===0x8b;
+    bytes=new Uint8Array(await new Response(isGzip?stream.pipeThrough(new DecompressionStream('gzip')):stream).arrayBuffer());
+  }else{
+    bytes=new Uint8Array(await response.arrayBuffer());
+    if(bytes[0]===0x1f && bytes[1]===0x8b){
+      if(typeof DecompressionStream!=='function')throw new Error('This browser cannot open the saved recording.');
+      bytes=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+    }
   }
   const size=new DataView(bytes.buffer,bytes.byteOffset,4).getUint32(0,true);
   const saved=JSON.parse(new TextDecoder().decode(bytes.subarray(4,4+size)));
@@ -242,17 +265,39 @@ function withinLimits(structure) {
   const atoms=atomCount(structure);
   return !(!engine && isPeriodic(structure)) && structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.browser;
 }
-// Up to atomLimits.gpu atoms (and 3D periodic cells) in the browser on this device's GPU, once a
-// worker has found WebGPU usable (gpuUsable: null until it answers).
+// One persistent worker serves WebGPU probing and browser runs, so the GPUDevice, compiled
+// pipelines, and model tables stay warm across runs, pauses, and cooperative cancels.
+let browserWorker=null, browserRunId=0, activeRunHandler=null;
+const probeListeners=new Set();
+function getBrowserWorker() {
+  if(browserWorker)return browserWorker;
+  const w=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
+  w.onmessage=({data})=>{
+    if(data?.probeResult || (typeof data?.gpu==='boolean' && data.runId==null)){
+      for(const fn of probeListeners)fn(data);
+      return;
+    }
+    activeRunHandler?.onMessage(data);
+  };
+  w.onerror=event=>{
+    const h=activeRunHandler;
+    if(browserWorker===w)browserWorker=null;
+    w.terminate();
+    for(const fn of probeListeners)fn({gpu:false});
+    h?.onError(event);
+  };
+  browserWorker=w;
+  return w;
+}
+// Up to atomLimits.gpu atoms (and 3D periodic cells) in the browser on this device's GPU, once the
+// persistent worker has found WebGPU usable (gpuUsable: null until it answers).
 let gpuUsable=null, gpuProbe=null;
 function probeGPU() {
   if(browserForces!=='webgpu'){gpuUsable=false;return;}
   gpuProbe??=new Promise(resolve=>{
-    const worker=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
-    const answer=usable=>{worker.terminate();resolve(usable);};
-    worker.onmessage=({data})=>answer(data.gpu===true);
-    worker.onerror=()=>answer(false);
-    worker.postMessage({probe:'gpu'});
+    const onMsg=data=>{probeListeners.delete(onMsg);resolve(data.gpu===true);};
+    probeListeners.add(onMsg);
+    getBrowserWorker().postMessage({probe:'gpu'});
   }).then(usable=>{gpuUsable=usable;updateAction();});
 }
 function onGPU(structure) {
@@ -276,8 +321,29 @@ function largeNote(structure) {
 }
 function updateAction() {
   if (!molecule || working) return;
-  const supported=canCalculate(molecule), needsService=!engine && !!molecule.cell && gpuUsable===false;
   const action=byId('action');
+  // separate peptides side by side (the opening page): check before largeNote()/probeGPU()
+  // so landing on the 522-atom trio does not spawn and discard a WebGPU probe worker.
+  const parts=runParts(molecule);
+  byId('part-actions').hidden=!parts;
+  byId('charge').closest('label').hidden=!!parts;
+  if(parts){
+    action.hidden=action.disabled=true;
+    byId('python').hidden=true;
+    byId('local-guide').hidden=true;
+    updateContinue();
+    byId('part-note').textContent=(byId('method').value==='md'?'Run dynamics':'Optimize')+' on one peptide’s own page:';
+    byId('part-buttons').replaceChildren(...parts.map(({name,item})=>{
+      const button=node('button',undefined,'action');
+      button.type='button';button.title='Open '+item.name+' and start the run there';
+      button.append(glyph('play'),node('span',name));
+      button.onclick=()=>runPart(item);
+      return button;
+    }));
+    byId('engine-note').textContent=engine?'Runs on the local service.':onGPU(parts[0].item)?'Runs on this device’s GPU.':'Runs on this device.';
+    return;
+  }
+  const supported=canCalculate(molecule), needsService=!engine && !!molecule.cell && gpuUsable===false;
   action.hidden=action.disabled=!supported;
   const label=byId('method').value==='md'?'Run dynamics':'Optimize geometry';
   action.replaceChildren(glyph('play'),node('span',label));
@@ -287,22 +353,6 @@ function updateAction() {
   byId('engine-note').textContent=!supported?(large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
     :engine?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
   updateContinue();
-  // separate peptides side by side (the opening page): one button per peptide, which opens its page
-  // and starts the run there, as the recording's runs were separate
-  const parts=runParts(molecule);
-  byId('part-actions').hidden=!parts;
-  byId('charge').closest('label').hidden=!!parts;
-  if(!parts)return;
-  action.hidden=action.disabled=true;byId('local-guide').hidden=true;
-  byId('part-note').textContent=(byId('method').value==='md'?'Run dynamics':'Optimize')+' on one peptide’s own page:';
-  byId('part-buttons').replaceChildren(...parts.map(({name,item})=>{
-    const button=node('button',undefined,'action');
-    button.type='button';button.title='Open '+item.name+' and start the run there';
-    button.append(glyph('play'),node('span',name));
-    button.onclick=()=>runPart(item);
-    return button;
-  }));
-  byId('engine-note').textContent=engine?'Runs on the local service.':onGPU(parts[0].item)?'Runs on this device’s GPU.':'Runs on this device.';
 }
 // A browser MD run goes on from its last frame and velocities (same model, charge, temperature and
 // time step) for the time picked beside the button; the trajectory grows by the new frames.
@@ -376,7 +426,7 @@ async function joinRuns(a,b,structure) {
   const elapsed_s=(a.timing?.elapsed_s??0)+(b.timing?.elapsed_s??0), steps=(a.timing?.steps??0)+(b.timing?.steps??0);
   const atoms=structure.elements.length;
   if(elapsed_s>0)r.timing={elapsed_s,steps,atoms,s_per_atom_step:steps>0?elapsed_s/(atoms*steps):null};
-  r.analysis=await analyzeFrames(structure,r.frames,{times_fs:r.times_fs,cells:r.cells,temperature_K:r.md?.temperature});
+  r.analysis=await (await loadBrowserAnalysis()).analyzeFrames(structure,r.frames,{times_fs:r.times_fs,cells:r.cells,temperature_K:r.md?.temperature});
   return r;
 }
 function runParts(structure) {
@@ -540,8 +590,10 @@ function loadMolecule(entry,config) {
   updateAction();
   showSnapshotPreview(entry);
 }
-function showSnapshotPreview(entry){
+async function showSnapshotPreview(entry){
   if(shown || entry?.recording || !entry?.cell || !entry?.coordinates?.length)return;
+  const {analyzeWater}=await loadBrowserAnalysis();
+  if(shown || molecule!==entry)return;
   const water=analyzeWater(entry,[entry.coordinates],{temperature_K:+byId('md-temp').value||300});
   if(!water)return;
   analysis.load({frames:[entry.coordinates],cell:entry.cell,analysis:{water},snapshot_preview:true});
@@ -572,7 +624,7 @@ async function recording(structure){
   const entry={result,config,structure,provenance:result.recording?.figure||structure.recording_provenance||'Recorded example'};
   // loading again would reset the view, so only when the recording asks for other settings
   const live=liveConfig(entry);
-  if(!early || live.model!==document.querySelector('input[name=potential]:checked')?.value || live.temperature!==+byId('md-temp').value)
+  if(!early || (live.model && live.model!==document.querySelector('input[name=potential]:checked')?.value) || (live.temperature!==undefined && live.temperature!==+byId('md-temp').value))
     loadMolecule(structure,live);
   addResult(entry,0);
 }
@@ -617,6 +669,7 @@ async function saveScript() {
       if(!response.ok)throw Error('Could not load the MD calculation source.');
       kernel=await response.text();
     }
+    const {makePython}=await loadChemistry();
     const content=makePython(structure,config.model,config.task,config,kernel);
     download(structure.id+'-'+config.task+'.py',content,'text/x-python');
     flash('Python script downloaded.');
@@ -675,15 +728,17 @@ function frameView(data,index) {
   return stabilize?{...alignedView(coords,data.frames[0],molecule.elements,vector),cell}
     :{positions:visiblePositions(molecule,coords,cell),vector,cell};
 }
-function changeFrame(index) {
+function changeFrame(index, drawScene = true) {
   const data=shown.result;
   byId('scrub').value=index;
   const vector=data.dipoles_debye?.[index];
   byId('dipole-control').hidden=!vector;
   byId('dipole-label').textContent=vector?'Dipole · '+Math.hypot(...vector).toFixed(2)+' D':'Dipole';
-  const view=frameView(data,index);
   const classes=calm?.entry===shown?calm.codes[index]:null;
-  scene.positions(view.positions,byId('dipole-toggle').checked?view.vector:null,focusIndices?null:view.cell,classes);
+  if(drawScene){
+    const view=frameView(data,index);
+    scene.positions(view.positions,byId('dipole-toggle').checked?view.vector:null,focusIndices?null:view.cell,classes);
+  }
   byId('secondary').title=classes?'Secondary structure (DSSP), smoothed over neighbouring frames for playback':'Secondary structure of this frame (DSSP)';
   analysis.frame(index);
   const step=data.frame_steps?.[index]??index, last=data.frame_steps?.at(-1)??(data.frames.length-1);
@@ -799,7 +854,7 @@ async function monitor(job) {
         if(state.status==='error')throw Error(state.error);
         if(state.status==='cancelled'&&!state.result){showSnapshotPreview(job.structure);flash('Run cancelled.');return;}
         if(state.result && !state.result.analysis?.water && (job.structure.cell || state.result.cells?.length) && state.result.frames?.length){
-          const water=analyzeWater(job.structure,state.result.frames,{times_fs:state.result.times_fs,cells:state.result.cells,temperature_K:job.config?.temperature});
+          const water=(await loadBrowserAnalysis()).analyzeWater(job.structure,state.result.frames,{times_fs:state.result.times_fs,cells:state.result.cells,temperature_K:job.config?.temperature});
           if(water)state.result.analysis={...(state.result.analysis??{}),water};
         }
         const entry={result:state.result,structure:job.structure,config:job.config,provenance:state.status==='cancelled'?'Stopped calculation':'Local calculation'};
@@ -851,18 +906,16 @@ byId('cancel-job').onclick=async()=>{
   try{await request('api/jobs/'+encodeURIComponent(activeJob.id)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});}
   catch(error){flash(error.message);button.disabled=false;pause.disabled=false;button.textContent='Cancel run';}
 };
-// One worker serves the page's browser runs, so a model's tables are built once; a cancelled or
-// failed run ends it and the next run starts another.
-let browserWorker=null;
 function runInBrowser(structure,config,start) {
-  const worker=browserWorker??=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
+  const worker=getBrowserWorker();
+  const runId=++browserRunId;
   const cancel=byId('cancel-job'), pause=byId('pause-job');
   cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
   pause.hidden=false;pause.disabled=false;pause.textContent='Pause';
   byId('engine-note').textContent='Loading SO3LR on this device…';
   // The live view draws the latest frame only, and spends at most a fifth of the time drawing:
   // large structures draw slowly, and drawing competes with the run for the GPU.
-  let latest=null, latestCell=null, queued=false, ended=false, paused=false, nextDraw=0, wake=null, lastStatus=null;
+  let latest=null, latestCell=null, queued=false, ended=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null;
   const keepAwake=()=>{
     if(ended||paused||config.task!=='md'||document.visibilityState!=='visible'||wake)return;
     navigator.wakeLock?.request('screen').then(w=>{
@@ -873,6 +926,10 @@ function runInBrowser(structure,config,start) {
   keepAwake();
   if(config.task==='md')document.addEventListener('visibilitychange',keepAwake);
   const renderStatus=()=>{
+    if(cancelling){
+      byId('engine-note').textContent='Stopping…';
+      return;
+    }
     if(!lastStatus){
       byId('engine-note').textContent=paused?'Paused · loading SO3LR…':'Loading SO3LR on this device…';
       return;
@@ -896,37 +953,58 @@ function runInBrowser(structure,config,start) {
     scene.positions(positions,null,focusIndices?null:drawCell);
     nextDraw=performance.now()+4*(performance.now()-started);
   };
+  const hardStop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
   const promise=new Promise((resolve,reject)=>{
-    cancelBrowserRun=()=>resolve(null);
-    toggleBrowserPause=()=>{
+    const finish=(fn,val)=>{
       if(ended)return;
+      ended=true;
+      clearTimeout(cancelTimer);
+      if(activeRunHandler===handler)activeRunHandler=null;
+      fn(val);
+    };
+    cancelBrowserRun=()=>{
+      if(ended||cancelling)return;
+      cancelling=true;
+      cancel.disabled=true;pause.disabled=true;cancel.textContent='Stopping…';
+      renderStatus();
+      worker.postMessage({control:'cancel',runId});
+      // Fallback hard terminate only if the worker cannot respond promptly (e.g. long synchronous WASM step).
+      cancelTimer=setTimeout(()=>{hardStop();finish(resolve,null);},2500);
+    };
+    toggleBrowserPause=()=>{
+      if(ended||cancelling)return;
       paused=!paused;
       pause.textContent=paused?'Resume':'Pause';
-      worker.postMessage({control:paused?'pause':'resume'});
+      worker.postMessage({control:paused?'pause':'resume',runId});
       if(paused){wake?.release().catch(()=>{});wake=null;}
       else keepAwake();
       renderStatus();
     };
-    worker.onerror=event=>{ended=true;reject(Error(event.message||'The browser simulation worker stopped.'));};
-    worker.onmessage=({data})=>{
-      if(data.error){ended=true;reject(Error(data.error));return;}
-      if(data.result){ended=true;resolve(data.result);return;}
-      if(data.positions){
-        latest=data.positions;
-        if(data.cell)latestCell=data.cell;
-        if(data.paused)nextDraw=0;
-        if(!queued){queued=true;requestAnimationFrame(draw);}
-      }
-      lastStatus={step:data.step,elapsedS:data.elapsedS};
-      renderStatus();
+    const handler={
+      onError(event){finish(reject,Error(event.message||'The browser simulation worker stopped.'));},
+      onMessage(data){
+        if(data.runId!==undefined && data.runId!==runId)return;
+        if(data.cancelled){finish(resolve,null);return;}
+        if(data.error){finish(reject,Error(data.error));return;}
+        if(data.result){finish(resolve,data.result);return;}
+        if(cancelling)return;
+        if(data.positions){
+          latest=data.positions;
+          if(data.cell)latestCell=data.cell;
+          if(data.paused)nextDraw=0;
+          if(!queued){queued=true;requestAnimationFrame(draw);}
+        }
+        lastStatus={step:data.step,elapsedS:data.elapsedS};
+        renderStatus();
+      },
     };
+    activeRunHandler=handler;
     const {id,elements,coordinates,cell,pbc}=structure;
-    worker.postMessage({structure:{id,elements,coordinates:start??coordinates,...(cell?{cell,pbc}:{})},config});
+    worker.postMessage({runId,structure:{id,elements,coordinates:start??coordinates,...(cell?{cell,pbc}:{})},config});
   });
-  const stop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
-  return promise.then(result=>{ended=true;if(!result)stop();return result;},error=>{stop();throw error;})
-    .finally(()=>{
+  return promise.finally(()=>{
       ended=true;
+      clearTimeout(cancelTimer);
       if(config.task==='md')document.removeEventListener('visibilitychange',keepAwake);
       wake?.release().catch(()=>{});wake=null;
       cancel.hidden=true;pause.hidden=true;
@@ -954,7 +1032,8 @@ async function calculate(event) {
   }catch(e){clearOutput();displayStructure(molecule);showSnapshotPreview(molecule);byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
   finally{lock(false);}
 }
-function loadText(text,title) {
+async function loadText(text,title) {
+  const {parseXYZ}=await loadChemistry();
   const item=parseXYZ(text,title);loadMolecule(item);byId('importer').close();flash(item.elements.length+' atoms imported.');
 }
 async function handleFile(file) {
@@ -962,7 +1041,7 @@ async function handleFile(file) {
   try{
     if(file.size>1000000)throw Error('Choose a file smaller than 1 MB.');
     const name=file.name.replace(/\.xyz$/i,'');
-    loadText(await file.text(),name||'Imported molecule');
+    await loadText(await file.text(),name||'Imported molecule');
   }catch(e){byId('file-error').textContent=e.message;}
   finally{byId('input-file').value='';}
 }
@@ -1076,7 +1155,7 @@ byId('trajectory-pane').onsubmit=async event=>{
     if(controller.signal.aborted)return;
     const {structure,result}=data, config={task:result.task??'trajectory',model:result.model,charge:structure.charge,temperature:result.md?.temperature,timestep:result.md?.timestep,seed:result.md?.seed};
     if(!result.analysis?.water && (structure.cell || result.cells?.length) && result.frames?.length){
-      const water=analyzeWater(structure,result.frames,{times_fs:result.times_fs,cells:result.cells,temperature_K:result.md?.temperature});
+      const water=(await loadBrowserAnalysis()).analyzeWater(structure,result.frames,{times_fs:result.times_fs,cells:result.cells,temperature_K:result.md?.temperature});
       if(water)result.analysis={...(result.analysis??{}),water};
     }
     loadMolecule(structure);const entry={structure,result,config,provenance:'Imported coordinates'};
@@ -1114,9 +1193,8 @@ byId('smiles-pane').onsubmit=async event=>{
 };
 document.querySelectorAll('[data-dismiss]').forEach(btn=>btn.onclick=()=>btn.closest('dialog').close());
 byId('input-file').onchange=e=>handleFile(e.target.files[0]);
-byId('read-paste').onclick=()=>{try{loadText(byId('coordinates').value,'Imported molecule');}catch(e){byId('file-error').textContent=e.message;}};
+byId('read-paste').onclick=async()=>{try{await loadText(byId('coordinates').value,'Imported molecule');}catch(e){byId('file-error').textContent=e.message;}};
 const zone=byId('filezone');zone.ondragover=e=>{e.preventDefault();zone.classList.add('dragging');};zone.ondragleave=()=>zone.classList.remove('dragging');zone.ondrop=e=>{e.preventDefault();zone.classList.remove('dragging');handleFile(e.dataTransfer.files[0]);};
-document.addEventListener('visibilitychange',()=>{if(document.hidden && playback)haltPlayback();});
 byId('scrub').oninput=e=>{haltPlayback();changeFrame(Number(e.target.value));};
 byId('animate').onclick=()=>{
   if(scene.isDrawing())scene.stopDraw(false);
@@ -1133,9 +1211,10 @@ byId('animate').onclick=()=>{
     position+=Math.max(0,now-previous)*30*Number(speed.value)/1000;
     previous=now;
     const index=Math.min(end,Math.floor(position));
-    if(index!==Number(scrub.value))changeFrame(index);
     const alpha=position-index;
-    if(index<end && alpha>0.001 && !data.cells && (!molecule.cell || cellLat)){
+    const willBlend=index<end && alpha>0.001 && !data.cells && (!molecule.cell || cellLat);
+    if(index!==Number(scrub.value))changeFrame(index,!willBlend);
+    if(willBlend){
       if(cachedIdx!==index){
         viewA=cachedIdx+1===index && viewB?viewB:frameView(data,index);
         viewB=frameView(data,index+1);
@@ -1162,7 +1241,7 @@ byId('animate').onclick=()=>{
       const activeCell=focusIndices?null:fixedCell;
       scene.positions(blended,vec,activeCell,classes,!activeCell);
     }
-    if(index===end){changeFrame(end);haltPlayback();}
+    if(index===end){if(willBlend)changeFrame(end);haltPlayback();}
     else playback=requestAnimationFrame(advance);
   }
   playback=requestAnimationFrame(advance);
@@ -1239,8 +1318,8 @@ byId('dismiss-shared-note').onclick = () => { byId('shared-note').hidden = true;
 
 async function currentShareContext() {
   if (!molecule && !shown) return null;
-  const entry = shown ?? (() => {
-    const water = molecule?.cell ? analyzeWater(molecule, [molecule.coordinates]) : null;
+  const entry = shown ?? await (async () => {
+    const water = molecule?.cell ? (await loadBrowserAnalysis()).analyzeWater(molecule, [molecule.coordinates]) : null;
     return {
       structure: molecule,
       config: { ...settings(), task: 'structure' },
@@ -1284,7 +1363,7 @@ async function openShareDialog() {
   byId('share-dialog').showModal();
   byId('share-note').focus();
   try {
-    const ctx = await currentShareContext();
+    const [ctx, { encodeShareUrl }] = await Promise.all([currentShareContext(), loadShare()]);
     if (!ctx) return;
     const frames = ctx.entry.result?.frames?.length ?? 1;
     const linkInfo = await encodeShareUrl({
@@ -1305,7 +1384,7 @@ byId('download-report').onclick = async () => {
   const btn = byId('download-report');
   btn.disabled = true;
   try {
-    const ctx = await currentShareContext();
+    const [ctx, { buildInteractiveReportHtml }] = await Promise.all([currentShareContext(), loadShare()]);
     if (!ctx) return;
     const workbenchUrl = new URL('.', location.href).href;
     const html = await buildInteractiveReportHtml({ ...ctx, workbenchUrl });
@@ -1321,7 +1400,7 @@ byId('download-report').onclick = async () => {
 
 byId('copy-share-link').onclick = async () => {
   try {
-    const ctx = await currentShareContext();
+    const [ctx, { encodeShareUrl }] = await Promise.all([currentShareContext(), loadShare()]);
     if (!ctx) return;
     const info = await encodeShareUrl({
       entry: ctx.entry, view: ctx.view, note: ctx.note, dsspCodes: ctx.dsspCodes,
@@ -1336,7 +1415,7 @@ byId('copy-share-link').onclick = async () => {
 
 byId('copy-notebook-code').onclick = async () => {
   try {
-    const ctx = await currentShareContext();
+    const [ctx, { encodeShareUrl, makeNotebookSnippet }] = await Promise.all([currentShareContext(), loadShare()]);
     if (!ctx) return;
     const info = await encodeShareUrl({
       entry: ctx.entry, view: ctx.view, note: ctx.note, dsspCodes: ctx.dsspCodes,
@@ -1368,9 +1447,9 @@ async function restoreSharedDoc(doc) {
     provenance: doc.provenance || 'Shared calculation',
   };
   if (!entry.result.analysis && entry.result.frames?.length > 1) {
-    try { entry.result.analysis = await analyzeFrames(entry.structure, entry.result.frames, { times_fs: entry.result.times_fs, cells: entry.result.cells, temperature_K: entry.result.md?.temperature ?? entry.config?.temperature }); } catch {}
+    try { entry.result.analysis = await (await loadBrowserAnalysis()).analyzeFrames(entry.structure, entry.result.frames, { times_fs: entry.result.times_fs, cells: entry.result.cells, temperature_K: entry.result.md?.temperature ?? entry.config?.temperature }); } catch {}
   } else if (!entry.result.analysis?.water && (entry.structure.cell || entry.result.cells?.length) && entry.result.frames?.length) {
-    const water = analyzeWater(entry.structure, entry.result.frames, { times_fs: entry.result.times_fs, cells: entry.result.cells, temperature_K: entry.result.md?.temperature ?? entry.config?.temperature });
+    const water = (await loadBrowserAnalysis()).analyzeWater(entry.structure, entry.result.frames, { times_fs: entry.result.times_fs, cells: entry.result.cells, temperature_K: entry.result.md?.temperature ?? entry.config?.temperature });
     if (water) entry.result.analysis = { ...(entry.result.analysis ?? {}), water };
   }
   const structureOnly = entry.config?.task === 'structure'
@@ -1465,7 +1544,7 @@ async function initialize(){
     });
     const [core,paper]=await Promise.all(['molecules.json','paper-catalog.json'].map(path=>request(path)));
     const folded=core.find(s=>s.id==='ala15_folded');
-    Object.assign(folded,{recording:'ala15-paper.json',default_task:'md',source_url:'https://arxiv.org/html/2611.06237v1'});
+    Object.assign(folded,{recording:'ala15-paper.recording.gz',default_task:'md',source_url:'https://arxiv.org/html/2611.06237v1'});
     // Ala15 with a protonated lysine at either end, one run each
     for(const [id,recording] of [['ala15_lys_last','ala15-lys-last.recording.gz'],['ala15_lys_first','ala15-lys-first.recording.gz']]){
       const lys=core.find(s=>s.id===id);
@@ -1492,9 +1571,9 @@ async function initialize(){
     const query=new URLSearchParams(location.search),example=query.get('example'),remoteTraj=query.get('trajectory');
     let sharedDoc=null;
     if(location.hash.startsWith('#share=')){
-      try{sharedDoc=await decodeShareHash(location.hash);}catch(e){flash('Could not open shared link: '+e.message);}
+      try{sharedDoc=await (await loadShare()).decodeShareHash(location.hash);}catch(e){flash('Could not open shared link: '+e.message);}
     }else if(remoteTraj){
-      try{sharedDoc=await loadRemoteShared(remoteTraj);}catch(e){flash('Could not load shared trajectory: '+e.message);}
+      try{sharedDoc=await (await loadShare()).loadRemoteShared(remoteTraj);}catch(e){flash('Could not load shared trajectory: '+e.message);}
     }
     // older links: ala15, and the two lysine peptides that were one example (now in the opening three)
     const preset=items.find(item=>item.id===({ala15:'ala15_folded',ala15_lys_pair:'polyala_trio'}[example]??example))??landing;
@@ -1518,7 +1597,7 @@ async function initialize(){
     setupDevices(online,byId('device').value);updateAction();
     window.addEventListener('hashchange',async()=>{
       if(!working && location.hash.startsWith('#share=')){
-        try{const doc=await decodeShareHash(location.hash);if(doc)await restoreSharedDoc(doc);}catch(e){flash(e.message);}
+        try{const doc=await (await loadShare()).decodeShareHash(location.hash);if(doc)await restoreSharedDoc(doc);}catch(e){flash(e.message);}
       }
     });
     if(engine && job?.id && job.config && job.structure){

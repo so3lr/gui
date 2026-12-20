@@ -696,12 +696,12 @@ if (frames.length > 1) {
   if (!s.cell) scene.cover(frames.map((_, i) => frameCoords(i)));
 }
 
-function showFrame(i) {
+function showFrame(i, drawScene = true) {
   const idx = Math.max(0, Math.min(frames.length - 1, i));
   byId('scrub').value = idx;
   const cell = r.cells?.[idx] ?? s.cell ?? null;
   const codes = dsspCodes?.[idx] ?? null;
-  scene.positions(frameCoords(idx), null, cell, codes);
+  if (drawScene) scene.positions(frameCoords(idx), null, cell, codes);
   renderSecondaryLegend(codes);
   analysis.frame(idx);
   const t = r.times_fs?.[idx];
@@ -720,26 +720,38 @@ byId('animate').onclick = () => {
   if (+byId('scrub').value >= end) showFrame(0);
   byId('animate').replaceChildren(glyph('pause'));
   let pos = +byId('scrub').value, prev = performance.now();
+  let cachedIdx = -1, pA = null, pB = null, blend = null;
   const cellLat = !r.cells && s.cell ? lattice(s.cell) : null;
   function tick(now) {
     pos += Math.max(0, now - prev) * 30 * Number(byId('playback-speed').value) / 1000;
     prev = now;
     const idx = Math.min(end, Math.floor(pos));
-    if (idx !== +byId('scrub').value) showFrame(idx);
     const alpha = pos - idx;
-    if (idx < end && alpha > 0.001 && !r.cells) {
-      const pA = frameCoords(idx), pB = frameCoords(idx + 1), w = 1 - alpha;
-      const blend = pA.map((a, k) => {
-        const b = pB[k];
-        if (cellLat) {
+    const willBlend = idx < end && alpha > 0.001 && !r.cells;
+    if (idx !== +byId('scrub').value) showFrame(idx, !willBlend);
+    if (willBlend) {
+      if (cachedIdx !== idx) {
+        pA = cachedIdx + 1 === idx && pB ? pB : frameCoords(idx);
+        pB = frameCoords(idx + 1);
+        cachedIdx = idx;
+      }
+      const n = pA.length, w = 1 - alpha;
+      if (!blend || blend.length !== n) blend = Array.from({length: n}, () => [0, 0, 0]);
+      if (cellLat) {
+        for (let k = 0; k < n; k++) {
+          const a = pA[k], b = pB[k], dst = blend[k];
           const dp = cellLat.cart(cellLat.fractions([b[0]-a[0], b[1]-a[1], b[2]-a[2]]).map(u => u - Math.round(u)));
-          return [a[0] + alpha*dp[0], a[1] + alpha*dp[1], a[2] + alpha*dp[2]];
+          dst[0] = a[0] + alpha*dp[0]; dst[1] = a[1] + alpha*dp[1]; dst[2] = a[2] + alpha*dp[2];
         }
-        return [w*a[0] + alpha*b[0], w*a[1] + alpha*b[1], w*a[2] + alpha*b[2]];
-      });
+      } else {
+        for (let k = 0; k < n; k++) {
+          const a = pA[k], b = pB[k], dst = blend[k];
+          dst[0] = w*a[0] + alpha*b[0]; dst[1] = w*a[1] + alpha*b[1]; dst[2] = w*a[2] + alpha*b[2];
+        }
+      }
       scene.positions(blend, null, s.cell ?? null, dsspCodes?.[idx] ?? null, !s.cell);
     }
-    if (idx >= end) { showFrame(end); stopPlay(); }
+    if (idx >= end) { if (willBlend) showFrame(end); stopPlay(); }
     else playback = requestAnimationFrame(tick);
   }
   playback = requestAnimationFrame(tick);

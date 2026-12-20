@@ -2,14 +2,16 @@ import { simulate } from './browser-simulation.mjs';
 
 function createRunControl() {
   let paused = false;
+  let cancelled = false;
   let waitingAt = 0;
   let totalPausedMs = 0;
   let resumeWaiter = null;
   return {
     isPaused: () => paused,
+    isCancelled: () => cancelled,
     pausedMs: () => totalPausedMs + (waitingAt > 0 ? performance.now() - waitingAt : 0),
     pause() {
-      paused = true;
+      if (!cancelled) paused = true;
     },
     resume() {
       if (!paused) return;
@@ -22,11 +24,15 @@ function createRunControl() {
       resumeWaiter = null;
       wake?.();
     },
+    cancel() {
+      cancelled = true;
+      this.resume();
+    },
     async waitIfPaused(onSettled) {
-      if (!paused) return;
+      if (!paused || cancelled) return;
       waitingAt = performance.now();
       onSettled?.();
-      while (paused) {
+      while (paused && !cancelled) {
         await new Promise((resolve) => { resumeWaiter = resolve; });
       }
       if (waitingAt > 0) {
@@ -38,36 +44,58 @@ function createRunControl() {
 }
 
 let activeControl = null;
+let runTail = Promise.resolve();
+const pendingControls = new Map();
 
 self.onmessage = async ({ data }) => {
   if (data?.control) {
-    if (data.control === 'pause') activeControl?.pause();
-    else if (data.control === 'resume') activeControl?.resume();
+    const target = data.runId != null ? (pendingControls.get(data.runId) ?? activeControl) : activeControl;
+    if (data.control === 'pause') target?.pause();
+    else if (data.control === 'resume') target?.resume();
+    else if (data.control === 'cancel') target?.cancel();
     return;
   }
-  const { structure, config, probe } = data;
+  const { structure, config, probe, warmup, runId } = data;
   // whether this worker can run the WebGPU engine (structures over 256 atoms need it)
   if (probe === 'gpu') {
     try {
       await (await import('./webgpu-force.mjs')).webgpuDevice();
-      postMessage({ gpu: true });
+      postMessage({ probeResult: true, gpu: true });
     } catch (error) {
-      postMessage({ gpu: false, reason: error.message });
+      postMessage({ probeResult: true, gpu: false, reason: error.message });
     }
     return;
   }
-  const control = (activeControl = createRunControl());
-  try {
-    const result = await simulate(
-      structure,
-      config,
-      (step, positions, elapsedS, extra) => postMessage({ step, positions, elapsedS, ...extra }),
-      control,
-    );
-    postMessage({ result });
-  } catch (error) {
-    postMessage({ error: error.message });
-  } finally {
-    if (activeControl === control) activeControl = null;
+  if (warmup?.model) {
+    const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[warmup.model];
+    if (key) import('./webgpu-force.mjs').then((m) => m.loadWebGPUModel(key)).catch(() => {});
+    return;
   }
+  const control = createRunControl();
+  if (runId != null) pendingControls.set(runId, control);
+  const tag = runId !== undefined ? { runId } : {};
+  runTail = runTail.catch(() => {}).then(async () => {
+    if (control.isCancelled()) {
+      postMessage({ ...tag, cancelled: true });
+      if (runId != null) pendingControls.delete(runId);
+      return;
+    }
+    activeControl = control;
+    try {
+      const result = await simulate(
+        structure,
+        config,
+        (step, positions, elapsedS, extra) => postMessage({ ...tag, step, positions, elapsedS, ...extra }),
+        control,
+      );
+      if (control.isCancelled()) postMessage({ ...tag, cancelled: true });
+      else postMessage({ ...tag, result });
+    } catch (error) {
+      if (error?.cancelled || control.isCancelled()) postMessage({ ...tag, cancelled: true });
+      else postMessage({ ...tag, error: error.message });
+    } finally {
+      if (activeControl === control) activeControl = null;
+      if (runId != null) pendingControls.delete(runId);
+    }
+  });
 };

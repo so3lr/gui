@@ -1,5 +1,5 @@
 // The browser force engines timed in headless Chromium (Playwright), serving this checkout:
-//   node benchmarks/engine-speed.cjs [models=s,m,l] [engines=kernels,iree] [ids] [seconds=2]
+//   node benchmarks/engine-speed.cjs [models=s,m,l] [engines=kernels] [ids] [seconds=2]
 // First, the time to a run's first forces: a new worker that imports browser-force.mjs, builds an
 // evaluator and evaluates once, twice per model and engine (the first with empty caches, the
 // second with the browser's HTTP and code caches warm), then a second run in one worker (its
@@ -15,7 +15,7 @@ const types = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.json': 'a
   '.wasm': 'application/wasm', '.html': 'text/html', '.gz': 'application/gzip' };
 
 async function main() {
-  const [models = 's,m,l', engines = 'kernels,iree', ids = '', seconds = '2'] = process.argv.slice(2);
+  const [models = 's,m,l', engines = 'kernels', ids = '', seconds = '2'] = process.argv.slice(2);
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
     if (url.pathname === '/blank.html') return res.end('<!doctype html><title>speed</title>');
