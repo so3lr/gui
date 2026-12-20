@@ -6,9 +6,15 @@ const family = { s: 'sm', m: 'sm', l: 'l' };
 const modules = new Map(),
   models = new Map();
 
-async function fetchBytes(url) {
-  const response = await fetch(url);
-  if (!response.ok) throw Error('Could not load the browser model (' + response.status + ').');
+const WEIGHTS_CACHE = 'so3lr-weights-v1';
+const WEIGHTS_REVALIDATE_MS = 3600_000;
+const canUseWeightCache = () =>
+  typeof caches !== 'undefined' &&
+  typeof location !== 'undefined' &&
+  location.protocol === 'https:' &&
+  !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+
+async function decodeStream(response) {
   // Some static hosts deliver .gz as a file; others set Content-Encoding
   // and Fetch has already decompressed the response.
   if (response.body && typeof DecompressionStream === 'function') {
@@ -41,6 +47,49 @@ async function fetchBytes(url) {
   if (header[0] !== 0x1f || header[1] !== 0x8b) return bytes;
   const decoded = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
   return new Response(decoded).arrayBuffer();
+}
+
+async function fetchBytes(url) {
+  const key = typeof url === 'string' ? url : url.href;
+  const useCache = canUseWeightCache();
+  let cache = null;
+  if (useCache) {
+    try {
+      cache = await caches.open(WEIGHTS_CACHE);
+      const cached = await cache.match(key);
+      if (cached) {
+        const cachedAt = Number(cached.headers.get('X-SO3LR-Cached-At') || 0);
+        if (cachedAt && Date.now() - cachedAt > WEIGHTS_REVALIDATE_MS && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+          const prevTag = cached.headers.get('X-SO3LR-ETag') || '';
+          const prevMod = cached.headers.get('X-SO3LR-Last-Modified') || '';
+          fetch(url, { method: 'HEAD' }).then((head) => {
+            if (!head.ok) return;
+            const nextTag = head.headers.get('ETag') || '';
+            const nextMod = head.headers.get('Last-Modified') || '';
+            if ((nextTag && prevTag && nextTag !== prevTag) || (nextMod && prevMod && nextMod !== prevMod)) {
+              cache.delete(key).catch(() => {});
+            }
+          }).catch(() => {});
+        }
+        return cached.arrayBuffer();
+      }
+    } catch { cache = null; }
+  }
+  const response = await fetch(url);
+  if (!response.ok) throw Error('Could not load the browser model (' + response.status + ').');
+  const bytes = await decodeStream(response);
+  if (cache && bytes.byteLength > 0) {
+    const headers = {
+      'Content-Type': 'application/octet-stream',
+      'X-SO3LR-Cached-At': String(Date.now()),
+    };
+    const etag = response.headers.get('ETag');
+    const lastMod = response.headers.get('Last-Modified');
+    if (etag) headers['X-SO3LR-ETag'] = etag;
+    if (lastMod) headers['X-SO3LR-Last-Modified'] = lastMod;
+    cache.put(key, new Response(bytes.slice(0), { headers })).catch(() => {});
+  }
+  return bytes;
 }
 
 function instance(key) {

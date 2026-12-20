@@ -265,17 +265,39 @@ function withinLimits(structure) {
   const atoms=atomCount(structure);
   return !(!engine && isPeriodic(structure)) && structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.browser;
 }
-// Up to atomLimits.gpu atoms (and 3D periodic cells) in the browser on this device's GPU, once a
-// worker has found WebGPU usable (gpuUsable: null until it answers).
+// One persistent worker serves WebGPU probing and browser runs, so the GPUDevice, compiled
+// pipelines, and model tables stay warm across runs, pauses, and cooperative cancels.
+let browserWorker=null, browserRunId=0, activeRunHandler=null;
+const probeListeners=new Set();
+function getBrowserWorker() {
+  if(browserWorker)return browserWorker;
+  const w=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
+  w.onmessage=({data})=>{
+    if(data?.probeResult || (typeof data?.gpu==='boolean' && data.runId==null)){
+      for(const fn of probeListeners)fn(data);
+      return;
+    }
+    activeRunHandler?.onMessage(data);
+  };
+  w.onerror=event=>{
+    const h=activeRunHandler;
+    if(browserWorker===w)browserWorker=null;
+    w.terminate();
+    for(const fn of probeListeners)fn({gpu:false});
+    h?.onError(event);
+  };
+  browserWorker=w;
+  return w;
+}
+// Up to atomLimits.gpu atoms (and 3D periodic cells) in the browser on this device's GPU, once the
+// persistent worker has found WebGPU usable (gpuUsable: null until it answers).
 let gpuUsable=null, gpuProbe=null;
 function probeGPU() {
   if(browserForces!=='webgpu'){gpuUsable=false;return;}
   gpuProbe??=new Promise(resolve=>{
-    const worker=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
-    const answer=usable=>{worker.terminate();resolve(usable);};
-    worker.onmessage=({data})=>answer(data.gpu===true);
-    worker.onerror=()=>answer(false);
-    worker.postMessage({probe:'gpu'});
+    const onMsg=data=>{probeListeners.delete(onMsg);resolve(data.gpu===true);};
+    probeListeners.add(onMsg);
+    getBrowserWorker().postMessage({probe:'gpu'});
   }).then(usable=>{gpuUsable=usable;updateAction();});
 }
 function onGPU(structure) {
@@ -884,18 +906,16 @@ byId('cancel-job').onclick=async()=>{
   try{await request('api/jobs/'+encodeURIComponent(activeJob.id)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});}
   catch(error){flash(error.message);button.disabled=false;pause.disabled=false;button.textContent='Cancel run';}
 };
-// One worker serves the page's browser runs, so a model's tables are built once; a cancelled or
-// failed run ends it and the next run starts another.
-let browserWorker=null;
 function runInBrowser(structure,config,start) {
-  const worker=browserWorker??=new Worker(new URL('./simulation-worker.mjs',import.meta.url),{type:'module'});
+  const worker=getBrowserWorker();
+  const runId=++browserRunId;
   const cancel=byId('cancel-job'), pause=byId('pause-job');
   cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
   pause.hidden=false;pause.disabled=false;pause.textContent='Pause';
   byId('engine-note').textContent='Loading SO3LR on this device…';
   // The live view draws the latest frame only, and spends at most a fifth of the time drawing:
   // large structures draw slowly, and drawing competes with the run for the GPU.
-  let latest=null, latestCell=null, queued=false, ended=false, paused=false, nextDraw=0, wake=null, lastStatus=null;
+  let latest=null, latestCell=null, queued=false, ended=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null;
   const keepAwake=()=>{
     if(ended||paused||config.task!=='md'||document.visibilityState!=='visible'||wake)return;
     navigator.wakeLock?.request('screen').then(w=>{
@@ -906,6 +926,10 @@ function runInBrowser(structure,config,start) {
   keepAwake();
   if(config.task==='md')document.addEventListener('visibilitychange',keepAwake);
   const renderStatus=()=>{
+    if(cancelling){
+      byId('engine-note').textContent='Stopping…';
+      return;
+    }
     if(!lastStatus){
       byId('engine-note').textContent=paused?'Paused · loading SO3LR…':'Loading SO3LR on this device…';
       return;
@@ -929,37 +953,58 @@ function runInBrowser(structure,config,start) {
     scene.positions(positions,null,focusIndices?null:drawCell);
     nextDraw=performance.now()+4*(performance.now()-started);
   };
+  const hardStop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
   const promise=new Promise((resolve,reject)=>{
-    cancelBrowserRun=()=>resolve(null);
-    toggleBrowserPause=()=>{
+    const finish=(fn,val)=>{
       if(ended)return;
+      ended=true;
+      clearTimeout(cancelTimer);
+      if(activeRunHandler===handler)activeRunHandler=null;
+      fn(val);
+    };
+    cancelBrowserRun=()=>{
+      if(ended||cancelling)return;
+      cancelling=true;
+      cancel.disabled=true;pause.disabled=true;cancel.textContent='Stopping…';
+      renderStatus();
+      worker.postMessage({control:'cancel',runId});
+      // Fallback hard terminate only if the worker cannot respond promptly (e.g. long synchronous WASM step).
+      cancelTimer=setTimeout(()=>{hardStop();finish(resolve,null);},2500);
+    };
+    toggleBrowserPause=()=>{
+      if(ended||cancelling)return;
       paused=!paused;
       pause.textContent=paused?'Resume':'Pause';
-      worker.postMessage({control:paused?'pause':'resume'});
+      worker.postMessage({control:paused?'pause':'resume',runId});
       if(paused){wake?.release().catch(()=>{});wake=null;}
       else keepAwake();
       renderStatus();
     };
-    worker.onerror=event=>{ended=true;reject(Error(event.message||'The browser simulation worker stopped.'));};
-    worker.onmessage=({data})=>{
-      if(data.error){ended=true;reject(Error(data.error));return;}
-      if(data.result){ended=true;resolve(data.result);return;}
-      if(data.positions){
-        latest=data.positions;
-        if(data.cell)latestCell=data.cell;
-        if(data.paused)nextDraw=0;
-        if(!queued){queued=true;requestAnimationFrame(draw);}
-      }
-      lastStatus={step:data.step,elapsedS:data.elapsedS};
-      renderStatus();
+    const handler={
+      onError(event){finish(reject,Error(event.message||'The browser simulation worker stopped.'));},
+      onMessage(data){
+        if(data.runId!==undefined && data.runId!==runId)return;
+        if(data.cancelled){finish(resolve,null);return;}
+        if(data.error){finish(reject,Error(data.error));return;}
+        if(data.result){finish(resolve,data.result);return;}
+        if(cancelling)return;
+        if(data.positions){
+          latest=data.positions;
+          if(data.cell)latestCell=data.cell;
+          if(data.paused)nextDraw=0;
+          if(!queued){queued=true;requestAnimationFrame(draw);}
+        }
+        lastStatus={step:data.step,elapsedS:data.elapsedS};
+        renderStatus();
+      },
     };
+    activeRunHandler=handler;
     const {id,elements,coordinates,cell,pbc}=structure;
-    worker.postMessage({structure:{id,elements,coordinates:start??coordinates,...(cell?{cell,pbc}:{})},config});
+    worker.postMessage({runId,structure:{id,elements,coordinates:start??coordinates,...(cell?{cell,pbc}:{})},config});
   });
-  const stop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
-  return promise.then(result=>{ended=true;if(!result)stop();return result;},error=>{stop();throw error;})
-    .finally(()=>{
+  return promise.finally(()=>{
       ended=true;
+      clearTimeout(cancelTimer);
       if(config.task==='md')document.removeEventListener('visibilitychange',keepAwake);
       wake?.release().catch(()=>{});wake=null;
       cancel.hidden=true;pause.hidden=true;

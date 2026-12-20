@@ -32,7 +32,11 @@ export function createForceEvaluator(model, species, charge, options = {}) {
   const evaluate = async (x) => {
     if (engine === 'webgpu') {
       gpu ??= import('./webgpu-force.mjs').then((m) =>
-        m.createWebGPUEvaluator(key, species, charge, unpaired, { cell: pbcCell, barostat: Boolean(options.barostat) }),
+        m.createWebGPUEvaluator(key, species, charge, unpaired, {
+          cell: pbcCell,
+          barostat: Boolean(options.barostat),
+          task: options.task,
+        }),
       );
       let out;
       try {

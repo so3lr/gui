@@ -2816,7 +2816,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
       canvasH = canvas.clientHeight;
     }
     edges = null;
-    draw();
+    scheduleDraw();
   });
   resize.observe(canvas);
   function dispose() {

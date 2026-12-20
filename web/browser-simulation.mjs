@@ -139,6 +139,7 @@ export async function simulate(structure, config, onFrame, control) {
     multiplicity: config.multiplicity,
     cell: currentCell,
     barostat: isNpt,
+    task: config.task,
   });
   // over 256 atoms (or with a periodic cell) only the WebGPU engine serves: stop if it cannot
   const evaluate = async (positions) => {
@@ -157,10 +158,15 @@ export async function simulate(structure, config, onFrame, control) {
     ...(structure.cell ? { cell: structure.cell, pbc: [true, true, true] } : {}),
   };
   const maxFrames = Math.max(100, Math.floor(frameBudget / z.length));
+  const checkCancelled = () => {
+    if (control?.isCancelled?.()) throw Object.assign(Error('Run cancelled.'), { cancelled: true });
+  };
   let step = 0,
     state;
   try {
+  checkCancelled();
   state = await evaluate(x);
+  checkCancelled();
   result.force_backend = backends[state.engine];
   const firstEngine = state.engine;
   let stepStart = null,
@@ -210,14 +216,17 @@ export async function simulate(structure, config, onFrame, control) {
   };
   const checkpoint = async (s) => {
     if (!control) return;
+    checkCancelled();
     const now = performance.now();
     if (control.isPaused() || now - lastYield >= 20) {
       await yieldMacrotask();
       lastYield = performance.now();
+      checkCancelled();
     }
     if (control.isPaused()) {
       await control.waitIfPaused(() => reportProgress(s, x, true));
       lastYield = performance.now();
+      checkCancelled();
     }
   };
   if (config.task === 'md') {
@@ -300,6 +309,7 @@ export async function simulate(structure, config, onFrame, control) {
           } : null,
           record: (s) => s % stride === 0,
           isPaused: () => Boolean(control?.isPaused()),
+          isCancelled: () => Boolean(control?.isCancelled?.()),
           waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
         }, (s, xs, vs, energy, ke, frameCell, pressureBar) => {
           x.set(xs);
@@ -312,7 +322,7 @@ export async function simulate(structure, config, onFrame, control) {
         state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
         result.md.engine = 'webgpu';
       } catch (error) {
-        if (/same position|Non-finite/.test(error.message)) throw error;
+        if (error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;
         console.warn('SO3LR: the MD run left the GPU (' + error.message + '); going on step by step.');
         result.md.engine = 'webgpu-then-wasm';
         step = from;
@@ -348,13 +358,45 @@ export async function simulate(structure, config, onFrame, control) {
     await checkpoint(0);
     basePausedMs = control ? control.pausedMs() : 0;
     stepStart = performance.now();
-    while (step < config.steps && maxNorm(state.forces) > config.fmax) {
-      advance(x, state.forces);
-      state = await evaluate(x);
-      step++;
-      if (step % stride === 0) record();
-      else reportProgress(step, x);
-      if (step < config.steps && maxNorm(state.forces) > config.fmax) await checkpoint(step);
+    const gpu = state.engine === 'webgpu' && config.gpuLoop !== false && config.steps > 0 && maxNorm(state.forces) > config.fmax
+      ? await forces.webgpu() : null;
+    let doneOnGpu = false;
+    if (gpu?.optimize) {
+      try {
+        const last = await gpu.optimize({
+          x, forces: state.forces, steps: config.steps, fmax: config.fmax,
+          record: (s) => s % stride === 0,
+          isPaused: () => Boolean(control?.isPaused()),
+          isCancelled: () => Boolean(control?.isCancelled?.()),
+          waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
+        }, (s, xs, energy, fs) => {
+          x.set(xs);
+          step = s;
+          state = { energy, forces: fs, engine: 'webgpu' };
+          record();
+        }, reportProgress);
+        if (last) {
+          x.set(last.x);
+          step = last.step;
+          state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
+        }
+        doneOnGpu = true;
+      } catch (error) {
+        if (error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;
+        console.warn('SO3LR: the optimization left the GPU (' + error.message + '); going on step by step.');
+        state = await evaluate(x);
+      }
+    }
+    if (!doneOnGpu) {
+      while (step < config.steps && maxNorm(state.forces) > config.fmax) {
+        advance(x, state.forces);
+        state = await evaluate(x);
+        checkCancelled();
+        step++;
+        if (step % stride === 0) record();
+        else reportProgress(step, x);
+        if (step < config.steps && maxNorm(state.forces) > config.fmax) await checkpoint(step);
+      }
     }
     const elapsed_s = activeElapsedS();
     if (result.frame_steps.at(-1) !== step) record();
