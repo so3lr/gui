@@ -264,6 +264,13 @@ function upload(device, data, usage = STORAGE()) {
   b.unmap();
   return b;
 }
+// a uniform's contents: u32s, then float32s
+const uniform = (ints, floats) => {
+  const u = new Uint32Array(ints.length + floats.length);
+  u.set(ints);
+  new Float32Array(u.buffer, 4 * ints.length).set(floats);
+  return u;
+};
 const zeros = (device, floats) => device.createBuffer({ size: Math.max(16, Math.ceil((4 * floats) / 16) * 16), usage: STORAGE() });
 
 // The adapter, if it serves the kernels: subgroups of 32 laid out as consecutive invocations, ten
@@ -338,7 +345,7 @@ const models = new Map();
 // of tables, 15 elements with Tauri L; false: the general layer-0 kernels, a check). f16: use
 // native f16 weights/buffers and attention ALU (with f32 accumulators in post/heads) when
 // shader-f16 is available (false: pure f32).
-export const options = { tables: 'gpu', lr: 'gpu', geometry: 'gpu', mdRows: 0, filterStore: 384 << 20, pairTables: true, f16: true, stageFrame: true };
+export const options = { tables: 'gpu', lr: 'gpu', geometry: 'gpu', mdRows: 0, filterStore: 384 << 20, pairTables: true, f16: true };
 
 export function loadWebGPUModel(key) {
   const ck = key + (options.f16 ? ':16' : ':32');
@@ -1142,11 +1149,11 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       pa.set([hb[1] + he.eq[z[i]], hb[2] + he.ea[z[i]], hb[3] + he.ec[z[i]], model.lr.alphas[z[i] - 1],
         model.lr.c6[z[i] - 1], he.scale[z[i]], he.scale[z[i]] * hb[0], 0], 8 * i);
   }
-  const lrUniform = new ArrayBuffer(16);
-  new Uint32Array(lrUniform, 0, 2).set([n, 0]);
-  new Float32Array(lrUniform, 8, 1).set([charge]);
   const B = [];          // every buffer of this system (free)
   const keep = (b) => (B.push(b), b);
+  const UNIFORM = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+  const constants = (ints, floats = []) => keep(upload(device, uniform(ints, floats), UNIFORM));
+  const write = (b, data, at = 0) => device.queue.writeBuffer(b, at, data);
   const x0e = new Float32Array(2 * NT * F);
   x0e.set(x0, 0);
   x0e.set(xe, NT * F);
@@ -1159,42 +1166,28 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     POS: keep(zeros(device, n * 4)), PA: keep(upload(device, pa)), QA: keep(zeros(device, n * 4)),
     LRO: keep(zeros(device, n * 8)),
     LRP: keep(zeros(device, useLrSym ? Math.ceil(n / 64) * n * 8 : 8)),
-    LU: keep(upload(device, new Uint32Array(lrUniform), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
+    LU: constants([n, 0], [charge, 0]),
     // positions' low parts (POS holds the high ones), forces and energies, atomic numbers, the status
     // words (webgpu-kernels.mjs); for MD velocities, 1/m sqrt(kT/m) m, and the run's constants
     XL: keep(zeros(device, n * 4)), POS_REF: keep(zeros(device, n * 4)), XL_REF: keep(zeros(device, n * 4)),
     FE: keep(zeros(device, n * 4)), ZB: keep(upload(device, Uint32Array.from(z))),
     ST: keep(zeros(device, 8)), V: keep(zeros(device, n * 4)), AM: keep(zeros(device, n * 4)),
-    MU: keep(device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
-    VU: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
+    MU: constants(Array(8).fill(0)), VU: constants([0, 0, 0, 0]),
     // layer 0 by element pairs; U0: n K, the number of elements (float)
     XE: keep(upload(device, XE)), EL: keep(upload(device, Uint32Array.from({ length: 2 * n }, (_, k) => (k % 2 ? elem[k >> 1] : elem[k >> 1] * NT)))),
     PT0: null,
-    U0: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
-    ...(pbc ? (() => {
-      const eu = new ArrayBuffer(32);
-      new Uint32Array(eu, 0, 4).set([n, ewaldNk, 0, 0]);
-      new Float32Array(eu, 16, 4).set([pbcBundle.ewaldEta || 1, charge, 0, 0]);
-      return {
-        PBCS: keep(upload(device, packPbcState(pbc, { scaleMin: minCellScale }))),
-        VIR: keep(zeros(device, n)),
-        ...(ewaldNk > 0 ? {
-          EU: keep(upload(device, new Uint32Array(eu), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
-          KVEC: keep(upload(device, kvecs)),
-          KSF: keep(zeros(device, 4 * ewaldNk)),
-        } : {}),
-      };
-    })() : {}),
+    U0: constants([n, 0], [NT, 0]),
+    ...(pbc ? { PBCS: keep(upload(device, packPbcState(pbc, { scaleMin: minCellScale }))), VIR: keep(zeros(device, n)) } : {}),
+    ...(ewaldNk > 0 ? {
+      EU: constants([n, ewaldNk, 0, 0], [pbcBundle.ewaldEta, charge, 0, 0]), KVEC: keep(upload(device, kvecs)), KSF: keep(zeros(device, 4 * ewaldNk)),
+    } : {}),
   };
   // GPU 3D spatial cell list buffers for medium/large N (replaces O(N^2) rows with O(N))
   const MAX_CELLS = 16384;
   let cell = null;
   if (useCellRows) {
-    const cu = new ArrayBuffer(16);
-    new Uint32Array(cu, 0, 2).set([n, MAX_CELLS]);
-    new Float32Array(cu, 8, 1).set([1 / Math.max(model.rc + VERLET_SKIN, 6.0)]);
     cell = {
-      U: keep(upload(device, new Uint32Array(cu), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
+      U: constants([n, MAX_CELLS], [1 / Math.max(model.rc + VERLET_SKIN, 6), 0]),
       META: keep(zeros(device, 8)), CNT: keep(zeros(device, MAX_CELLS)),
       OFF: keep(zeros(device, MAX_CELLS + 1)), CUR: keep(zeros(device, MAX_CELLS)),
       CID: keep(zeros(device, n)), ORD: keep(zeros(device, n)),
@@ -1208,7 +1201,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       X: keep(zeros(device, useF16 ? n * 2 * F : n * 5 * F)), INV: keep(zeros(device, n * 4 * NH)),
       GXP: keep(zeros(device, n * F)), GEVP: keep(zeros(device, n * M)),
     } : {}),
-    U: keep(device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
+    U: constants([0, 0, 0, 0]),
   }));
   try {
     await pipesReady;
@@ -1221,38 +1214,25 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   if (wantPairs && !pairs) await model.needPipes(['attn0Fwd', 'attn0Bwd']);
   buf.PT0 = keep(zeros(device, pairs ? NT * NT * (d.nodes - 1) * NH * 8 : 4));
   if (pairs) {
-    const u = new ArrayBuffer(16);
-    new Uint32Array(u, 0, 2).set([n, 0]);
-    new Float32Array(u, 8, 1).set([NT]);
-    device.queue.writeBuffer(buf.U0, 0, u);
-    const enc = device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipes.pairTables);
-    pass.setBindGroup(0, device.createBindGroup({
-      layout: pipes.pairTables.getBindGroupLayout(0),
-      entries: [buf.U0, layers[0].tab, buf.XE, buf.PT0].map((b, k) => ({ binding: k, resource: { buffer: b } })),
-    }));
-    pass.dispatchWorkgroups(d.nodes - 1, NT * NT);
+    const enc = device.createCommandEncoder(), pass = enc.beginComputePass();
+    dispatch(pass, run('pairTables', [buf.U0, layers[0].tab, buf.XE, buf.PT0], [d.nodes - 1, NT * NT]));
     pass.end();
     device.queue.submit([enc.finish()]);
   }
   const ensureVerletPipes = () => pbc
     ? pbcBundle.needPipes(['rowsVerlet', 'pruneVerlet'])
     : model.needPipes(cell ? ['cellBoundVerlet', 'rowsCellVerlet', 'pruneVerlet'] : ['rowsVerlet', 'pruneVerlet']);
-  let hoRead = null;
-  const getHoRead = () => (hoRead ??= keep(device.createBuffer({ size: Math.max(16, 16 * n), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })));
   // FE [n 4] | ST [8] (| VIR [n] under PBC): one read per evaluation
   const feRead = keep(device.createBuffer({ size: 16 * n + 32 + (pbc ? 4 * n : 0), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
   // the per-element energy offsets (float64, constant)
   let offsetSum = 0;
   for (let i = 0; i < n; i++) offsetSum += model.perElement.offset[z[i]];
   const he = model.perElement, hb = model.heads.bias;
-  const zf = Float64Array.from(z);
 
   // the rows' width K and everything sized by it
   // SGA: what the attention backwards add per slot (gce grt and the harmonics' cotangents); SG: gce
   // grt gu, from SGA by the harmonics kernel
-  let K = 0, KV = 0, IDX = null, IDX_V = null, P = null, SG = null, SGA = null, SLOT = null, GEVA = null, sgRead = null, allRead = null, groups = null;
+  let K = 0, KV = 0, IDX = null, IDX_V = null, P = null, SG = null, SGA = null, SLOT = null, GEVA = null, groups = null;
   // up to options.filterStore bytes per layer, each layer's table buffer also keeps its slots'
   // filters from the forward for the backward (TF: the table, then [n K 2F]; from layer 1: layer 0's
   // filters are its table's alone)
@@ -1266,8 +1246,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     K = rowWidth(m, headroom);
     KV = Math.min(Math.max(ROW_MULTIPLE, Math.ceil(Math.max(n - 1, 1) / ROW_MULTIPLE) * ROW_MULTIPLE),
       Math.max(K + 32, Math.ceil((K * 1.9) / ROW_MULTIPLE) * ROW_MULTIPLE));
-    for (const b of [IDX, IDX_V, P, SG, SGA, SLOT, GEVA, sgRead, allRead, ...TF]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
-    sgRead = null; allRead = null;
+    for (const b of [IDX, IDX_V, P, SG, SGA, SLOT, GEVA, ...TF]) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
     TF = [];
     IDX = keep(device.createBuffer({ size: 4 * (2 * n * K + n + 4), usage: STORAGE() }));
     IDX_V = keep(device.createBuffer({ size: 4 * (n * KV + n + 4), usage: STORAGE() }));
@@ -1295,33 +1274,32 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       }
     }
     layers.forEach((_, li) => {
-      const lam = li > 0 ? [model.lambdas.resid[li], model.lambdas.x0[li]] : [0, NT];
-      const u = new ArrayBuffer(16);
-      new Uint32Array(u, 0, 2).set([n, K]);
-      new Float32Array(u, 8, 2).set(lam);
-      device.queue.writeBuffer(per[li].U, 0, u);
+      write(per[li].U, uniform([n, K], li > 0 ? [model.lambdas.resid[li], model.lambdas.x0[li]] : [0, NT]));
     });
-    const u0 = new ArrayBuffer(16);
-    new Uint32Array(u0, 0, 2).set([n, K]);
-    new Float32Array(u0, 8, 1).set([NT]);
-    device.queue.writeBuffer(buf.U0, 0, u0);
-    device.queue.writeBuffer(buf.VU, 0, new Uint32Array([n, K, KV, 0]));
+    write(buf.U0, uniform([n, K], [NT, 0]));
+    write(buf.VU, new Uint32Array([n, K, KV, 0]));
     groups = makeGroups();
   };
-  const bg = (pipe, buffers) => device.createBindGroup({
-    layout: pipe.getBindGroupLayout(0),
-    entries: buffers.map((b, k) => ({ binding: k, resource: { buffer: b } })),
-  });
+  // one dispatch: the kernel, its buffers in binding order (null: a binding it does not use), its
+  // workgroups. own: a kernel that depends on the cell, from its bundle and with the extra buffers
+  // under PBC.
+  function run(name, buffers, dims = grid(1), from = pipes) {
+    const entries = buffers.flatMap((buffer, binding) => (buffer ? [{ binding, resource: { buffer } }] : []));
+    return [from[name], device.createBindGroup({ layout: from[name].getBindGroupLayout(0), entries }), dims];
+  }
+  const own = (name, buffers, dims, extra = [buf.PBCS]) => (pbc ? run(name, [...buffers, ...extra], dims, pbcBundle.pipes) : run(name, buffers, dims));
+  function dispatch(pass, [pipe, group, dims]) {
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(...dims);
+  }
   // the workgroups for n (or items) at t per workgroup
+  const one = [1, 1];
   const grid = (t, items = n) => { const w = Math.ceil(items / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
   function makeGroups() {
-    // one dispatch: the kernel, its buffers in binding order, its workgroups. own: a kernel that
-    // depends on the cell, from its bundle and with the extra buffers under PBC.
-    const run = (name, buffers, dims = grid(1), from = pipes) => [from[name], bg(from[name], buffers), dims];
-    const own = (name, buffers, dims, extra = [buf.PBCS]) => (pbc ? run(name, [...buffers, ...extra], dims, pbcBundle.pipes) : run(name, buffers, dims));
     const store = TF.length > 0, attn = attnNames(store), { sym } = attn;
     const tab = (li) => (store ? TF[li] : layers[li].tab);
-    const one = [1, 1], atoms = grid(64), slotwise = grid(64, n * K);
+    const atoms = grid(64), slotwise = grid(64, n * K);
     const postF = (li, x, ev) => run('postFwd' + post, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0E, buf.EL], grid(postT));
     const postB = (li, gx, gev) => run('postBwd' + post, [per[li].U, gx, gev, per[li].SAVE, layers[li].postT, per[li].G1], grid(postT));
     const f = [
@@ -1393,7 +1371,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const pass = enc.beginComputePass();
     for (const step of list) dispatch(pass, step);
     pass.end();
-    after(enc);
+    after?.(enc);
     device.queue.submit([enc.finish()]);
   };
 
@@ -1604,13 +1582,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     return { q, a0, c6, raw, gq, ga, gc };
   }
 
-  let busy = null;
   // the rows, geometry and force sums here (options.geometry or options.lr 'js')
   const evaluateHost = async (positions, debug) => {
-    // one evaluation at a time per system: the buffers are shared
-    while (busy) await busy;
-    let done;
-    busy = new Promise((r) => (done = r));
+    const unlock = await lock();
     try {
       if (perm) applyOrder(null);
       const t = [performance.now()];
@@ -1621,18 +1595,15 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       idx.set(nbr, 0);
       idx.set(rev, n * K);
       idx.set(cnt, 2 * n * K);
-      device.queue.writeBuffer(IDX, 0, idx);
-      device.queue.writeBuffer(P, 0, Pf);
+      write(IDX, idx);
+      write(P, Pf);
       const gR = new Float64Array(3 * n);
       let ho, sg, elr = 0, info = null;
       if (options.lr === 'js') {
-        const hoR = getHoRead();
-        encode(groups.f, null, (enc) => enc.copyBufferToBuffer(buf.HO, 0, hoR, 0, 16 * n));
+        encode(groups.f);
         t.push(performance.now());
-        await hoR.mapAsync(GPUMapMode.READ);
+        ho = await readBack(buf.HO, 4 * n);
         t.push(performance.now());
-        ho = new Float32Array(hoR.getMappedRange().slice(0));
-        hoR.unmap();
         // the equilibrated charges, the long range, the heads' cotangents
         const raw = new Float64Array(n), a0 = new Float64Array(n), c6 = new Float64Array(n);
         const apre = new Float64Array(n), cpre = new Float64Array(n);
@@ -1652,36 +1623,20 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const gh = new Float32Array(4 * n);
         for (let i = 0; i < n; i++)
           gh.set([he.scale[z[i]], L_.gq[i] - mq, Math.sign(apre[i]) * L_.ga[i], Math.sign(cpre[i]) * L_.gc[i]], 4 * i);
-        device.queue.writeBuffer(buf.GH, 0, gh);
+        write(buf.GH, gh);
         info = { q, a0, c6, raw, gq: L_.gq, ga: L_.ga, gc: L_.gc };
-        sgRead ??= keep(device.createBuffer({ size: 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
-        encode(groups.b, (enc) => enc.clearBuffer(SGA), (enc) => enc.copyBufferToBuffer(SG, 0, sgRead, 0, 20 * n * K));
+        encode(groups.b, (enc) => enc.clearBuffer(SGA));
         t.push(performance.now());
-        await sgRead.mapAsync(GPUMapMode.READ);
+        sg = await readBack(SG, 5 * n * K);
         t.push(performance.now());
-        sg = new Float32Array(sgRead.getMappedRange().slice(0));
-        sgRead.unmap();
       } else {
-        // positions about their centroid (float64 first): the long range differences them in float32
-        const c = [0, 0, 0];
-        for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) c[a] += x[3 * i + a] / n;
-        const pos = new Float32Array(4 * n);
-        for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) pos[4 * i + a] = x[3 * i + a] - c[a];
-        device.queue.writeBuffer(buf.POS, 0, pos);
-        allRead ??= keep(device.createBuffer({ size: 48 * n + 20 * n * K, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
-        encode(groups.all, (enc) => enc.clearBuffer(SGA), (enc) => {
-          enc.copyBufferToBuffer(buf.HO, 0, allRead, 0, 16 * n);
-          enc.copyBufferToBuffer(buf.LRO, 0, allRead, 16 * n, 32 * n);
-          enc.copyBufferToBuffer(SG, 0, allRead, 48 * n, 20 * n * K);
-        });
+        putPositions(x, centroid(x));
+        encode(groups.all, (enc) => enc.clearBuffer(SGA));
         t.push(performance.now());
-        await allRead.mapAsync(GPUMapMode.READ);
+        ho = await readBack(buf.HO, 4 * n);
+        const lro = await readBack(buf.LRO, 8 * n);
+        sg = await readBack(SG, 5 * n * K);
         t.push(performance.now());
-        const all = new Float32Array(allRead.getMappedRange().slice(0));
-        allRead.unmap();
-        ho = all.subarray(0, 4 * n);
-        const lro = all.subarray(4 * n, 12 * n);
-        sg = all.subarray(12 * n);
         for (let i = 0; i < n; i++) {
           elr += lro[8 * i] + lro[8 * i + 1];
           for (let a = 0; a < 3; a++) gR[3 * i + a] += lro[8 * i + 5 + a];
@@ -1713,8 +1668,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (debug) return { energy, forces, parts: { e_loc: eloc, e_rep: erep, e_lr: elr }, ...info, K, read: (b, len) => readBack(b, len), buffers: { buf, per, SG } };
       return { energy, forces };
     } finally {
-      busy = null;
-      done();
+      unlock();
     }
   };
   async function readBack(b, floats) {
@@ -1735,7 +1689,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) c[a] += x[3 * i + a] / n;
     return c;
   };
-  let perm = null;
+  let perm = null;      // the GPU's atom i is atom at(i) here
+  const at = (i) => (perm ? perm[i] : i);
+  // the atoms along a Morton curve through the cell, or through the box around them
   function mortonOrder(x) {
     const spread = (v) => {
       v &= 0x3ff;
@@ -1744,68 +1700,37 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       v = (v | (v << 4)) & 0x030c30c3;
       return (v | (v << 2)) & 0x09249249;
     };
-    const keys = new Uint32Array(n);
-    const ord = Int32Array.from({ length: n }, (_, i) => i);
+    let place;   // a position's cell of 1024 along each axis
     if (pbc) {
-      const { invA, invB, invC } = pbc;
-      for (let i = 0; i < n; i++) {
-        const px = x[3 * i], py = x[3 * i + 1], pz = x[3 * i + 2];
-        let fa = px * invA[0] + py * invA[1] + pz * invA[2];
-        let fb = px * invB[0] + py * invB[1] + pz * invB[2];
-        let fc = px * invC[0] + py * invC[1] + pz * invC[2];
-        fa -= Math.floor(fa); fb -= Math.floor(fb); fc -= Math.floor(fc);
-        const ix = Math.min(1023, Math.max(0, (fa * 1024) | 0));
-        const iy = Math.min(1023, Math.max(0, (fb * 1024) | 0));
-        const iz = Math.min(1023, Math.max(0, (fc * 1024) | 0));
-        keys[i] = spread(ix) | (spread(iy) << 1) | (spread(iz) << 2);
-      }
+      place = (p) => [pbc.invA, pbc.invB, pbc.invC].map((v) => { const f = p[0] * v[0] + p[1] * v[1] + p[2] * v[2]; return (f - Math.floor(f)) * 1024; });
     } else {
-      let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
-      for (let i = 0; i < n; i++) {
-        const px = x[3 * i], py = x[3 * i + 1], pz = x[3 * i + 2];
-        if (px < x0) x0 = px; if (px > x1) x1 = px;
-        if (py < y0) y0 = py; if (py > y1) y1 = py;
-        if (pz < z0) z0 = pz; if (pz > z1) z1 = pz;
-      }
-      const sx = 1023 / Math.max(x1 - x0, 1e-6), sy = 1023 / Math.max(y1 - y0, 1e-6), sz = 1023 / Math.max(z1 - z0, 1e-6);
-      for (let i = 0; i < n; i++) {
-        const ix = Math.min(1023, Math.max(0, ((x[3 * i] - x0) * sx) | 0));
-        const iy = Math.min(1023, Math.max(0, ((x[3 * i + 1] - y0) * sy) | 0));
-        const iz = Math.min(1023, Math.max(0, ((x[3 * i + 2] - z0) * sz) | 0));
-        keys[i] = spread(ix) | (spread(iy) << 1) | (spread(iz) << 2);
-      }
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < 3 * n; i++) { lo[i % 3] = Math.min(lo[i % 3], x[i]); hi[i % 3] = Math.max(hi[i % 3], x[i]); }
+      const scale = hi.map((v, a) => 1023 / Math.max(v - lo[a], 1e-6));
+      place = (p) => scale.map((v, a) => (p[a] - lo[a]) * v);
     }
-    ord.sort((a, b) => keys[a] - keys[b]);
-    return ord;
+    const keys = Uint32Array.from({ length: n }, (_, i) =>
+      place(x.subarray(3 * i, 3 * i + 3)).reduce((key, f, a) => key | (spread(Math.min(1023, Math.max(0, f | 0))) << a), 0));
+    return Int32Array.from({ length: n }, (_, i) => i).sort((a, b) => keys[a] - keys[b]);
   }
   function applyOrder(newPerm) {
     if (!perm && !newPerm) return;
     perm = newPerm;
-    const paP = new Float32Array(8 * n), zbP = new Uint32Array(n), elP = new Uint32Array(2 * n);
-    for (let i = 0; i < n; i++) {
-      const oi = perm ? perm[i] : i, e = elem[oi];
-      paP.set(pa.subarray(8 * oi, 8 * oi + 8), 8 * i);
-      zbP[i] = z[oi];
-      elP[2 * i] = e * NT;
-      elP[2 * i + 1] = e;
-    }
-    device.queue.writeBuffer(buf.PA, 0, paP);
-    device.queue.writeBuffer(buf.ZB, 0, zbP);
-    device.queue.writeBuffer(buf.EL, 0, elP);
+    const order = Array.from({ length: n }, (_, i) => at(i));
+    write(buf.PA, Float32Array.from({ length: 8 * n }, (_, k) => pa[8 * order[k >> 3] + (k & 7)]));
+    write(buf.ZB, Uint32Array.from(order, (i) => z[i]));
+    write(buf.EL, Uint32Array.from(order.flatMap((i) => [elem[i] * NT, elem[i]])));
     if (!pairs) {
       const x0P = new Float32Array(n * 5 * F);
-      for (let i = 0; i < n; i++) {
-        const oi = perm ? perm[i] : i;
-        x0P.set(X0.subarray(oi * 5 * F, (oi + 1) * 5 * F), i * 5 * F);
-      }
-      device.queue.writeBuffer(buf.X0, 0, x0P);
+      order.forEach((from, i) => x0P.set(X0.subarray(from * 5 * F, (from + 1) * 5 * F), i * 5 * F));
+      write(buf.X0, x0P);
     }
   }
   // positions about c as hi + lo float32 pairs (wrapped into [-0.5, 0.5)^3 under PBC when wrap=true)
   function putPositions(x, c, wrap = false) {
     const hi = new Float32Array(4 * n), lo = new Float32Array(4 * n);
     for (let i = 0; i < n; i++) {
-      const oi = perm ? perm[i] : i;
+      const oi = at(i);
       const pt = wrap && pbc
         ? pbc.mic(x[3 * oi], x[3 * oi + 1], x[3 * oi + 2])
         : [x[3 * oi] - c[0], x[3 * oi + 1] - c[1], x[3 * oi + 2] - c[2]];
@@ -1815,15 +1740,13 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         lo[4 * i + a] = v - h;
       }
     }
-    device.queue.writeBuffer(buf.POS, 0, hi);
-    device.queue.writeBuffer(buf.XL, 0, lo);
+    write(buf.POS, hi);
+    write(buf.XL, lo);
   }
-  const clearStatus = (step = 0) => device.queue.writeBuffer(buf.ST, 0, new Uint32Array([0, 0, step, 0, 1, 0, 0, 0]));
-  const dispatch = (pass, [pipe, group, dims]) => {
-    pass.setPipeline(pipe);
-    pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(...dims);
-  };
+  // step, positions changed, and the cell's scale 1 (its bits)
+  const clearStatus = (step = 0) => write(buf.ST, new Uint32Array([0, 0, step, 0, 1, 0x3f800000, 0, 0]));
+  // one evaluation or run at a time per system: the buffers are shared
+  let busy = null;
   const lock = async () => {
     while (busy) await busy;
     let done;
@@ -1840,7 +1763,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (!IDX) await sizeRows(mostNeighbours(x));
       if (debug) { if (perm) applyOrder(null); }
       else if (!perm && n >= 64) applyOrder(mortonOrder(x));
-      if (pbc) device.queue.writeBuffer(buf.PBCS, 0, packPbcState(pbc, { scaleMin: minCellScale }));
+      if (pbc) write(buf.PBCS, packPbcState(pbc, { scaleMin: minCellScale }));
       putPositions(x, pbc ? [0, 0, 0] : centroid(x), Boolean(pbc));
       let energy = offsetSum, virial;
       const forces = new Float64Array(3 * n);
@@ -1863,7 +1786,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const fe = new Float32Array(mapped, 0, 4 * n);
         energy = offsetSum;
         for (let i = 0; i < n; i++) {
-          const oi = perm ? perm[i] : i;
+          const oi = at(i);
           energy += fe[4 * i + 3];
           for (let a = 0; a < 3; a++) forces[3 * oi + a] = fe[4 * i + a];
         }
@@ -1897,219 +1820,115 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     }
   };
 
-  // Langevin BAOAB MD on the GPU, as browser-simulation.mjs takes it step by step in float64.
-  // run: x, v (Å and Å per ASE time unit: step `from`'s positions and its velocities before its
-  // second half kick; at from = 0 there is none, v are the starting velocities), mass (amu), thermal
-  // (sqrt(kT/m)), dt (ASE time units), decay, noiseScale, seed, from, to, record(step). Each
-  // submission takes many steps (about 50 ms of GPU work; two in flight): per step the force
-  // evaluation, the second half kick, then the next step's half kick, drift, friction and noise and
-  // drift. Read back: the frames kept (record(step), and `to`): onFrame(step, x, v, energy, kinetic
-  // energy). Returns the last frame and its forces. A row that outgrows K (atoms crowding closer):
-  // nothing moves from that step on (webgpu-kernels.mjs mdWGSL); wider rows, the same steps again.
-  const md = async (run, onFrame, onProgress) => {
+  // Many steps per submission, for md and optimize: per step the force evaluation, `after` (which ends
+  // the step) and `move` (to the next). Each submission takes about target() ms of GPU work, two in
+  // flight. Read back: the frames kept (run.record(step), and `to`) and each submission's last step,
+  // for its status and, with no frame kept, a live preview. A frame is POS | XL | (V) | FE | ST. A row
+  // that outgrows K (atoms crowding closer): nothing moves from that step on (webgpu-kernels.mjs
+  // mdWGSL); wider rows, the same steps again. start(): writes the run's buffers, gives after and move.
+  const runSteps = async (settings, { velocities, first, to, moveFirst, target, maxPer, guess, kernels, cellKernels = [], start, onFrame, onProgress }) => {
     const unlock = await lock();
-    const flight = [], stagePool = [], mdBufs = [];
-    const takeStage = (need) => {
-      for (let i = 0; i < stagePool.length; i++) {
-        if (stagePool[i].size >= need) return stagePool.splice(i, 1)[0];
-      }
-      return device.createBuffer({ size: need, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    };
+    const flight = [], pool = [], made = [];
+    const mine = (b) => (made.push(b), b);     // for this run only
+    const cancelled = () => Boolean(settings.isCancelled?.()), paused = () => Boolean(settings.isPaused?.());
+    const checkCancel = () => { if (cancelled()) throw Object.assign(Error('Run cancelled.'), { cancelled: true }); };
     try {
-      const { from, to } = run;
-      const checkCancel = () => {
-        if (run.isCancelled?.()) throw Object.assign(Error('Run cancelled.'), { cancelled: true });
-      };
-      const mdPipesReady = Promise.all([
-        ensureVerletPipes(),
-        model.needPipes(['stageFrameMd']),
-        pbc ? pbcBundle.needPipes(['mdA', 'mdB']) : model.needPipes(['mdA', 'mdB']),
-      ]);
-      const x0 = Float64Array.from(run.x);
+      const keepName = velocities ? 'stageFrameMd' : 'stageFrameOpt';
+      const ready = Promise.all([ensureVerletPipes(), model.needPipes([keepName, ...kernels, ...(pbc ? [] : cellKernels)]), pbcBundle?.needPipes(cellKernels)]);
+      const x0 = Float64Array.from(settings.x);
       if (!IDX) await sizeRows(mostNeighbours(x0));
       if (options.mdRows) await sizeRows(options.mdRows, 1);
       else if (K < rowWidth(most, MD_HEADROOM)) await sizeRows(most, MD_HEADROOM);
       if (n >= 64) applyOrder(mortonOrder(x0));
       const c = pbc ? [0, 0, 0] : centroid(x0);
       putPositions(x0, c);
-      if (pbc) {
-        device.queue.writeBuffer(buf.PBCS, 0, packPbcState(pbc, {
-          barostat: run.barostat ?? null,
-          scaleMin: minCellScale,
-          scaleMax: 1.25,
-        }));
-      }
-      const v4 = new Float32Array(4 * n), am = new Float32Array(4 * n), amU = new Uint32Array(am.buffer);
-      let massSum = 0;
-      for (let i = 0; i < n; i++) {
-        const oi = perm ? perm[i] : i;
-        for (let a = 0; a < 3; a++) v4[4 * i + a] = run.v[3 * oi + a];
-        am.set([1 / run.mass[oi], run.thermal[oi], run.mass[oi], 0], 4 * i);
-        amU[4 * i + 3] = oi;
-        massSum += run.mass[oi];
-      }
-      device.queue.writeBuffer(buf.V, 0, v4);
-      device.queue.writeBuffer(buf.AM, 0, am);
-      const mu = new ArrayBuffer(32);
-      new Uint32Array(mu, 0, 4).set([n, run.seed >>> 0, 0, 0]);
-      new Float32Array(mu, 16, 4).set([0.5 * run.dt, run.decay, run.noiseScale, 1 / massSum]);
-      device.queue.writeBuffer(buf.MU, 0, mu);
-      clearStatus(from);
-      if (pbc) {
-        const oneBits = new Uint32Array(new Float32Array([1.0]).buffer)[0];
-        device.queue.writeBuffer(buf.ST, 20, new Uint32Array([oneBits, 0, 0]));
-      }
-      await mdPipesReady;
+      if (pbc) write(buf.PBCS, packPbcState(pbc, { barostat: settings.barostat ?? null, scaleMin: minCellScale }));
+      clearStatus(settings.from ?? 0);
+      await ready;
       checkCancel();
-      const group = (pipe, entries) => device.createBindGroup({
-        layout: pipe.getBindGroupLayout(0),
-        entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
-      });
-      const mdAPipe = pbc ? pbcBundle.pipes.mdA : pipes.mdA;
-      const mdBPipe = pbc ? pbcBundle.pipes.mdB : pipes.mdB;
-      const stepA = [mdAPipe, group(mdAPipe, pbc
-        ? [[0, buf.MU], [1, buf.POS], [2, buf.XL], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST], [7, buf.POS_REF], [8, buf.XL_REF], [9, buf.PBCS]]
-        : [[0, buf.MU], [1, buf.POS], [2, buf.XL], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST], [7, buf.POS_REF], [8, buf.XL_REF]]), [1, 1]];
-      const stepB = [mdBPipe, group(mdBPipe, pbc
-        ? [[0, buf.MU], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST], [7, buf.VIR], [8, buf.PBCS]]
-        : [[0, buf.MU], [3, buf.V], [4, buf.FE], [5, buf.AM], [6, buf.ST]]), [1, 1]];
-      const frameBytes = 64 * n + 32;
-      const frameU = upload(device, new Uint32Array([n, frameBytes >> 4, 0, 0]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-      const frameMeta = zeros(device, 4);
-      mdBufs.push(frameU, frameMeta);
-      let gpuStage = null, stepStage = null;
-      const ensureGpuStage = (nFrames) => {
-        if (!options.stageFrame) return null;
-        const need = Math.max(frameBytes, nFrames * frameBytes);
-        if (!gpuStage || gpuStage.size < need) {
-          const alloc = Math.min(device.limits.maxStorageBufferBindingSize, Math.max(need, Math.min(32, Math.max(1, nFrames)) * frameBytes));
-          if (alloc < need) return null;
-          gpuStage = device.createBuffer({ size: alloc, usage: STORAGE() });
-          mdBufs.push(gpuStage);
-          stepStage = [pipes.stageFrameMd, group(pipes.stageFrameMd, [
-            [0, frameU], [1, buf.POS], [2, buf.XL], [3, buf.FE], [4, buf.ST], [5, gpuStage], [6, frameMeta], [7, buf.V],
-          ]), [1, 1]];
-        }
-        return stepStage;
-      };
-      const kept = (s) => s > from && (s === to || run.record(s));
-      // interactive UI runs use ~28 ms submissions (~35 Hz live preview); headless batches use ~50 ms
-      const targetMs = onProgress ? 28 : 50;
-      const perStep = (ms) => Math.max(4, Math.min(2000, Math.round(targetMs / ms)));
-      let next = from, per = perStep(evaluate.timing?.total ?? 10), rate = null, since = performance.now(), last = null;
-      let widened = 0, lastStep = from, lastPos = null;
-      const submit = () => {
-        const first = next, end = Math.min(to, first + per - 1);
-        const frames = [];
-        for (let s = first; s <= end; s++) if (kept(s)) frames.push(s);
-        const preview = Boolean(onProgress) && frames.length === 0;
-        // per frame POS | XL | V | FE | ST; ST at the end (plus POS when streaming live preview)
-        const readBytes = frames.length * frameBytes + 32 + (preview ? 16 * n : 0);
-        const stage = takeStage(readBytes);
-        const enc = device.createCommandEncoder();
-        const stager = frames.length > 0 ? ensureGpuStage(frames.length) : null;
-        if (stager) enc.clearBuffer(frameMeta, 0, 16);
-        let pass = enc.beginComputePass(), f = 0;
-        for (let s = first; s <= end; s++) {
-          for (const item of groups.mdGpu) dispatch(pass, item);
-          dispatch(pass, stepB);
-          if (frames[f] === s) {
-            if (stager) {
-              dispatch(pass, stager);
-              f++;
-            } else {
-              pass.end();
-              const o = f++ * frameBytes;
-              enc.copyBufferToBuffer(buf.POS, 0, stage, o, 16 * n);
-              enc.copyBufferToBuffer(buf.XL, 0, stage, o + 16 * n, 16 * n);
-              enc.copyBufferToBuffer(buf.V, 0, stage, o + 32 * n, 16 * n);
-              enc.copyBufferToBuffer(buf.FE, 0, stage, o + 48 * n, 16 * n);
-              enc.copyBufferToBuffer(buf.ST, 0, stage, o + 64 * n, 32);
-              pass = s < end || s < to ? enc.beginComputePass() : null;
-            }
+      const { after, move } = start(mine);
+      const frameBytes = (velocities ? 64 : 48) * n + 32;
+      const frameU = mine(upload(device, new Uint32Array([n, frameBytes >> 4, 0, 0]), UNIFORM)), frameMeta = mine(zeros(device, 4));
+      let gpuStage = null, keepFrame = null;
+      const unpack = (data, o) => {
+        const part = (k) => new Float32Array(data, o + 16 * n * k, 4 * n), st = new Float32Array(data, o + frameBytes - 32, 8);
+        const hi = part(0), lo = part(1), vv = velocities && part(2), fe = part(velocities ? 3 : 2);
+        const x = new Float64Array(3 * n), v = new Float64Array(3 * n), forces = new Float64Array(3 * n);
+        let energy = offsetSum;
+        for (let i = 0; i < n; i++) {
+          const oi = at(i);
+          energy += fe[4 * i + 3];
+          for (let a = 0; a < 3; a++) {
+            x[3 * oi + a] = hi[4 * i + a] + lo[4 * i + a] + c[a];
+            forces[3 * oi + a] = fe[4 * i + a];
+            if (vv) v[3 * oi + a] = vv[4 * i + a];
           }
-          if (s < to) dispatch(pass, stepA);
         }
-        if (pass) pass.end();
-        const stOffset = frames.length * frameBytes;
-        if (stager) enc.copyBufferToBuffer(gpuStage, 0, stage, 0, stOffset);
-        enc.copyBufferToBuffer(buf.ST, 0, stage, stOffset, 32);
-        if (preview) enc.copyBufferToBuffer(buf.POS, 0, stage, stOffset + 32, 16 * n);
-        device.queue.submit([enc.finish()]);
-        flight.push({ first, end, frames, preview, readBytes, stage, mapped: stage.mapAsync(GPUMapMode.READ).then(() => true, () => false) });
-        next = end + 1;
+        if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
+        return { step: new Uint32Array(data, st.byteOffset, 3)[2], x, v, energy, forces, kinetic: st[3],
+          ...(pbc && velocities ? { cell: pbc.scaleCell(st[5] + st[6] || 1), pressure_bar: st[7] } : {}) };
       };
-      while (next <= to || flight.length) {
-        if (run.isCancelled?.()) break;
-        if (!flight.length && next <= to && run.isPaused?.()) {
-          await run.waitIfPaused(() => onProgress?.(lastStep, lastPos, true));
-          if (run.isCancelled?.()) break;
+      const perStep = (ms) => Math.max(4, Math.min(maxPer, Math.round(target / ms)));
+      let next = first, per = perStep(evaluate.timing?.total ?? guess), rate = null, since = performance.now(), last = null;
+      let widened = 0, shown = { step: settings.from ?? 0, x: null };
+      const submit = () => {
+        const b = { first: next, end: Math.min(to, next + per - 1), frames: [] };
+        for (let s = b.first; s <= b.end; s++) if (s > (settings.from ?? 0) && (s === to || settings.record(s))) b.frames.push(s);
+        b.slots = b.frames.length + (b.frames.at(-1) === b.end ? 0 : 1);
+        b.bytes = b.slots * frameBytes;
+        if (!gpuStage || gpuStage.size < b.bytes) {
+          gpuStage = mine(device.createBuffer({ size: b.bytes, usage: STORAGE() }));
+          keepFrame = run(keepName, [frameU, buf.POS, buf.XL, buf.FE, buf.ST, gpuStage, frameMeta, ...(velocities ? [buf.V] : [])], one);
+        }
+        const fits = pool.findIndex((stage) => stage.size >= b.bytes);
+        b.stage = fits < 0 ? device.createBuffer({ size: b.bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : pool.splice(fits, 1)[0];
+        const enc = device.createCommandEncoder();
+        enc.clearBuffer(frameMeta, 0, 16);
+        const pass = enc.beginComputePass();
+        if (moveFirst) { dispatch(pass, move); moveFirst = false; }
+        for (let s = b.first, f = 0; s <= b.end; s++) {
+          for (const item of groups.mdGpu) dispatch(pass, item);
+          dispatch(pass, after);
+          if (s === b.frames[f] || s === b.end) { dispatch(pass, keepFrame); f++; }
+          if (s < to) dispatch(pass, move);
+        }
+        pass.end();
+        enc.copyBufferToBuffer(gpuStage, 0, b.stage, 0, b.bytes);
+        device.queue.submit([enc.finish()]);
+        b.mapped = b.stage.mapAsync(GPUMapMode.READ).then(() => true, () => false);
+        flight.push(b);
+        next = b.end + 1;
+      };
+      while (!last?.converged && (next <= to || flight.length)) {
+        if (cancelled()) break;
+        if (!flight.length && next <= to && paused()) {
+          await settings.waitIfPaused(() => onProgress?.(shown.step, shown.x, true));
+          if (cancelled()) break;
           since = performance.now();
         }
-        while (flight.length < (run.isPaused?.() || run.isCancelled?.() ? 0 : 2) && next <= to) {
-          submit();
-          if (run.isPaused?.() || run.isCancelled?.()) break;
-        }
+        while (flight.length < 2 && next <= to && !paused() && !cancelled()) submit();
         if (!flight.length) continue;
         const b = flight.shift();
-        if (!(await b.mapped)) {
-          if (run.isCancelled?.()) break;
-          throw Error('The GPU did not return the MD steps.');
-        }
-        if (run.isCancelled?.()) {
-          b.stage.unmap();
-          if (stagePool.length < 3) stagePool.push(b.stage); else b.stage.destroy();
-          break;
-        }
-        const data = b.stage.getMappedRange().slice(0, b.readBytes);
+        const data = (await b.mapped) && b.stage.getMappedRange().slice(0, b.bytes);
         b.stage.unmap();
-        if (stagePool.length < 3) stagePool.push(b.stage); else b.stage.destroy();
-        // steps per submission: about 50 ms of GPU work at the rate so far
+        if (pool.length < 3) pool.push(b.stage); else b.stage.destroy();
+        if (cancelled()) break;
+        if (!data) throw Error('The GPU did not return the steps.');
+        // steps per submission at the rate so far
         const now = performance.now(), ms = (now - since) / (b.end - b.first + 1);
         since = now;
         rate = rate === null ? ms : 0.5 * (rate + ms);
         per = perStep(rate);
         let fault = null;
-        for (let f = 0; f <= b.frames.length; f++) {
-          const o = f * frameBytes, so = f < b.frames.length ? o + 64 * n : o;
-          const st = new Uint32Array(data, so, 8);
-          if (st[1]) { fault = { bits: st[1], step: st[2], most: st[0] }; break; }
-          if (f === b.frames.length) break;
-          const hi = new Float32Array(data, o, 4 * n), lo = new Float32Array(data, o + 16 * n, 4 * n);
-          const vv = new Float32Array(data, o + 32 * n, 4 * n), fe = new Float32Array(data, o + 48 * n, 4 * n);
-          const xs = new Float64Array(3 * n), vs = new Float64Array(3 * n), fs = new Float64Array(3 * n);
-          let energy = offsetSum;
-          for (let i = 0; i < n; i++) {
-            const oi = perm ? perm[i] : i;
-            energy += fe[4 * i + 3];
-            for (let a = 0; a < 3; a++) {
-              xs[3 * oi + a] = hi[4 * i + a] + lo[4 * i + a] + c[a];
-              vs[3 * oi + a] = vv[4 * i + a];
-              fs[3 * oi + a] = fe[4 * i + a];
-            }
-          }
-          if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
-          const stF = new Float32Array(data, so, 8);
-          const cellScale = pbc ? (stF[5] + stF[6] || 1) : 1;
-          const frameCell = pbc ? pbc.scaleCell(cellScale) : undefined;
-          const pressureBar = pbc ? stF[7] : undefined;
-          last = { step: b.frames[f], x: xs, v: vs, energy, forces: fs, ...(frameCell ? { cell: frameCell, pressure_bar: pressureBar } : {}) };
-          lastStep = last.step;
-          lastPos = xs;
-          onFrame(last.step, xs, vs, energy, stF[3], frameCell, pressureBar);
-        }
-        if (!fault && b.preview) {
-          const stEndF = new Float32Array(data, b.frames.length * frameBytes, 8);
-          const prevCell = pbc ? pbc.scaleCell(stEndF[5] + stEndF[6] || 1) : undefined;
-          const hi = new Float32Array(data, b.frames.length * frameBytes + 32, 4 * n);
-          const xp = new Float64Array(3 * n);
-          for (let i = 0; i < n; i++) {
-            const oi = perm ? perm[i] : i;
-            for (let a = 0; a < 3; a++) xp[3 * oi + a] = hi[4 * i + a] + c[a];
-          }
-          lastStep = b.end;
-          lastPos = xp;
-          onProgress(b.end, xp, false, prevCell);
+        for (let f = 0; f < b.slots; f++) {
+          const st = new Uint32Array(data, (f + 1) * frameBytes - 32, 8);
+          if (st[1] & 7) { fault = { bits: st[1], step: st[2], most: st[0] }; break; }
+          const converged = (st[1] & 8) !== 0, kept = converged || f < b.frames.length;
+          if (!kept && !(onProgress && !b.frames.length)) break;
+          shown = unpack(data, f * frameBytes);
+          if (!kept) onProgress(shown.step, shown.x, false, shown.cell);
+          else onFrame(last = { ...shown, converged });
+          if (converged) break;
         }
         if (fault) {
           // void from the faulty step on: the submission in flight ends first
@@ -2119,272 +1938,59 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           if (fault.bits & 4) throw Error(FAULT_NAN);
           if (++widened > 16) throw Error('The neighbour rows keep outgrowing their width.');
           await sizeRows(fault.most, MD_HEADROOM);
-          device.queue.writeBuffer(buf.ST, 0, new Uint32Array([0, 0]));
-          device.queue.writeBuffer(buf.ST, 16, new Uint32Array([1]));
+          write(buf.ST, new Uint32Array([0, 0]));
+          write(buf.ST, new Uint32Array([1]), 16);
           next = fault.step;
         }
       }
       checkCancel();
-      return { ...last, msPerStep: rate, widened };
+      return last && { ...last, msPerStep: rate, widened };
     } finally {
-      for (const q of flight) q.stage.destroy();
-      for (const s of stagePool) s.destroy();
-      for (const b of mdBufs) b.destroy();
+      for (const b of [...flight.map((q) => q.stage), ...pool, ...made]) b.destroy();
       unlock();
     }
   };
 
-  // GPU-resident ASE L-BFGS (m = 20, H0 = 1/70, max atom step 0.15 Å, fixed-cell PBC or free space).
-  // run: x (step 0 positions [3n]), forces (step 0 forces [3n]), steps (max steps), fmax (eV/Å),
-  // record(step), isPaused, isCancelled, waitIfPaused.
-  const optimize = async (run, onFrame, onProgress) => {
-    const unlock = await lock();
-    const flight = [], stagePool = [], optBufs = [];
-    const takeStage = (need) => {
-      for (let i = 0; i < stagePool.length; i++) {
-        if (stagePool[i].size >= need) return stagePool.splice(i, 1)[0];
-      }
-      return device.createBuffer({ size: need, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    };
-    try {
-      const to = run.steps;
-      const checkCancel = () => {
-        if (run.isCancelled?.()) throw Object.assign(Error('Run cancelled.'), { cancelled: true });
-      };
-      const optPipesReady = Promise.all([
-        ensureVerletPipes(),
-        model.needPipes(['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt']),
-      ]);
-      const x0 = Float64Array.from(run.x);
-      if (!IDX) await sizeRows(mostNeighbours(x0));
-      if (options.mdRows) await sizeRows(options.mdRows, 1);
-      else if (K < rowWidth(most, MD_HEADROOM)) await sizeRows(most, MD_HEADROOM);
-      if (!perm && n >= 64) applyOrder(mortonOrder(x0));
-      const c = pbc ? [0, 0, 0] : centroid(x0);
-      putPositions(x0, c);
-      if (pbc) device.queue.writeBuffer(buf.PBCS, 0, packPbcState(pbc, { scaleMin: minCellScale }));
-      const fe0 = new Float32Array(4 * n);
+  // Langevin BAOAB MD, as browser-simulation.mjs takes it step by step in float64. run: x, v (Å and Å
+  // per ASE time unit: step `from`'s positions and its velocities before its second half kick; at
+  // from = 0 there is none, v are the starting velocities), mass (amu), thermal (sqrt(kT/m)), dt (ASE
+  // time units), decay, noiseScale, seed, from, to, barostat, record(step), isPaused, isCancelled,
+  // waitIfPaused. onFrame and the result: { step, x, v, energy, forces, kinetic, cell, pressure_bar }.
+  // About 28 ms per submission with a live preview (35 a second), else 50 ms.
+  const md = (settings, onFrame, onProgress) => runSteps(settings, {
+    velocities: true, first: settings.from, to: settings.to, target: onProgress ? 28 : 50, maxPer: 2000, guess: 10, kernels: [], cellKernels: ['mdA', 'mdB'], onFrame, onProgress,
+    start() {
+      const v = new Float32Array(4 * n), am = new Float32Array(4 * n), ids = new Uint32Array(am.buffer);
+      let massSum = 0;
       for (let i = 0; i < n; i++) {
-        const oi = perm ? perm[i] : i;
-        fe0[4 * i] = run.forces[3 * oi];
-        fe0[4 * i + 1] = run.forces[3 * oi + 1];
-        fe0[4 * i + 2] = run.forces[3 * oi + 2];
+        const oi = at(i), m = settings.mass[oi];
+        for (let a = 0; a < 3; a++) v[4 * i + a] = settings.v[3 * oi + a];
+        am.set([1 / m, settings.thermal[oi], m], 4 * i);
+        ids[4 * i + 3] = oi;
+        massSum += m;
       }
-      device.queue.writeBuffer(buf.FE, 0, fe0);
-      clearStatus(0);
-      const optU = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      const optWork = zeros(device, (3 + 40) * n * 4);
-      const optState = zeros(device, 64);
-      optBufs.push(optU, optWork, optState);
-      const ou = new ArrayBuffer(32);
-      new Uint32Array(ou, 0, 4).set([n, 20, 0, 0]);
-      new Float32Array(ou, 16, 4).set([run.fmax * run.fmax, run.maxStep ?? 0.15, 1 / 70, 0]);
-      device.queue.writeBuffer(optU, 0, ou);
-      await optPipesReady;
-      checkCancel();
-      const group = (pipe, entries) => device.createBindGroup({
-        layout: pipe.getBindGroupLayout(0),
-        entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
-      });
-      const stepCheck = [pipes.lbfgsCheck, group(pipes.lbfgsCheck, [[0, optU], [1, buf.FE], [2, buf.ST]]), [1, 1]];
-      const stepAdvance = [pipes.lbfgsStep, group(pipes.lbfgsStep, [
-        [0, optU], [1, buf.POS], [2, buf.XL], [3, buf.FE], [4, buf.ST],
-        [5, buf.POS_REF], [6, buf.XL_REF], [7, optWork], [8, optState],
-      ]), [1, 1]];
-      const frameBytes = 48 * n + 32;
-      const frameU = upload(device, new Uint32Array([n, frameBytes >> 4, 0, 0]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-      const frameMeta = zeros(device, 4);
-      optBufs.push(frameU, frameMeta);
-      let gpuStage = null, stepStage = null;
-      const ensureGpuStage = (nFrames) => {
-        if (!options.stageFrame) return null;
-        const need = Math.max(frameBytes, nFrames * frameBytes);
-        if (!gpuStage || gpuStage.size < need) {
-          const alloc = Math.min(device.limits.maxStorageBufferBindingSize, Math.max(need, Math.min(32, Math.max(1, nFrames)) * frameBytes));
-          if (alloc < need) return null;
-          gpuStage = device.createBuffer({ size: alloc, usage: STORAGE() });
-          optBufs.push(gpuStage);
-          stepStage = [pipes.stageFrameOpt, group(pipes.stageFrameOpt, [
-            [0, frameU], [1, buf.POS], [2, buf.XL], [3, buf.FE], [4, buf.ST], [5, gpuStage], [6, frameMeta],
-          ]), [1, 1]];
-        }
-        return stepStage;
+      write(buf.V, v);
+      write(buf.AM, am);
+      write(buf.MU, uniform([n, settings.seed >>> 0, 0, 0], [0.5 * settings.dt, settings.decay, settings.noiseScale, 1 / massSum]));
+      const state = [buf.MU, buf.POS, buf.XL, buf.V, buf.FE, buf.AM, buf.ST];
+      return { after: own('mdB', state.with(1, null).with(2, null), one, [buf.VIR, buf.PBCS]), move: own('mdA', [...state, buf.POS_REF, buf.XL_REF], one) };
+    },
+  });
+
+  // ASE's fixed-step L-BFGS (m = 20, H0 = 1/70, largest atom step 0.15 Å; the cell fixed). run: x and
+  // forces (step 0's), steps (at most), fmax (eV/Å), maxStep, record(step), isPaused, isCancelled,
+  // waitIfPaused. onFrame and the result: { step, x, energy, forces, converged }.
+  const optimize = (settings, onFrame, onProgress) => runSteps(settings, {
+    velocities: false, first: 1, to: settings.steps, moveFirst: true, target: onProgress ? 24 : 40, maxPer: n < 64 ? 16 : 32, guess: 5, kernels: ['lbfgsCheck', 'lbfgsStep'], onFrame, onProgress,
+    start(mine) {
+      write(buf.FE, Float32Array.from({ length: 4 * n }, (_, k) => ((k & 3) < 3 ? settings.forces[3 * at(k >> 2) + (k & 3)] : 0)));
+      const U = mine(upload(device, uniform([n, 20, 0, 0], [settings.fmax * settings.fmax, settings.maxStep ?? 0.15, 1 / 70, 0]), UNIFORM));
+      return {
+        after: run('lbfgsCheck', [U, buf.FE, buf.ST], one),
+        move: run('lbfgsStep', [U, buf.POS, buf.XL, buf.FE, buf.ST, buf.POS_REF, buf.XL_REF, mine(zeros(device, (3 + 40) * n * 4)), mine(zeros(device, 64))], one),
       };
-      const kept = (s) => s === to || run.record(s);
-      const targetMs = onProgress ? 24 : 40;
-      const maxPer = n < 64 ? 16 : 32;
-      const perStep = (ms) => Math.max(4, Math.min(maxPer, Math.round(targetMs / ms)));
-      let next = 1, needInitStep = true, per = perStep(evaluate.timing?.total ?? 5), rate = null, since = performance.now(), last = null;
-      let widened = 0, lastStep = 0, lastPos = null, converged = false;
-      const unpackFrame = (data, o) => {
-        const hi = new Float32Array(data, o, 4 * n), lo = new Float32Array(data, o + 16 * n, 4 * n);
-        const fe = new Float32Array(data, o + 32 * n, 4 * n);
-        const xs = new Float64Array(3 * n), fs = new Float64Array(3 * n);
-        let energy = offsetSum;
-        for (let i = 0; i < n; i++) {
-          const oi = perm ? perm[i] : i;
-          energy += fe[4 * i + 3];
-          for (let a = 0; a < 3; a++) {
-            xs[3 * oi + a] = hi[4 * i + a] + lo[4 * i + a] + c[a];
-            fs[3 * oi + a] = fe[4 * i + a];
-          }
-        }
-        if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
-        return { xs, fs, energy };
-      };
-      const submit = () => {
-        const first = next, end = Math.min(to, first + per - 1);
-        const frames = [];
-        for (let s = first; s <= end; s++) if (kept(s)) frames.push(s);
-        const tailSnap = frames.at(-1) !== end;
-        const totalFrames = frames.length + (tailSnap ? 1 : 0);
-        const readBytes = totalFrames * frameBytes;
-        const stage = takeStage(readBytes);
-        const enc = device.createCommandEncoder();
-        const stager = totalFrames > 0 ? ensureGpuStage(totalFrames) : null;
-        if (stager) enc.clearBuffer(frameMeta, 0, 16);
-        let pass = enc.beginComputePass(), f = 0;
-        if (needInitStep) {
-          dispatch(pass, stepAdvance);
-          needInitStep = false;
-        }
-        for (let s = first; s <= end; s++) {
-          for (const item of groups.mdGpu) dispatch(pass, item);
-          dispatch(pass, stepCheck);
-          if (frames[f] === s) {
-            if (stager) {
-              dispatch(pass, stager);
-              f++;
-            } else {
-              pass.end();
-              const o = f++ * frameBytes;
-              enc.copyBufferToBuffer(buf.POS, 0, stage, o, 16 * n);
-              enc.copyBufferToBuffer(buf.XL, 0, stage, o + 16 * n, 16 * n);
-              enc.copyBufferToBuffer(buf.FE, 0, stage, o + 32 * n, 16 * n);
-              enc.copyBufferToBuffer(buf.ST, 0, stage, o + 48 * n, 32);
-              pass = s < end || s < to ? enc.beginComputePass() : null;
-            }
-          }
-          if (tailSnap && s === end && stager) dispatch(pass, stager);
-          if (s < to) dispatch(pass, stepAdvance);
-        }
-        if (pass) pass.end();
-        if (stager) {
-          enc.copyBufferToBuffer(gpuStage, 0, stage, 0, readBytes);
-        } else if (tailSnap) {
-          const o = frames.length * frameBytes;
-          enc.copyBufferToBuffer(buf.POS, 0, stage, o, 16 * n);
-          enc.copyBufferToBuffer(buf.XL, 0, stage, o + 16 * n, 16 * n);
-          enc.copyBufferToBuffer(buf.FE, 0, stage, o + 32 * n, 16 * n);
-          enc.copyBufferToBuffer(buf.ST, 0, stage, o + 48 * n, 32);
-        }
-        device.queue.submit([enc.finish()]);
-        flight.push({ first, end, frames, tailSnap, readBytes, stage, mapped: stage.mapAsync(GPUMapMode.READ).then(() => true, () => false) });
-        next = end + 1;
-      };
-      while (!converged && (next <= to || flight.length)) {
-        if (run.isCancelled?.()) break;
-        if (!flight.length && next <= to && run.isPaused?.()) {
-          await run.waitIfPaused(() => onProgress?.(lastStep, lastPos, true));
-          if (run.isCancelled?.()) break;
-          since = performance.now();
-        }
-        while (flight.length < (run.isPaused?.() || run.isCancelled?.() ? 0 : 2) && next <= to) {
-          submit();
-          if (run.isPaused?.() || run.isCancelled?.()) break;
-        }
-        if (!flight.length) continue;
-        const b = flight.shift();
-        if (!(await b.mapped)) {
-          if (run.isCancelled?.()) break;
-          throw Error('The GPU did not return the optimization steps.');
-        }
-        if (run.isCancelled?.()) {
-          b.stage.unmap();
-          if (stagePool.length < 3) stagePool.push(b.stage); else b.stage.destroy();
-          break;
-        }
-        const data = b.stage.getMappedRange().slice(0, b.readBytes);
-        b.stage.unmap();
-        if (stagePool.length < 3) stagePool.push(b.stage); else b.stage.destroy();
-        const now = performance.now(), ms = (now - since) / (b.end - b.first + 1);
-        since = now;
-        rate = rate === null ? ms : 0.5 * (rate + ms);
-        per = perStep(rate);
-        let fault = null;
-        const totalSlots = b.frames.length + (b.tailSnap ? 1 : 0);
-        for (let f = 0; f < totalSlots; f++) {
-          const o = f * frameBytes;
-          const st = new Uint32Array(data, o + 48 * n, 8);
-          const errBits = st[1] & 7;
-          if (errBits) { fault = { bits: errBits, step: st[2], most: st[0] }; break; }
-          const isConv = (st[1] & 8) !== 0;
-          const actualStep = st[2];
-          const isTail = f === b.frames.length;
-          if (isTail) {
-            if (isConv) {
-              const { xs, fs, energy } = unpackFrame(data, o);
-              last = { step: actualStep, x: xs, energy, forces: fs, converged: true };
-              lastStep = actualStep;
-              lastPos = xs;
-              onFrame(actualStep, xs, energy, fs, true);
-              converged = true;
-              break;
-            }
-            if (onProgress && !b.frames.length) {
-              const hi = new Float32Array(data, o, 4 * n), lo = new Float32Array(data, o + 16 * n, 4 * n);
-              const xp = new Float64Array(3 * n);
-              for (let i = 0; i < n; i++) {
-                const oi = perm ? perm[i] : i;
-                for (let a = 0; a < 3; a++) xp[3 * oi + a] = hi[4 * i + a] + lo[4 * i + a] + c[a];
-              }
-              lastStep = actualStep;
-              lastPos = xp;
-              onProgress(actualStep, xp, false);
-            }
-            continue;
-          }
-          if (isConv) {
-            const { xs, fs, energy } = unpackFrame(data, o);
-            last = { step: actualStep, x: xs, energy, forces: fs, converged: true };
-            lastStep = actualStep;
-            lastPos = xs;
-            onFrame(actualStep, xs, energy, fs, true);
-            converged = true;
-            break;
-          }
-          const { xs, fs, energy } = unpackFrame(data, o);
-          last = { step: actualStep, x: xs, energy, forces: fs, converged: false };
-          lastStep = actualStep;
-          lastPos = xs;
-          onFrame(actualStep, xs, energy, fs, false);
-        }
-        if (converged) {
-          for (const q of flight) q.stage.destroy();
-          flight.length = 0;
-          break;
-        }
-        if (fault) {
-          for (const q of flight) { await q.mapped; q.stage.destroy(); }
-          flight.length = 0;
-          if (fault.bits & 1) throw Error(FAULT_SAME);
-          if (fault.bits & 4) throw Error(FAULT_NAN);
-          if (++widened > 16) throw Error('The neighbour rows keep outgrowing their width.');
-          await sizeRows(fault.most, MD_HEADROOM);
-          device.queue.writeBuffer(buf.ST, 0, new Uint32Array([0, 0]));
-          device.queue.writeBuffer(buf.ST, 16, new Uint32Array([1]));
-          next = fault.step;
-        }
-      }
-      checkCancel();
-      return last ? { ...last, msPerStep: rate, widened } : null;
-    } finally {
-      for (const q of flight) q.stage.destroy();
-      for (const s of stagePool) s.destroy();
-      for (const b of optBufs) b.destroy();
-      unlock();
-    }
-  };
+    },
+  });
 
   const evaluate = (positions, debug) =>
     options.geometry === 'js' || options.lr === 'js' ? evaluateHost(positions, debug) : evaluateGPU(positions, debug);

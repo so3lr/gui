@@ -311,13 +311,13 @@ export async function simulate(structure, config, onFrame, control) {
           isPaused: () => Boolean(control?.isPaused()),
           isCancelled: () => Boolean(control?.isCancelled?.()),
           waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
-        }, (s, xs, vs, energy, ke, frameCell, pressureBar) => {
-          x.set(xs);
-          velocity.set(vs);
-          if (frameCell) currentCell = frameCell;
-          step = from = s;
-          state = { energy, forces: state.forces, engine: 'webgpu' };
-          record(ke, currentCell, pressureBar);
+        }, (frame) => {
+          x.set(frame.x);
+          velocity.set(frame.v);
+          if (frame.cell) currentCell = frame.cell;
+          step = from = frame.step;
+          state = { energy: frame.energy, forces: state.forces, engine: 'webgpu' };
+          record(frame.kinetic, currentCell, frame.pressure_bar);
         }, reportProgress);
         state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
         result.md.engine = 'webgpu';
@@ -369,10 +369,10 @@ export async function simulate(structure, config, onFrame, control) {
           isPaused: () => Boolean(control?.isPaused()),
           isCancelled: () => Boolean(control?.isCancelled?.()),
           waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
-        }, (s, xs, energy, fs) => {
-          x.set(xs);
-          step = s;
-          state = { energy, forces: fs, engine: 'webgpu' };
+        }, (frame) => {
+          x.set(frame.x);
+          step = frame.step;
+          state = { energy: frame.energy, forces: frame.forces, engine: 'webgpu' };
           record();
         }, reportProgress);
         if (last) {
