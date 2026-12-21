@@ -300,6 +300,16 @@ function probeGPU() {
     getBrowserWorker().postMessage({probe:'gpu'});
   }).then(usable=>{gpuUsable=usable;updateAction();});
 }
+// Loading a model and compiling its GPU programs takes a second or more: the worker starts on it when
+// the run panel is first used, not on landing.
+let warmed=null;
+function warmUp() {
+  const {model}=settings();
+  if(engine || browserForces!=='webgpu' || working || model===warmed || !molecule || !(canCalculate(molecule)||runParts(molecule)))return;
+  warmed=model;
+  getBrowserWorker().postMessage({warmup:{model}});
+}
+for(const type of ['pointerenter','focusin','change'])byId('setup').addEventListener(type,warmUp);
 function onGPU(structure) {
   const atoms=atomCount(structure);
   return !engine && structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.gpu
