@@ -16,7 +16,7 @@ export function lattice(cell) {
     p[0]*r2[0]+p[1]*r2[1]+p[2]*r2[2],
   ];
   const corners=Array.from({length:8},(_,i)=>cart([i&1,(i>>1)&1,(i>>2)&1]));
-  return {cart,fractions,corners,reciprocal};
+  return {cart,fractions,corners,reciprocal,volume};
 }
 
 // A boundary bond is displayed up to each crossed face on the two sides of the cell.
