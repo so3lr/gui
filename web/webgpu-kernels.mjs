@@ -2001,6 +2001,13 @@ fn dd_mul(a: vec2f, b: vec2f) -> vec2f {
   return fast_two_sum(p.x, opq(p.y + opq(opq(a.x * b.y) + opq(a.y * b.x))));
 }
 fn dd_mulf(a: vec2f, b: f32) -> vec2f { let p = two_prod(a.x, b); return fast_two_sum(p.x, opq(p.y + opq(a.y * b))); }
+fn dd_rcp(a: vec2f) -> vec2f {
+  let q1 = 1.0 / a.x;
+  let r = dd_add(vec2f(1.0, 0.0), -dd_mulf(a, q1));
+  let q2 = r.x / a.x;
+  let r2 = dd_add(r, -dd_mulf(a, q2));
+  return dd_add(fast_two_sum(q1, q2), vec2f(r2.x / a.x, 0.0));
+}
 `;
 
 // The radial filters' tables: mlp(bernstein(r)) and d/dr at each node, one filter of one layer
@@ -2022,13 +2029,6 @@ var<workgroup> w_b: array<vec2f, ${2 * d.NB}>;
 var<workgroup> w_h: array<vec2f, ${2 * d.HR}>;
 
 ${DD('TU.zero')}
-fn dd_rcp(a: vec2f) -> vec2f {
-  let q1 = 1.0 / a.x;
-  let r = dd_add(vec2f(1.0, 0.0), -dd_mulf(a, q1));
-  let q2 = r.x / a.x;
-  let r2 = dd_add(r, -dd_mulf(a, q2));
-  return dd_add(fast_two_sum(q1, q2), vec2f(r2.x / a.x, 0.0));
-}
 // exp: 2^k exp(r), r = a - k ln 2, exp(r) = exp(r / 16)^16 by its Taylor series
 fn dd_exp(a: vec2f) -> vec2f {
   let k = round(a.x * 1.44269504);
@@ -3051,12 +3051,12 @@ export function assembleWGSL(withVir = false) {
 ${withVir ? '@group(0) @binding(9) var<storage, read_write> VIR: array<f32>;' : ''}
 // through its bits: Metal's fast math may drop x != x
 fn nonfinite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u; }
-// a slot's d E / d (R_j - R_i)
-fn gd(a: u32) -> vec3f {
+// a slot's d E / d (R_j - R_i), and its r d E / d r (the virial)
+fn gd(a: u32) -> vec4f {
   let s0 = SLOT[2u * a]; let u = SLOT[2u * a + 1u].xyz;
   let gr = SG[a * 5u] * s0.x + SG[a * 5u + 1u] * s0.y + s0.z;
   let gu = vec3f(SG[a * 5u + 2u], SG[a * 5u + 3u], SG[a * 5u + 4u]);
-  return gr * u + (gu - dot(gu, u) * u) * s0.w;
+  return vec4f(gr * u + (gu - dot(gu, u) * u) * s0.w, gr / s0.w);
 }
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
@@ -3069,14 +3069,11 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let cnt = u32(IDX[2u * n * K + i]);
   for (var k = 0u; k < cnt; k++) {
     let a = i * K + k;
-    ${withVir ? `let s0 = SLOT[2u * a]; let u = SLOT[2u * a + 1u].xyz;
-    let gr_s = SG[a * 5u] * s0.x + SG[a * 5u + 1u] * s0.y + s0.z;
-    let gu = vec3f(SG[a * 5u + 2u], SG[a * 5u + 3u], SG[a * 5u + 4u]);
-    g -= gr_s * u + (gu - dot(gu, u) * u) * s0.w;
-    vr += gr_s / s0.w;` : 'g -= gd(a);'}
+    let own = gd(a);
+    g -= own.xyz;${withVir ? ' vr += own.w;' : ''}
     e += SLOT[2u * a + 1u].w;
     let rv = IDX[n * K + a];
-    if (rv >= 0) { g += gd(u32(IDX[a]) * K + u32(rv)); }
+    if (rv >= 0) { g += gd(u32(IDX[a]) * K + u32(rv)).xyz; }
   }
   ${withVir ? 'VIR[i] = vr;' : ''}
   let et = PA[i * 8u + 5u] * HO[i * 4u] + PA[i * 8u + 6u] + e + LRO[i * 8u] + LRO[i * 8u + 1u];
@@ -3210,18 +3207,9 @@ fn main(@builtin(local_invocation_index) t: u32) {
       let clampedS = clamp(oldS * exp(dlnV * (1.0 / 3.0)), PBC.lim.x, PBC.lim.y);
       mu = clampedS / oldS;
       newSc = dd_mulf(vec2f(PBC.cur.x, PBC.cur.y), mu);
-      let sa0 = dd_mul(vec2f(PBC.a0Hi.x, PBC.a0Lo.x), newSc);
-      let sa1 = dd_mul(vec2f(PBC.a0Hi.y, PBC.a0Lo.y), newSc);
-      let sa2 = dd_mul(vec2f(PBC.a0Hi.z, PBC.a0Lo.z), newSc);
-      let sb0 = dd_mul(vec2f(PBC.b0Hi.x, PBC.b0Lo.x), newSc);
-      let sb1 = dd_mul(vec2f(PBC.b0Hi.y, PBC.b0Lo.y), newSc);
-      let sb2 = dd_mul(vec2f(PBC.b0Hi.z, PBC.b0Lo.z), newSc);
-      let sc0 = dd_mul(vec2f(PBC.c0Hi.x, PBC.c0Lo.x), newSc);
-      let sc1 = dd_mul(vec2f(PBC.c0Hi.y, PBC.c0Lo.y), newSc);
-      let sc2 = dd_mul(vec2f(PBC.c0Hi.z, PBC.c0Lo.z), newSc);
-      PBC.aHi = vec4f(sa0.x, sa1.x, sa2.x, 0.0); PBC.aLo = vec4f(sa0.y, sa1.y, sa2.y, 0.0);
-      PBC.bHi = vec4f(sb0.x, sb1.x, sb2.x, 0.0); PBC.bLo = vec4f(sb0.y, sb1.y, sb2.y, 0.0);
-      PBC.cHi = vec4f(sc0.x, sc1.x, sc2.x, 0.0); PBC.cLo = vec4f(sc0.y, sc1.y, sc2.y, 0.0);
+      ${['a', 'b', 'c'].map((v) => `for (var k = 0u; k < 3u; k++) {
+        let e = dd_mul(vec2f(PBC.${v}0Hi[k], PBC.${v}0Lo[k]), newSc); PBC.${v}Hi[k] = e.x; PBC.${v}Lo[k] = e.y;
+      }`).join('\n      ')}
       let sTot = newSc.x + newSc.y;
       let invS = 1.0 / sTot;
       PBC.invA = vec4f(PBC.invA0.xyz * invS, 0.0);
@@ -3273,14 +3261,13 @@ fn main(@builtin(local_invocation_index) t: u32) {
 // so curvature and two-loop dot products stay accurate near convergence (fmax <= 0.01 eV/Å).
 // phase 'check': computes max ||F_i||, clears ST[4] = 0, sets ST[1] |= 8u when converged.
 // phase 'step':  runs two-loop recursion, updates POS/XL (hi+lo), checks Verlet half-skin, ST[2] += 1.
-export function lbfgsWGSL(phase, skin = 0.8) {
-  const skinHalf = 0.48 * skin;
-  const skinHalf2 = skinHalf ** 2;
-  if (phase === 'check') {
-    return /* wgsl */ `
-enable subgroups;
+const OPT_U = /* wgsl */ `
 struct OptU { n: u32, m: u32, zero: u32, pad: u32, fmax2: f32, maxStep: f32, invH0: f32, pad2: f32 }
 @group(0) @binding(0) var<uniform> OU: OptU;
+`;
+export function lbfgsWGSL(phase, skin = 0.8) {
+  if (phase === 'check') {
+    return 'enable subgroups;\n' + OPT_U + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> FE: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> ST: array<atomic<u32>, 8>;
 var<workgroup> w_s: array<f32, 8>;
@@ -3309,11 +3296,16 @@ fn main(@builtin(local_invocation_index) t: u32) {
 }
 `;
   }
-  return 'enable subgroups;\n' + DD('OU.zero') + /* wgsl */ `
-struct OptU { n: u32, m: u32, zero: u32, pad: u32, fmax2: f32, maxStep: f32, invH0: f32, pad2: f32 }
+  // the inner product of two atom vectors, in double floats
+  const dotOf = (name, a, b) => `var acc = vec2f(0.0);
+    for (var i = t; i < n; i += 256u) {
+      let a = ${a}; let b = ${b};
+      for (var k = 0u; k < 3u; k++) { acc = dd_add(acc, two_prod(a[k], b[k])); }
+    }
+    let ${name} = wg_dd_sum(acc, sg, lane);`;
+  return 'enable subgroups;\n' + DD('OU.zero') + OPT_U + /* wgsl */ `
 const M_HIST: u32 = 20u;
-const SKIN_HALF2: f32 = ${fl(skinHalf2)};
-@group(0) @binding(0) var<uniform> OU: OptU;
+const SKIN_HALF2: f32 = ${fl((0.48 * skin) ** 2)};
 @group(0) @binding(1) var<storage, read_write> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> XL: array<vec4f>;
 @group(0) @binding(3) var<storage, read> FE: array<vec4f>;
@@ -3332,20 +3324,9 @@ var<workgroup> w_hcnt: u32;
 var<workgroup> w_hnext: u32;
 var<workgroup> w_push: u32;
 var<workgroup> w_dirty: atomic<u32>;
-fn dd_rcp(a: vec2f) -> vec2f {
-  let q1 = 1.0 / a.x;
-  let r = dd_add(vec2f(1.0, 0.0), -dd_mulf(a, q1));
-  let q2 = r.x / a.x;
-  let r2 = dd_add(r, -dd_mulf(a, q2));
-  return dd_add(fast_two_sum(q1, q2), vec2f(r2.x / a.x, 0.0));
-}
 fn sg_dd_sum(v: vec2f) -> vec2f {
   var a = v;
-  a = dd_add(a, vec2f(subgroupShuffleXor(a.x, 16u), subgroupShuffleXor(a.y, 16u)));
-  a = dd_add(a, vec2f(subgroupShuffleXor(a.x, 8u), subgroupShuffleXor(a.y, 8u)));
-  a = dd_add(a, vec2f(subgroupShuffleXor(a.x, 4u), subgroupShuffleXor(a.y, 4u)));
-  a = dd_add(a, vec2f(subgroupShuffleXor(a.x, 2u), subgroupShuffleXor(a.y, 2u)));
-  a = dd_add(a, vec2f(subgroupShuffleXor(a.x, 1u), subgroupShuffleXor(a.y, 1u)));
+  ${[16, 8, 4, 2, 1].map((k) => `a = dd_add(a, subgroupShuffleXor(a, ${k}u));`).join(' ')}
   return a;
 }
 fn wg_dd_sum(v: vec2f, sg: u32, lane: u32) -> vec2f {
@@ -3377,15 +3358,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   let offS = 3u * n;
   let offY = (3u + M_HIST) * n;
   if (hasPrev != 0u) {
-    var acc = vec2f(0.0);
-    for (var i = t; i < n; i += 256u) {
-      let s = WORK[offDisp + i].xyz;
-      let y = WORK[offPrev + i].xyz - FE[i].xyz;
-      acc = dd_add(acc, two_prod(s.x, y.x));
-      acc = dd_add(acc, two_prod(s.y, y.y));
-      acc = dd_add(acc, two_prod(s.z, y.z));
-    }
-    let curv = wg_dd_sum(acc, sg, lane);
+    ${dotOf('curv', 'WORK[offDisp + i].xyz', 'WORK[offPrev + i].xyz - FE[i].xyz')}
     if (t == 0u) {
       let ok = curv.x + curv.y > 1e-12;
       w_push = select(0u, 1u, ok);
@@ -3418,15 +3391,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
     let idx = hcnt - 1u - r;
     let slot = (hnext + M_HIST - hcnt + idx) % M_HIST;
     let baseS = offS + slot * n;
-    var acc = vec2f(0.0);
-    for (var i = t; i < n; i += 256u) {
-      let s = WORK[baseS + i].xyz;
-      let q = WORK[offQ + i].xyz;
-      acc = dd_add(acc, two_prod(s.x, q.x));
-      acc = dd_add(acc, two_prod(s.y, q.y));
-      acc = dd_add(acc, two_prod(s.z, q.z));
-    }
-    let sq = wg_dd_sum(acc, sg, lane);
+    ${dotOf('sq', 'WORK[baseS + i].xyz', 'WORK[offQ + i].xyz')}
     let a = dd_mul(sq, w_rho[slot]);
     if (t == 0u) { w_alpha[idx] = a; }
     let af = a.x + a.y;
@@ -3440,15 +3405,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   for (var idx = 0u; idx < hcnt; idx++) {
     let slot = (hnext + M_HIST - hcnt + idx) % M_HIST;
     let baseY = offY + slot * n;
-    var acc = vec2f(0.0);
-    for (var i = t; i < n; i += 256u) {
-      let y = WORK[baseY + i].xyz;
-      let q = WORK[offQ + i].xyz;
-      acc = dd_add(acc, two_prod(y.x, q.x));
-      acc = dd_add(acc, two_prod(y.y, q.y));
-      acc = dd_add(acc, two_prod(y.z, q.z));
-    }
-    let yq = wg_dd_sum(acc, sg, lane);
+    ${dotOf('yq', 'WORK[baseY + i].xyz', 'WORK[offQ + i].xyz')}
     let beta = dd_mul(yq, w_rho[slot]);
     let diff = dd_add(w_alpha[idx], vec2f(-beta.x, -beta.y));
     let df = diff.x + diff.y;
