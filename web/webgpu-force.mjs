@@ -13,7 +13,7 @@
 // electrostatic pair function (here, float64).
 import {
   attn0BwdWGSL, attn0FwdWGSL, attn0PairBwdWGSL, attn0PairFwdWGSL, attnBwdWGSL, pairTablesWGSL, attnFwdLoWGSL, attnFwdWGSL, attnOffsets,
-  headsBwdWGSL, headsFwdWGSL, postBwd2x4WGSL, postBwd4x8WGSL, postFwd2x4WGSL, postFwd4x8WGSL, harmonicsWGSL,
+  headsBwdWGSL, headsFwdWGSL, postBwdWGSL, postFwdWGSL, harmonicsWGSL,
   lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
   packPolyWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL, rowsCellWGSL,
   cellBoundWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL,
@@ -476,7 +476,7 @@ async function buildModel(key) {
       projBwdSym: () => projBwdWGSL({ ...x, sym: true }), projBwdSym4: () => projBwdWGSL({ ...x, sym: true }, 4),
     } : { attnFwdS: fwd({ store: true }), attnBwdS: bwd({ store: true }), attnBwdS1: bwd({ store: true, firstBwd: true }) }),
     projFwd: () => projFwdWGSL(x), projBwd: () => projBwdWGSL(x), projFwd4: () => projFwdWGSL(x, 4), projBwd4: () => projBwdWGSL(x, 4),
-    postFwd2x4: () => postFwd2x4WGSL(x), postBwd2x4: () => postBwd2x4WGSL(x), postFwd4x8: () => postFwd4x8WGSL(x), postBwd4x8: () => postBwd4x8WGSL(x),
+    postFwd2x4: () => postFwdWGSL(x, '2x4'), postBwd2x4: () => postBwdWGSL(x, '2x4'), postFwd4x8: () => postFwdWGSL(x, '4x8'), postBwd4x8: () => postBwdWGSL(x, '4x8'),
     headsFwd: () => headsFwdWGSL(x), headsBwd: () => headsBwdWGSL(x), harmonics: () => harmonicsWGSL(x),
     attn0Fwd: () => attn0FwdWGSL(d), attn0Bwd: () => attn0BwdWGSL(x),
     pairTables: () => pairTablesWGSL(d), attn0PairFwd: () => attn0PairFwdWGSL(d), attn0PairBwd: () => attn0PairBwdWGSL(x),
