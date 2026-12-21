@@ -364,9 +364,8 @@ async function buildModel(key) {
       ['pairBwd' + Q, () => pairBwdWGSL(x, Q)], ['pairBwdFirst' + Q, () => pairBwdWGSL(x, Q, true)]])),
     rowFwd: () => rowFwdWGSL(x), rowBwd: () => rowBwdWGSL(x), pairForce: () => pairForceWGSL(x),
     pairTables: () => pairTablesWGSL(d), rowFwd0: () => rowFwd0WGSL(x), pairBwd0: () => pairBwd0WGSL(x), pairStarts: () => pairStartsWGSL(),
-    projFwd: () => projFwdWGSL(x), projBwd: () => projBwdWGSL(x), projFwd4: () => projFwdWGSL(x, 4), projBwd4: () => projBwdWGSL(x, 4),
-    ...Object.fromEntries([4, 8, 16].flatMap((T) => [['postFwd' + T, () => postFwdWGSL(x, T)], ['postBwd' + T, () => postBwdWGSL(x, T)]])),
-    ...Object.fromEntries([4, 8].flatMap((T) => [['headsFwd' + T, () => headsFwdWGSL(x, T)], ['headsBwd' + T, () => headsBwdWGSL(x, T)]])),
+    ...Object.fromEntries([2, 4, 8].flatMap((S) => Object.entries({ projFwd: projFwdWGSL, projBwd: projBwdWGSL, postFwd: postFwdWGSL,
+      postBwd: postBwdWGSL, headsBwd: headsBwdWGSL }).map(([name, wgsl]) => [name + S, () => wgsl(x, S)]))), headsFwd: () => headsFwdWGSL(x, 2),
     lrPrep: () => lrPrepWGSL(lc), lrSym: () => lrSymWGSL(lc), lrSum: () => lrSumWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
     rowsCell: () => rowsCellWGSL(gc), rowsCellVerlet: () => rowsCellWGSL(gc, true),
     cellBound: () => cellBoundWGSL(), cellBoundVerlet: () => cellBoundWGSL(true),
@@ -838,15 +837,15 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, 0.77 * field.eta, minCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
-  // the post blocks' and projections' kernels by system size, and their atoms per workgroup
-  const post = options.postT || (n < 1500 ? 8 : 16), heads = options.headsT || 8;
-  const [proj, projT] = n < 48 ? ['', 1] : ['4', 4];
+  // the per-atom kernels' threads that share a sum: up to 256 threads per workgroup, and for the
+  // projections a head (8 groups of features) within a subgroup
+  const share = Math.min(1024 / F, n * F < 12800 ? 8 : n * F < 51200 ? 4 : 2), shareP = Math.min(share, 4);
   const Q = n < 64 ? 4 : 8;   // pairs per workgroup
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
   const ownNames = ['lrSg4', 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet', 'pruneVerlet'] : [])];
   const needModel = [
-    'postFwd' + post, 'postBwd' + post, 'headsFwd' + heads, 'headsBwd' + heads, 'projFwd' + proj, 'projBwd' + proj,
+    'projFwd' + shareP, 'postFwd' + share, 'headsFwd', 'headsBwd' + share, 'postBwd' + share, 'projBwd' + shareP,
     'pairStarts', 'pairFwd' + Q, 'rowFwd', 'pairBwdFirst' + Q, ...(L > 2 || !wantPairs ? ['pairBwd' + Q] : []), 'rowBwd', 'pairForce', 'lrPrep', 'lrFinish',
     ...(wantPairs ? ['pairTables', 'rowFwd0', 'pairBwd0'] : []),
     ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
@@ -1000,33 +999,33 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const grid = (t, items = n) => { const w = Math.ceil(items / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
   function makeGroups() {
     const { IDX, IDX_V, PL, GP, GD, FP, Y, SG, GC, TAB, S } = R;
-    const atoms = grid(64), pairwise = (t) => grid(t, (n * K) / 2);
+    const atoms = grid(64), quads = grid(4), pairwise = (t) => grid(t, (n * K) / 2);
     const attnF = (li, X, EV) => [
       run('pairFwd' + Q, [null, layers[li].attn, PL, GP, X, EV, TAB[li], S[li]], pairwise(Q)),
       run('rowFwd', [per[li].U, IDX, GP, Y, X, S[li], per[li].O]),
     ];
     const attnB = (li, X, EV) => run('pairBwd' + (li === L - 1 ? 'First' : '') + Q, [null, layers[li].attn, PL, GP, Y, X, EV, per[li].G1, S[li], SG, GC], pairwise(Q));
-    const postF = (li, x, ev) => run('postFwd' + post, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0E, buf.EL], grid(post));
-    const postB = (li, gx, gev) => run('postBwd' + post, [per[li].U, gx, gev, per[li].SAVE, layers[li].postT, per[li].G1], grid(post));
+    const postF = (li, x, ev) => run('postFwd' + share, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0E, buf.EL], quads);
+    const postB = (li, gx, gev) => run('postBwd' + share, [per[li].U, gx, gev, per[li].SAVE, layers[li].postT, per[li].G1], quads);
     const f = [
       ...(pairs ? [run('rowFwd0', [per[0].U, IDX, GP, Y, buf.PT0, buf.XE, buf.EL, per[0].O])] : attnF(0, buf.X0, buf.EVZ)),
       postF(0, buf.X0A, buf.EVZ),
     ];
     for (let li = 1; li < L; li++) {
       const y = per[li], p = per[li - 1];
-      f.push(run('projFwd' + proj, [y.U, p.XO, buf.X0E, layers[li].projT, y.X, y.INV, buf.EL], grid(projT)));
+      f.push(run('projFwd' + shareP, [y.U, p.XO, buf.X0E, layers[li].projT, y.X, y.INV, buf.EL], quads));
       f.push(...attnF(li, y.X, p.EVO));
       f.push(postF(li, p.XO, p.EVO));
     }
-    f.push(run('headsFwd' + heads, [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ], grid(heads)));
+    f.push(run('headsFwd', [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ], quads));
     const b = [
-      run('headsBwd' + heads, [per[0].U, buf.GH, buf.HZ, model.heads.ht, buf.GXT], grid(heads)),
+      run('headsBwd' + share, [per[0].U, buf.GH, buf.HZ, model.heads.ht, buf.GXT], quads),
       postB(L - 1, buf.GXT, buf.EVZ),
     ];
     for (let li = L - 1; li >= 1; li--) {
       const y = per[li], p = per[li - 1];
       b.push(attnB(li, y.X, p.EVO), run('rowBwd', [y.U, IDX, GP, TAB[li], y.X, p.EVO, y.G1, S[li], GC, buf.GXA, buf.GEVA]));
-      b.push(run('projBwd' + proj, [y.U, buf.GXA, y.X, y.INV, layers[li].proj, y.G1, buf.GEVA, y.GXP, y.GEVP], grid(projT)));
+      b.push(run('projBwd' + shareP, [y.U, buf.GXA, y.X, y.INV, layers[li].proj, y.G1, buf.GEVA, y.GXP, y.GEVP], quads));
       b.push(postB(li - 1, y.GXP, y.GEVP));
     }
     b.push(pairs ? run('pairBwd0', [null, PL, GP, Y, buf.PT0, buf.XE, buf.EL, per[0].G1, SG], pairwise(4)) : attnB(0, buf.X0, buf.EVZ));
