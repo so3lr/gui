@@ -1106,54 +1106,40 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
   const post4x8Min = useF16 ? (F >= 256 ? 256 : 900) : 2000;
-  const postNames = n >= post4x8Min ? ['postFwd4x8', 'postBwd4x8']
-    : (!useF16 && n >= 900) ? ['postFwd2D4', 'postBwd2D4']
-    : n >= 64 ? ['postFwd2x4', 'postBwd2x4']
-    : n >= 16 ? ['postFwd2D1', 'postBwd2D1']
-    : ['postFwd', 'postBwd'];
-  const jT = n >= 48 ? 4 : 1;
-  const hFName = model.canHeadsFwd2D && n >= 128 ? 'headsFwd2D2'
-    : model.canHeadsFwd2D && n >= 32 ? 'headsFwd2D1' : 'headsFwd';
-  const hBName = model.canHeadsBwd2D && n >= 900 ? 'headsBwd2D4'
-    : model.canHeadsBwd2D && n >= 128 ? 'headsBwd2D2'
-    : model.canHeadsBwd2D && n >= 32 ? 'headsBwd2D1' : 'headsBwd';
+  // Kernels by system size, [name, atoms per workgroup]: enough workgroups to fill the GPU at small N,
+  // weight reads shared by 4-16 atoms above.
+  const bySize = (...tiers) => tiers.find(([least]) => n >= least).slice(1);
+  const [post, postT] = bySize([post4x8Min, '4x8', 16], [useF16 ? Infinity : 900, '2D4', 16], [64, '2x4', 8], [16, '2D1', 4], [0, '', 1]);
+  const [headsF, headsFT] = bySize(...(model.canHeadsFwd2D ? [[128, 'headsFwd2D2', 8], [32, 'headsFwd2D1', 4]] : []), [0, 'headsFwd', 1]);
+  const [headsB, headsBT] = bySize(...(model.canHeadsBwd2D ? [[900, 'headsBwd2D4', 16], [128, 'headsBwd2D2', 8], [32, 'headsBwd2D1', 4]] : []), [0, 'headsBwd', 1]);
+  const [proj, projT] = bySize([48, '4', 4], [0, '', 1]);
+  const [lrName, lrT] = bySize([pbc ? Infinity : 1024, 'lrTile8', 16], [48, 'lrSg4', 4], [0, 'lr', 1]);
+  // the attention's: with the filters stored (options.filterStore), and by symmetric pairs then in f16
+  const attnNames = (store) => {
+    const sym = store && useF16, kind = sym ? 'Sym' : store ? 'S' : '';
+    return { sym, fwd: sym ? 'attnFwdHi' : 'attnFwd' + kind, bwd: 'attnBwd' + kind, bwd1: 'attnBwd' + kind + '1', projBwd: 'projBwd' + (sym ? 'Sym' : '') + proj };
+  };
   const attnPipeNames = (store) => {
-    const sym = store && useF16;
-    const names = [jT === 4 ? 'projFwd4' : 'projFwd'];
-    names.push(sym ? (jT === 4 ? 'projBwdSym4' : 'projBwdSym') : (jT === 4 ? 'projBwd4' : 'projBwd'));
-    if (sym) names.push('attnFwdHi', 'attnFwdLo', 'attnBwdSym1', ...(multiMid ? ['attnBwdSym'] : []));
-    else if (store) names.push('attnFwdS', 'attnBwdS1', ...(multiMid ? ['attnBwdS'] : []));
-    else names.push('attnFwd', 'attnBwd1', ...(multiMid ? ['attnBwd'] : []));
-    return names;
+    const { sym, fwd, bwd, bwd1, projBwd } = attnNames(store);
+    return ['projFwd' + proj, projBwd, fwd, bwd1, ...(sym ? ['attnFwdLo'] : []), ...(multiMid ? [bwd] : [])];
   };
   const likelyStore = 4 * n * 64 * (F + (useF16 ? NH : 0)) <= maxStore;
   const task = evalOptions?.task;
-  const needTaskModel = task === 'md'
-    ? ['stageFrameMd', ...(!pbc ? ['mdA', 'mdB', ...(useCellRows ? ['cellBoundVerlet', 'rowsCellVerlet', 'pruneVerlet'] : ['rowsVerlet', 'pruneVerlet'])] : [])]
-    : task === 'relax'
-      ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt', ...(!pbc ? (useCellRows ? ['cellBoundVerlet', 'rowsCellVerlet', 'pruneVerlet'] : ['rowsVerlet', 'pruneVerlet']) : [])]
-      : [];
-  const needTaskPbc = pbc
-    ? (task === 'md' ? ['rowsVerlet', 'pruneVerlet', 'mdA', 'mdB']
-      : task === 'relax' ? ['rowsVerlet', 'pruneVerlet'] : [])
-    : [];
+  // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
+  const ownNames = [lrName, 'rows', 'slots', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet', 'pruneVerlet'] : [])];
   const needModel = [
-    ...postNames, hFName, hBName, 'harmonics', 'lrPrep', 'lrFinish',
-    ...attnPipeNames(likelyStore),
+    'postFwd' + post, 'postBwd' + post, headsF, headsB, 'harmonics', 'lrPrep', 'lrFinish', ...attnPipeNames(likelyStore),
     ...(wantPairs ? ['pairTables', 'attn0PairFwd', 'attn0PairBwd'] : ['attn0Fwd', 'attn0Bwd']),
-    ...(useLrSym ? ['lrSym', 'lrSum']
-      : pbc ? (ewaldNk > 0 ? ['ewaldStruct', 'ewaldForce'] : [])
-      : [n >= 1024 ? 'lrTile8' : n >= 48 ? 'lrSg4' : 'lr']),
-    ...(!pbc ? (useCellRows
-      ? ['cellBound', 'cellCount', 'cellScan', 'cellScatter', 'rowsCell', 'slots', 'assemble']
-      : ['rows', 'slots', 'assemble']) : []),
-    ...needTaskModel,
+    ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
+    ...(ewaldNk > 0 ? ['ewaldStruct', 'ewaldForce'] : []),
+    ...(useLrSym ? ['lrSym', 'lrSum'] : []),
+    ...(useCellRows ? ['cellBound', 'cellCount', 'cellScan', 'cellScatter', 'rowsCell', ...(task ? ['cellBoundVerlet', 'rowsCellVerlet'] : [])] : []),
+    ...(pbc ? [] : ownNames.filter((name) => !(useLrSym && name === lrName) && !(useCellRows && /^rows/.test(name)))),
   ];
-  const needPbc = pbc ? [n >= 48 ? 'lrSg4' : 'lr', 'rows', 'slots', 'assemble', ...needTaskPbc] : [];
   // Compile only the exact pipelines this system needs, overlapped with host setup & uploads.
   const pipesReady = Promise.all([
     model.needPipes(needModel),
-    pbc ? pbcBundle.needPipes(needPbc) : null,
+    pbc ? pbcBundle.needPipes(ownNames) : null,
   ]);
   const x0 = embedTable(model, zu, counts, charge, unpaired);
   const { xe, out: p0 } = layer0Projections(model, x0, zu.length);
@@ -1213,7 +1199,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       return {
         PBCS: keep(upload(device, packPbcState(pbc, { scaleMin: minCellScale }))),
         VIR: keep(zeros(device, n)),
-        ewaldNk,
         ...(ewaldNk > 0 ? {
           EU: keep(upload(device, new Uint32Array(eu), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST)),
           KVEC: keep(upload(device, kvecs)),
@@ -1348,127 +1333,88 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     layout: pipe.getBindGroupLayout(0),
     entries: buffers.map((b, k) => ({ binding: k, resource: { buffer: b } })),
   });
+  // the workgroups for n (or items) at t per workgroup
+  const grid = (t, items = n) => { const w = Math.ceil(items / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
   function makeGroups() {
-    const f = [], b = [];
-    const lw = layers;
-    const store = TF.length > 0, sym = store && useF16;
-    const aF = sym ? pipes.attnFwdHi : store ? pipes.attnFwdS : pipes.attnFwd;
-    const aB = sym ? pipes.attnBwdSym : store ? pipes.attnBwdS : pipes.attnBwd;
-    const aB1 = sym ? pipes.attnBwdSym1 : store ? pipes.attnBwdS1 : pipes.attnBwd1;
-    const tab = (li) => (store ? TF[li] : lw[li].tab);
-    const grid = (t) => { const w = Math.ceil(n / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
-    // adaptive tiling for dense kernels: keep enough workgroups to saturate the GPU at small N,
-    // and amortize weight reads across 4-16 atoms at medium and large N
-    let pF, pB, pd;
-    if (n >= post4x8Min) { pF = pipes.postFwd4x8; pB = pipes.postBwd4x8; pd = grid(16); }
-    else if (!useF16 && n >= 900) { pF = pipes.postFwd2D4; pB = pipes.postBwd2D4; pd = grid(16); }
-    else if (n >= 64) { pF = pipes.postFwd2x4; pB = pipes.postBwd2x4; pd = grid(8); }
-    else if (n >= 16) { pF = pipes.postFwd2D1; pB = pipes.postBwd2D1; pd = grid(4); }
-    else { pF = pipes.postFwd; pB = pipes.postBwd; pd = undefined; }
-    const postUse16 = useF16 && pF !== pipes.postFwd;
-    const jT = n >= 48 ? 4 : 1;
-    const jF = jT === 4 ? pipes.projFwd4 : pipes.projFwd;
-    const jB = sym ? (jT === 4 ? pipes.projBwdSym4 : pipes.projBwdSym) : (jT === 4 ? pipes.projBwd4 : pipes.projBwd);
-    const jd = jT > 1 ? grid(jT) : undefined;
-    const hF = pipes.headsFwd2D2 && n >= 128 ? pipes.headsFwd2D2 : pipes.headsFwd2D1 && n >= 32 ? pipes.headsFwd2D1 : pipes.headsFwd;
-    const hFd = pipes.headsFwd2D2 && n >= 128 ? grid(8) : pipes.headsFwd2D1 && n >= 32 ? grid(4) : undefined;
-    const hB = pipes.headsBwd2D4 && n >= 900 ? pipes.headsBwd2D4
-      : pipes.headsBwd2D2 && n >= 128 ? pipes.headsBwd2D2
-      : pipes.headsBwd2D1 && n >= 32 ? pipes.headsBwd2D1 : pipes.headsBwd;
-    const hBd = pipes.headsBwd2D4 && n >= 900 ? grid(16)
-      : pipes.headsBwd2D2 && n >= 128 ? grid(8)
-      : pipes.headsBwd2D1 && n >= 32 ? grid(4) : undefined;
-    const a0F = pairs ? pipes.attn0PairFwd : pipes.attn0Fwd, a0B = pairs ? pipes.attn0PairBwd : pipes.attn0Bwd;
-    f.push([a0F, bg(a0F, pairs ? [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].O] : [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].O])]);
-    f.push([pF, bg(pF, [per[0].U, buf.X0A, per[0].O, buf.EVZ, postUse16 ? lw[0].post16 : lw[0].post, per[0].XO, per[0].EVO, per[0].SAVE, buf.X0E, buf.EL]), pd]);
+    // one dispatch: the kernel, its buffers in binding order, its workgroups. own: a kernel that
+    // depends on the cell, from its bundle and with the extra buffers under PBC.
+    const run = (name, buffers, dims = grid(1), from = pipes) => [from[name], bg(from[name], buffers), dims];
+    const own = (name, buffers, dims, extra = [buf.PBCS]) => (pbc ? run(name, [...buffers, ...extra], dims, pbcBundle.pipes) : run(name, buffers, dims));
+    const store = TF.length > 0, attn = attnNames(store), { sym } = attn;
+    const tab = (li) => (store ? TF[li] : layers[li].tab);
+    const post16 = useF16 && post !== '';
+    const one = [1, 1], atoms = grid(64), slotwise = grid(64, n * K);
+    const postF = (li, x, ev) => run('postFwd' + post, [per[li].U, x, per[li].O, ev, post16 ? layers[li].post16 : layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0E, buf.EL], grid(postT));
+    const postB = (li, gx, gev) => run('postBwd' + post, [per[li].U, gx, gev, per[li].SAVE, post16 ? layers[li].postT16 : layers[li].postT, per[li].G1], grid(postT));
+    const f = [
+      pairs ? run('attn0PairFwd', [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].O]) : run('attn0Fwd', [per[0].U, layers[0].tab, IDX, P, buf.X0, per[0].O]),
+      postF(0, buf.X0A, buf.EVZ),
+    ];
     for (let li = 1; li < L; li++) {
-      const y = per[li], p = per[li - 1];
-      f.push([jF, bg(jF, useF16 ? [y.U, p.XO, buf.X0E, lw[li].projT, y.X, y.INV, buf.EL, y.G1] : [y.U, p.XO, buf.X0E, lw[li].projT, y.X, y.INV, buf.EL]), jd]);
-      f.push([aF, bg(aF, useF16 ? [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O, y.G1] : [y.U, lw[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O])]);
-      if (sym) f.push([pipes.attnFwdLo, bg(pipes.attnFwdLo, [y.U, tab(li), IDX, P, y.X, y.O, y.G1])]);
-      f.push([pF, bg(pF, [y.U, p.XO, y.O, p.EVO, postUse16 ? lw[li].post16 : lw[li].post, y.XO, y.EVO, y.SAVE, buf.X0E, buf.EL]), pd]);
+      const y = per[li], p = per[li - 1], g1 = useF16 ? [y.G1] : [];
+      f.push(run('projFwd' + proj, [y.U, p.XO, buf.X0E, layers[li].projT, y.X, y.INV, buf.EL, ...g1], grid(projT)));
+      f.push(run(attn.fwd, [y.U, layers[li].attn, tab(li), IDX, P, y.X, p.EVO, y.O, ...g1]));
+      if (sym) f.push(run('attnFwdLo', [y.U, tab(li), IDX, P, y.X, y.O, y.G1]));
+      f.push(postF(li, p.XO, p.EVO));
     }
-    f.push([hF, bg(hF, [per[0].U, per[L - 1].XO, hF !== pipes.headsFwd && model.heads.hw16 ? model.heads.hw16 : model.heads.hw, buf.HO, buf.HZ]), hFd]);
-    b.push([hB, bg(hB, [per[0].U, buf.GH, buf.HZ, hB !== pipes.headsBwd && model.heads.ht16 ? model.heads.ht16 : model.heads.ht, buf.GXT]), hBd]);
-    b.push([pB, bg(pB, [per[L - 1].U, buf.GXT, buf.EVZ, per[L - 1].SAVE, postUse16 ? lw[L - 1].postT16 : lw[L - 1].postT, per[L - 1].G1]), pd]);
+    const heads16 = (name, wide, narrow) => (/2D/.test(name) && wide ? wide : narrow);
+    f.push(run(headsF, [per[0].U, per[L - 1].XO, heads16(headsF, model.heads.hw16, model.heads.hw), buf.HO, buf.HZ], grid(headsFT)));
+    const b = [
+      run(headsB, [per[0].U, buf.GH, buf.HZ, heads16(headsB, model.heads.ht16, model.heads.ht), buf.GXT], grid(headsBT)),
+      postB(L - 1, buf.GXT, buf.EVZ),
+    ];
     for (let li = L - 1; li >= 1; li--) {
       const y = per[li], p = per[li - 1];
-      const abp = li === L - 1 ? aB1 : aB;
-      b.push([abp, bg(abp, [y.U, lw[li].attnBwd, tab(li), IDX, P, y.X, p.EVO, y.G1, buf.GXA, GEVA, SGA])]);
-      b.push([jB, bg(jB, sym
-        ? [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, GEVA, y.GXP, y.GEVP, IDX, p.EVO]
-        : [y.U, buf.GXA, y.X, y.INV, lw[li].proj, y.G1, GEVA, y.GXP, y.GEVP]), jd]);
-      b.push([pB, bg(pB, [p.U, y.GXP, y.GEVP, p.SAVE, postUse16 ? lw[li - 1].postT16 : lw[li - 1].postT, p.G1]), pd]);
+      b.push(run(li === L - 1 ? attn.bwd1 : attn.bwd, [y.U, layers[li].attnBwd, tab(li), IDX, P, y.X, p.EVO, y.G1, buf.GXA, GEVA, SGA]));
+      b.push(run(attn.projBwd, [y.U, buf.GXA, y.X, y.INV, layers[li].proj, y.G1, GEVA, y.GXP, y.GEVP, ...(sym ? [IDX, p.EVO] : [])], grid(projT)));
+      b.push(postB(li - 1, y.GXP, y.GEVP));
     }
-    b.push([a0B, bg(a0B, pairs ? [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].G1, SGA] : [per[0].U, lw[0].tab, IDX, P, buf.X0, per[0].G1, SGA])]);
-    const one = [1, 1];
-    const wide = (items) => { const w = Math.ceil(items / 64); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
-    b.push([pipes.harmonics, bg(pipes.harmonics, [per[0].U, IDX, P, SGA, SG]), wide(n * K)]);
-    const nbLr = Math.ceil(n / 64), nPairsLr = (nbLr * (nbLr + 1)) / 2;
-    const effPipes = pbc ? pbcBundle.pipes : pipes;
-    const effPhi = pbc ? pbcBundle.phiNodes : model.phiNodes;
-    const lrPipe = pbc
-      ? (n >= 48 ? effPipes.lrSg4 : effPipes.lr)
-      : (n >= 1024 ? pipes.lrTile8 : n >= 48 ? pipes.lrSg4 : pipes.lr);
-    const lrDims = !pbc && n >= 1024 ? grid(16) : n >= 48 ? grid(4) : undefined;
-    const kGrid = (kItems) => { const w = Math.ceil(kItems / 4); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
-    const l = useLrSym ? [
-      [pipes.lrPrep, bg(pipes.lrPrep, [buf.LU, buf.HO, buf.PA, buf.QA]), one],
-      [pipes.lrSym, bg(pipes.lrSym, [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRP]), [Math.min(nPairsLr, 65535), Math.ceil(nPairsLr / 65535)]],
-      [pipes.lrSum, bg(pipes.lrSum, [buf.LU, buf.LRP, buf.LRO]), wide(n)],
-      [pipes.lrFinish, bg(pipes.lrFinish, [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH]), one],
-    ] : [
-      [pipes.lrPrep, bg(pipes.lrPrep, [buf.LU, buf.HO, buf.PA, buf.QA]), one],
-      [lrPipe, bg(lrPipe, pbc ? [buf.LU, buf.POS, buf.QA, effPhi, buf.LRO, buf.PBCS, buf.VIR] : [buf.LU, buf.POS, buf.QA, effPhi, buf.LRO]), lrDims],
-      ...(pbc && buf.ewaldNk > 0 ? [
-        [pipes.ewaldStruct, bg(pipes.ewaldStruct, [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF]), kGrid(buf.ewaldNk)],
-        [pipes.ewaldForce, bg(pipes.ewaldForce, [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.KSF, buf.PBCS, buf.LRO, buf.VIR]), grid(4)],
+    b.push(pairs ? run('attn0PairBwd', [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].G1, SGA]) : run('attn0Bwd', [per[0].U, layers[0].tab, IDX, P, buf.X0, per[0].G1, SGA]));
+    b.push(run('harmonics', [per[0].U, IDX, P, SGA, SG], slotwise));
+    const blocks = Math.ceil(n / 64);
+    const l = [
+      run('lrPrep', [buf.LU, buf.HO, buf.PA, buf.QA], one),
+      ...(useLrSym ? [
+        run('lrSym', [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRP], grid(1, (blocks * (blocks + 1)) / 2)),
+        run('lrSum', [buf.LU, buf.LRP, buf.LRO], atoms),
+      ] : [own(lrName, [buf.LU, buf.POS, buf.QA, pbc ? pbcBundle.phiNodes : model.phiNodes, buf.LRO], grid(lrT), [buf.PBCS, buf.VIR])]),
+      ...(ewaldNk > 0 ? [
+        run('ewaldStruct', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF], grid(4, ewaldNk)),
+        run('ewaldForce', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.KSF, buf.PBCS, buf.LRO, buf.VIR], grid(4)),
       ] : []),
-      [pipes.lrFinish, bg(pipes.lrFinish, [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH]), one],
+      run('lrFinish', [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH], one),
     ];
-    // the rows and pair geometry before the model, the force sums after it
+    // the rows and pair geometry before the model, the force sums after it; for MD and relaxation the
+    // rows are pruned from a wider list, made again only when an atom has moved far enough
+    const intoCells = (bound) => [
+      bound,
+      run('cellCount', [cell.U, buf.POS, cell.META, cell.CNT, cell.CID], atoms),
+      run('cellScan', [cell.META, cell.CNT, cell.OFF, cell.CUR], one),
+      run('cellScatter', [cell.U, buf.POS, buf.XL, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S, cell.XL_S], atoms),
+    ];
+    const sorted = cell && [cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S, cell.XL_S];
+    const network = [own('slots', [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT], slotwise), ...f, ...l, ...b,
+      own('assemble', [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST], atoms, [buf.VIR])];
     const rowPass = cell ? [
-      [pipes.cellBound, bg(pipes.cellBound, [cell.U, buf.POS, cell.META, cell.CNT]), one],
-      [pipes.cellCount, bg(pipes.cellCount, [cell.U, buf.POS, cell.META, cell.CNT, cell.CID]), wide(n)],
-      [pipes.cellScan, bg(pipes.cellScan, [cell.META, cell.CNT, cell.OFF, cell.CUR]), one],
-      [pipes.cellScatter, bg(pipes.cellScatter, [cell.U, buf.POS, buf.XL, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S, cell.XL_S]), wide(n)],
-      [pipes.rowsCell, bg(pipes.rowsCell, [per[0].U, cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S, cell.XL_S, IDX, buf.ST]), wide(n)],
-    ] : [[effPipes.rows, bg(effPipes.rows, pbc ? [per[0].U, buf.POS, buf.XL, IDX, buf.ST, buf.PBCS] : [per[0].U, buf.POS, buf.XL, IDX, buf.ST]), wide(n)]];
-    const slots = [effPipes.slots, bg(effPipes.slots, pbc ? [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT, buf.PBCS] : [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, P, SLOT]),
-      wide(n * K)];
-    const sums = [effPipes.assemble, bg(effPipes.assemble, pbc ? [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST, buf.VIR] : [per[0].U, IDX, SG, SLOT, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST]),
-      wide(n)];
-    let mdGpuCache = null;
-    const buildMdGpu = () => {
-      const mdRowPass = cell ? [
-        [pipes.cellBoundVerlet, bg(pipes.cellBoundVerlet, [cell.U, buf.POS, cell.META, cell.CNT, buf.ST]), one],
-        [pipes.cellCount, bg(pipes.cellCount, [cell.U, buf.POS, cell.META, cell.CNT, cell.CID]), wide(n)],
-        [pipes.cellScan, bg(pipes.cellScan, [cell.META, cell.CNT, cell.OFF, cell.CUR]), one],
-        [pipes.cellScatter, bg(pipes.cellScatter, [cell.U, buf.POS, buf.XL, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S, cell.XL_S]), wide(n)],
-        [pipes.rowsCellVerlet, bg(pipes.rowsCellVerlet, [buf.VU, cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S, cell.XL_S, buf.POS_REF, buf.XL_REF, IDX_V]), wide(n)],
-        [pipes.pruneVerlet, bg(pipes.pruneVerlet, [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST]), wide(n)],
-      ] : [
-        [effPipes.rowsVerlet, bg(effPipes.rowsVerlet, pbc ? [buf.VU, buf.POS, buf.XL, buf.POS_REF, buf.XL_REF, IDX_V, buf.ST, buf.PBCS] : [buf.VU, buf.POS, buf.XL, buf.POS_REF, buf.XL_REF, IDX_V, buf.ST]), wide(n)],
-        [effPipes.pruneVerlet, bg(effPipes.pruneVerlet, pbc ? [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST, buf.PBCS] : [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST]), wide(n)],
-      ];
-      return [...mdRowPass, slots, ...f, ...l, ...b, sums];
-    };
+      ...intoCells(run('cellBound', [cell.U, buf.POS, cell.META, cell.CNT], one)), run('rowsCell', [per[0].U, ...sorted, IDX, buf.ST], atoms),
+    ] : [own('rows', [per[0].U, buf.POS, buf.XL, IDX, buf.ST], atoms)];
+    let mdGpu = null;
     return {
-      f, b, l, all: [...f, ...l, ...b],
-      gpu: [...rowPass, slots, ...f, ...l, ...b, sums],
-      get mdGpu() { return mdGpuCache ??= buildMdGpu(); },
+      f, b, all: [...f, ...l, ...b], gpu: [...rowPass, ...network],
+      get mdGpu() {
+        return mdGpu ??= [
+          ...(cell ? [...intoCells(run('cellBoundVerlet', [cell.U, buf.POS, cell.META, cell.CNT, buf.ST], one)), run('rowsCellVerlet', [buf.VU, ...sorted, buf.POS_REF, buf.XL_REF, IDX_V], atoms)]
+            : [own('rowsVerlet', [buf.VU, buf.POS, buf.XL, buf.POS_REF, buf.XL_REF, IDX_V, buf.ST], atoms)]),
+          own('pruneVerlet', [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST], atoms), ...network,
+        ];
+      },
     };
   }
-  const gx = Math.min(n, 65535), gy = Math.ceil(n / 65535);
   const encode = (list, before, after) => {
     const enc = device.createCommandEncoder();
     before?.(enc);
     const pass = enc.beginComputePass();
-    for (const [pipe, group, dims] of list) {
-      pass.setPipeline(pipe);
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(...(dims ?? [gx, gy]));
-    }
+    for (const step of list) dispatch(pass, step);
     pass.end();
     after(enc);
     device.queue.submit([enc.finish()]);
@@ -1899,7 +1845,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const dispatch = (pass, [pipe, group, dims]) => {
     pass.setPipeline(pipe);
     pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(...(dims ?? [gx, gy]));
+    pass.dispatchWorkgroups(...dims);
   };
   const lock = async () => {
     while (busy) await busy;
