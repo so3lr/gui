@@ -139,7 +139,7 @@ function farField(device, W, rcLr, dstart, { eta = 0, dcut = rcLr, dstartEff = d
 
 // the kernels that differ under PBC
 const cellKernels = (gc, lc) => ({
-  lrSg4: () => lrSg4WGSL(lc), rows: () => rowsWGSL(gc), rowsVerlet: () => rowsWGSL(gc, true), pruneVerlet: () => pruneVerletWGSL(gc),
+  lrSg4: () => lrSg4WGSL(lc), lrSym: () => lrSymWGSL(lc), lrSum: () => lrSumWGSL(lc), rows: () => rowsWGSL(gc), rowsVerlet: () => rowsWGSL(gc, true), pruneVerlet: () => pruneVerletWGSL(gc),
   pairs: () => pairsWGSL(gc), assemble: () => assembleWGSL(lc.pbc),
   mdA: () => mdWGSL('A', VERLET_SKIN, lc.pbc), mdB: () => mdWGSL('B', VERLET_SKIN, lc.pbc),
 });
@@ -366,7 +366,7 @@ async function buildModel(key) {
     pairTables: () => pairTablesWGSL(d), rowFwd0: () => rowFwd0WGSL(x), pairBwd0: () => pairBwd0WGSL(x), pairStarts: () => pairStartsWGSL(),
     ...Object.fromEntries([2, 4, 8].flatMap((S) => Object.entries({ projFwd: projFwdWGSL, projBwd: projBwdWGSL, postFwd: postFwdWGSL,
       postBwd: postBwdWGSL, headsBwd: headsBwdWGSL }).map(([name, wgsl]) => [name + S, () => wgsl(x, S)]))), headsFwd: () => headsFwdWGSL(x, 2),
-    lrPrep: () => lrPrepWGSL(lc), lrSym: () => lrSymWGSL(lc), lrSum: () => lrSumWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
+    lrPrep: () => lrPrepWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
     rowsCell: () => rowsCellWGSL(gc), rowsCellVerlet: () => rowsCellWGSL(gc, true),
     cellBound: () => cellBoundWGSL(), cellBoundVerlet: () => cellBoundWGSL(true),
     cellCount: () => cellCountWGSL(), cellScan: () => cellScanWGSL(), cellScatter: () => cellScatterWGSL(),
@@ -832,7 +832,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const elem = Int32Array.from(z, (v) => zu.indexOf(v));
   const counts = zu.map((_, t) => elem.reduce((s, e) => s + (e === t), 0));
   const NT = zu.length;
-  const useLrSym = !pbc && n >= 768 && 32 * Math.ceil(n / 64) * n <= device.limits.maxStorageBufferBindingSize;
+  const lrParts = Math.ceil(n / 64) * n * (pbc ? 9 : 8), useLrSym = n >= 768 && 4 * lrParts <= device.limits.maxStorageBufferBindingSize;
   const useCellRows = !pbc && n >= 1500;
   const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, 0.77 * field.eta, minCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
@@ -843,19 +843,18 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const Q = n < 64 ? 4 : 8;   // pairs per workgroup
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
-  const ownNames = ['lrSg4', 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet', 'pruneVerlet'] : [])];
+  const ownNames = [...(useLrSym ? ['lrSym', 'lrSum'] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet', 'pruneVerlet'] : [])];
   const needModel = [
     'projFwd' + shareP, 'postFwd' + share, 'headsFwd', 'headsBwd' + share, 'postBwd' + share, 'projBwd' + shareP,
     'pairStarts', 'pairFwd' + Q, 'rowFwd', 'pairBwdFirst' + Q, ...(L > 2 || !wantPairs ? ['pairBwd' + Q] : []), 'rowBwd', 'pairForce', 'lrPrep', 'lrFinish',
     ...(wantPairs ? ['pairTables', 'rowFwd0', 'pairBwd0'] : []),
     ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
     ...(ewaldNk > 0 ? ['ewaldStruct', 'ewaldForce'] : []),
-    ...(useLrSym ? ['lrSym', 'lrSum'] : []),
     ...(useCellRows ? ['cellBound', 'cellCount', 'cellScan', 'cellScatter', 'rowsCell', ...(task ? ['cellBoundVerlet', 'rowsCellVerlet'] : [])] : []),
   ];
   // Compile only the exact pipelines this system needs, overlapped with host setup & uploads.
   const pipesReady = Promise.all([model.needPipes(needModel),
-    field.needPipes(ownNames.filter((name) => !(useLrSym && name === 'lrSg4') && !(useCellRows && /^rows/.test(name))))]);
+    field.needPipes(ownNames.filter((name) => !(useCellRows && /^rows/.test(name))))]);
   const x0 = embedTable(model, zu, counts, charge, unpaired);
   const { xe, out: p0 } = layer0Projections(model, x0, zu.length);
   const perAtom = (table, width) => {
@@ -891,7 +890,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     // the long range: positions, per-atom constants, charges and ratios, per-atom results (lrSg4WGSL)
     POS: keep(zeros(device, n * 4)), PA: keep(upload(device, pa)), QA: keep(zeros(device, n * 4)),
     LRO: keep(zeros(device, n * 8)),
-    LRP: keep(zeros(device, useLrSym ? Math.ceil(n / 64) * n * 8 : 8)),
+    LRP: keep(zeros(device, useLrSym ? lrParts : 8)),
     LU: constants([n, 0], [charge, 0]),
     // positions' low parts (POS holds the high ones), forces and energies, atomic numbers, the status
     // words (webgpu-kernels.mjs); for MD velocities, 1/m sqrt(kT/m) m, and the run's constants
@@ -1034,8 +1033,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const l = [
       run('lrPrep', [buf.LU, buf.HO, buf.PA, buf.QA], one),
       ...(useLrSym ? [
-        run('lrSym', [buf.LU, buf.POS, buf.QA, field.cubics, buf.LRP], grid(1, (blocks * (blocks + 1)) / 2)),
-        run('lrSum', [buf.LU, buf.LRP, buf.LRO], atoms),
+        own('lrSym', [buf.LU, buf.POS, buf.QA, field.cubics, buf.LRP], grid(1, (blocks * (blocks + 1)) / 2)),
+        own('lrSum', [buf.LU, buf.LRP, buf.LRO], atoms, [buf.VIR]),
       ] : [own('lrSg4', [buf.LU, buf.POS, buf.QA, field.cubics, buf.LRO], grid(4), [buf.PBCS, buf.VIR])]),
       ...(ewaldNk > 0 ? [
         run('ewaldStruct', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF], grid(4, ewaldNk)),
