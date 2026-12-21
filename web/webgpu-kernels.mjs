@@ -56,7 +56,7 @@ export function postOffsets(d) {
 
 // what the post block keeps per atom for its backward
 export function saveOffsets(d) {
-  const o = { xn: 0, z1: d.F, ev1: 2 * d.F, eu: 2 * d.F + d.M, r1: 2 * d.F + d.M + d.NH };
+  const o = { xn: 0, z1: d.F, ev1: 2 * d.F, eu: 2 * d.F + d.M, inv: 2 * d.F + d.M + d.NH, r1: 2 * d.F + d.M + 5 * d.NH };
   o.total = (o.r1 + 1 + 3) & ~3;
   return o;
 }
@@ -387,7 +387,7 @@ export function pairTablesWGSL(d) {
 @group(0) @binding(3) var<storage, read_write> PT: array<vec4f>;
 @compute @workgroup_size(${d.F})
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let nt = u32(UD.l0);
+  let nt = arrayLength(&XE) / (5u * F);
   let s = wg.x; let pz = wg.y; let zi = pz / nt; let zj = pz % nt;
   if (s >= NODES - 1u) { return; }
   let f = t; let h = t / G; let b = s * 4u * F; let bn = (s + 1u) * 4u * F;
@@ -529,17 +529,17 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
-// The per-atom kernels (projections, post blocks, heads) take four atoms per workgroup, for one read
+// The per-atom kernels (post blocks, projections, heads) take four atoms per workgroup, for one read
 // of the weights to serve four: a thread holds a group fg of four features, one vector v_a for each
 // atom a. S threads share a dense layer's sum over its inputs, thread kp every S-th one: a small
 // system's dispatch lasts as long as one workgroup. A subgroup holds S sums for each of 32 / S groups.
 const q4 = (fn, sep = '\n  ') => [0, 1, 2, 3].map(fn).join(sep);
-const quadTile = (S, H4) => ({
+const quadTile = (S, H4, w_q = 'w_q') => ({
   place: `let fg = (t >> 5u) * ${32 / S}u + (t & ${32 / S - 1}u); let kp = (t & 31u) / ${32 / S}u;`,
   // y_a += the inputs w_q[from + k], k below count, times the rows of weights at `at` + k stride. A
   // loop of a fixed number of turns, which shader compilers unroll, its loads ahead of its sums
   times: (y, weights, at, count, stride, from = '') => {
-    const row = /* wgsl */ `let w = vec4f(${weights}[${at} + k * ${stride}u]); let q = vec4f(w_q[${from}k]);
+    const row = /* wgsl */ `let w = vec4f(${weights}[${at} + k * ${stride}u]); let q = vec4f(${w_q}[${from}k]);
     ${q4((a) => `s_${a} = fma(vec4f(q.${'xyzw'[a]}), w, s_${a});`, ' ')}`;
     const turns = Math.floor(count / S), left = count % S;
     return /* wgsl */ `{ ${q4((a) => `var s_${a} = vec4f(0.0);`, ' ')}
@@ -549,7 +549,7 @@ const quadTile = (S, H4) => ({
   ${q4((a) => `${y}_${a} += s_${a};`, ' ')} }`;
   },
   // y_a into w_q, a feature's four atoms together
-  put: (y, from = '') => `if (kp == 0u) { ${q4((c) => `w_q[${from}fg * 4u + ${c}u] = ${H4}(vec4f(${q4((a) => `${y}_${a}.${'xyzw'[c]}`, ', ')}));`, ' ')} }`,
+  put: (y, from = '', when = 'kp == 0u') => `if (${when}) { ${q4((c) => `${w_q}[${from}fg * 4u + ${c}u] = ${H4}(vec4f(${q4((a) => `${y}_${a}.${'xyzw'[c]}`, ', ')}));`, ' ')} }`,
 });
 const QUAD_MAIN = (WG) => /* wgsl */ `@compute @workgroup_size(${WG})
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
@@ -557,81 +557,11 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   if (i0 >= N) { return; }
   ${[1, 2, 3].map((a) => `let i${a} = min(i0 + ${a}u, N - 1u);`).join(' ')}`;
 
-// Layer li's input x_in = lr x + l0 x0[elem] and its projections q1 k1 v1 q2 k2 (per head G x G;
-// q and k RMS-normalized per head). PWT: the five [NH, G(out), G(in)] matrices, transposed to
-// [NH, G(in), G(out)] for reading along out; INV keeps each normalized one's 1/rms.
-export function projFwdWGSL(d, S) {
-  const R = d.F / 4, { place, times, put } = quadTile(S, 'vec4f');
-  return common(d) + /* wgsl */ `
-const R = ${R}u;
-@group(0) @binding(1) var<storage, read> XP: array<vec4f>;
-@group(0) @binding(2) var<storage, read> X0E: array<vec4f>;
-@group(0) @binding(3) var<storage, read> PWT: array<V4>;
-@group(0) @binding(4) var<storage, read_write> X: array<V4>;
-@group(0) @binding(5) var<storage, read_write> INV: array<f32>;
-@group(0) @binding(6) var<storage, read> EL: array<u32>;
-var<workgroup> w_q: array<vec4f, F>;
-${QUAD_MAIN(R * S)}
-  ${place}
-  ${q4((a) => `let x_${a} = UD.lr * XP[i${a} * R + fg] + UD.l0 * X0E[EL[2u * i${a} + 1u] * R + fg];`)}
-  ${put('x')}
-  workgroupBarrier();
-  let h = fg >> 3u; let o = fg & 7u;
-  ${[0, 1, 2, 3, 4].map((c) => /* wgsl */ `{
-    ${q4((a) => `var p_${a} = vec4f(0.0);`, ' ')}
-    ${times('p', 'PWT', `(${c}u * NH + h) * G * 8u + o`, d.G, 8, 'h * G + ')}
-    ${c === 2 ? '' : `var ms = vec4f(${q4((a) => `dot(p_${a}, p_${a})`, ', ')}); ${headSum('ms')}
-    let r = inverseSqrt(ms / f32(G) + 1e-6);
-    ${q4((a) => `p_${a} *= r.${'xyzw'[a]};`, ' ')}`}
-    if (kp == 0u) {
-      ${q4((a) => `if (i0 + ${a}u < N) { X[(i${a} * 5u + ${c}u) * R + fg] = V4(p_${a});${c === 2 ? '' : ` if (o == 0u) { INV[(i${a} * 4u + ${c - (c > 2)}u) * NH + h] = r.${'xyzw'[a]}; }`} }`, '\n      ')}
-    }
-  }`).join('\n  ')}
-}
-`;
-}
-
-// The projections' backward: from the attention's gq1 ... gk2 (GXA) to the layer input's
-// cotangent, plus the post block's input cotangent gx1 (x1 = x_in + messages), times lr: the
-// previous layer's output cotangent; and its ev's: the post block's gev1 plus the attention's.
-export function projBwdWGSL(d, S) {
-  const R = d.F / 4, { place, times, put } = quadTile(S, 'vec4f');
-  return common(d) + /* wgsl */ `
-const R = ${R}u;
-@group(0) @binding(1) var<storage, read> GXA: array<V4>;
-@group(0) @binding(2) var<storage, read> X: array<V4>;
-@group(0) @binding(3) var<storage, read> INV: array<f32>;
-@group(0) @binding(4) var<storage, read> PW: array<V4>;
-@group(0) @binding(5) var<storage, read> G1: array<V4>;
-@group(0) @binding(6) var<storage, read> GEVA: array<f32>;
-@group(0) @binding(7) var<storage, read_write> GXP: array<vec4f>;
-@group(0) @binding(8) var<storage, read_write> GEVP: array<f32>;
-var<workgroup> w_q: array<vec4f, 5 * F>;
-${QUAD_MAIN(R * S)}
-  ${place}
-  let h = fg >> 3u; let o = fg & 7u;
-  ${[0, 1, 2, 3, 4].map((c) => /* wgsl */ `{
-    ${q4((a) => `var g_${a} = vec4f(GXA[(i${a} * 5u + ${c}u) * R + fg]);`, ' ')}
-    ${c === 2 ? '' : `${q4((a) => `let y_${a} = vec4f(X[(i${a} * 5u + ${c}u) * R + fg]);`, ' ')}
-    var gy = vec4f(${q4((a) => `dot(g_${a}, y_${a})`, ', ')}); ${headSum('gy')}
-    ${q4((a) => `g_${a} = INV[(i${a} * 4u + ${c - (c > 2)}u) * NH + h] * (g_${a} - y_${a} * (gy.${'xyzw'[a]} / f32(G)));`, ' ')}`}
-    ${put('g', `${c}u * F + `)}
-  }`).join('\n  ')}
-  workgroupBarrier();
-  ${q4((a) => `var gx_${a} = vec4f(G1[i${a} * R + fg]);`, ' ')}
-  ${[0, 1, 2, 3, 4].map((c) => times('gx', 'PW', `(${c}u * NH + h) * G * 8u + o`, d.G, 8, `(${c}u * NH + h) * G + `)).join('\n  ')}
-  if (kp == 0u) { ${q4((a) => `if (i0 + ${a}u < N) { GXP[i${a} * R + fg] = UD.lr * gx_${a}; }`, ' ')} }
-  for (var k = t; k < 4u * M; k += ${R * S}u) {
-    let b = i0 * M + k;
-    if (b < N * M) { GEVP[b] = f32(G1[(N * F + b) >> 2u][b & 3u]) + GEVA[b]; }
-  }
-}
-`;
-}
-
 // The post block: x1 = x_in + mx, ev1 = ev + mev; x = rms(x1); x += mlp(silu(x)); x', u =
-// mlp([x, l0(ev1)]) with l0 the degrees' norms; ev' = ev1 (1 + u). SAVE keeps for the backward xn,
-// z1, ev1, u and r1 per atom (saveOffsets).
+// mlp([x, l0(ev1)]) with l0 the degrees' norms; ev' = ev1 (1 + u). Then, but in the last layer, the
+// next one's input x_in = lr x' + l0 x0 and its projections q1 k1 v1 q2 k2 (per head G x G, their
+// weights after the block's: W [5 NH G(in) G(out)], WT [5 NH G(out) G(in)]; q and k RMS-normalized
+// per head). SAVE keeps for the backward xn, z1, ev1, u, r1 and the norms' 1/rms (saveOffsets).
 function postTile(d, S) {
   const R = d.F / 4, WG = R * S, SG = WG / 32, heads = Math.min(SG, d.NH), o = postOffsets(d), sv = saveOffsets(d);
   return { ...quadTile(S, 'V4'), o, sv, WG,
@@ -660,9 +590,22 @@ var<workgroup> w_sum: array<vec4f, ${SG}>;
 `,
   };
 }
+// The five projections in rounds. A head's features (8 threads) stay in one subgroup, so at most 4
+// threads share a sum; with 8 to a sum in the post block, its threads make two teams of a matrix each.
+// Their inputs in workgroup memory (H4) are half precision backward: that is 5 F features, and the
+// memory limits how many workgroups run at once.
+const PROJ = (d, S, H4) => {
+  const SP = Math.min(S, 4), team = (d.F / 4) * SP, tile = quadTile(SP, H4, 'w_x');
+  return { ...tile, rounds: S > SP ? [[0, 3], [1, 4], [2, 2]] : [[0], [1], [2], [3], [4]],
+    place: `let fg = ((t >> 5u) & ${team / 32 - 1}u) * ${32 / SP}u + (t & ${32 / SP - 1}u); let kp = (t & 31u) / ${32 / SP}u;
+  let h = fg >> 3u; let o = fg & 7u;`,
+    of: (r, f = (c) => c) => (f(r[0]) === f(r.at(-1)) ? f(r[0]) + 'u' : `select(${f(r[0])}u, ${f(r.at(-1))}u, t >= ${team}u)`),
+    lead: (r) => (r[1] === r[0] ? `t < ${team}u && kp == 0u` : 'kp == 0u') };
+};
+const normOf = (c) => c - (c > 2);   // the kept norms: of q1 k1 q2 k2
 
-export function postFwdWGSL(d, S) {
-  const { o, sv, WG, place, head, put, times, total, perHead } = postTile(d, S);
+export function postFwdWGSL(d, S, last = false) {
+  const { o, sv, WG, place, head, put, times, total, perHead } = postTile(d, S), proj = PROJ(d, S, 'vec4f');
   const keep = d.f16 ? 'let b = bitcast<vec2f>(V4(v)); SAVE[at + 2u * fg] = b.x; SAVE[at + 2u * fg + 1u] = b.y;'
     : q4((c) => `SAVE[at + 4u * fg + ${c}u] = v.${'xyzw'[c]};`, ' ');
   return head + /* wgsl */ `
@@ -670,20 +613,16 @@ export function postFwdWGSL(d, S) {
 @group(0) @binding(2) var<storage, read> O: array<vec4f>;
 @group(0) @binding(3) var<storage, read> EVP: array<H>;
 @group(0) @binding(5) var<storage, read_write> XO: array<vec4f>;
-@group(0) @binding(6) var<storage, read_write> EVO: array<H>;
 @group(0) @binding(7) var<storage, read_write> SAVE: array<f32>;
-@group(0) @binding(8) var<storage, read> X0E: array<vec4f>;
-@group(0) @binding(9) var<storage, read> EL: array<u32>;
-fn keep(at: u32, fg: u32, v: vec4f) { ${keep} }
-fn xin(ia: u32, fg: u32) -> vec4f {
-  let el = EL[2u * ia + 1u];
-  if (UD.lr == 0.0) { return X0E[(u32(UD.l0) + el) * R + fg]; }
-  return UD.lr * XP[ia * R + fg] + UD.l0 * X0E[el * R + fg];
-}
+${last ? '' : `@group(0) @binding(6) var<storage, read_write> EVO: array<H>;
+@group(0) @binding(8) var<storage, read> X0: array<vec4f>;
+@group(0) @binding(9) var<storage, read_write> X: array<V4>;
 var<workgroup> w_eu: array<f32, 4 * NH>;
+var<workgroup> w_x: array<vec4f, F>;`}
+fn keep(at: u32, fg: u32, v: vec4f) { ${keep} }
 ${QUAD_MAIN(WG)}
   ${place}
-  ${q4((a) => `let x1_${a} = xin(i${a}, fg) + O[i${a} * R + fg];`)}
+  ${q4((a) => `let x1_${a} = XP[i${a} * R + fg] + O[i${a} * R + fg];`)}
   ${total('ms', (a) => `dot(x1_${a}, x1_${a})`)}
   let r = inverseSqrt(ms + 1e-6);
   ${q4((a) => `let xn_${a} = x1_${a} * r[${a}]; let sx_${a} = xn_${a} * sig(xn_${a});`)}
@@ -727,36 +666,83 @@ ${QUAD_MAIN(WG)}
     let w = vec4f(WT[${o.we / 4}u + (F + e) * ${(d.F + d.NH) / 4}u + fg]); let l = w_l0[e];
     ${q4((a) => `x2_${a} = fma(vec4f(l[${a}]), w, x2_${a});`, ' ')}
   }
+  ${last ? `if (kp == 0u) { ${q4((a) => `if (i0 + ${a}u < N) { XO[i${a} * R + fg] = x2_${a}; }`, ' ')} }` : /* wgsl */ `
   ${perHead('F', 'if (lane < NH) { u = fma(w_l0[lane], vec4f(WTf(col + F + lane)), u); }', `u = subgroupAdd(u) + WTf(${o.be}u + F + eh);
     if (lane == 0u && eh < NH) {
       for (var a = 0u; a < 4u; a++) { w_eu[a * NH + eh] = u[a]; if (i0 + a < N) { SAVE[(i0 + a) * SV + ${sv.eu}u + eh] = u[a]; } }
     }`)}
-  workgroupBarrier();
+  ${q4((a) => `x2_${a} = UD.lr * x2_${a} + UD.l0 * X0[i${a} * R + fg];`, ' ')}
   if (kp == 0u) { ${q4((a) => `if (i0 + ${a}u < N) { XO[i${a} * R + fg] = x2_${a}; }`, ' ')} }
+  ${proj.put('x2')}
+  workgroupBarrier();
   for (var k = t; k < 4u * M; k += WG) {
     if (i0 + k / M < N) { EVO[i0 * M + k] = H(w_ev[k] * (1.0 + w_eu[(k / M) * NH + MDA[k % M]])); }
   }
+  { ${proj.place}
+  ${proj.rounds.map((r) => /* wgsl */ `{
+    let c = ${proj.of(r)}; ${q4((a) => `var p_${a} = vec4f(0.0);`, ' ')}
+    ${proj.times('p', 'WT', `${o.total / 4}u + (c * NH + h) * G * 8u + o`, d.G, 8, 'h * G + ')}
+    ${r[0] === 2 ? '' : `var ms = vec4f(${q4((a) => `dot(p_${a}, p_${a})`, ', ')}); ${headSum('ms')}
+    let r = inverseSqrt(ms / f32(G) + 1e-6);
+    ${q4((a) => `p_${a} *= r.${'xyzw'[a]};`, ' ')}`}
+    if (${proj.lead(r)}) {
+      ${q4((a) => `if (i0 + ${a}u < N) { X[(i${a} * 5u + c) * R + fg] = V4(p_${a});${r[0] === 2 ? '' : ` if (o == 0u) { SAVE[i${a} * SV + ${sv.inv}u + ${proj.of(r, normOf)} * NH + h] = r.${'xyzw'[a]}; }`} }`, '\n      ')}
+    }
+  }`).join('\n  ')}
+  }`}
 }
 `;
 }
 
-// The post block's backward: (gx_out, gev_out) -> G1 = gx1 [N F] | gev1 [N M].
-export function postBwdWGSL(d, S) {
-  const { o, sv, WG, place, head, put, times, total, perHead } = postTile(d, S);
+// The post block's backward: (gx_out, gev_out) -> G1 = gx1 [N F] | gev1 [N M]. Ahead of it the
+// projections' backward: from the next layer's attention, gq1 ... gk2 (GXA) and gev (GEVA), and its
+// post block (G1N). In the last layer (first) the heads': GH [N 4], the energy's cotangents at the
+// four sums, and HT, W1 transposed [HP][F] | w2 [HP].
+export function postBwdWGSL(d, S, first = false) {
+  const { o, sv, WG, place, head, put, times, total, perHead } = postTile(d, S), proj = PROJ(d, S, 'V4'), inX = quadTile(S, 'V4', 'w_x'), G = d.G;
   return head + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> GXO: array<vec4f>;
-@group(0) @binding(2) var<storage, read> GEVO: array<f32>;
 @group(0) @binding(3) var<storage, read> SAVE: array<f32>;
 @group(0) @binding(5) var<storage, read_write> G1: array<H>;
+${first ? `const HP = ${d.HP}u;
+@group(0) @binding(1) var<storage, read> GH: array<f32>;
+@group(0) @binding(2) var<storage, read> HZ: array<f32>;
+@group(0) @binding(6) var<storage, read> HT: array<V4>;
+var<workgroup> w_x: array<V4, HP>;
+fn gevo(b: u32) -> f32 { return 0.0; }` : `
+@group(0) @binding(1) var<storage, read> GXA: array<V4>;
+@group(0) @binding(2) var<storage, read> X: array<V4>;
+@group(0) @binding(6) var<storage, read> G1N: array<V4>;
+@group(0) @binding(7) var<storage, read> GEVA: array<f32>;
+var<workgroup> w_x: array<V4, 5 * F>;
+fn gevo(b: u32) -> f32 { let k = UD.n * F + b; return f32(G1N[k >> 2u][k & 3u]) + GEVA[b]; }`}
 fn load(at: u32, fg: u32) -> vec4f { return ${d.f16 ? 'vec4f(bitcast<V4>(vec2f(SAVE[at + 2u * fg], SAVE[at + 2u * fg + 1u])))' : `vec4f(${q4((c) => `SAVE[at + 4u * fg + ${c}u]`, ', ')})`}; }
 fn dsilu(z: vec4f) -> vec4f { let g = sig(z); return g * (1.0 + z * (1.0 - g)); }
 ${QUAD_MAIN(WG)}
+  ${first ? /* wgsl */ `for (var c = t; c < HP; c += WG) {
+    let ch = select(select(select(3u, 2u, c < ${d.HE + d.HQ + d.HA}u), 1u, c < ${d.HE + d.HQ}u), 0u, c < ${d.HE}u);
+    let gc = vec4f(${q4((a) => `GH[i${a} * 4u + ch]`, ', ')});
+    let z = vec4f(${q4((a) => `HZ[i${a} * HP + c]`, ', ')});
+    let k = HP * F + c;
+    w_x[c] = V4(gc * f32(HT[k >> 2u][k & 3u]) * dsilu(z));
+  }` : /* wgsl */ `{ ${proj.place}
+  ${proj.rounds.map((r) => /* wgsl */ `{
+    let c = ${proj.of(r)}; ${q4((a) => `var g_${a} = vec4f(GXA[(i${a} * 5u + c) * R + fg]);`, ' ')}
+    ${r[0] === 2 ? '' : `${q4((a) => `let y_${a} = vec4f(X[(i${a} * 5u + c) * R + fg]);`, ' ')}
+    var gy = vec4f(${q4((a) => `dot(g_${a}, y_${a})`, ', ')}); ${headSum('gy')}
+    ${q4((a) => `g_${a} = SAVE[i${a} * SV + ${sv.inv}u + ${proj.of(r, normOf)} * NH + h] * (g_${a} - y_${a} * (gy.${'xyzw'[a]} / f32(G)));`, ' ')}`}
+    ${proj.put('g', 'c * F + ', proj.lead(r))}
+  }`).join('\n  ')}
+  }`}
+  workgroupBarrier();
   ${place}
-  ${q4((a) => `var gx_${a} = GXO[i${a} * R + fg];`, ' ')}
+  ${q4((a) => `var gx_${a} = ${first ? 'vec4f(0.0)' : `vec4f(G1N[i${a} * R + fg])`};`, ' ')}
+  ${first ? inX.times('gx', 'HT', 'fg', d.HP, d.F / 4) : `let h = fg >> 3u; let row = ${o.total / 4}u + h * G * 8u + (fg & 7u);
+  ${[0, 1, 2, 3, 4].map((c) => inX.times('gx', 'WT', `row + ${c * d.NH * G * 8}u`, G, 8, `(${c}u * NH + h) * G + `)).join('\n  ')}
+  ${q4((a) => `gx_${a} *= UD.lr;`, ' ')}`}
   ${put('gx')}
   for (var k = t; k < 4u * M; k += WG) {
     let ia = min(i0 + k / M, N - 1u); let m = k % M;
-    w_ev[k] = GEVO[ia * M + m] * SAVE[ia * SV + ${sv.ev1}u + m];
+    w_ev[k] = gevo(ia * M + m) * SAVE[ia * SV + ${sv.ev1}u + m];
   }
   workgroupBarrier();
   if (t < NH) {
@@ -773,7 +759,7 @@ ${QUAD_MAIN(WG)}
   for (var k = t; k < 4u * M; k += WG) {
     let a = k / M; let m = k % M; let gi = i0 + a; let e = MDA[m];
     if (gi < N) {
-      G1[N * F + gi * M + m] = H(GEVO[gi * M + m] * (1.0 + SAVE[gi * SV + ${sv.eu}u + e]) + 2.0 * SAVE[gi * SV + ${sv.ev1}u + m] * w_l0[e][a]);
+      G1[N * F + gi * M + m] = H(gevo(gi * M + m) * (1.0 + SAVE[gi * SV + ${sv.eu}u + e]) + 2.0 * SAVE[gi * SV + ${sv.ev1}u + m] * w_l0[e][a]);
     }
   }
   ${put('gx')}
@@ -830,34 +816,6 @@ ${QUAD_MAIN(WG)}
     let all = ${[...Array(SG).keys()].map((s) => `w_ho[${s}]`).join(' + ')};
     HO[i0 + t] = vec4f(all[0][t], all[1][t], all[2][t], all[3][t]);
   }
-}
-`;
-}
-
-// The heads' backward: GH [N 4] (the energy's cotangents at the four sums) -> GXT [N F].
-// HT: W1 transposed [HP][F] | w2 [HP].
-export function headsBwdWGSL(d, S) {
-  const R = d.F / 4, { place, times } = quadTile(S);
-  return common(d) + /* wgsl */ `
-const HP = ${d.HP}u; const R = ${R}u;
-@group(0) @binding(1) var<storage, read> GH: array<f32>;
-@group(0) @binding(2) var<storage, read> HZ: array<f32>;
-@group(0) @binding(3) var<storage, read> HT: array<V4>;
-@group(0) @binding(4) var<storage, read_write> GXT: array<vec4f>;
-var<workgroup> w_q: array<V4, HP>;
-${QUAD_MAIN(R * S)}
-  for (var c = t; c < HP; c += ${R * S}u) {
-    let ch = select(select(select(3u, 2u, c < ${d.HE + d.HQ + d.HA}u), 1u, c < ${d.HE + d.HQ}u), 0u, c < ${d.HE}u);
-    let gc = vec4f(${q4((a) => `GH[i${a} * 4u + ch]`, ', ')});
-    let z = vec4f(${q4((a) => `HZ[i${a} * HP + c]`, ', ')});
-    let sg = 1.0 / (1.0 + exp(-z)); let o = HP * F + c;
-    w_q[c] = V4(gc * f32(HT[o >> 2u][o & 3u]) * sg * (1.0 + z * (1.0 - sg)));
-  }
-  workgroupBarrier();
-  ${place}
-  ${q4((a) => `var gx_${a} = vec4f(0.0);`, ' ')}
-  ${times('gx', 'HT', 'fg', d.HP, d.F / 4)}
-  if (kp == 0u) { ${q4((a) => `if (i0 + ${a}u < N) { GXT[i${a} * R + fg] = gx_${a}; }`, ' ')} }
 }
 `;
 }

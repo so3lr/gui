@@ -12,9 +12,9 @@
 // electrostatic pair function (here, float64).
 import {
   attnOffsets, tableOffset, pairFwdWGSL, pairBwdWGSL, rowFwdWGSL, rowBwdWGSL, pairTablesWGSL, rowFwd0WGSL, pairBwd0WGSL, pairForceWGSL,
-  headsBwdWGSL, headsFwdWGSL, postBwdWGSL, postFwdWGSL,
+  headsFwdWGSL, postBwdWGSL, postFwdWGSL,
   lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
-  packPolyWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL, rowsCellWGSL,
+  packPolyWGSL, postOffsets, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL, rowsCellWGSL,
   cellBoundWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL,
   pruneVerletWGSL, pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
@@ -364,8 +364,8 @@ async function buildModel(key) {
       ['pairBwd' + Q, () => pairBwdWGSL(x, Q)], ['pairBwdFirst' + Q, () => pairBwdWGSL(x, Q, true)]])),
     rowFwd: () => rowFwdWGSL(x), rowBwd: () => rowBwdWGSL(x), pairForce: () => pairForceWGSL(x),
     pairTables: () => pairTablesWGSL(d), rowFwd0: () => rowFwd0WGSL(x), pairBwd0: () => pairBwd0WGSL(x), pairStarts: () => pairStartsWGSL(),
-    ...Object.fromEntries([2, 4, 8].flatMap((S) => Object.entries({ projFwd: projFwdWGSL, projBwd: projBwdWGSL, postFwd: postFwdWGSL,
-      postBwd: postBwdWGSL, headsBwd: headsBwdWGSL }).map(([name, wgsl]) => [name + S, () => wgsl(x, S)]))), headsFwd: () => headsFwdWGSL(x, 2),
+    ...Object.fromEntries([2, 4, 8].flatMap((S) => [['postFwd' + S, () => postFwdWGSL(x, S)], ['postFwdLast' + S, () => postFwdWGSL(x, S, true)],
+      ['postBwd' + S, () => postBwdWGSL(x, S)], ['postBwdFirst' + S, () => postBwdWGSL(x, S, true)]])), headsFwd: () => headsFwdWGSL(x, 2),
     lrPrep: () => lrPrepWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
     rowsCell: () => rowsCellWGSL(gc), rowsCellVerlet: () => rowsCellWGSL(gc, true),
     cellBound: () => cellBoundWGSL(), cellBoundVerlet: () => cellBoundWGSL(true),
@@ -411,7 +411,7 @@ async function buildModel(key) {
       for (let u = 0; u < SH; u++) for (let f = 0; f < F; f++) aw[ao['wbt' + c] + f * SH + u] = wb[u * F + f];
     }
     aw.set(cdeg, ao.cdeg);
-    const pf = new Float32Array(po.total), pt = new Float32Array(po.total);
+    const pf = new Float32Array(po.total + 5 * F * G), pt = new Float32Array(po.total + 5 * F * G);
     const getOr0 = (n, size) => (W.has(n) ? W.get(n) : new Float64Array(size));
     const w1 = W.get(lay(li) + 'res_mlp_1_layer_1/kernel'), w2 = W.get(lay(li) + 'res_mlp_1_layer_2/kernel');
     const we = W.get(lay(li) + 'exchange_block/mlp_layer_2/kernel');
@@ -426,23 +426,17 @@ async function buildModel(key) {
       arr.set(cdeg, po.cdeg);
       for (let e = 0; e < NH; e++) for (let k = 0; k < FE; k++) arr[po.wet + e * FE + k] = weM[k * FE + F + e];
     }
-    const proj = ['Wq1', 'Wk1', 'Wv1', 'Wq2', 'Wk2'].map((n) => W.get(p + n));
-    const pw = new Float32Array(5 * F * G), pwt = new Float32Array(5 * F * G);
-    proj.forEach((Wc, c) => {
+    // the next layer's projections: [5 NH G(in) G(out)] forward, transposed backward
+    const projections = (li) => ['Wq1', 'Wk1', 'Wv1', 'Wq2', 'Wk2'].map((n) => W.get(lay(li) + 'attention_block/' + n));
+    if (li + 1 < L) projections(li + 1).forEach((Wc, c) => {
       for (let h = 0; h < NH; h++)
         for (let i = 0; i < G; i++)
           for (let j = 0; j < G; j++) {
-            const v = Wc[(h * G + i) * G + j];
-            pw[((c * NH + h) * G + i) * G + j] = v;
-            pwt[((c * NH + h) * G + j) * G + i] = v;
+            pt[po.total + ((c * NH + h) * G + i) * G + j] = Wc[(h * G + i) * G + j];
+            pf[po.total + ((c * NH + h) * G + j) * G + i] = Wc[(h * G + i) * G + j];
           }
     });
-    layers.push({
-      attn: uploadHalf(aw),
-      post: uploadHalf(pf), postT: uploadHalf(pt),
-      proj: uploadHalf(pw), projT: uploadHalf(pwt),
-      Wproj: proj,
-    });
+    layers.push({ attn: uploadHalf(aw), post: uploadHalf(pf), postT: uploadHalf(pt), Wproj: projections(li) });
   }
 
   // the radial filters' tables, on the GPU from the float64 basis (or here in float64): layer 0's
@@ -839,13 +833,13 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
   // the per-atom kernels' threads that share a sum: up to 256 threads per workgroup, and for the
   // projections a head (8 groups of features) within a subgroup
-  const share = Math.min(1024 / F, n * F < 12800 ? 8 : n * F < 51200 ? 4 : 2), shareP = Math.min(share, 4);
+  const share = Math.min(1024 / F, n * F < 25600 ? 8 : n * F < 51200 ? 4 : 2);
   const Q = n < 64 ? 4 : 8;   // pairs per workgroup
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
   const ownNames = [...(useLrSym ? ['lrSym', 'lrSum'] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet', 'pruneVerlet'] : [])];
   const needModel = [
-    'projFwd' + shareP, 'postFwd' + share, 'headsFwd', 'headsBwd' + share, 'postBwd' + share, 'projBwd' + shareP,
+    'postFwd' + share, 'postFwdLast' + share, 'headsFwd', 'postBwdFirst' + share, 'postBwd' + share,
     'pairStarts', 'pairFwd' + Q, 'rowFwd', 'pairBwdFirst' + Q, ...(L > 2 || !wantPairs ? ['pairBwd' + Q] : []), 'rowBwd', 'pairForce', 'lrPrep', 'lrFinish',
     ...(wantPairs ? ['pairTables', 'rowFwd0', 'pairBwd0'] : []),
     ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
@@ -857,9 +851,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     field.needPipes(ownNames.filter((name) => !(useCellRows && /^rows/.test(name))))]);
   const x0 = embedTable(model, zu, counts, charge, unpaired);
   const { xe, out: p0 } = layer0Projections(model, x0, zu.length);
-  const perAtom = (table, width) => {
+  // the elements' rows of a table, per atom in the engine's order
+  const perAtom = (table, order = Array.from(elem.keys()), width = F) => {
     const a = new Float32Array(n * width);
-    for (let i = 0; i < n; i++) a.set(table.subarray(elem[i] * width, elem[i] * width + width), i * width);
+    order.forEach((from, i) => a.set(table.subarray(elem[from] * width, (elem[from] + 1) * width), i * width));
     return a;
   };
   // layer 0 by element pairs (rowFwd0WGSL): the per-element projections XE [NT 5F], per atom its row
@@ -879,14 +874,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const UNIFORM = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
   const constants = (ints, floats = []) => keep(upload(device, uniform(ints, floats), UNIFORM));
   const write = (b, data, at = 0) => device.queue.writeBuffer(b, at, data);
-  const x0e = new Float32Array(2 * NT * F);
-  x0e.set(x0, 0);
-  x0e.set(xe, NT * F);
   const buf = {
-    X0A: keep(upload(device, perAtom(x0, F))),
-    X0E: keep(upload(device, x0e)),
+    X0A: keep(upload(device, perAtom(x0))), XEA: keep(upload(device, perAtom(xe))),
     EVZ: keep(zeros(device, n * M)), HO: keep(zeros(device, n * 4)), HZ: keep(zeros(device, n * d.HP)),
-    GH: keep(zeros(device, n * 4)), GXT: keep(zeros(device, n * F)), GXA: keep(zeros(device, half * n * 5 * F)), GEVA: keep(zeros(device, n * M)),
+    GH: keep(zeros(device, n * 4)), GXA: keep(zeros(device, half * n * 5 * F)), GEVA: keep(zeros(device, n * M)),
     // the long range: positions, per-atom constants, charges and ratios, per-atom results (lrSg4WGSL)
     POS: keep(zeros(device, n * 4)), PA: keep(upload(device, pa)), QA: keep(zeros(device, n * 4)),
     LRO: keep(zeros(device, n * 8)),
@@ -922,10 +913,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     O: keep(zeros(device, n * (F + M))), XO: keep(zeros(device, n * F)), EVO: keep(zeros(device, half * n * M)),
     SAVE: keep(zeros(device, n * sv.total)), G1: keep(zeros(device, half * n * (F + M))),
     ...(li > 0 ? {
-      X: keep(zeros(device, half * n * 5 * F)), INV: keep(zeros(device, n * 4 * NH)),
-      GXP: keep(zeros(device, n * F)), GEVP: keep(zeros(device, n * M)),
+      X: keep(zeros(device, half * n * 5 * F)),
     } : {}),
-    U: constants([n, 0], li > 0 ? [model.lambdas.resid[li], model.lambdas.x0[li]] : [0, NT]),
+    U: constants([n, 0], [model.lambdas.resid[li], model.lambdas.x0[li]]),
   }));
   try {
     await pipesReady;
@@ -939,16 +929,12 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   buf.PT0 = keep(zeros(device, pairs ? NT * NT * (d.nodes - 1) * NH * 8 : 4));
   if (pairs) {
     const enc = device.createCommandEncoder(), pass = enc.beginComputePass();
-    dispatch(pass, run('pairTables', [per[0].U, model.tab0, buf.XE, buf.PT0], [d.nodes - 1, NT * NT]));
+    dispatch(pass, run('pairTables', [null, model.tab0, buf.XE, buf.PT0], [d.nodes - 1, NT * NT]));
     pass.end();
     device.queue.submit([enc.finish()]);
   } else buf.X0 = keep(zeros(device, half * n * 5 * F));
-  const putX0 = (order) => {
-    const X0 = new Float32Array(n * 5 * F);
-    order.forEach((from, i) => X0.set(XE.subarray(elem[from] * 5 * F, (elem[from] + 1) * 5 * F), i * 5 * F));
-    write(buf.X0, useF16 ? f32ToF16(X0) : X0);
-  };
-  if (!pairs) putX0(Array.from(elem.keys()));
+  const putX0 = (order) => { const X0 = perAtom(XE, order, 5 * F); write(buf.X0, useF16 ? f32ToF16(X0) : X0); };
+  if (!pairs) putX0();
   // FE [n 4] | ST [8] (| VIR [n] under PBC): one read per evaluation
   const feRead = keep(device.createBuffer({ size: 16 * n + 32 + (pbc ? 4 * n : 0), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
   // the per-element energy offsets (float64, constant)
@@ -1006,28 +992,28 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       run('rowFwd', [per[li].U, IDX, GP, Y, X, S[li], per[li].O]),
     ];
     const attnB = (li, X, EV) => run('pairBwd' + (li === L - 1 ? 'First' : '') + Q, [null, layers[li].attn, PL, GP, Y, X, EV, per[li].G1, S[li], SG, GC], pairwise(Q));
-    const postF = (li, x, ev) => run('postFwd' + share, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0E, buf.EL], quads);
-    const postB = (li, gx, gev) => run('postBwd' + share, [per[li].U, gx, gev, per[li].SAVE, layers[li].postT, per[li].G1], quads);
+    // a post block with the next layer's projections, and the last one, whose backward starts at the heads
+    const postF = (li, x, ev) => (li + 1 < L ? run('postFwd' + share, [per[li + 1].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0A, per[li + 1].X], quads)
+      : run('postFwdLast' + share, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, null, per[li].SAVE], quads));
+    const postB = (li) => (li + 1 < L ? run('postBwd' + share, [per[li + 1].U, buf.GXA, per[li + 1].X, per[li].SAVE, layers[li].postT, per[li].G1, per[li + 1].G1, buf.GEVA], quads)
+      : run('postBwdFirst' + share, [per[li].U, buf.GH, buf.HZ, per[li].SAVE, layers[li].postT, per[li].G1, model.heads.ht], quads));
     const f = [
       ...(pairs ? [run('rowFwd0', [per[0].U, IDX, GP, Y, buf.PT0, buf.XE, buf.EL, per[0].O])] : attnF(0, buf.X0, buf.EVZ)),
-      postF(0, buf.X0A, buf.EVZ),
+      postF(0, buf.XEA, buf.EVZ),
     ];
     for (let li = 1; li < L; li++) {
       const y = per[li], p = per[li - 1];
-      f.push(run('projFwd' + shareP, [y.U, p.XO, buf.X0E, layers[li].projT, y.X, y.INV, buf.EL], quads));
       f.push(...attnF(li, y.X, p.EVO));
       f.push(postF(li, p.XO, p.EVO));
     }
     f.push(run('headsFwd', [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ], quads));
     const b = [
-      run('headsBwd' + share, [per[0].U, buf.GH, buf.HZ, model.heads.ht, buf.GXT], quads),
-      postB(L - 1, buf.GXT, buf.EVZ),
+      postB(L - 1),
     ];
     for (let li = L - 1; li >= 1; li--) {
       const y = per[li], p = per[li - 1];
       b.push(attnB(li, y.X, p.EVO), run('rowBwd', [y.U, IDX, GP, TAB[li], y.X, p.EVO, y.G1, S[li], GC, buf.GXA, buf.GEVA]));
-      b.push(run('projBwd' + shareP, [y.U, buf.GXA, y.X, y.INV, layers[li].proj, y.G1, buf.GEVA, y.GXP, y.GEVP], quads));
-      b.push(postB(li - 1, y.GXP, y.GEVP));
+      b.push(postB(li - 1));
     }
     b.push(pairs ? run('pairBwd0', [null, PL, GP, Y, buf.PT0, buf.XE, buf.EL, per[0].G1, SG], pairwise(4)) : attnB(0, buf.X0, buf.EVZ));
     b.push(run('pairForce', [null, PL, GP, GD, SG, FP], pairwise(64)));
@@ -1188,6 +1174,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     write(buf.PA, Float32Array.from({ length: 8 * n }, (_, k) => pa[8 * order[k >> 3] + (k & 7)]));
     write(buf.ZB, Uint32Array.from(order, (i) => z[i]));
     write(buf.EL, Uint32Array.from(order.flatMap((i) => [elem[i] * NT, elem[i]])));
+    write(buf.X0A, perAtom(x0, order));
+    write(buf.XEA, perAtom(xe, order));
     if (!pairs) putX0(order);
   }
   // positions about c as hi + lo float32 pairs (wrapped into [-0.5, 0.5)^3 under PBC when wrap=true)
