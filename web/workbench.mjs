@@ -36,6 +36,11 @@ function node(name,text,cls) {
   if (cls) element.className = cls;
   return element;
 }
+function swatch(color) {
+  const mark = node('i');
+  mark.style.background = color;
+  return mark;
+}
 function prettyFormula(text) {
   return (text==='H3N'?'NH3':text).replace(/\d/g,n=>'₀₁₂₃₄₅₆₇₈₉'[n]);
 }
@@ -63,6 +68,11 @@ async function request(route,options) {
     throw new Error(reason || 'Request failed ('+response.status+').');
   }
   return response.json();
+}
+const post = (route,body,signal) => request(route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
+const jobRoute = (id,action) => 'api/jobs/'+encodeURIComponent(id)+(action?'/'+action:'');
+function showError(error) {
+  byId('job-error').hidden=false;byId('job-error').textContent=error.message;
 }
 // A packed recording (recording_pack.py): gzip of a uint32 byte length, that much JSON (the
 // recording without its frames) and every position as int16 thousandths of an ångström, each the
@@ -94,11 +104,10 @@ const MIN_CARTOON_RESIDUES = 10;
 const backboneModes = new Set(['tube','richardson','ribbon','3d','cartoon']);
 const ribbonOnlyModes = new Set(['richardson','ribbon','3d','cartoon']);
 const drawModes = new Set(['tube','richardson','ribbon','3d','illustrative']);
-const normalizeStyleParam = s => s;
 const normalizeColorParam = c => ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto'}[c] ?? c);
 const initParams = new URLSearchParams(location.search);
 let paperOverride = initParams.has('paper') ? !['0','false','dark'].includes(initParams.get('paper')) : null;
-const initStyle = normalizeStyleParam(initParams.get('style'));
+const initStyle = initParams.get('style');
 let preferredBackboneStyle = backboneModes.has(initStyle) ? initStyle : 'richardson';
 let preferredAtomStyle = initStyle && !ribbonOnlyModes.has(initStyle) ? initStyle : 'illustrative';
 let startupExplicitStyle = initStyle;
@@ -135,37 +144,21 @@ function showSecondary(codes){
   const listed=cartoonClasses.filter(k=>k!=='E'||counts.E>0);
   const pal=activeSsePalette(), colorVal=byId('color-mode').value;
   const items=[];
-  if(pal==='so3lr'){
-    for(const k of listed){
-      const item=node('span'),swatch=node('i');swatch.style.background=cartoonColor(k,'so3lr');
-      item.append(swatch,document.createTextNode(secondaryClasses[k].name+' '),node('b',String(counts[k]??0)));
-      items.push(item);
-    }
-  }else if(pal){
-    const threeState=[['H',(counts.H??0)+(counts.G??0)],...(counts.E>0?[['E',counts.E]]:[]),['C',counts.C??0]];
-    for(const [k,n] of threeState){
-      const item=node('span'),swatch=node('i');swatch.style.background=cartoonColor(k,pal);
-      item.append(swatch,document.createTextNode(cartoonLabels[k]+' '),node('b',String(n)));
-      items.push(item);
-    }
+  const add=(mark,text,count)=>{
+    const item=node('span');
+    if(mark)item.append(mark);
+    item.append(text);
+    if(count!==undefined)item.append(' ',node('b',String(count)));
+    items.push(item);
+  };
+  if(pal && pal!=='so3lr'){
+    for(const [k,n] of [['H',(counts.H??0)+(counts.G??0)],...(counts.E>0?[['E',counts.E]]:[]),['C',counts.C??0]])add(swatch(cartoonColor(k,pal)),cartoonLabels[k],n);
   }else{
-    if(colorVal==='chain' && currentChains>1){
+    if(!pal && colorVal==='chain' && currentChains>1){
       const partNames=molecule?.parts?.length===currentChains?molecule.parts.map(p=>p.name):null;
-      for(let c=0;c<Math.min(currentChains,6);c++){
-        const item=node('span'),swatch=node('i');swatch.style.background=chainColor(c);
-        item.append(swatch,document.createTextNode(partNames?.[c]??('Chain '+String.fromCharCode(65+c))));
-        items.push(item);
-      }
-    }else if(colorVal==='rainbow'){
-      const item=node('span'),swatch=node('i',undefined,'rainbow-bar');
-      item.append(swatch,document.createTextNode('N → C'));
-      items.push(item);
-    }
-    for(const k of listed){
-      const item=node('span');
-      item.append(document.createTextNode(secondaryClasses[k].name+' '),node('b',String(counts[k]??0)));
-      items.push(item);
-    }
+      for(let c=0;c<Math.min(currentChains,6);c++)add(swatch(chainColor(c)),partNames?.[c]??'Chain '+String.fromCharCode(65+c));
+    }else if(!pal && colorVal==='rainbow')add(node('i',undefined,'rainbow-bar'),'N → C');
+    for(const k of listed)add(pal&&swatch(cartoonColor(k,'so3lr')),secondaryClasses[k].name,counts[k]??0);
   }
   byId('secondary').replaceChildren(...items);
 }
@@ -188,8 +181,7 @@ function syncBackdrop(){
   vf.classList.toggle('slate',!onPaper && style==='cartoon');
   scene.setPaper(onPaper);
   for(const span of byId('elements').children){
-    const swatch=span.querySelector('i');
-    if(swatch && span.dataset.symbol)swatch.style.background=tint(span.dataset.symbol);
+    span.querySelector('i').style.background=tint(span.dataset.symbol);
   }
 }
 function showStyle(){
@@ -376,8 +368,7 @@ async function continueRun() {
   const startCell=r.cells?.at(-1)??r.cell??molecule.cell;
   const runStruct=startCell && startCell!==molecule.cell?{...molecule,cell:startCell}:molecule;
   clearOutput();displayStructure(molecule);lock(true);
-  const stabilize=molecule.id==='ala15_folded';
-  scene.positions(stabilize?alignedView(r.coordinates,molecule.coordinates,molecule.elements).positions:visiblePositions(molecule,r.coordinates,startCell),null,focusIndices?null:startCell);
+  scene.positions(drawn(molecule,r.coordinates,startCell).positions,null,focusIndices?null:startCell);
   try{
     byId('action').textContent='Calculating…';
     const result=await runInBrowser(runStruct,config,r.coordinates);
@@ -386,7 +377,7 @@ async function continueRun() {
     const i=journal.indexOf(previous);if(i>=0)journal.splice(i,1);
     addResult({result:joined,structure:molecule,config:{...c,steps,seed,seeds:[...used,seed]},provenance:'Browser calculation · continued'});
     revealResult();
-  }catch(e){openResult(previous);byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
+  }catch(e){openResult(previous);showError(e);}
   finally{lock(false);}
 }
 // The earlier frames on the new run's frame grid, then the new frames (its first is the earlier last);
@@ -437,9 +428,13 @@ function describeAtom() {
 }
 function haltPlayback() {
   cancelAnimationFrame(playback); playback=0;
-  byId('animate').replaceChildren(glyph('play'));
-  byId('animate').setAttribute('aria-label','Play trajectory');
-  byId('animate').title='Play trajectory';
+  playButton('play');
+}
+function playButton(action) {
+  const button=byId('animate');
+  button.replaceChildren(glyph(action));
+  button.title=action==='play'?'Play trajectory':'Pause trajectory';
+  button.setAttribute('aria-label',button.title);
 }
 function clearOutput() {
   haltPlayback();
@@ -474,6 +469,10 @@ function visiblePositions(entry,coords,cell) {
     return shift?coords[i].map((v,k)=>v+shift.reduce((sum,s,j)=>sum+s*cell[j][k],0)):coords[i];
   });
 }
+// A frame as drawn: the atoms in view, or a folded Ala15 turned onto `reference`.
+function drawn(structure,coords,cell,reference=structure.coordinates,vector=null,align=structure.id==='ala15_folded') {
+  return align?alignedView(coords,reference,structure.elements,vector):{positions:visiblePositions(structure,coords,cell),vector};
+}
 // The cartoon is offered, and a new structure opens in it, only for a chain of ten residues or
 // more; `fresh` is false when the same structure is shown again (another scope, after a run).
 function displayStructure(entry,fresh=false){
@@ -503,9 +502,9 @@ function displayStructure(entry,fresh=false){
   byId('draw-sketch').disabled=large && residues<MIN_CARTOON_RESIDUES;
   const counts=[...new Set(elements)].sort();
   byId('elements').replaceChildren(...counts.map(symbol=>{
-    const element=node('span'),swatch=node('i');swatch.style.background=tint(symbol);
+    const element=node('span');
     element.title=atomNames[symbol]||symbol;element.dataset.symbol=symbol;
-    element.append(swatch,document.createTextNode(symbol));return element;
+    element.append(swatch(tint(symbol)),symbol);return element;
   }));
   showStyle();
   selectedAtom=null;describeAtom();
@@ -533,7 +532,7 @@ function loadMolecule(entry,config) {
       download(entry.id+'.extxyz',entry.elements.length+'\n'+header.join(' ')+'\n'+body+'\n','text/plain');
     };
   }
-  const source=getSourceLink(entry);
+  const source=entry.source_url?.startsWith('https://')?entry.source_url:null;
   const dataset=byId('dataset-source');dataset.hidden=!source;
   if(source){dataset.href=source;dataset.title=[entry.source||entry.description,entry.source_file].filter(Boolean).join(' · ')||'Dataset source';}
   framePicker.hidden=!(entry.conformer_count>1);
@@ -593,8 +592,11 @@ async function showSnapshotPreview(entry){
     byId('share-single').hidden=true;
   }
 }
-function getSourceLink(entry){
-  return entry.source_url?.startsWith('https://')?entry.source_url:null;
+// the liquid's analysis for a periodic result that came without it (null for anything but water)
+async function addWater(structure,result,temperature_K){
+  if(result.analysis?.water || !(structure.cell || result.cells?.length) || !result.frames?.length)return;
+  const water=(await loadBrowserAnalysis()).analyzeWater(structure,result.frames,{times_fs:result.times_fs,cells:result.cells,temperature_K});
+  if(water)result.analysis={...result.analysis,water};
 }
 function liveConfig(entry){
   if(entry.result.recording?.production_duration_fs || entry.config.steps>1000000)
@@ -620,7 +622,7 @@ async function recording(structure){
 async function buildFromSmiles(smiles,signal) {
   // Without the local service, build in the browser (OpenChemLib instead of RDKit).
   if(!engine)return (await import('./smiles-browser.mjs')).buildInBrowser(smiles);
-  return request('api/smiles',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({smiles}),signal});
+  return post('api/smiles',{smiles},signal);
 }
 async function selectExample(item,{replay=!!item.recording,scroll=true,play=false,config}={}){
   if(working)return;
@@ -649,13 +651,9 @@ async function saveScript() {
   const config=settings(), structure={...molecule,charge:config.charge};
   try{
     let kernel='';
-    if(structure.cell){
-      const response=await fetch('periodic_job.py');
-      if(!response.ok)throw Error('Could not load the periodic calculation source.');
-      kernel=await response.text();
-    }else if(config.task==='md'){
-      const response=await fetch('native_md.py');
-      if(!response.ok)throw Error('Could not load the MD calculation source.');
+    if(structure.cell || config.task==='md'){
+      const response=await fetch(structure.cell?'periodic_job.py':'native_md.py');
+      if(!response.ok)throw Error('Could not load the calculation source.');
       kernel=await response.text();
     }
     const {makePython}=await loadChemistry();
@@ -711,11 +709,9 @@ function liveTimingText(elapsedS,stepsDone,atoms) {
   return parts.join(' · ');
 }
 function frameView(data,index) {
-  const coords=data.frames[index], vector=data.dipoles_debye?.[index];
   const cell=data.cells?.[index]??molecule.cell;
-  const stabilize=molecule.id==='ala15_folded'||data.analysis?.peptide?.residue_count===15;
-  return stabilize?{...alignedView(coords,data.frames[0],molecule.elements,vector),cell}
-    :{positions:visiblePositions(molecule,coords,cell),vector,cell};
+  const align=molecule.id==='ala15_folded'||data.analysis?.peptide?.residue_count===15;
+  return {...drawn(molecule,data.frames[index],cell,data.frames[0],data.dipoles_debye?.[index],align),cell};
 }
 function changeFrame(index, drawScene = true) {
   const data=shown.result;
@@ -802,10 +798,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   byId('animate').disabled=!multi;
   analysis.load(r);
   // one zoom for the whole trajectory: the view fits every frame as it will be drawn
-  if(multi){
-    const stabilize=molecule.id==='ala15_folded'||r.analysis?.peptide?.residue_count===15;
-    scene.cover(r.frames.map((f,i)=>stabilize?alignedView(f,r.frames[0],molecule.elements).positions:visiblePositions(molecule,f,r.cells?.[i]??molecule.cell)));
-  }
+  if(multi)scene.cover(r.frames.map((_,i)=>frameView(r,i).positions));
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
   smoothShown(entry).catch(()=>{});
   changeFrame(initialFrame);
@@ -820,16 +813,21 @@ const sessionKey='so3lr-lab-active-job';
 function remember(job){
   try{if(job)sessionStorage.setItem(sessionKey,JSON.stringify(job));else sessionStorage.removeItem(sessionKey);}catch{}
 }
+function runButtons(pausable=true) {
+  const cancel=byId('cancel-job'), pause=byId('pause-job');
+  cancel.hidden=false;pause.hidden=!pausable;
+  cancel.disabled=pause.disabled=false;
+  cancel.textContent='Cancel run';pause.textContent='Pause';
+  return {cancel,pause};
+}
 async function monitor(job) {
   activeJob=job;remember(job);
-  const cancel=byId('cancel-job'), pause=byId('pause-job'), pausable=job.config.task!=='energy';
-  cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
-  pause.hidden=!pausable;pause.disabled=false;pause.textContent='Pause';
+  const pausable=job.config.task!=='energy', {cancel,pause}=runButtons(pausable);
   try{
     let retries=0, lastPreviewStep=-1;
     while(true){
       let state;
-      try{state=await request('api/jobs/'+encodeURIComponent(job.id));retries=0;}
+      try{state=await request(jobRoute(job.id));retries=0;}
       catch(error){
         if(error instanceof TypeError && ++retries<8){
           byId('engine-note').textContent='Reconnecting to local engine…';
@@ -842,10 +840,7 @@ async function monitor(job) {
         remember(null);
         if(state.status==='error')throw Error(state.error);
         if(state.status==='cancelled'&&!state.result){showSnapshotPreview(job.structure);flash('Run cancelled.');return;}
-        if(state.result && !state.result.analysis?.water && (job.structure.cell || state.result.cells?.length) && state.result.frames?.length){
-          const water=(await loadBrowserAnalysis()).analyzeWater(job.structure,state.result.frames,{times_fs:state.result.times_fs,cells:state.result.cells,temperature_K:job.config?.temperature});
-          if(water)state.result.analysis={...(state.result.analysis??{}),water};
-        }
+        if(state.result)await addWater(job.structure,state.result,job.config?.temperature);
         const entry={result:state.result,structure:job.structure,config:job.config,provenance:state.status==='cancelled'?'Stopped calculation':'Local calculation'};
         addResult(entry);
         revealResult();return;
@@ -860,8 +855,7 @@ async function monitor(job) {
       const timing=p?liveTimingText(p.elapsed_s,p.step,atoms):'';
       if(frame && frame.step>lastPreviewStep){
         lastPreviewStep=frame.step;
-        const positions=molecule.id==='ala15_folded'?alignedView(frame.positions,molecule.coordinates,molecule.elements).positions:frame.positions;
-        scene.positions(positions,null,frame.cell);
+        scene.positions(drawn(molecule,frame.positions,frame.cell).positions,null,focusIndices?null:frame.cell);
       }
       const shownStep=p?.step??(frame?.step>0?frame.step:null);
       if(shownStep!=null){
@@ -882,7 +876,7 @@ byId('pause-job').onclick=async()=>{
   const button=byId('pause-job'), resuming=button.textContent==='Resume';
   button.disabled=true;
   try{
-    const state=await request('api/jobs/'+encodeURIComponent(activeJob.id)+'/'+(resuming?'resume':'pause'),{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const state=await post(jobRoute(activeJob.id,resuming?'resume':'pause'),{});
     button.textContent=state.status==='paused'?'Resume':'Pause';
   }catch(error){flash(error.message);}
   finally{if(activeJob)button.disabled=false;}
@@ -892,15 +886,13 @@ byId('cancel-job').onclick=async()=>{
   if(!activeJob)return;
   const button=byId('cancel-job'), pause=byId('pause-job');
   button.disabled=true;pause.disabled=true;button.textContent='Stopping…';
-  try{await request('api/jobs/'+encodeURIComponent(activeJob.id)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});}
+  try{await post(jobRoute(activeJob.id,'cancel'),{});}
   catch(error){flash(error.message);button.disabled=false;pause.disabled=false;button.textContent='Cancel run';}
 };
 function runInBrowser(structure,config,start) {
   const worker=getBrowserWorker();
   const runId=++browserRunId;
-  const cancel=byId('cancel-job'), pause=byId('pause-job');
-  cancel.hidden=false;cancel.disabled=false;cancel.textContent='Cancel run';
-  pause.hidden=false;pause.disabled=false;pause.textContent='Pause';
+  const {cancel,pause}=runButtons();
   byId('engine-note').textContent='Loading SO3LR on this device…';
   // The live view draws the latest frame only, and spends at most a fifth of the time drawing:
   // large structures draw slowly, and drawing competes with the run for the GPU.
@@ -938,17 +930,14 @@ function runInBrowser(structure,config,start) {
     queued=false;
     if(ended||!latest)return;
     const started=performance.now(), frame=latest, drawCell=latestCell??structure.cell;latest=null;
-    const positions=structure.id==='ala15_folded'?alignedView(frame,structure.coordinates,structure.elements).positions:visiblePositions(structure,frame,drawCell);
-    scene.positions(positions,null,focusIndices?null:drawCell);
+    scene.positions(drawn(structure,frame,drawCell).positions,null,focusIndices?null:drawCell);
     nextDraw=performance.now()+4*(performance.now()-started);
   };
   const hardStop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
   const promise=new Promise((resolve,reject)=>{
     const finish=(fn,val)=>{
-      if(ended)return;
-      ended=true;
-      clearTimeout(cancelTimer);
       if(activeRunHandler===handler)activeRunHandler=null;
+      ended=true;
       fn(val);
     };
     cancelBrowserRun=()=>{
@@ -1008,7 +997,7 @@ async function calculate(event) {
     if(config.task==='md')config.seed=Math.floor(Math.random()*101);
     byId('action').textContent='Calculating…';
     if(engine){
-      const {id}=await request('api/calculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...config,elements:molecule.elements,coordinates:molecule.coordinates,cell:molecule.cell,pbc:molecule.pbc})});
+      const {id}=await post('api/calculate',{...config,elements:molecule.elements,coordinates:molecule.coordinates,cell:molecule.cell,pbc:molecule.pbc});
       await monitor({id,config,structure:molecule});
     }else{
       config.precision='float32';config.engine=browserForces;
@@ -1018,7 +1007,7 @@ async function calculate(event) {
       if(config.task==='md')offerContinue(config);
       revealResult();
     }
-  }catch(e){clearOutput();displayStructure(molecule);showSnapshotPreview(molecule);byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
+  }catch(e){clearOutput();displayStructure(molecule);showSnapshotPreview(molecule);showError(e);}
   finally{lock(false);}
 }
 async function loadText(text,title) {
@@ -1139,14 +1128,11 @@ byId('trajectory-pane').onsubmit=async event=>{
   try{
     if(file.size>54*1024*1024)throw Error('Choose a trajectory smaller than 54 MiB.');
     const spacing=byId('frame-spacing').valueAsNumber;
-    const data=await request('api/analyze',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,
-      body:JSON.stringify({name:file.name.replace(/\.(ext)?xyz$/i,''),xyz:await file.text(),spacing_fs:Number.isFinite(spacing)?spacing:undefined})});
+    const data=await post('api/analyze',{name:file.name.replace(/\.(ext)?xyz$/i,''),xyz:await file.text(),
+      spacing_fs:Number.isFinite(spacing)?spacing:undefined},controller.signal);
     if(controller.signal.aborted)return;
     const {structure,result}=data, config={task:result.task??'trajectory',model:result.model,charge:structure.charge,temperature:result.md?.temperature,timestep:result.md?.timestep,seed:result.md?.seed};
-    if(!result.analysis?.water && (structure.cell || result.cells?.length) && result.frames?.length){
-      const water=(await loadBrowserAnalysis()).analyzeWater(structure,result.frames,{times_fs:result.times_fs,cells:result.cells,temperature_K:result.md?.temperature});
-      if(water)result.analysis={...(result.analysis??{}),water};
-    }
+    await addWater(structure,result,result.md?.temperature);
     loadMolecule(structure);const entry={structure,result,config,provenance:'Imported coordinates'};
     addResult(entry);byId('trajectory-import').close();
     byId('trajectory-analysis').scrollIntoView({block:'nearest',behavior:'smooth'});
@@ -1190,7 +1176,7 @@ byId('animate').onclick=()=>{
   if(playback){haltPlayback();changeFrame(+byId('scrub').value);return;}
   const data=shown.result, end=data.frames.length-1;
   if(+byId('scrub').value>=end)changeFrame(0);
-  byId('animate').replaceChildren(glyph('pause'));byId('animate').setAttribute('aria-label','Pause trajectory');byId('animate').title='Pause trajectory';
+  playButton('pause');
   const scrub=byId('scrub'), speed=byId('playback-speed');
   let position=Number(scrub.value), previous=performance.now();
   let cachedIdx=-1, viewA=null, viewB=null, blended=null;
@@ -1209,23 +1195,18 @@ byId('animate').onclick=()=>{
         viewB=frameView(data,index+1);
         cachedIdx=index;
       }
-      const pA=viewA.positions, pB=viewB.positions, n=pA.length, w=1-alpha;
-      if(!blended || blended.length!==n)blended=Array.from({length:n},()=>[0,0,0]);
-      if(cellLat && !focusIndices){
-        for(let i=0;i<n;i++){
-          const a=pA[i], b=pB[i], dst=blended[i];
-          const df=cellLat.fractions([b[0]-a[0],b[1]-a[1],b[2]-a[2]]).map(u=>u-Math.round(u));
-          const dp=cellLat.cart(df);
-          dst[0]=a[0]+alpha*dp[0]; dst[1]=a[1]+alpha*dp[1]; dst[2]=a[2]+alpha*dp[2];
-        }
-      }else{
-        for(let i=0;i<n;i++){
-          const a=pA[i], b=pB[i], dst=blended[i];
-          dst[0]=w*a[0]+alpha*b[0]; dst[1]=w*a[1]+alpha*b[1]; dst[2]=w*a[2]+alpha*b[2];
-        }
+      const pA=viewA.positions, pB=viewB.positions, n=pA.length;
+      if(blended?.length!==n)blended=Array.from({length:n},()=>[0,0,0]);
+      const wrap=cellLat && !focusIndices;
+      for(let i=0;i<n;i++){
+        const a=pA[i], b=pB[i], to=blended[i];
+        for(let k=0;k<3;k++)to[k]=b[k]-a[k];
+        // each atom moves to its nearest image
+        const step=wrap?cellLat.cart(cellLat.fractions(to).map(u=>u-Math.round(u))):to;
+        for(let k=0;k<3;k++)to[k]=a[k]+alpha*step[k];
       }
       const showDipole=byId('dipole-toggle').checked && viewA.vector && viewB.vector;
-      const vec=showDipole?[0,1,2].map(k=>w*viewA.vector[k]+alpha*viewB.vector[k]):null;
+      const vec=showDipole?[0,1,2].map(k=>(1-alpha)*viewA.vector[k]+alpha*viewB.vector[k]):null;
       const classes=calm?.entry===shown?calm.codes[index]:null;
       const activeCell=focusIndices?null:fixedCell;
       scene.positions(blended,vec,activeCell,classes,!activeCell);
@@ -1306,7 +1287,7 @@ function showCollaboratorNote(text) {
 byId('dismiss-shared-note').onclick = () => { byId('shared-note').hidden = true; };
 
 async function currentShareContext() {
-  if (!molecule && !shown) return null;
+  if (!molecule) return null;
   const entry = shown ?? await (async () => {
     const water = molecule?.cell ? (await loadBrowserAnalysis()).analyzeWater(molecule, [molecule.coordinates]) : null;
     return {
@@ -1345,85 +1326,64 @@ async function currentShareContext() {
   return { entry, view, metrics, dsspCodes, note, reportFilename: slug };
 }
 
-async function openShareDialog() {
-  if (!molecule && !shown) return;
+// What the share buttons do: with what is on screen and share.mjs, progress and errors in the dialog.
+async function sharing(action) {
   const hint = byId('share-hint');
-  hint.textContent = 'Preparing share summary…';
-  byId('share-dialog').showModal();
-  byId('share-note').focus();
   try {
-    const [ctx, { encodeShareUrl }] = await Promise.all([currentShareContext(), loadShare()]);
-    if (!ctx) return;
-    const frames = ctx.entry.result?.frames?.length ?? 1;
-    const linkInfo = await encodeShareUrl({
-      entry: ctx.entry, view: ctx.view, note: ctx.note, dsspCodes: ctx.dsspCodes,
-    });
-    const linkKb = (linkInfo.bytes / 1024).toFixed(1);
-    hint.textContent = frames > 1
-      ? `HTML report includes all ${frames.toLocaleString()} frames offline · Share link (${linkKb} KB${linkInfo.subsampled ? `, ${linkInfo.keptFrames} key frames` : ''}).`
-      : `HTML report & share link (${linkKb} KB) ready.`;
+    const [context, share] = await Promise.all([currentShareContext(), loadShare()]);
+    if (!context) return;
+    const link = () => share.encodeShareUrl(context);
+    hint.textContent = await action({ context, share, link });
   } catch (error) {
     hint.textContent = error.message;
   }
+}
+const kilobytes = bytes => (bytes / 1024).toFixed(1) + ' KB';
+
+function openShareDialog() {
+  if (!molecule) return;
+  byId('share-hint').textContent = 'Preparing share summary…';
+  byId('share-dialog').showModal();
+  byId('share-note').focus();
+  return sharing(async ({ context, link }) => {
+    const frames = context.entry.result?.frames?.length ?? 1, info = await link();
+    return frames > 1
+      ? `HTML report includes all ${frames.toLocaleString()} frames offline · Share link (${kilobytes(info.bytes)}${info.subsampled ? `, ${info.keptFrames} key frames` : ''}).`
+      : `HTML report & share link (${kilobytes(info.bytes)}) ready.`;
+  });
 }
 byId('share-result').onclick = openShareDialog;
 byId('share-single').onclick = openShareDialog;
 
 byId('download-report').onclick = async () => {
-  const btn = byId('download-report');
-  btn.disabled = true;
-  try {
-    const [ctx, { buildInteractiveReportHtml }] = await Promise.all([currentShareContext(), loadShare()]);
-    if (!ctx) return;
-    const workbenchUrl = new URL('.', location.href).href;
-    const html = await buildInteractiveReportHtml({ ...ctx, workbenchUrl });
-    download(ctx.reportFilename, html, 'text/html;charset=utf-8');
-    byId('share-hint').textContent = `Downloaded ${ctx.reportFilename} (${(html.length / 1024).toFixed(1)} KB, works 100% offline).`;
+  const button = byId('download-report');
+  button.disabled = true;
+  await sharing(async ({ context, share }) => {
+    const html = await share.buildInteractiveReportHtml({ ...context, workbenchUrl: new URL('.', location.href).href });
+    download(context.reportFilename, html, 'text/html;charset=utf-8');
     flash('Interactive HTML report downloaded.');
-  } catch (error) {
-    byId('share-hint').textContent = error.message;
-  } finally {
-    btn.disabled = false;
-  }
+    return `Downloaded ${context.reportFilename} (${kilobytes(html.length)}, works 100% offline).`;
+  });
+  button.disabled = false;
 };
-
-byId('copy-share-link').onclick = async () => {
-  try {
-    const [ctx, { encodeShareUrl }] = await Promise.all([currentShareContext(), loadShare()]);
-    if (!ctx) return;
-    const info = await encodeShareUrl({
-      entry: ctx.entry, view: ctx.view, note: ctx.note, dsspCodes: ctx.dsspCodes,
-    });
-    await copyText(info.url);
-    byId('share-hint').textContent = `Copied shareable URL (${(info.bytes / 1024).toFixed(1)} KB${info.subsampled ? `, ${info.keptFrames}/${info.totalFrames} frames` : ''}).`;
-    flash('Share link copied to clipboard.');
-  } catch (error) {
-    byId('share-hint').textContent = error.message;
-  }
-};
-
-byId('copy-notebook-code').onclick = async () => {
-  try {
-    const [ctx, { encodeShareUrl, makeNotebookSnippet }] = await Promise.all([currentShareContext(), loadShare()]);
-    if (!ctx) return;
-    const info = await encodeShareUrl({
-      entry: ctx.entry, view: ctx.view, note: ctx.note, dsspCodes: ctx.dsspCodes,
-    });
-    const snippet = makeNotebookSnippet({ reportFilename: ctx.reportFilename, shareUrl: info.url });
-    await copyText(snippet);
-    byId('share-hint').textContent = 'Copied JupyterLab / Marimo Python embed snippet to clipboard.';
-    flash('Notebook embed snippet copied.');
-  } catch (error) {
-    byId('share-hint').textContent = error.message;
-  }
-};
+byId('copy-share-link').onclick = () => sharing(async ({ link }) => {
+  const info = await link();
+  await copyText(info.url);
+  flash('Share link copied to clipboard.');
+  return `Copied shareable URL (${kilobytes(info.bytes)}${info.subsampled ? `, ${info.keptFrames}/${info.totalFrames} frames` : ''}).`;
+});
+byId('copy-notebook-code').onclick = () => sharing(async ({ context, share, link }) => {
+  await copyText(share.makeNotebookSnippet({ reportFilename: context.reportFilename, shareUrl: (await link()).url }));
+  flash('Notebook embed snippet copied.');
+  return 'Copied JupyterLab / Marimo Python embed snippet to clipboard.';
+});
 
 async function restoreSharedDoc(doc) {
   if (!doc?.structure || !doc?.result) return false;
   const v = doc.view ?? {};
   paperOverride = typeof v.paper === 'boolean' ? v.paper : null;
   const vColor = normalizeColorParam(v.color) || 'auto';
-  const vStyle = normalizeStyleParam(v.style);
+  const vStyle = v.style;
   if (vStyle) {
     startupExplicitStyle = vStyle;
     if (backboneModes.has(vStyle)) preferredBackboneStyle = vStyle;
@@ -1435,12 +1395,10 @@ async function restoreSharedDoc(doc) {
     config: doc.config ?? { task: doc.result.frames?.length > 1 ? 'trajectory' : 'energy' },
     provenance: doc.provenance || 'Shared calculation',
   };
+  const temperature = entry.result.md?.temperature ?? entry.config?.temperature;
   if (!entry.result.analysis && entry.result.frames?.length > 1) {
-    try { entry.result.analysis = await (await loadBrowserAnalysis()).analyzeFrames(entry.structure, entry.result.frames, { times_fs: entry.result.times_fs, cells: entry.result.cells, temperature_K: entry.result.md?.temperature ?? entry.config?.temperature }); } catch {}
-  } else if (!entry.result.analysis?.water && (entry.structure.cell || entry.result.cells?.length) && entry.result.frames?.length) {
-    const water = (await loadBrowserAnalysis()).analyzeWater(entry.structure, entry.result.frames, { times_fs: entry.result.times_fs, cells: entry.result.cells, temperature_K: entry.result.md?.temperature ?? entry.config?.temperature });
-    if (water) entry.result.analysis = { ...(entry.result.analysis ?? {}), water };
-  }
+    try { entry.result.analysis = await (await loadBrowserAnalysis()).analyzeFrames(entry.structure, entry.result.frames, { times_fs: entry.result.times_fs, cells: entry.result.cells, temperature_K: temperature }); } catch {}
+  } else await addWater(entry.structure, entry.result, temperature);
   const structureOnly = entry.config?.task === 'structure'
     && (entry.result?.frames?.length ?? 0) <= 1
     && !Number.isFinite(entry.result?.energy);
@@ -1591,7 +1549,7 @@ async function initialize(){
     });
     if(engine && job?.id && job.config && job.structure){
       loadMolecule(job.structure,job.config);lock(true);byId('action').textContent='Calculating…';
-      try{await monitor(job);}catch(e){byId('job-error').hidden=false;byId('job-error').textContent=e.message;}
+      try{await monitor(job);}catch(e){showError(e);}
       finally{lock(false);}
     }else if(!molecule){loadMolecule(landing);await selectExample(preset,{scroll:false});}
 
