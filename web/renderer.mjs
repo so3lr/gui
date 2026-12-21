@@ -666,6 +666,31 @@ function hermite(p1, p2, m1, m2, u) {
   ];
 }
 
+// Derivative along a trace at node j: from the three nodes on one side (dir) ...
+const oneSided = (p, j, dir, a = HT1_A, b = HT1_B, c = HT1_C) => [0, 1, 2].map(k =>
+  dir * (a * (p[j + dir][k] - p[j][k]) + b * (p[j + 2 * dir][k] - p[j][k]) + c * (p[j + 3 * dir][k] - p[j][k])));
+// ... or, away from the ends, from two on each.
+function tangentAt(p, j) {
+  const last = p.length - 1;
+  if (j < 2 && j + 3 <= last) return oneSided(p, j, 1);
+  if (j + 2 > last && j >= 3) return oneSided(p, j, -1);
+  const at = i => p[Math.min(last, Math.max(0, i))];
+  const q0 = at(j - 2), q1 = at(j - 1), q2 = at(j + 1), q3 = at(j + 2);
+  return [0, 1, 2].map(k => HTAN_A * (q2[k] - q1[k]) + HTAN_B * (q3[k] - q0[k]));
+}
+
+// A chain's trace, cap to cap: each node's atom, class, colour and place along the drawing (0-1).
+function chainTrace(protein, chainIdx, codes, colorAt, [u0, u1] = [0, 1]) {
+  const {head, tail, residues} = protein.chains[chainIdx], m = residues.length;
+  const offset = protein.chains.slice(0, chainIdx).reduce((sum, c) => sum + c.residues.length, 0);
+  const node = (atom, i, cls, t, residue = null) => ({atom, cls, residue, color: colorAt(chainIdx, i, m, cls), u: u0 + (u1 - u0) * t});
+  return [
+    ...(head != null ? [node(head, 0, 'C', 0)] : []),
+    ...residues.map((r, i) => node(r.ca, i, codes ? cartoonClass(codes[offset + i]) : 'C', m > 1 ? i / (m - 1) : 0.5, r)),
+    ...(tail != null ? [node(tail, m - 1, 'C', 1)] : []),
+  ];
+}
+
 // Classic SO3LR 3D Catmull-Rom elliptical ribbon/coil mesh ('cartoon' mode).
 const classicSections = {H:[1.25,0.26], G:[1.25,0.26], I:[1.25,0.26], E:[1.05,0.3], T:[0.3,0.3], C:[0.3,0.3]};
 function catmull(p0, p1, p2, p3, t) {
@@ -687,24 +712,10 @@ function buildClassicCartoon(protein, P, codes, S, K, coilRadius, residueColorAt
   const { cos: cosT, sin: sinT } = trigTable(K);
   const section = c => (c === 'C' || c === 'T') ? [coilRadius, coilRadius] : (classicSections[c] ?? [coilRadius, coilRadius]);
   const tubes = [];
-  let offset = 0;
-  protein.chains.forEach((chain, chainIdx) => {
-    const m = chain.residues.length;
-    const guide = [], side = [], cls = [], cols = [];
-    if (chain.head != null) {
-      guide.push(P[chain.head]); side.push(null); cls.push('C');
-      cols.push(residueColorAt(chainIdx, 0, m, 'C'));
-    }
-    chain.residues.forEach((r, i) => {
-      const c = codes ? cartoonClass(codes[offset + i]) : 'C';
-      guide.push(P[r.ca]); side.push(minus(P[r.o], P[r.c]));
-      cls.push(c); cols.push(residueColorAt(chainIdx, i, m, c));
-    });
-    offset += m;
-    if (chain.tail != null) {
-      guide.push(P[chain.tail]); side.push(null); cls.push('C');
-      cols.push(residueColorAt(chainIdx, m - 1, m, 'C'));
-    }
+  protein.chains.forEach((_, chainIdx) => {
+    const trace = chainTrace(protein, chainIdx, codes, residueColorAt);
+    const guide = trace.map(n => P[n.atom]), cls = trace.map(n => n.cls), cols = trace.map(n => n.color);
+    const side = trace.map(({residue: r}) => r && minus(P[r.o], P[r.c]));
     const g = guide.length;
     for (let k = 0; k < g; k++) side[k] ??= side[k + 1] ?? side[k - 1] ?? [0, 0, 1];
     const tangent = k => unit(minus(guide[Math.min(g - 1, k + 1)], guide[Math.max(0, k - 1)]));
@@ -770,36 +781,10 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
   const nsub0 = Math.max(2, Math.round(8 * ((look.detail || 4) / 8)));
 
   const chains = [];
-  let offset = 0;
-
   protein.chains.forEach((chain, chainIdx) => {
-    const m = chain.residues.length;
-    if (m < 2) { offset += m; return; }
-    const [u0, u1] = uRangeAt(chainIdx);
-    const uAt = t => u0 + (u1 - u0) * clamp01(t);
-
-    const rawPts = [], sec = [], resCols = [], uNodes = [];
-    if (chain.head != null) {
-      rawPts.push(P[chain.head]);
-      sec.push('C');
-      resCols.push(rgb(residueColorAt(chainIdx, 0, m, 'C')));
-      uNodes.push(uAt(0));
-    }
-    for (let i = 0; i < m; i++) {
-      const r = chain.residues[i];
-      const cls = codes ? cartoonClass(codes[offset + i]) : 'C';
-      rawPts.push(P[r.ca]);
-      sec.push(cls);
-      resCols.push(rgb(residueColorAt(chainIdx, i, m, cls)));
-      uNodes.push(uAt(m > 1 ? i / (m - 1) : 0.5));
-    }
-    offset += m;
-    if (chain.tail != null) {
-      rawPts.push(P[chain.tail]);
-      sec.push('C');
-      resCols.push(rgb(residueColorAt(chainIdx, m - 1, m, 'C')));
-      uNodes.push(uAt(1));
-    }
+    if (chain.residues.length < 2) return;
+    const trace = chainTrace(protein, chainIdx, codes, residueColorAt, uRangeAt(chainIdx));
+    const rawPts = trace.map(n => P[n.atom]), sec = trace.map(n => n.cls), resCols = trace.map(n => rgb(n.color));
 
     // Drop single-residue strand runs (py2Dmol SS.minStrand = 2).
     const g = rawPts.length;
@@ -813,26 +798,18 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
 
     // Side vectors from UNFLATTENED trace (src/cartoon/geom.js sideOf, L6874-6914).
     const sideOf = idx => {
-      const oneSided = (j, dir) => {
-        const p0 = rawPts[j], pa = rawPts[j + dir], pb = rawPts[j + 2 * dir], pc = rawPts[j + 3 * dir];
-        const tx = dir * (HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0]));
-        const ty = dir * (HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1]));
-        const tz = dir * (HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2]));
-        const kx = HK1_A * (pa[0] - p0[0]) + HK1_B * (pb[0] - p0[0]) + HK1_C * (pc[0] - p0[0]);
-        const ky = HK1_A * (pa[1] - p0[1]) + HK1_B * (pb[1] - p0[1]) + HK1_C * (pc[1] - p0[1]);
-        const kz = HK1_A * (pa[2] - p0[2]) + HK1_B * (pb[2] - p0[2]) + HK1_C * (pc[2] - p0[2]);
-        const sx = ty * kz - tz * ky, sy = tz * kx - tx * kz, sz = tx * ky - ty * kx;
-        const ml = len3(sx, sy, sz);
-        return ml > 1e-9 ? [sx / ml, sy / ml, sz / ml] : null;
-      };
-      if (idx === 0 && g >= 4) return oneSided(0, 1);
-      if (idx === g - 1 && g >= 4) return oneSided(g - 1, -1);
-      const a = rawPts[Math.max(0, idx - 1)], b = rawPts[idx], c = rawPts[Math.min(g - 1, idx + 1)];
-      const tx = c[0] - a[0], ty = c[1] - a[1], tz = c[2] - a[2];
-      const kx = a[0] + c[0] - 2 * b[0], ky = a[1] + c[1] - 2 * b[1], kz = a[2] + c[2] - 2 * b[2];
-      const sx = ty * kz - tz * ky, sy = tz * kx - tx * kz, sz = tx * ky - ty * kx;
-      const ml = len3(sx, sy, sz);
-      return ml > 1e-9 ? [sx / ml, sy / ml, sz / ml] : null;
+      const end = g >= 4 && (idx === 0 ? 1 : idx === g - 1 ? -1 : 0);
+      let t, k;
+      if (end) {
+        t = oneSided(rawPts, idx, end);
+        k = oneSided(rawPts, idx, end, HK1_A, HK1_B, HK1_C).map(v => end * v);
+      } else {
+        const a = rawPts[Math.max(0, idx - 1)], b = rawPts[idx], c = rawPts[Math.min(g - 1, idx + 1)];
+        t = minus(c, a);
+        k = [0, 1, 2].map(i => a[i] + c[i] - 2 * b[i]);
+      }
+      const side = cross(t, k), length = len3(...side);
+      return length > 1e-9 ? side.map(v => v / length) : null;
     };
 
     const rawSides = new Array(g);
@@ -883,59 +860,8 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
     }
 
     const wrap = k => Math.min(g - 1, Math.max(0, k));
-    const tanAt = j => {
-      if (j - 2 < 0 && j + 3 <= g - 1) {
-        const p0 = pts[j], pa = pts[j + 1], pb = pts[j + 2], pc = pts[j + 3];
-        return [
-          HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0]),
-          HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1]),
-          HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2]),
-        ];
-      }
-      if (j + 2 > g - 1 && j - 3 >= 0) {
-        const p0 = pts[j], pa = pts[j - 1], pb = pts[j - 2], pc = pts[j - 3];
-        return [
-          -(HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0])),
-          -(HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1])),
-          -(HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2])),
-        ];
-      }
-      const q1 = pts[wrap(j - 1)], q2 = pts[wrap(j + 1)], q0w = pts[wrap(j - 2)], q3w = pts[wrap(j + 2)];
-      return [
-        HTAN_A * (q2[0] - q1[0]) + HTAN_B * (q3w[0] - q0w[0]),
-        HTAN_A * (q2[1] - q1[1]) + HTAN_B * (q3w[1] - q0w[1]),
-        HTAN_A * (q2[2] - q1[2]) + HTAN_B * (q3w[2] - q0w[2]),
-      ];
-    };
-
-    const sideTanAt = (j, t0) => {
-      const q1 = sides[wrap(j - 1)], q2 = sides[wrap(j + 1)];
-      if (isHelix(t0)) {
-        if (j - 2 < 0 && j + 3 <= g - 1) {
-          const p0 = sides[j], pa = sides[j + 1], pb = sides[j + 2], pc = sides[j + 3];
-          return [
-            HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0]),
-            HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1]),
-            HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2]),
-          ];
-        }
-        if (j + 2 > g - 1 && j - 3 >= 0) {
-          const p0 = sides[j], pa = sides[j - 1], pb = sides[j - 2], pc = sides[j - 3];
-          return [
-            -(HT1_A * (pa[0] - p0[0]) + HT1_B * (pb[0] - p0[0]) + HT1_C * (pc[0] - p0[0])),
-            -(HT1_A * (pa[1] - p0[1]) + HT1_B * (pb[1] - p0[1]) + HT1_C * (pc[1] - p0[1])),
-            -(HT1_A * (pa[2] - p0[2]) + HT1_B * (pb[2] - p0[2]) + HT1_C * (pc[2] - p0[2])),
-          ];
-        }
-        const q0w = sides[wrap(j - 2)], q3w = sides[wrap(j + 2)];
-        return [
-          HTAN_A * (q2[0] - q1[0]) + HTAN_B * (q3w[0] - q0w[0]),
-          HTAN_A * (q2[1] - q1[1]) + HTAN_B * (q3w[1] - q0w[1]),
-          HTAN_A * (q2[2] - q1[2]) + HTAN_B * (q3w[2] - q0w[2]),
-        ];
-      }
-      return [0.5 * (q2[0] - q1[0]), 0.5 * (q2[1] - q1[1]), 0.5 * (q2[2] - q1[2])];
-    };
+    const sideTanAt = (j, t0) => isHelix(t0) ? tangentAt(sides, j)
+      : minus(sides[wrap(j + 1)], sides[wrap(j - 1)]).map(v => 0.5 * v);
 
     const halfW = j => (WIDTHS[sec[wrap(j)]] || WIDTHS.C) * widthScale;
     const halfT = j => {
@@ -979,7 +905,7 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
       const tipHW = RICH_ARROW_TIP * widthScale;
 
       const pa = pts[i], pb = pts[iN];
-      const mA = tanAt(i), mB = tanAt(iN);
+      const mA = tangentAt(pts, i), mB = tangentAt(pts, iN);
       const s1 = sides[i];
       let s2 = sides[iN];
       if (inner(s1, s2) < 0) s2 = [-s2[0], -s2[1], -s2[2]];
@@ -1057,19 +983,9 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
         const afterSeam = arrowHead && k > seamIdx;
         const atRim = rimIdx >= 0 && k === rimIdx;
         const pos = hermite(pa, pb, mA, mB, u);
-        const t2 = u * u, t3 = t2 * u;
-        const h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + u, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
-        const nVec = unit([
-          h00 * s1[0] + h10 * nTanA[0] + h01 * s2[0] + h11 * nTanB[0],
-          h00 * s1[1] + h10 * nTanA[1] + h01 * s2[1] + h11 * nTanB[1],
-          h00 * s1[2] + h10 * nTanA[2] + h01 * s2[2] + h11 * nTanB[2],
-        ]);
-        const d00 = 6 * t2 - 6 * u, d10 = 3 * t2 - 4 * u + 1, d01 = -6 * t2 + 6 * u, d11 = 3 * t2 - 2 * u;
-        const tVec = unit([
-          d00 * pa[0] + d10 * mA[0] + d01 * pb[0] + d11 * mB[0],
-          d00 * pa[1] + d10 * mA[1] + d01 * pb[1] + d11 * mB[1],
-          d00 * pa[2] + d10 * mA[2] + d01 * pb[2] + d11 * mB[2],
-        ]);
+        const nVec = unit(hermite(s1, s2, nTanA, nTanB, u));
+        const t2 = u * u, d00 = 6 * t2 - 6 * u, d10 = 3 * t2 - 4 * u + 1, d01 = -6 * t2 + 6 * u, d11 = 3 * t2 - 2 * u;
+        const tVec = unit([0, 1, 2].map(i => d00 * pa[i] + d10 * mA[i] + d01 * pb[i] + d11 * mB[i]));
         const bVec = unit(cross(tVec, nVec));
         const uu = u * u * (3 - 2 * u);
         let hwU = hwA + (hwB - hwA) * uu;
@@ -1102,8 +1018,8 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
         colFar,
         capStart: i === 0,
         capEnd: iN === g - 1,
-        u0: uNodes[i],
-        u1: uNodes[iN],
+        u0: trace[i].u,
+        u1: trace[iN].u,
       });
     }
     chains.push(intervals);
@@ -1386,8 +1302,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
   }
 
   function backdrop(darkLook) {
-    if (interactive) return !darkLook ? 'rgb(255,255,255)' : (mode === 'cartoon' ? 'rgb(43,52,68)' : 'rgb(0,0,0)');
-    for (let el = canvas; el; el = el.parentElement) {
+    for (let el = interactive ? null : canvas; el; el = el.parentElement) {
       const c = getComputedStyle(el).backgroundColor, m = c.match(/[\d.]+/g);
       if (m && (m.length < 4 || +m[3] > 0)) return 'rgb(' + m.slice(0,3).join(',') + ')';
     }
@@ -1611,59 +1526,33 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
   // shadows, white depth-separation tints, and 0.7x gap-filler outlines at lineWidth + 3.0 px.
   function paintPy2dTube(targetCtx, w, h, size, focal, projectCam, dark) {
     const segs = [];
+    // from A to B in camera space (behind the eye: nothing); `more` holds colour, joints and place
+    const add = (A, B, type, more) => {
+      const pA = projectCam(A), pB = projectCam(B);
+      if (pA && pB) segs.push({
+        pA, pB, mx: (A[0] + B[0]) * 0.5, my: (A[1] + B[1]) * 0.5, mz: (A[2] + B[2]) * 0.5,
+        len: len3(B[0] - A[0], B[1] - A[1], B[2] - A[2]), type, isPos: false, mult: TYPE_BASELINES[type],
+        term0: false, term1: false, ...more,
+      });
+    };
+    const atomSegment = i => ({col: rgb(atomColor(i)), group: 1000 + (chainLayout.chainOf[i] ?? 0), u: chainLayout.drawU[i] ?? 0});
     const baseLineWidthPx = PRESET_WIDTH * size;
     const outlineWidthPx = LOOK_DEFAULTS.tube.outlineWidth;
     let jointSeq = 1;
 
     if (hasCartoon()) {
       const ssMode = ssePaletteName();
-      let offset = 0;
-      protein.chains.forEach((chain, chainIdx) => {
-        const m = chain.residues.length;
-        const [u0, u1] = chainURange(chainIdx);
-        const uAt = t => u0 + (u1 - u0) * clamp01(t);
-        const nodes = [], cols = [], clsArr = [], uArr = [];
-        if (chain.head != null) {
-          nodes.push(turn(camera, sketch[chain.head]));
-          clsArr.push('C');
-          cols.push(rgb(residueColor(chainIdx, 0, m, 'C')));
-          uArr.push(uAt(0));
-        }
-        for (let i = 0; i < m; i++) {
-          const cls = codes ? cartoonClass(codes[offset + i]) : 'C';
-          nodes.push(turn(camera, sketch[chain.residues[i].ca]));
-          clsArr.push(cls);
-          cols.push(rgb(residueColor(chainIdx, i, m, cls)));
-          uArr.push(uAt(m > 1 ? i / (m - 1) : 0.5));
-        }
-        offset += m;
-        if (chain.tail != null) {
-          nodes.push(turn(camera, sketch[chain.tail]));
-          clsArr.push('C');
-          cols.push(rgb(residueColor(chainIdx, m - 1, m, 'C')));
-          uArr.push(uAt(1));
-        }
-        const joints = nodes.map(() => jointSeq++);
+      protein.chains.forEach((_, chainIdx) => {
+        const trace = chainTrace(protein, chainIdx, codes, residueColor, chainURange(chainIdx));
+        const nodes = trace.map(n => turn(camera, sketch[n.atom])), joint0 = jointSeq;
+        jointSeq += nodes.length;
         for (let i = 0; i + 1 < nodes.length; i++) {
-          const A = nodes[i], B = nodes[i + 1];
-          const pA = projectCam(A), pB = projectCam(B);
-          if (!pA || !pB) continue;
-          let segCol = cols[i];
-          if (ssMode) {
-            const t0 = clsArr[i], t1 = clsArr[i + 1];
-            const ssCls = t0 === t1 ? t0 : ((isHelix(t0) && isHelix(t1)) ? t0 : (isHelix(t0) ? t0 : isHelix(t1) ? t1 : 'C'));
-            segCol = rgb(cartoonColor(ssCls, ssMode));
-          }
-          const len = len3(B[0] - A[0], B[1] - A[1], B[2] - A[2]);
-          segs.push({
-            pA, pB,
-            mx: (A[0] + B[0]) * 0.5, my: (A[1] + B[1]) * 0.5, mz: (A[2] + B[2]) * 0.5,
-            len, type: 'P', isPos: false, mult: TYPE_BASELINES.P,
-            col: segCol,
-            j0: joints[i], j1: joints[i + 1],
-            term0: i === 0, term1: i + 1 === nodes.length - 1,
-            group: chainIdx,
-            u: (uArr[i] + uArr[i + 1]) * 0.5,
+          const t0 = trace[i].cls, t1 = trace[i + 1].cls;
+          const cls = t0 === t1 || isHelix(t0) ? t0 : isHelix(t1) ? t1 : 'C';
+          add(nodes[i], nodes[i + 1], 'P', {
+            col: rgb(ssMode ? cartoonColor(cls, ssMode) : trace[i].color),
+            j0: joint0 + i, j1: joint0 + i + 1, term0: i === 0, term1: i + 2 === nodes.length,
+            group: chainIdx, u: (trace[i].u + trace[i + 1].u) * 0.5,
           });
         }
       });
@@ -1679,57 +1568,19 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
       deg[i]++; deg[j]++;
       const A = turn(camera, sketch[i]), B = turn(camera, sketch[j]);
       const M = [(A[0] + B[0]) * 0.5, (A[1] + B[1]) * 0.5, (A[2] + B[2]) * 0.5];
-      const pA = projectCam(A), pM = projectCam(M), pB = projectCam(B);
-      if (!pA || !pM || !pB) continue;
-      const jm = jointSeq++;
-      const halfLen = len3(B[0] - A[0], B[1] - A[1], B[2] - A[2]) * 0.5;
-      const grp = 1000 + (chainLayout.chainOf[i] ?? 0);
-      segs.push({
-        pA, pB: pM,
-        mx: (A[0] + M[0]) * 0.5, my: (A[1] + M[1]) * 0.5, mz: (A[2] + M[2]) * 0.5,
-        len: halfLen, type: 'L', isPos: false, mult: TYPE_BASELINES.L,
-        col: rgb(atomColor(i)),
-        j0: getJoint(i), j1: jm, term0: false, term1: false,
-        group: grp, u: chainLayout.drawU[i] ?? 0,
-      });
-      segs.push({
-        pA: pM, pB,
-        mx: (M[0] + B[0]) * 0.5, my: (M[1] + B[1]) * 0.5, mz: (M[2] + B[2]) * 0.5,
-        len: halfLen, type: 'L', isPos: false, mult: TYPE_BASELINES.L,
-        col: rgb(atomColor(j)),
-        j0: jm, j1: getJoint(j), term0: false, term1: false,
-        group: grp, u: chainLayout.drawU[j] ?? 0,
-      });
+      const jm = jointSeq++, {group} = atomSegment(i);
+      add(A, M, 'L', {...atomSegment(i), j0: getJoint(i), j1: jm});
+      add(M, B, 'L', {...atomSegment(j), group, j0: jm, j1: getJoint(j)});
     }
     for (const [p, q, i] of outside) {
       if (!shown(i)) continue;
       deg[i]++;
-      const A = turn(camera, p), B = turn(camera, q);
-      const pA = projectCam(A), pB = projectCam(B);
-      if (!pA || !pB) continue;
-      segs.push({
-        pA, pB,
-        mx: (A[0] + B[0]) * 0.5, my: (A[1] + B[1]) * 0.5, mz: (A[2] + B[2]) * 0.5,
-        len: len3(B[0] - A[0], B[1] - A[1], B[2] - A[2]),
-        type: 'L', isPos: false, mult: TYPE_BASELINES.L,
-        col: rgb(atomColor(i)),
-        j0: jointSeq++, j1: jointSeq++, term0: true, term1: true,
-        group: 1000 + (chainLayout.chainOf[i] ?? 0), u: chainLayout.drawU[i] ?? 0,
-      });
+      add(turn(camera, p), turn(camera, q), 'L', {...atomSegment(i), j0: jointSeq++, j1: jointSeq++, term0: true, term1: true});
     }
     for (let i = 0; i < elements.length; i++) {
       if (!shown(i) || deg[i] > 0) continue;
       const A = turn(camera, sketch[i]);
-      const pA = projectCam(A);
-      if (!pA) continue;
-      segs.push({
-        pA, pB: pA,
-        mx: A[0], my: A[1], mz: A[2],
-        len: 0, type: 'L', isPos: true, mult: 0.5,
-        col: rgb(atomColor(i)),
-        j0: 0, j1: 0, term0: true, term1: true,
-        group: 1000 + (chainLayout.chainOf[i] ?? 0), u: chainLayout.drawU[i] ?? 0,
-      });
+      add(A, A, 'L', {...atomSegment(i), isPos: true, mult: 0.5, j0: 0, j1: 0, term0: true, term1: true});
     }
 
     const order = Array.from({length: segs.length}, (_, i) => i).sort((a, b) => segs[a].mz - segs[b].mz);
@@ -1775,28 +1626,23 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
 
       const hasWash = !anim || (washFront > 0 && s.u <= washFront);
       if (!anim) {
+        const disc = (x, y, r, style) => {
+          targetCtx.fillStyle = style;
+          targetCtx.beginPath(); targetCtx.arc(x, y, r, 0, Math.PI * 2); targetCtx.fill();
+        };
+        const line = (width, cap, style) => {
+          targetCtx.strokeStyle = style; targetCtx.lineWidth = width; targetCtx.lineCap = cap;
+          targetCtx.beginPath(); targetCtx.moveTo(x1, y1); targetCtx.lineTo(x2, y2); targetCtx.stroke();
+        };
+        const round = (term, j) => term || (j && (jointDeg.get(j) === 1 || jointMin.get(j) === s.rank));
         if (s.isPos) {
-          targetCtx.fillStyle = outCss;
-          targetCtx.beginPath(); targetCtx.arc(x1, y1, totalOutW * 0.5, 0, Math.PI * 2); targetCtx.fill();
-          targetCtx.fillStyle = fillCss;
-          targetCtx.beginPath(); targetCtx.arc(x1, y1, lw * 0.5, 0, Math.PI * 2); targetCtx.fill();
+          disc(x1, y1, totalOutW * 0.5, outCss);
+          disc(x1, y1, lw * 0.5, fillCss);
         } else {
-          targetCtx.strokeStyle = outCss;
-          targetCtx.lineWidth = totalOutW;
-          targetCtx.lineCap = 'butt';
-          targetCtx.beginPath(); targetCtx.moveTo(x1, y1); targetCtx.lineTo(x2, y2); targetCtx.stroke();
-          const round0 = s.term0 || (s.j0 && (jointDeg.get(s.j0) === 1 || jointMin.get(s.j0) === s.rank));
-          const round1 = s.term1 || (s.j1 && (jointDeg.get(s.j1) === 1 || jointMin.get(s.j1) === s.rank));
-          if (round0 || round1) {
-            targetCtx.fillStyle = outCss;
-            const outR = totalOutW * 0.5;
-            if (round0) { targetCtx.beginPath(); targetCtx.arc(x1, y1, outR, 0, Math.PI * 2); targetCtx.fill(); }
-            if (round1) { targetCtx.beginPath(); targetCtx.arc(x2, y2, outR, 0, Math.PI * 2); targetCtx.fill(); }
-          }
-          targetCtx.strokeStyle = fillCss;
-          targetCtx.lineWidth = lw;
-          targetCtx.lineCap = 'round';
-          targetCtx.beginPath(); targetCtx.moveTo(x1, y1); targetCtx.lineTo(x2, y2); targetCtx.stroke();
+          line(totalOutW, 'butt', outCss);
+          if (round(s.term0, s.j0)) disc(x1, y1, totalOutW * 0.5, outCss);
+          if (round(s.term1, s.j1)) disc(x2, y2, totalOutW * 0.5, outCss);
+          line(lw, 'round', fillCss);
         }
       } else {
         if (hasWash) {
@@ -2021,6 +1867,13 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     const sketching = Boolean(anim && anim.sketch > 0);
     const sketchCss = dark ? SKETCH_ON_BLACK : SKETCH_ON_WHITE;
 
+    // the closed outline through points, added to the current path
+    const outline = points => {
+      pCtx.moveTo(points[0][0], points[0][1]);
+      for (let i = 1; i < points.length; i++) pCtx.lineTo(points[i][0], points[i][1]);
+      pCtx.closePath();
+    };
+
     // Optional watercolour bleed during hand-drawn Draw animation (src/cartoon/paint2d.js L475-496).
     if (anim && animWash > 0) {
       pCtx.save();
@@ -2031,10 +1884,8 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
         if (g.kind === 'rib' && g.Lp.length >= 2) {
           pCtx.fillStyle = css(g.c);
           pCtx.beginPath();
-          pCtx.moveTo(g.Lp[0][0], g.Lp[0][1]);
-          for (let s = 1; s < g.Lp.length; s++) pCtx.lineTo(g.Lp[s][0], g.Lp[s][1]);
-          for (let s = g.Rp.length - 1; s >= 0; s--) pCtx.lineTo(g.Rp[s][0], g.Rp[s][1]);
-          pCtx.closePath(); pCtx.fill();
+          outline([...g.Lp, ...g.Rp.slice().reverse()]);
+          pCtx.fill();
         }
       }
       pCtx.restore();
@@ -2064,16 +1915,13 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
       return base;
     };
 
-    const fillQuad = (a0x, a0y, a1x, a1y, b1x, b1y, b0x, b0y, style) => {
-      pCtx.fillStyle = style;
-      pCtx.strokeStyle = style;
+    // a filled outline, its own colour stroked over the seams with its neighbours
+    const fillSeamless = (style, points) => {
+      pCtx.fillStyle = pCtx.strokeStyle = style;
       pCtx.lineWidth = 1;
+      pCtx.lineJoin = 'round';
       pCtx.beginPath();
-      pCtx.moveTo(a0x, a0y);
-      pCtx.lineTo(a1x, a1y);
-      pCtx.lineTo(b1x, b1y);
-      pCtx.lineTo(b0x, b0y);
-      pCtx.closePath();
+      outline(points);
       pCtx.fill();
       pCtx.stroke();
     };
@@ -2103,6 +1951,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
         const {Lp, Lm, Rp, Rm} = g;
         const ns = Lp.length;
         const nSub = Math.max(1, ns - 1);
+        const endOf = k => [Lp[k], Lm[k], Rm[k], Rp[k]];
         let bAvg = 0, nAvg = 0, kAvg = 0, lbAvg = 0, tAvg = 0;
         let nMax = -2, nMin = 2, bMax = -2, bMin = 2;
         for (let s = 0; s < ns; s++) {
@@ -2144,17 +1993,8 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
           pCtx.lineCap = 'butt';
           pCtx.lineJoin = 'round';
           pCtx.beginPath();
-          if (g.capStart) {
-            pCtx.moveTo(Lp[0][0], Lp[0][1]); pCtx.lineTo(Lm[0][0], Lm[0][1]);
-            pCtx.lineTo(Rm[0][0], Rm[0][1]); pCtx.lineTo(Rp[0][0], Rp[0][1]);
-            pCtx.closePath();
-          }
-          if (g.capEnd) {
-            const e = ns - 1;
-            pCtx.moveTo(Lp[e][0], Lp[e][1]); pCtx.lineTo(Lm[e][0], Lm[e][1]);
-            pCtx.lineTo(Rm[e][0], Rm[e][1]); pCtx.lineTo(Rp[e][0], Rp[e][1]);
-            pCtx.closePath();
-          }
+          if (g.capStart) outline(endOf(0));
+          if (g.capEnd) outline(endOf(ns - 1));
           pCtx.stroke();
         }
 
@@ -2162,27 +2002,30 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
         const showCapStart = !flatSlab && g.capStart && g.oT[0] < CULL_EPS;
         const showCapEnd = !flatSlab && g.capEnd && g.oT[ns - 1] > -CULL_EPS;
 
-        const quad = (a, b, c2, d) => {
-          pCtx.beginPath();
-          pCtx.moveTo(a[0], a[1]); pCtx.lineTo(b[0], b[1]);
-          pCtx.lineTo(c2[0], c2[1]); pCtx.lineTo(d[0], d[1]);
-          pCtx.closePath(); pCtx.fill();
-        };
-        if (!flatSlab && Math.abs(g.oT[0]) > 0.85) { pCtx.fillStyle = capCol; quad(Lp[0], Lm[0], Rm[0], Rp[0]); }
-        if (!flatSlab && Math.abs(g.oT[ns - 1]) > 0.85) { pCtx.fillStyle = capCol; quad(Lp[ns - 1], Lm[ns - 1], Rm[ns - 1], Rp[ns - 1]); }
+        const paintCap = k => { pCtx.fillStyle = capCol; pCtx.beginPath(); outline(endOf(k)); pCtx.fill(); };
+        for (const k of [0, ns - 1]) if (!flatSlab && Math.abs(g.oT[k]) > 0.85) paintCap(k);
 
-        const pathStrip = (A, B, colCss) => {
-          pCtx.fillStyle = colCss;
-          pCtx.strokeStyle = colCss;
-          pCtx.lineWidth = 1;
-          pCtx.lineJoin = 'round';
-          pCtx.beginPath();
-          pCtx.moveTo(A[0][0], A[0][1]);
-          for (let s = 1; s < ns; s++) pCtx.lineTo(A[s][0], A[s][1]);
-          for (let s = ns - 1; s >= 0; s--) pCtx.lineTo(B[s][0], B[s][1]);
-          pCtx.closePath();
-          pCtx.fill();
-          pCtx.stroke();
+        // The strip between rails A and B: one colour, or with a gradient per step where its tone changes.
+        const strip = (A, B, color, tone) => fillSeamless(py2dShade(color, 1, ...tone, paperRGB), [...A, ...B.slice().reverse()]);
+        const gradedStrip = (A, B, color, toneAt, skip) => {
+          let next = toneAt(0);
+          for (let s = 0; s + 1 < ns; s++) {
+            const [t0, l0] = next;
+            next = toneAt(s + 1);
+            if (skip && skip(s)) continue;
+            const [t1, l1] = next;
+            let style = null;
+            if (Math.abs(t0 * l0 - t1 * l1) * 255 > 3) {
+              const x0 = (A[s][0] + B[s][0]) * 0.5, y0 = (A[s][1] + B[s][1]) * 0.5;
+              const x1 = (A[s + 1][0] + B[s + 1][0]) * 0.5, y1 = (A[s + 1][1] + B[s + 1][1]) * 0.5;
+              if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) >= 1) {
+                style = pCtx.createLinearGradient(x0, y0, x1, y1);
+                style.addColorStop(0, py2dShade(color, 1, t0, l0, paperRGB));
+                style.addColorStop(1, py2dShade(color, 1, t1, l1, paperRGB));
+              }
+            }
+            fillSeamless(style ?? py2dShade(color, 1, (t0 + t1) * 0.5, (l0 + l1) * 0.5, paperRGB), [A[s], A[s + 1], B[s + 1], B[s]]);
+          }
         };
 
         const paintFace = isTop => {
@@ -2202,30 +2045,12 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
               soft(LIGHT_AMB * (1 - INNER_SHADE * Math.max(0, iMul))),
               soft(1 + INNER_SHADE * Math.max(0, -iMul)) + LIGHT_HI * hiGain,
             );
-            pathStrip(A, B, py2dShade(fc, 1, tv, lv, paperRGB));
-            return;
-          }
-
-          let prevT = faceTone(g.oB[0], isTop);
-          let prevL = faceLum(g.oLb[0], g.oK[0], isTop, isTop ? g.oB[0] : -g.oB[0], g.oT[0], iMul);
-          for (let s = 0; s + 1 < ns; s++) {
-            const t0v = prevT, l0v = prevL;
-            const t1v = faceTone(g.oB[s + 1], isTop);
-            const l1v = faceLum(g.oLb[s + 1], g.oK[s + 1], isTop, isTop ? g.oB[s + 1] : -g.oB[s + 1], g.oT[s + 1], iMul);
-            prevT = t1v; prevL = l1v;
-            let st = null;
-            if (Math.abs(t0v * l0v - t1v * l1v) * 255 > 3) {
-              const x0 = (A[s][0] + B[s][0]) * 0.5, y0 = (A[s][1] + B[s][1]) * 0.5;
-              const x1 = (A[s + 1][0] + B[s + 1][0]) * 0.5, y1 = (A[s + 1][1] + B[s + 1][1]) * 0.5;
-              if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) >= 1) {
-                const gr = pCtx.createLinearGradient(x0, y0, x1, y1);
-                gr.addColorStop(0, py2dShade(fc, 1, t0v, l0v, paperRGB));
-                gr.addColorStop(1, py2dShade(fc, 1, t1v, l1v, paperRGB));
-                st = gr;
-              }
-            }
-            st ??= py2dShade(fc, 1, (t0v + t1v) * 0.5, (l0v + l1v) * 0.5, paperRGB);
-            fillQuad(A[s][0], A[s][1], A[s + 1][0], A[s + 1][1], B[s + 1][0], B[s + 1][1], B[s][0], B[s][1], st);
+            strip(A, B, fc, [tv, lv]);
+          } else {
+            gradedStrip(A, B, fc, s => [
+              faceTone(g.oB[s], isTop),
+              faceLum(g.oLb[s], g.oK[s], isTop, isTop ? g.oB[s] : -g.oB[s], g.oT[s], iMul),
+            ]);
           }
         };
 
@@ -2233,38 +2058,15 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
           const gc = rich && g.ss === 'E' ? SHEET_EDGE_RGB : g.c;
           const isPos = outward > 0;
           if (cel) {
-            let lnA = 0, nA = 0, tA = 0;
-            for (let s = 0; s < ns; s++) { lnA += g.oLn[s]; nA += g.oN[s]; tA += g.oT[s]; }
-            lnA /= ns; nA /= ns; tA /= ns;
-            const lv = quantize(faceLum(lnA, 0, isPos, isPos ? nA : -nA, tA), soft(LIGHT_AMB), soft(1) + LIGHT_HI * hiGain);
-            pathStrip(A, B, py2dShade(gc, 1, edgeTone, lv, paperRGB));
-            return;
-          }
-          let prevL = faceLum(g.oLn[0], 0, isPos, isPos ? g.oN[0] : -g.oN[0], g.oT[0]);
-          for (let s = 0; s + 1 < ns; s++) {
-            const l0v = prevL;
-            const l1v = faceLum(g.oLn[s + 1], 0, isPos, isPos ? g.oN[s + 1] : -g.oN[s + 1], g.oT[s + 1]);
-            prevL = l1v;
-            if (cullWind) {
-              const ax = A[s][0], ay = A[s][1], bx2 = A[s + 1][0], by2 = A[s + 1][1];
-              const cx2 = B[s + 1][0], cy2 = B[s + 1][1], dx2 = B[s][0], dy2 = B[s][1];
-              const t1 = (bx2 - ax) * (cy2 - ay) - (cx2 - ax) * (by2 - ay);
-              const t2 = (cx2 - ax) * (dy2 - ay) - (dx2 - ax) * (cy2 - ay);
-              if (t1 * outward >= 0 && t2 * outward >= 0) continue;
-            }
-            let st = null;
-            if (Math.abs(l0v - l1v) * edgeTone * 255 > 3) {
-              const x0 = (A[s][0] + B[s][0]) * 0.5, y0 = (A[s][1] + B[s][1]) * 0.5;
-              const x1 = (A[s + 1][0] + B[s + 1][0]) * 0.5, y1 = (A[s + 1][1] + B[s + 1][1]) * 0.5;
-              if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) >= 1) {
-                const gr = pCtx.createLinearGradient(x0, y0, x1, y1);
-                gr.addColorStop(0, py2dShade(gc, 1, edgeTone, l0v, paperRGB));
-                gr.addColorStop(1, py2dShade(gc, 1, edgeTone, l1v, paperRGB));
-                st = gr;
-              }
-            }
-            st ??= py2dShade(gc, 1, edgeTone, (l0v + l1v) * 0.5, paperRGB);
-            fillQuad(A[s][0], A[s][1], A[s + 1][0], A[s + 1][1], B[s + 1][0], B[s + 1][1], B[s][0], B[s][1], st);
+            const mean = values => values.reduce((sum, v) => sum + v, 0) / ns;
+            const nA = mean(g.oN);
+            const lv = quantize(faceLum(mean(g.oLn), 0, isPos, isPos ? nA : -nA, mean(g.oT)), soft(LIGHT_AMB), soft(1) + LIGHT_HI * hiGain);
+            strip(A, B, gc, [edgeTone, lv]);
+          } else {
+            // an arrowhead's sides show only where they face the viewer
+            const facing = (p, q, r) => ((q[0] - p[0]) * (r[1] - p[1]) - (r[0] - p[0]) * (q[1] - p[1])) * outward < 0;
+            gradedStrip(A, B, gc, s => [edgeTone, faceLum(g.oLn[s], 0, isPos, isPos ? g.oN[s] : -g.oN[s], g.oT[s])],
+              cullWind && (s => !facing(A[s], A[s + 1], B[s + 1]) && !facing(A[s], B[s + 1], B[s])));
           }
         };
 
@@ -2274,8 +2076,8 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
         const windSides = g.arrow && !flatSlab;
         if (showL || windSides) surfaces.push([nAvg, () => paintSide(Lp, Lm, 1, windSides)]);
         if (showR || windSides) surfaces.push([-nAvg, () => paintSide(Rp, Rm, -1, windSides)]);
-        if (showCapStart) surfaces.push([-g.oT[0], () => { pCtx.fillStyle = capCol; quad(Lp[0], Lm[0], Rm[0], Rp[0]); }]);
-        if (showCapEnd) surfaces.push([g.oT[ns - 1], () => { pCtx.fillStyle = capCol; quad(Lp[ns - 1], Lm[ns - 1], Rm[ns - 1], Rp[ns - 1]); }]);
+        if (showCapStart) surfaces.push([-g.oT[0], () => paintCap(0)]);
+        if (showCapEnd) surfaces.push([g.oT[ns - 1], () => paintCap(ns - 1)]);
         surfaces.sort((s1, s2) => s1[0] - s2[0]);
         for (const s of surfaces) s[1]();
       }
