@@ -955,20 +955,22 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   let offsetSum = 0;
   for (let i = 0; i < n; i++) offsetSum += model.perElement.offset[z[i]];
 
-  // the rows' width K and everything sized by it: the rows, up to n K / 2 pairs, and per layer from 1
-  // (0 without its tables) the pairs' filters (TAB) and scores (S)
-  let K = 0, KV = 0, R = null, groups = null;
-  let most = 0;      // the most neighbours of an atom yet
+  // the rows of width K, and room for np pairs and per layer from 1 (0 without its tables) their
+  // filters (TAB) and scores (S)
+  let K = 0, KV = 0, np = 0, R = null, groups = null;
+  let most = 0, count = 0;      // the most neighbours of an atom yet, and the pairs when last counted
   const rowWidth = (m, headroom) =>
     Math.min(Math.max(ROW_MULTIPLE, Math.ceil((Math.max(m, 1) * headroom) / ROW_MULTIPLE) * ROW_MULTIPLE),
       Math.max(ROW_MULTIPLE, Math.ceil((n - 1) / ROW_MULTIPLE) * ROW_MULTIPLE));
-  const sizeRows = async (m, headroom = ROW_HEADROOM) => {
+  const sizeRows = async (m, pairCount, headroom = ROW_HEADROOM) => {
     most = Math.max(most, m);
+    count = pairCount || count;
     K = rowWidth(m, headroom);
     KV = Math.min(Math.max(ROW_MULTIPLE, Math.ceil(Math.max(n - 1, 1) / ROW_MULTIPLE) * ROW_MULTIPLE),
       Math.max(K + 32, Math.ceil((K * 1.9) / ROW_MULTIPLE) * ROW_MULTIPLE));
     for (const b of Object.values(R ?? {}).flat()) if (b) { b.destroy(); B.splice(B.indexOf(b), 1); }
-    const np = (n * K) / 2, perPair = (floats) => keep(zeros(device, np * floats));
+    np = Math.min((n * K) / 2, 64 * Math.ceil((count * headroom) / 64 + 1));
+    const perPair = (floats) => keep(zeros(device, np * floats));
     if (4 * np * half * 2 * F > device.limits.maxStorageBufferBindingSize) throw Error('Too many atom pairs for this GPU\'s buffers.');
     R = {
       IDX: keep(zeros(device, 2 * n * (K + 1))), IDX_V: keep(zeros(device, n * (KV + 1))), PL: keep(zeros(device, 2 * (np + 1))),
@@ -998,7 +1000,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const grid = (t, items = n) => { const w = Math.ceil(items / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
   function makeGroups() {
     const { IDX, IDX_V, PL, GP, GD, FP, Y, SG, GC, TAB, S } = R;
-    const atoms = grid(64), quads = grid(4), pairwise = (t) => grid(t, (n * K) / 2);
+    const atoms = grid(64), quads = grid(4), pairwise = (t) => grid(t, np);
     const attnF = (li, X, EV) => [
       run('pairFwd' + Q, [null, layers[li].attn, PL, GP, X, EV, TAB[li], S[li]], pairwise(Q)),
       run('rowFwd', [per[li].U, IDX, GP, Y, X, S[li], per[li].O]),
@@ -1051,7 +1053,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       run('cellScatter', [cell.U, buf.POS, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S], atoms),
     ];
     const sorted = cell && [cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S];
-    const network = [run('pairStarts', [per[0].U, IDX, PL], one),
+    const network = [run('pairStarts', [per[0].U, IDX, PL, buf.ST], one),
       own('pairs', [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, PL, GP, GD, Y], grid(64, n * K)), ...f, ...l, ...b,
       own('assemble', [per[0].U, IDX, FP, pbc && GP, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST], atoms, [buf.VIR])];
     const rowPass = cell ? [
@@ -1079,10 +1081,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   };
 
   const FAULT_SAME = 'Two atoms occupy the same position.';
-  // the most neighbours of an atom (the rows' first width), by a grid of cells at least the cutoff
-  // wide. A free system goes in a box that keeps its images out of reach.
-  function mostNeighbours(x) {
-    const count = new Int32Array(n);
+  // the most neighbours of an atom and the pairs (the rows' first size), by a grid of cells at least
+  // the cutoff wide. A free system goes in a box that keeps its images out of reach.
+  function countNeighbours(x) {
+    const of = new Int32Array(n);
     const rc = model.rc, rc2 = rc * rc, lo = [0, 0, 0];
     let box = pbc;
     if (!pbc) {
@@ -1115,10 +1117,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           const ex = dx - fa * a0 - fb * b0 - fc * c0, ey = dy - fa * a1 - fb * b1 - fc * c1, ez = dz - fa * a2 - fb * b2 - fc * c2;
           const d2 = ex * ex + ey * ey + ez * ez;
           if (d2 < 1e-8) throw Error(FAULT_SAME);
-          if (d2 < rc2) { count[i]++; count[j]++; }
+          if (d2 < rc2) { of[i]++; of[j]++; }
         }
       }
-    return count.reduce((m, v) => Math.max(m, v), 0);
+    return [of.reduce((m, v) => Math.max(m, v), 0), of.reduce((s, v) => s + v, 0) / 2];
   }
   // the GPU long range's charges, ratios and their cotangents (checks)
   function lrInfo(ho, lro, qa) {
@@ -1222,7 +1224,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const t = [performance.now()];
       const x = Float64Array.from(positions);
       // the first evaluation: rows here size K (and find atoms at one position)
-      if (!R) await sizeRows(mostNeighbours(x));
+      if (!R) await sizeRows(...countNeighbours(x));
       if (debug) { if (perm) applyOrder(null); }
       else if (!perm && n >= 64) applyOrder(mortonOrder(x));
       if (pbc) write(buf.PBCS, packPbcState(pbc, { scaleMin: minCellScale }));
@@ -1244,7 +1246,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const st0 = st[0], st1 = st[1];
         most = Math.max(most, st0);
         if (st1 & 1) { feRead.unmap(); throw Error(FAULT_SAME); }
-        if (st1 & 2) { feRead.unmap(); await sizeRows(st0); continue; }
+        if (st1 & 2) { feRead.unmap(); await sizeRows(st0, 64 * (st1 >>> 8)); continue; }
         const fe = new Float32Array(mapped, 0, 4 * n);
         energy = offsetSum;
         for (let i = 0; i < n; i++) {
@@ -1299,9 +1301,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const ready = Promise.all([model.needPipes([keepName, ...kernels, ...(cell ? ['cellBoundVerlet', 'rowsCellVerlet'] : [])]),
         field.needPipes(['pruneVerlet', ...(cell ? [] : ['rowsVerlet']), ...(velocities ? ['mdA', 'mdB'] : [])])]);
       const x0 = Float64Array.from(settings.x);
-      if (!R) await sizeRows(mostNeighbours(x0));
-      if (options.mdRows) await sizeRows(options.mdRows, 1);
-      else if (K < rowWidth(most, MD_HEADROOM)) await sizeRows(most, MD_HEADROOM);
+      if (!R) await sizeRows(...countNeighbours(x0));
+      if (options.mdRows) await sizeRows(options.mdRows, count, 1);
+      else if (K < rowWidth(most, MD_HEADROOM)) await sizeRows(most, count, MD_HEADROOM);
       if (n >= 64) applyOrder(mortonOrder(x0));
       const c = pbc ? [0, 0, 0] : centroid(x0);
       putPositions(x0, c);
@@ -1400,7 +1402,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           if (fault.bits & 1) throw Error(FAULT_SAME);
           if ((fault.bits & 6) === 4) throw Error(FAULT_NAN);   // with a row cut short (2), of no meaning
           if (++widened > 16) throw Error('The neighbour rows keep outgrowing their width.');
-          await sizeRows(fault.most, MD_HEADROOM);
+          await sizeRows(fault.most, 64 * (fault.bits >>> 8), MD_HEADROOM);
           write(buf.ST, new Uint32Array([0, 0]));
           write(buf.ST, new Uint32Array([1]), 16);
           next = fault.step;

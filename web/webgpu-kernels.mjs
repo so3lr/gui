@@ -1811,11 +1811,13 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
-// where each row's pairs start (a prefix sum by one workgroup): IDX's last part, PL[0]
+// where each row's pairs start (a prefix sum by one workgroup): IDX's last part, PL[0]. More pairs
+// than there is room for: ST[1] |= 2 and their number / 64 above its low byte
 export function pairStartsWGSL() {
   return 'enable subgroups;\n' + GEOM_HEAD + /* wgsl */ `
 @group(0) @binding(1) var<storage, read_write> IDX: array<i32>;
 @group(0) @binding(2) var<storage, read_write> PL: array<vec2u>;
+@group(0) @binding(3) var<storage, read_write> ST: array<atomic<u32>, 8>;
 var<workgroup> w_s: array<i32, 8>;
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) t: u32) {
@@ -1828,7 +1830,10 @@ fn main(@builtin(local_invocation_index) t: u32) {
   workgroupBarrier();
   for (var g = 0u; g < (t >> 5u); g++) { o += w_s[g]; }
   for (var i = lo; i < hi; i++) { let below = IDX[first + i]; IDX[first + i] = o - below; o += IDX[cnt + i] - below; }
-  if (t == 255u) { PL[0] = vec2u(u32(o), n); }
+  if (t == 255u) {
+    let np = u32(o); let room = arrayLength(&PL) - 1u; PL[0] = vec2u(min(np, room), n);
+    if (np > room) { atomicOr(&ST[1], 2u | ((np / 64u + 1u) << 8u)); }
+  }
 }
 `;
 }
