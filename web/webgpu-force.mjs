@@ -10,14 +10,14 @@
 //
 // The weights file is the CPU kernels' (browser-engine/export_weights.py); the tables the model
 // needs are made from it when it loads: the radial filters' (on the GPU) and the long range's
-// electrostatic pair function (here, float64). Free space only, as the other browser engines.
+// electrostatic pair function (here, float64).
 import {
   attn0BwdWGSL, attn0FwdWGSL, attn0PairBwdWGSL, attn0PairFwdWGSL, attnBwdWGSL, pairTablesWGSL, attnFwdLoWGSL, attnFwdWGSL, attnOffsets,
   headsBwdWGSL, headsFwdWGSL, postBwd2x4WGSL, postBwd4x8WGSL, postFwd2x4WGSL, postFwd4x8WGSL, harmonicsWGSL,
   lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
   packPolyWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL, rowsCellWGSL,
-  cellBoundWGSL, cellBoundVerletWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL,
-  rowsVerletWGSL, rowsCellVerletWGSL, pruneVerletWGSL, slotsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
+  cellBoundWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL,
+  pruneVerletWGSL, slotsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
 
 // the radial filters' tables: 512 intervals (about 0.01 Å), stored as per-interval cubic polynomials
@@ -472,8 +472,8 @@ async function buildModel(key) {
   };
   const geomSpecs = {
     rows: () => rowsWGSL(gc), rowsCell: () => rowsCellWGSL(gc),
-    rowsVerlet: () => rowsVerletWGSL(gc), rowsCellVerlet: () => rowsCellVerletWGSL(gc), pruneVerlet: () => pruneVerletWGSL(gc),
-    cellBound: () => cellBoundWGSL(), cellBoundVerlet: () => cellBoundVerletWGSL(),
+    rowsVerlet: () => rowsWGSL(gc, true), rowsCellVerlet: () => rowsCellWGSL(gc, true), pruneVerlet: () => pruneVerletWGSL(gc),
+    cellBound: () => cellBoundWGSL(), cellBoundVerlet: () => cellBoundWGSL(true),
     cellCount: () => cellCountWGSL(), cellScan: () => cellScanWGSL(), cellScatter: () => cellScatterWGSL(),
     slots: () => slotsWGSL(gc), assemble: () => assembleWGSL(), mdA: () => mdWGSL('A', VERLET_SKIN), mdB: () => mdWGSL('B', VERLET_SKIN),
     lbfgsCheck: () => lbfgsWGSL('check', VERLET_SKIN), lbfgsStep: () => lbfgsWGSL('step', VERLET_SKIN),
@@ -1035,7 +1035,7 @@ async function getPbcBundle(model, pbc, minCellScale = 1) {
   const pbcPending = new Map();
   const pbcSpecs = {
     lrSg4: () => lrSg4WGSL(lc),
-    rows: () => rowsWGSL(gc), rowsVerlet: () => rowsVerletWGSL(gc),
+    rows: () => rowsWGSL(gc), rowsVerlet: () => rowsWGSL(gc, true),
     pruneVerlet: () => pruneVerletWGSL(gc), slots: () => slotsWGSL(gc),
     assemble: () => assembleWGSL(true),
     mdA: () => mdWGSL('A', VERLET_SKIN, true), mdB: () => mdWGSL('B', VERLET_SKIN, true),
@@ -1380,8 +1380,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       f, b, all: [...f, ...l, ...b], gpu: [...rowPass, ...network],
       get mdGpu() {
         return mdGpu ??= [
-          ...(cell ? [...intoCells(run('cellBoundVerlet', [cell.U, buf.POS, cell.META, cell.CNT, buf.ST], one)), run('rowsCellVerlet', [buf.VU, ...sorted, buf.POS_REF, buf.XL_REF, IDX_V], atoms)]
-            : [own('rowsVerlet', [buf.VU, buf.POS, buf.XL, buf.POS_REF, buf.XL_REF, IDX_V, buf.ST], atoms)]),
+          ...(cell ? [...intoCells(run('cellBoundVerlet', [cell.U, buf.POS, cell.META, cell.CNT, buf.ST], one)), run('rowsCellVerlet', [buf.VU, ...sorted, IDX_V, buf.POS_REF, buf.XL_REF], atoms)]
+            : [own('rowsVerlet', [buf.VU, buf.POS, buf.XL, IDX_V, buf.ST, buf.POS_REF, buf.XL_REF], atoms)]),
           own('pruneVerlet', [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST], atoms), ...network,
         ];
       },

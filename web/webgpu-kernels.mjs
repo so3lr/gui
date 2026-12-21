@@ -3140,24 +3140,53 @@ struct Dims { n: u32, k: u32, lr: f32, l0: f32 }
 fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }
 `;
 
-// the rows (IDX nbr | rev | cnt, as the attention kernels read them): every atom within the cutoff,
-// ascending, one thread per atom over all atoms in tiles of 64
-export function rowsWGSL(c) {
-  return GEOM_HEAD + PBC_MIC(c.pbc, 5) + /* wgsl */ `
-const RC2: f32 = ${fl(c.rc * c.rc)};
+// The rows (IDX nbr | rev | cnt, as the attention kernels read them): every atom within the cutoff,
+// ascending. verlet: the wider rows (cutoff + skin) that MD and relaxation prune theirs from
+// (IDX [N KV] | cnt, -1 for a row longer than KV), made again only when ST[4] says an atom has moved
+// more than 0.48 of the skin since the positions kept in POS_REF, XL_REF.
+const VERLET_HEAD = /* wgsl */ `
+struct VerletU { n: u32, k: u32, kv: u32, pad: u32 }
+@group(0) @binding(0) var<uniform> VU: VerletU;
+fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }
+`;
+const rowsHead = (c, verlet) => (verlet ? VERLET_HEAD : 'enable subgroups;\n' + GEOM_HEAD) +
+  `const RC2: f32 = ${fl((c.rc + (verlet ? c.skin : 0)) ** 2)};\n`;
+const rowSizes = (verlet) => (verlet ? 'let n = VU.n; let K = VU.kv;' : 'let n = UD.n; let K = UD.k;');
+// atom j into the row of atom i (at hi + lo, c atoms so far) if it is within the cutoff
+const keepNear = (pbc, j, pos, xl, verlet) => /* wgsl */ `
+        let d = ${pbc ? `mic_hl(${pos}.xyz - hi, ${xl}.xyz - lo)` : `(${pos}.xyz - hi) + (${xl}.xyz - lo)`};
+        let r2 = dot(d, d);
+        if (r2 < RC2) {${verlet ? '' : '\n          if (r2 < 1e-8) { close = true; }'}
+          if (c < K) { IDX[i * K + c] = i32(${j}); }
+          c += 1u;
+        }`;
+const endRow = (verlet) => (verlet ? 'if (live) { IDX[n * K + i] = select(-1, i32(c), c <= K); }' : /* wgsl */ `let mc = subgroupMax(select(0u, c, live));
+  if (subgroupElect()) { atomicMax(&ST[0], mc); }
+  if (!live) { return; }
+  IDX[2u * n * K + i] = i32(min(c, K));
+  if (c > K) { atomicOr(&ST[1], 2u); }
+  if (close) { atomicOr(&ST[1], 1u); }`);
+
+// one thread per atom over all atoms in tiles of 64
+export function rowsWGSL(c, verlet = false) {
+  return rowsHead(c, verlet) + PBC_MIC(c.pbc, verlet ? 7 : 5) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read> XL: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> IDX: array<i32>;
-@group(0) @binding(4) var<storage, read_write> ST: array<atomic<u32>, 8>;
+@group(0) @binding(4) var<storage, ${verlet ? 'read> ST: array<u32, 8>' : 'read_write> ST: array<atomic<u32>, 8>'};
+${verlet ? `@group(0) @binding(5) var<storage, read_write> POS_REF: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> XL_REF: array<vec4f>;
+var<workgroup> w_dirty: u32;` : ''}
 var<workgroup> w_hi: array<vec4f, 64>;
 var<workgroup> w_lo: array<vec4f, 64>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let n = UD.n; let K = UD.k;
+  ${verlet ? 'if (t == 0u) { w_dirty = ST[4]; }\n  if (workgroupUniformLoad(&w_dirty) == 0u) { return; }' : ''}
+  ${rowSizes(verlet)}
   let i = item(wg, t);
   let live = i < n;
   var hi = vec3f(0.0); var lo = vec3f(0.0);
-  if (live) { hi = POS[i].xyz; lo = XL[i].xyz; }
+  if (live) { hi = POS[i].xyz; lo = XL[i].xyz;${verlet ? ' POS_REF[i] = POS[i]; XL_REF[i] = XL[i];' : ''} }
   var c = 0u; var close = false;
   for (var base = 0u; base < n; base += 64u) {
     if (base + t < n) { w_hi[t] = POS[base + t]; w_lo[t] = XL[base + t]; }
@@ -3165,92 +3194,42 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     if (live) {
       let m = min(64u, n - base);
       for (var q = 0u; q < m; q++) {
-        let d = ${c.pbc ? 'mic_hl(w_hi[q].xyz - hi, w_lo[q].xyz - lo)' : '(w_hi[q].xyz - hi) + (w_lo[q].xyz - lo)'};
-        let r2 = dot(d, d);
-        let j = base + q;
-        if (r2 < RC2 && j != i) {
-          if (r2 < 1e-8) { close = true; }
-          if (c < K) { IDX[i * K + c] = i32(j); }
-          c += 1u;
-        }
+        if (base + q == i) { continue; }${keepNear(c.pbc, 'base + q', 'w_hi[q]', 'w_lo[q]', verlet)}
       }
     }
     workgroupBarrier();
   }
-  if (live) {
-    IDX[2u * n * K + i] = i32(min(c, K));
-    atomicMax(&ST[0], c);
-    if (c > K) { atomicOr(&ST[1], 2u); }
-    if (close) { atomicOr(&ST[1], 1u); }
-  }
+  ${endRow(verlet)}
 }
 `;
 }
 
 // GPU 3D spatial cell list for large N (eliminates O(N^2) neighbour search in rows while falling
 // back seamlessly to an exact O(N^2) scan if atoms span more than maxCells grid cells).
+const CELL_META = 'struct CellMeta { lo: vec3f, ok: u32, dims: vec3u, nCells: u32 }'; // ok: 1 grid, 0 none, 2 rows still good
 const CELL_HEAD = /* wgsl */ `
 struct CellU { n: u32, maxCells: u32, invCell: f32, pad: f32 }
-struct CellMeta { lo: vec3f, ok: u32, dims: vec3u, nCells: u32 }
+${CELL_META}
 fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }
 `;
 
-export function cellBoundWGSL() {
+export function cellBoundWGSL(verlet = false) {
   return 'enable subgroups;\n' + CELL_HEAD + /* wgsl */ `
 @group(0) @binding(0) var<uniform> CU: CellU;
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> META: CellMeta;
 @group(0) @binding(3) var<storage, read_write> CNT: array<u32>;
+${verlet ? '@group(0) @binding(4) var<storage, read> ST: array<u32, 8>;' : ''}
 var<workgroup> w_lo: array<vec3f, 8>;
 var<workgroup> w_hi: array<vec3f, 8>;
 var<workgroup> w_nc: u32;
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) t: u32) {
-  let n = CU.n;
-  var lo = vec3f(1e30); var hi = vec3f(-1e30);
-  for (var i = t; i < n; i += 256u) {
-    let p = POS[i].xyz;
-    lo = min(lo, p); hi = max(hi, p);
-  }
-  lo = subgroupMin(lo); hi = subgroupMax(hi);
-  let sg = t >> 5u; let lane = t & 31u;
-  if (lane == 0u) { w_lo[sg] = lo; w_hi[sg] = hi; }
-  workgroupBarrier();
-  if (t == 0u) {
-    var flo = w_lo[0]; var fhi = w_hi[0];
-    for (var s = 1u; s < 8u; s++) { flo = min(flo, w_lo[s]); fhi = max(fhi, w_hi[s]); }
-    let span = max(vec3f(0.0), (fhi - flo) * CU.invCell);
-    let df = floor(span) + vec3f(1.0);
-    let ok = all(df <= vec3f(f32(CU.maxCells))) && (df.x * df.y * df.z <= f32(CU.maxCells));
-    let d = select(vec3u(1u), vec3u(df), ok);
-    let nc = select(0u, d.x * d.y * d.z, ok);
-    META.lo = flo; META.dims = d; META.nCells = nc;
-    META.ok = select(0u, 1u, ok);
-    w_nc = nc;
-  }
-  let nc = workgroupUniformLoad(&w_nc);
-  for (var c = t; c < nc; c += 256u) { CNT[c] = 0u; }
-}
-`;
-}
-
-export function cellBoundVerletWGSL() {
-  return 'enable subgroups;\n' + CELL_HEAD + /* wgsl */ `
-@group(0) @binding(0) var<uniform> CU: CellU;
-@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> META: CellMeta;
-@group(0) @binding(3) var<storage, read_write> CNT: array<u32>;
-@group(0) @binding(4) var<storage, read> ST: array<u32, 8>;
-var<workgroup> w_lo: array<vec3f, 8>;
-var<workgroup> w_hi: array<vec3f, 8>;
-var<workgroup> w_nc: u32;
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_index) t: u32) {
-  if (t == 0u) { w_nc = ST[4]; }
+  ${verlet ? `if (t == 0u) { w_nc = ST[4]; }
   if (workgroupUniformLoad(&w_nc) == 0u) {
     if (t == 0u) { META.ok = 2u; }
     return;
-  }
+  }` : ''}
   let n = CU.n;
   var lo = vec3f(1e30); var hi = vec3f(-1e30);
   for (var i = t; i < n; i += 256u) {
@@ -3360,10 +3339,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
-export function rowsCellWGSL(c) {
-  return 'enable subgroups;\n' + GEOM_HEAD + /* wgsl */ `
-const RC2: f32 = ${fl(c.rc * c.rc)};
-struct CellMeta { lo: vec3f, ok: u32, dims: vec3u, nCells: u32 }
+// from the 27 cells around the atom's, or from all atoms when the grid would take too many cells
+export function rowsCellWGSL(c, verlet = false) {
+  return rowsHead(c, verlet) + CELL_META + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> META: CellMeta;
 @group(0) @binding(2) var<storage, read> OFF: array<u32>;
 @group(0) @binding(3) var<storage, read> CID: array<u32>;
@@ -3371,219 +3349,58 @@ struct CellMeta { lo: vec3f, ok: u32, dims: vec3u, nCells: u32 }
 @group(0) @binding(5) var<storage, read> POS_S: array<vec4f>;
 @group(0) @binding(6) var<storage, read> XL_S: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> IDX: array<i32>;
-@group(0) @binding(8) var<storage, read_write> ST: array<atomic<u32>, 8>;
+${verlet ? `@group(0) @binding(8) var<storage, read_write> POS_REF: array<vec4f>;
+@group(0) @binding(9) var<storage, read_write> XL_REF: array<vec4f>;` : '@group(0) @binding(8) var<storage, read_write> ST: array<atomic<u32>, 8>;'}
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  ${verlet ? 'if (META.ok == 2u) { return; }' : ''}
   let s = item(wg, t);
-  let n = UD.n; let K = UD.k;
+  ${rowSizes(verlet)}
   let live = s < n;
-  var cnt = 0u; var close = false; var i = 0u;
+  var c = 0u; var close = false; var i = 0u;
   if (live) {
     i = ORD[s];
-    let xhi = POS_S[s].xyz; let xli = XL_S[s].xyz;
-    if (META.ok == 1u) {
-      let cid = CID[i];
-      let dy = META.dims.y; let dz = META.dims.z;
-      let cz = i32(cid % dz); let cy = i32((cid / dz) % dy); let cx = i32(cid / (dy * dz));
-      let x0 = max(0, cx - 1); let x1 = min(i32(META.dims.x) - 1, cx + 1);
-      let y0 = max(0, cy - 1); let y1 = min(i32(dy) - 1, cy + 1);
-      let z0 = max(0, cz - 1); let z1 = min(i32(dz) - 1, cz + 1);
-      for (var ax = x0; ax <= x1; ax++) {
-        for (var ay = y0; ay <= y1; ay++) {
-          let cStart = (u32(ax) * dy + u32(ay)) * dz + u32(z0);
-          let cEnd = (u32(ax) * dy + u32(ay)) * dz + u32(z1);
-          let p0 = OFF[cStart]; let p1 = OFF[cEnd + 1u];
-          for (var q = p0; q < p1; q++) {
-            if (q == s) { continue; }
-            let d = (POS_S[q].xyz - xhi) + (XL_S[q].xyz - xli);
-            let r2 = dot(d, d);
-            if (r2 < RC2) {
-              if (r2 < 1e-8) { close = true; }
-              if (cnt < K) { IDX[i * K + cnt] = i32(ORD[q]); }
-              cnt += 1u;
-            }
-          }
+    let hi = POS_S[s].xyz; let lo = XL_S[s].xyz;${verlet ? '\n    POS_REF[i] = POS_S[s]; XL_REF[i] = XL_S[s];' : ''}
+    // the runs of cells along z around the atom's; without a grid, one run of all atoms
+    let grid = META.ok == 1u;
+    let dim = vec3i(META.dims);
+    let cid = i32(select(0u, CID[i], grid));
+    let at = vec3i(cid / (dim.y * dim.z), (cid / dim.z) % dim.y, cid % dim.z);
+    let first = max(vec3i(0), at - 1); let last = min(dim - 1, at + 1);
+    for (var ax = first.x; ax <= last.x; ax++) {
+      for (var ay = first.y; ay <= last.y; ay++) {
+        var q = 0u; var end = n;
+        if (grid) {
+          let row = (ax * dim.y + ay) * dim.z;
+          q = OFF[row + first.z]; end = OFF[row + last.z + 1];
         }
-      }
-      // Keep row sorted in ascending atom index for slotsWGSL's binary search (shell sort)
-      if (cnt <= K && cnt > 1u) {
-        let base = i * K;
-        var gap = 16u;
-        while (gap > 0u) {
-          for (var k = gap; k < cnt; k++) {
-            let v = IDX[base + k];
-            var p = k;
-            while (p >= gap && IDX[base + p - gap] > v) {
-              IDX[base + p] = IDX[base + p - gap];
-              p -= gap;
-            }
-            IDX[base + p] = v;
-          }
-          gap = gap >> 2u;
-        }
-      }
-    } else {
-      for (var q = 0u; q < n; q++) {
-        if (q == s) { continue; }
-        let d = (POS_S[q].xyz - xhi) + (XL_S[q].xyz - xli);
-        let r2 = dot(d, d);
-        if (r2 < RC2) {
-          if (r2 < 1e-8) { close = true; }
-          if (cnt < K) { IDX[i * K + cnt] = i32(q); }
-          cnt += 1u;
+        for (; q < end; q++) {
+          if (q == s) { continue; }${keepNear(false, 'ORD[q]', 'POS_S[q]', 'XL_S[q]', verlet)}
         }
       }
     }
-  }
-  let mc = subgroupMax(select(0u, cnt, live));
-  if (subgroupElect()) { atomicMax(&ST[0], mc); }
-  if (!live) { return; }
-  IDX[2u * n * K + i] = i32(min(cnt, K));
-  if (cnt > K) { atomicOr(&ST[1], 2u); }
-  if (close) { atomicOr(&ST[1], 1u); }
-}
-`;
-}
-
-// Exact Verlet neighbor-list candidate builders (rc + skin) and per-step pruner (rc) for MD:
-// rebuilds IDX_V only when ST[4] != 0 (an atom moved > 0.48 * skin since the last rebuild),
-// while pruneVerlet produces the exact ascending r < rc neighbor list IDX every step.
-const VERLET_HEAD = /* wgsl */ `
-struct VerletU { n: u32, k: u32, kv: u32, pad: u32 }
-@group(0) @binding(0) var<uniform> VU: VerletU;
-fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }
-`;
-
-export function rowsVerletWGSL(c) {
-  const rcV = c.rc + c.skin;
-  return VERLET_HEAD + PBC_MIC(c.pbc, 7) + /* wgsl */ `
-const RCV2: f32 = ${fl(rcV * rcV)};
-@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read> XL: array<vec4f>;
-@group(0) @binding(3) var<storage, read_write> POS_REF: array<vec4f>;
-@group(0) @binding(4) var<storage, read_write> XL_REF: array<vec4f>;
-@group(0) @binding(5) var<storage, read_write> IDX_V: array<i32>;
-@group(0) @binding(6) var<storage, read> ST: array<u32, 8>;
-var<workgroup> w_hi: array<vec4f, 64>;
-var<workgroup> w_lo: array<vec4f, 64>;
-var<workgroup> w_dirty: u32;
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  if (t == 0u) { w_dirty = ST[4]; }
-  if (workgroupUniformLoad(&w_dirty) == 0u) { return; }
-  let n = VU.n; let KV = VU.kv;
-  let i = item(wg, t);
-  let live = i < n;
-  var hi = vec3f(0.0); var lo = vec3f(0.0);
-  if (live) {
-    let p = POS[i]; let xl = XL[i];
-    hi = p.xyz; lo = xl.xyz;
-    POS_REF[i] = p; XL_REF[i] = xl;
-  }
-  var c = 0u;
-  for (var base = 0u; base < n; base += 64u) {
-    if (base + t < n) { w_hi[t] = POS[base + t]; w_lo[t] = XL[base + t]; }
-    workgroupBarrier();
-    if (live) {
-      let m = min(64u, n - base);
-      for (var q = 0u; q < m; q++) {
-        let d = ${c.pbc ? 'mic_hl(w_hi[q].xyz - hi, w_lo[q].xyz - lo)' : '(w_hi[q].xyz - hi) + (w_lo[q].xyz - lo)'};
-        let r2 = dot(d, d);
-        let j = base + q;
-        if (r2 < RCV2 && j != i) {
-          if (c < KV) { IDX_V[i * KV + c] = i32(j); }
-          c += 1u;
-        }
-      }
-    }
-    workgroupBarrier();
-  }
-  if (live) { IDX_V[n * KV + i] = select(-1, i32(c), c <= KV); }
-}
-`;
-}
-
-export function rowsCellVerletWGSL(c) {
-  const rcV = c.rc + c.skin;
-  return VERLET_HEAD + /* wgsl */ `
-const RCV2: f32 = ${fl(rcV * rcV)};
-struct CellMeta { lo: vec3f, ok: u32, dims: vec3u, nCells: u32 }
-@group(0) @binding(1) var<storage, read> META: CellMeta;
-@group(0) @binding(2) var<storage, read> OFF: array<u32>;
-@group(0) @binding(3) var<storage, read> CID: array<u32>;
-@group(0) @binding(4) var<storage, read> ORD: array<u32>;
-@group(0) @binding(5) var<storage, read> POS_S: array<vec4f>;
-@group(0) @binding(6) var<storage, read> XL_S: array<vec4f>;
-@group(0) @binding(7) var<storage, read_write> POS_REF: array<vec4f>;
-@group(0) @binding(8) var<storage, read_write> XL_REF: array<vec4f>;
-@group(0) @binding(9) var<storage, read_write> IDX_V: array<i32>;
-var<workgroup> w_ok: u32;
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  if (t == 0u) { w_ok = META.ok; }
-  let ok = workgroupUniformLoad(&w_ok);
-  if (ok == 2u) { return; }
-  let s = item(wg, t);
-  let n = VU.n; let KV = VU.kv;
-  if (s >= n) { return; }
-  let i = ORD[s];
-  let ps = POS_S[s]; let xls = XL_S[s];
-  POS_REF[i] = ps; XL_REF[i] = xls;
-  let xhi = ps.xyz; let xli = xls.xyz;
-  var cnt = 0u;
-  if (ok == 1u) {
-    let cid = CID[i];
-    let dy = META.dims.y; let dz = META.dims.z;
-    let cz = i32(cid % dz); let cy = i32((cid / dz) % dy); let cx = i32(cid / (dy * dz));
-    let x0 = max(0, cx - 1); let x1 = min(i32(META.dims.x) - 1, cx + 1);
-    let y0 = max(0, cy - 1); let y1 = min(i32(dy) - 1, cy + 1);
-    let z0 = max(0, cz - 1); let z1 = min(i32(dz) - 1, cz + 1);
-    for (var ax = x0; ax <= x1; ax++) {
-      for (var ay = y0; ay <= y1; ay++) {
-        let cStart = (u32(ax) * dy + u32(ay)) * dz + u32(z0);
-        let cEnd = (u32(ax) * dy + u32(ay)) * dz + u32(z1);
-        let p0 = OFF[cStart]; let p1 = OFF[cEnd + 1u];
-        for (var q = p0; q < p1; q++) {
-          if (q == s) { continue; }
-          let d = (POS_S[q].xyz - xhi) + (XL_S[q].xyz - xli);
-          if (dot(d, d) < RCV2) {
-            if (cnt < KV) { IDX_V[i * KV + cnt] = i32(ORD[q]); }
-            cnt += 1u;
-          }
-        }
-      }
-    }
-    if (cnt <= KV && cnt > 1u) {
-      let base = i * KV;
-      var gap = 64u;
-      while (gap > 0u) {
-        for (var k = gap; k < cnt; k++) {
-          let v = IDX_V[base + k];
+    // ascending, for slotsWGSL's binary search (shell sort)
+    if (c <= K) {
+      let base = i * K;
+      for (var gap = 64u; gap > 0u; gap >>= 2u) {
+        for (var k = gap; k < c; k++) {
+          let v = IDX[base + k];
           var p = k;
-          while (p >= gap && IDX_V[base + p - gap] > v) {
-            IDX_V[base + p] = IDX_V[base + p - gap];
+          while (p >= gap && IDX[base + p - gap] > v) {
+            IDX[base + p] = IDX[base + p - gap];
             p -= gap;
           }
-          IDX_V[base + p] = v;
+          IDX[base + p] = v;
         }
-        gap = gap >> 2u;
-      }
-    }
-  } else {
-    for (var q = 0u; q < n; q++) {
-      if (q == s) { continue; }
-      let d = (POS_S[q].xyz - xhi) + (XL_S[q].xyz - xli);
-      if (dot(d, d) < RCV2) {
-        if (cnt < KV) { IDX_V[i * KV + cnt] = i32(q); }
-        cnt += 1u;
       }
     }
   }
-  IDX_V[n * KV + i] = select(-1, i32(cnt), cnt <= KV);
+  ${endRow(verlet)}
 }
 `;
 }
 
+// every step's exact rows from the wider ones (an atom whose wider row overflowed: from all atoms)
 export function pruneVerletWGSL(c) {
   return 'enable subgroups;\n' + VERLET_HEAD + PBC_MIC(c.pbc, 6) + /* wgsl */ `
 const RC2: f32 = ${fl(c.rc * c.rc)};
@@ -3601,39 +3418,14 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   if (live) {
     let hi = POS[i].xyz; let lo = XL[i].xyz;
     let cv = IDX_V[n * KV + i];
-    let ibase = i * K;
-    if (cv >= 0) {
-      let ucv = u32(cv);
-      let vbase = i * KV;
-      for (var k = 0u; k < ucv; k++) {
-        let j = u32(IDX_V[vbase + k]);
-        let d = ${c.pbc ? 'mic_hl(POS[j].xyz - hi, XL[j].xyz - lo)' : '(POS[j].xyz - hi) + (XL[j].xyz - lo)'};
-        let r2 = dot(d, d);
-        if (r2 < RC2) {
-          if (r2 < 1e-8) { close = true; }
-          if (c < K) { IDX[ibase + c] = i32(j); }
-          c += 1u;
-        }
-      }
-    } else {
-      for (var j = 0u; j < n; j++) {
-        if (j == i) { continue; }
-        let d = ${c.pbc ? 'mic_hl(POS[j].xyz - hi, XL[j].xyz - lo)' : '(POS[j].xyz - hi) + (XL[j].xyz - lo)'};
-        let r2 = dot(d, d);
-        if (r2 < RC2) {
-          if (r2 < 1e-8) { close = true; }
-          if (c < K) { IDX[ibase + c] = i32(j); }
-          c += 1u;
-        }
-      }
+    let m = select(n, u32(cv), cv >= 0);
+    for (var k = 0u; k < m; k++) {
+      var j = k;
+      if (cv >= 0) { j = u32(IDX_V[i * KV + k]); }
+      if (j == i) { continue; }${keepNear(c.pbc, 'j', 'POS[j]', 'XL[j]')}
     }
   }
-  let mc = subgroupMax(select(0u, c, live));
-  if (subgroupElect()) { atomicMax(&ST[0], mc); }
-  if (!live) { return; }
-  IDX[2u * n * K + i] = i32(min(c, K));
-  if (c > K) { atomicOr(&ST[1], 2u); }
-  if (close) { atomicOr(&ST[1], 1u); }
+  ${endRow()}
 }
 `;
 }
