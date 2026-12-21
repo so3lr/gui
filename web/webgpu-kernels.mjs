@@ -119,6 +119,16 @@ var<private> PAR: array<f32, ${d.NH}> = array<f32, ${d.NH}>(${odd.join(', ')});
 const headSum = (v) => [1, 2, 4].map((b) => `${v} += subgroupShuffleXor(${v}, ${b}u);`).join(' ');
 // each(fn): fn(q) for the workgroup's pairs
 const perPair = (Q) => (fn, sep = '\n  ') => [...Array(Q).keys()].map(fn).join(sep);
+// Over atom i's neighbours j (pair p, its geometry g; back: j < i), four a turn, for their loads to
+// wait together. After the last, `on` is false and the cutoff's weight ce is 0.
+const overRow = (body) => /* wgsl */ `let end = i * K + u32(IDX[2u * N * K + i]);
+  for (var at = i * K; at < end; at += 4u) {
+    ${[0, 1, 2, 3].map((k) => /* wgsl */ `{
+    let on = at + ${k}u < end; let a = min(at + ${k}u, end - 1u);
+    let j = u32(IDX[a]); let p = u32(IDX[N * K + a]); let g = GP[2u * p]; let ce = select(0.0, g.x, on); let back = j < i;
+    ${body}
+    }`).join(' ')}
+  }`;
 // a head's harmonics (3 to 9) over its threads: thread c the c-th, the first the ninth too
 const HEAD_M = /* wgsl */ `let h = t >> 3u; let c8 = t & 7u; let mc = MOFF[h + 1u] - MOFF[h]; let par = PAR[h];
   let has1 = c8 < mc; let m1 = MOFF[h] + min(c8, mc - 1u); let has2 = c8 == 0u && mc == 9u; let m2 = MOFF[h] + min(8u, mc - 1u);`;
@@ -207,13 +217,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   if (i >= N) { return; }
   let h = t >> 3u; let m = min(t, M - 1u); let e = MDA[m];
   var mx = vec4f(0.0); var mev = 0.0;
-  let end = i * K + u32(IDX[2u * N * K + i]);
-  for (var a = i * K; a < end; a++) {
-    let j = u32(IDX[a]); let p = u32(IDX[N * K + a]); let ce = GP[2u * p].x; let back = j < i;
-    let b = 4u * p * NH + select(0u, NH, back);
+  ${overRow(/* wgsl */ `let b = 4u * p * NH + select(0u, NH, back);
     mx += (ce * f32(S[b + h].x)) * vec4f(X[(j * 5u + 2u) * F4 + t]);
-    mev += ce * select(1.0, PAR[e], back) * f32(S[b + e].y) * f32(Y[p * M + m]);
-  }
+    mev += ce * select(1.0, PAR[e], back) * f32(S[b + e].y) * f32(Y[p * M + m]);`)}
   ${putRow('O', 'mx')}
   if (t < M) { O[N * F + i * M + t] = mev; }
 }
@@ -337,18 +343,14 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   if (i >= N) { return; }
   let h = t >> 3u; let m = min(t, M - 1u); let e = MDA[m]; let evi = f32(EV[i * M + m]);
   var gq1 = vec4f(0.0); var gk1 = vec4f(0.0); var gv1 = vec4f(0.0); var gq2 = vec4f(0.0); var gk2 = vec4f(0.0); var gev = 0.0;
-  let end = i * K + u32(IDX[2u * N * K + i]);
-  for (var a = i * K; a < end; a++) {
-    let j = u32(IDX[a]); let p = u32(IDX[N * K + a]); let ce = GP[2u * p].x; let back = j < i;
-    // the scores' cotangents towards i and towards j
+  ${overRow(/* wgsl */ `// the scores' cotangents towards i and towards j
     let to = select(0u, NH, back); let fro = NH - to; let b = 4u * p * NH + h; let x = j * 5u * F4 + t;
     let gi = ce * vec2f(S[b + 2u * NH + to]); let gj = ce * vec2f(S[b + 2u * NH + fro]);
     let w1 = vec4f(TAB[2u * p * F4 + t]); let w2 = vec4f(TAB[(2u * p + 1u) * F4 + t]);
     gq1 += gi.x * w1 * vec4f(X[x + F4]); gk1 += gj.x * w1 * vec4f(X[x]);
     gq2 += gi.y * w2 * vec4f(X[x + 4u * F4]); gk2 += gj.y * w2 * vec4f(X[x + 3u * F4]);
     gv1 += (ce * f32(S[b + fro].x)) * vec4f(G1[j * F4 + t]);
-    gev += (f32(EV[j * M + m]) - evi) * GC[p * NH + e];
-  }
+    gev += select(0.0, (f32(EV[j * M + m]) - evi) * GC[p * NH + e], on);`)}
   let g = i * 5u * F4 + t;
   GX[g] = V4(gq1); GX[g + F4] = V4(gk1); GX[g + 2u * F4] = V4(gv1); GX[g + 3u * F4] = V4(gq2); GX[g + 4u * F4] = V4(gk2);
   if (t < M) { GEV[i * M + t] = CD[e] * gev; }
@@ -424,13 +426,10 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   ${HEAD_M}
   let row = EL[i].x;
   var mx = vec4f(0.0); var mev1 = 0.0; var mev2 = 0.0;
-  let end = i * K + u32(IDX[2u * N * K + i]);
-  for (var a = i * K; a < end; a++) {
-    let j = u32(IDX[a]); let p = u32(IDX[N * K + a]); let g = GP[2u * p]; let zj = EL[j].y;
-    let s = pairT(row + zj, g.y, h); let s2 = g.x * s.y * select(1.0, par, j < i);
-    mx += (g.x * s.x) * XE[(zj * 5u + 2u) * F4 + t];
-    mev1 += s2 * f32(Y[p * M + m1]); mev2 += s2 * f32(Y[p * M + m2]);
-  }
+  ${overRow(/* wgsl */ `let zj = EL[j].y;
+    let s = pairT(row + zj, g.y, h); let s2 = ce * s.y * select(1.0, par, back);
+    mx += (ce * s.x) * XE[(zj * 5u + 2u) * F4 + t];
+    mev1 += s2 * f32(Y[p * M + m1]); mev2 += s2 * f32(Y[p * M + m2]);`)}
   ${putRow('O', 'mx')}
   if (has1) { O[N * F + i * M + m1] = mev1; }
   if (has2) { O[N * F + i * M + m2] = mev2; }
