@@ -440,7 +440,7 @@ async function buildModel(key) {
     layers.push({
       attn: uploadHalf(aw),
       post: uploadHalf(pf), postT: uploadHalf(pt),
-      proj: upload(device, pw), projT: upload(device, pwt),
+      proj: uploadHalf(pw), projT: uploadHalf(pwt),
       Wproj: proj,
     });
   }

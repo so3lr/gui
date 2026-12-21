@@ -566,7 +566,7 @@ export function projFwdWGSL(d, S) {
 const R = ${R}u;
 @group(0) @binding(1) var<storage, read> XP: array<vec4f>;
 @group(0) @binding(2) var<storage, read> X0E: array<vec4f>;
-@group(0) @binding(3) var<storage, read> PWT: array<vec4f>;
+@group(0) @binding(3) var<storage, read> PWT: array<V4>;
 @group(0) @binding(4) var<storage, read_write> X: array<V4>;
 @group(0) @binding(5) var<storage, read_write> INV: array<f32>;
 @group(0) @binding(6) var<storage, read> EL: array<u32>;
@@ -601,7 +601,7 @@ const R = ${R}u;
 @group(0) @binding(1) var<storage, read> GXA: array<V4>;
 @group(0) @binding(2) var<storage, read> X: array<V4>;
 @group(0) @binding(3) var<storage, read> INV: array<f32>;
-@group(0) @binding(4) var<storage, read> PW: array<vec4f>;
+@group(0) @binding(4) var<storage, read> PW: array<V4>;
 @group(0) @binding(5) var<storage, read> G1: array<V4>;
 @group(0) @binding(6) var<storage, read> GEVA: array<f32>;
 @group(0) @binding(7) var<storage, read_write> GXP: array<vec4f>;
