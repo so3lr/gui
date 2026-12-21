@@ -207,6 +207,49 @@ function phiTable(rc, sigma, n, end, smearing = 0) {
   return { phi, dphi, spacing: end / n };
 }
 
+// The long range with cutoff rcLr: its constants and, for the electrostatics, the pair function as
+// cubics (for the kernels) and nodes (phi(), for the check here). dstart, dstartEff to dcut: where
+// the dispersion is switched off, here and in the kernels. eta: the Ewald smearing.
+function farField(device, W, rcLr, dstart, { eta = 0, dcut = rcLr, dstartEff = dstart, pbc = false } = {}) {
+  const sigma = W.num('electrostatic_energy_scale'), elec = sigma !== 0, disp = W.num('dispersion_energy_scale') !== 0;
+  const table = (intervals) => phiTable(rcLr, elec ? sigma : 1, intervals, rcLr, eta);
+  const { phi, dphi, spacing } = table(GPU_PHI_INTERVALS), cubics = new Float32Array(4 * GPU_PHI_INTERVALS);
+  for (let i = 0; i < GPU_PHI_INTERVALS; i++) {
+    const f0 = phi[i], df = phi[i + 1] - f0, hd0 = spacing * dphi[i], hd1 = spacing * dphi[i + 1];
+    cubics.set([f0, hd0, 3 * df - 2 * hd0 - hd1, -2 * df + hd0 + hd1], 4 * i);
+  }
+  const fs = W.num('fine_structure') ** (-4 / 21), gsc = W.num('dispersion_energy_scale');
+  let nodes = null;
+  return {
+    rcLr, dstart, eta, elec, disp, fs, gsc, phi: () => (nodes ??= table(PAIR_INTERVALS)), cubics: upload(device, cubics),
+    constants: { ke: KE, hartree: HARTREE, bohr: BOHR, rcLr, phs: spacing, intervals: GPU_PHI_INTERVALS, dstart, dcut, dstartEff,
+      fs, gsc, gamma: GAMMA_FIT, elec, disp, pbc, ...(pbc ? {} : { pureCoul: elec, rPureMin: 4.2 * sigma, rPureMax: 0.45 * rcLr }) },
+  };
+}
+
+// the kernels that differ under PBC
+const cellKernels = (gc, lc) => ({
+  lrSg4: () => lrSg4WGSL(lc), rows: () => rowsWGSL(gc), rowsVerlet: () => rowsWGSL(gc, true), pruneVerlet: () => pruneVerletWGSL(gc),
+  slots: () => slotsWGSL(gc), assemble: () => assembleWGSL(lc.pbc),
+  mdA: () => mdWGSL('A', VERLET_SKIN, lc.pbc), mdB: () => mdWGSL('B', VERLET_SKIN, lc.pbc),
+});
+
+// Pipelines by name, compiled when first asked for (needPipes(names)) and then in pipes. specs: a
+// name's WGSL, or several to try in turn; optional: names that may fail.
+function pipelineSet(device, specs, { tag = '', optional = [] } = {}) {
+  const pipes = {}, pending = new Map();
+  const make = async (name) => {
+    let error = null;
+    for (const [k, wgsl] of [specs[name] ?? []].flat().entries()) {
+      try { return (pipes[name] = await compile(device, wgsl(), name + tag + (k ? ' (attempt ' + (k + 1) + ')' : ''))); } catch (err) { error = err; }
+    }
+    if (error && !optional.includes(name)) { pending.delete(name); throw error; }
+    return null;
+  };
+  const need = (name) => { if (!pending.has(name)) pending.set(name, make(name)); return pending.get(name); };
+  return { pipes, needPipes: (names) => Promise.all([...new Set(names)].map(need)) };
+}
+
 // ---- the device -------------------------------------------------------------------------------
 let devicePromise = null;
 
@@ -412,121 +455,45 @@ async function buildModel(key) {
     F, NH, G, M, SH, PB, nodes, spacing, spacing64: rMax / tableIntervals, rc, md, yc, NB, HR, cdeg,
     HE: hs[0], HQ: hs[1], HA: hs[2], HC: hs[3], HP: hs[0] + hs[1] + hs[2] + hs[3],
   };
-  // Prepare long-range and geometry shader constants upfront so all model, LR, and geometry
-  // pipelines compile in a single overlapped parallel batch while CPU weight prep & tablesGPU run.
-  const sigma = W.num('electrostatic_energy_scale');
-  const elec = sigma !== 0, disp = W.num('dispersion_energy_scale') !== 0;
-  const rTab = rcLr;
-  let _phiHost = null;
-  const phiGpu = phiTable(rcLr, elec ? sigma : 1, GPU_PHI_INTERVALS, rTab);
-  const fs = W.num('fine_structure') ** (-4 / 21), gsc = W.num('dispersion_energy_scale');
-  const dstart = rcLr - W.num('dispersion_damping');
-  const phiNodes = new Float32Array(4 * GPU_PHI_INTERVALS);
-  const hp = phiGpu.spacing;
-  for (let i = 0; i < GPU_PHI_INTERVALS; i++) {
-    const f0 = phiGpu.phi[i], df = phiGpu.phi[i + 1] - f0, hd0 = hp * phiGpu.dphi[i], hd1 = hp * phiGpu.dphi[i + 1];
-    phiNodes.set([f0, hd0, 3 * df - 2 * hd0 - hd1, -2 * df + hd0 + hd1], 4 * i);
-  }
-  const dcut = useF16 && rcLr > 20 ? 20 : rcLr;
-  const dstartEff = useF16 && rcLr > 20 ? Math.min(dstart, 17) : dstart;
-  const rPureMin = elec && sigma > 0 ? 4.2 * sigma : 1e30;
-  const rPureMax = 0.45 * rcLr;
-  const lc = {
-    ke: KE, hartree: HARTREE, bohr: BOHR, rcLr, rTab, phs: phiGpu.spacing, intervals: GPU_PHI_INTERVALS, dstart, dcut, dstartEff,
-    fs, gsc, gamma: GAMMA_FIT, elec, disp, pureCoul: elec && sigma > 0 && rPureMin < rPureMax, rPureMin, rPureMax,
-  };
   const sa = W.shape('nlh/a');
   const zm = sa[0], nk = sa[2], ps = Math.ceil((1 + 2 * nk) / 4) * 4;
   const gc = { rc, skin: VERLET_SKIN, invNc: Math.fround(1 / W.num('avg_num_neighbors')), w0: W.num('pair_floor_width'), ke: KE, nk, zm, ps,
     sgs: d.M + 2 };
-
-  const pipes = {};
-  const pipePending = new Map();
-  const attnBlocks = {
-    attnFwd: [16, 8, 4], attnFwdS: [16, 8, 4], attnFwdHi: [16, 8, 4],
-    attnBwd: [8, 4], attnBwdS: [8, 4], attnBwd1: [8, 4], attnBwdS1: [8, 4],
-    attnBwdSym: [8, 4], attnBwdSym1: [8, 4],
-  };
-  const optional = new Set(['pairTables', 'attn0PairFwd', 'attn0PairBwd']);   // else the general layer-0 kernels
+  // the dispersion's own cutoff: shorter in the f16 path
+  const dstart = rcLr - W.num('dispersion_damping'), near = useF16 && rcLr > 20;
+  const free = farField(device, W, rcLr, dstart, { dcut: near ? 20 : rcLr, dstartEff: near ? Math.min(dstart, 17) : dstart });
+  const lc = free.constants;
   const multiMid = L > 2;
-  const modelSpecs = {
-    attnFwd: (x) => attnFwdWGSL({ ...x, f16: useF16 }),
-    ...(multiMid ? { attnBwd: (x) => attnBwdWGSL({ ...x, f16: useF16 }) } : {}),
-    attnBwd1: (x) => attnBwdWGSL({ ...x, firstBwd: true, f16: useF16 }),
-    ...(!useF16 ? {
-      attnFwdS: (x) => attnFwdWGSL({ ...x, store: true, f16: false }),
-      ...(multiMid ? { attnBwdS: (x) => attnBwdWGSL({ ...x, store: true, f16: false }) } : {}),
-      attnBwdS1: (x) => attnBwdWGSL({ ...x, store: true, firstBwd: true, f16: false }),
-    } : {
-      attnFwdHi: (x) => attnFwdWGSL({ ...x, store: true, f16: true, symHi: true }),
-      attnFwdLo: (x) => attnFwdLoWGSL({ ...x, f16: true }),
-      ...(multiMid ? { attnBwdSym: (x) => attnBwdWGSL({ ...x, store: true, f16: true, sym: true }) } : {}),
-      attnBwdSym1: (x) => attnBwdWGSL({ ...x, store: true, firstBwd: true, f16: true, sym: true }),
-      projBwdSym: (x) => projBwdWGSL({ ...x, f16: true, sym: true }),
-      projBwdSym4: (x) => projBwdWGSL({ ...x, f16: true, sym: true }, 4),
-    }),
-    projFwd: (x) => projFwdWGSL({ ...x, f16: useF16 }), projBwd: (x) => projBwdWGSL({ ...x, f16: useF16 }),
-    projFwd4: (x) => projFwdWGSL({ ...x, f16: useF16 }, 4), projBwd4: (x) => projBwdWGSL({ ...x, f16: useF16 }, 4),
-    postFwd2x4: (x) => postFwd2x4WGSL({ ...x, f16: useF16 }), postBwd2x4: (x) => postBwd2x4WGSL({ ...x, f16: useF16 }),
-    postFwd4x8: (x) => postFwd4x8WGSL({ ...x, f16: useF16 }), postBwd4x8: (x) => postBwd4x8WGSL({ ...x, f16: useF16 }),
-    headsFwd: (x) => headsFwdWGSL({ ...x, f16: useF16 }), headsBwd: (x) => headsBwdWGSL({ ...x, f16: useF16 }),
-    harmonics: (x) => harmonicsWGSL({ ...x, f16: useF16 }), attn0Fwd: attn0FwdWGSL, attn0Bwd: (x) => attn0BwdWGSL({ ...x, f16: useF16 }),
-    pairTables: pairTablesWGSL, attn0PairFwd: attn0PairFwdWGSL, attn0PairBwd: (x) => attn0PairBwdWGSL({ ...x, f16: useF16 }),
-  };
-  const lrSpecs = {
-    lrPrep: () => lrPrepWGSL(lc), lrSg4: () => lrSg4WGSL(lc), lrSym: () => lrSymWGSL(lc), lrSum: () => lrSumWGSL(lc),
-    lrFinish: () => lrFinishWGSL(lc),
-  };
-  const geomSpecs = {
-    rows: () => rowsWGSL(gc), rowsCell: () => rowsCellWGSL(gc),
-    rowsVerlet: () => rowsWGSL(gc, true), rowsCellVerlet: () => rowsCellWGSL(gc, true), pruneVerlet: () => pruneVerletWGSL(gc),
+  // kernels by name, their WGSL; the attention's by slots per block (as many as the device takes)
+  const x = { ...d, f16: useF16 };
+  const blocks = (sizes, wgsl, how) => sizes.map((size) => () => wgsl({ ...x, PB: size, ...how }));
+  const fwd = (how) => blocks([16, 8, 4], attnFwdWGSL, how), bwd = (how) => blocks([8, 4], attnBwdWGSL, how);
+  const { pipes, needPipes } = pipelineSet(device, {
+    attnFwd: fwd(), attnBwd: bwd(), attnBwd1: bwd({ firstBwd: true }),
+    ...(useF16 ? {
+      attnFwdHi: fwd({ store: true, symHi: true }), attnFwdLo: () => attnFwdLoWGSL(x),
+      attnBwdSym: bwd({ store: true, sym: true }), attnBwdSym1: bwd({ store: true, firstBwd: true, sym: true }),
+      projBwdSym: () => projBwdWGSL({ ...x, sym: true }), projBwdSym4: () => projBwdWGSL({ ...x, sym: true }, 4),
+    } : { attnFwdS: fwd({ store: true }), attnBwdS: bwd({ store: true }), attnBwdS1: bwd({ store: true, firstBwd: true }) }),
+    projFwd: () => projFwdWGSL(x), projBwd: () => projBwdWGSL(x), projFwd4: () => projFwdWGSL(x, 4), projBwd4: () => projBwdWGSL(x, 4),
+    postFwd2x4: () => postFwd2x4WGSL(x), postBwd2x4: () => postBwd2x4WGSL(x), postFwd4x8: () => postFwd4x8WGSL(x), postBwd4x8: () => postBwd4x8WGSL(x),
+    headsFwd: () => headsFwdWGSL(x), headsBwd: () => headsBwdWGSL(x), harmonics: () => harmonicsWGSL(x),
+    attn0Fwd: () => attn0FwdWGSL(d), attn0Bwd: () => attn0BwdWGSL(x),
+    pairTables: () => pairTablesWGSL(d), attn0PairFwd: () => attn0PairFwdWGSL(d), attn0PairBwd: () => attn0PairBwdWGSL(x),
+    lrPrep: () => lrPrepWGSL(lc), lrSym: () => lrSymWGSL(lc), lrSum: () => lrSumWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
+    rowsCell: () => rowsCellWGSL(gc), rowsCellVerlet: () => rowsCellWGSL(gc, true),
     cellBound: () => cellBoundWGSL(), cellBoundVerlet: () => cellBoundWGSL(true),
     cellCount: () => cellCountWGSL(), cellScan: () => cellScanWGSL(), cellScatter: () => cellScatterWGSL(),
-    slots: () => slotsWGSL(gc), assemble: () => assembleWGSL(), mdA: () => mdWGSL('A', VERLET_SKIN), mdB: () => mdWGSL('B', VERLET_SKIN),
     lbfgsCheck: () => lbfgsWGSL('check', VERLET_SKIN), lbfgsStep: () => lbfgsWGSL('step', VERLET_SKIN),
     stageFrameMd: () => stageFrameWGSL(true), stageFrameOpt: () => stageFrameWGSL(false),
     ewaldStruct: () => ewaldStructWGSL(KE), ewaldForce: () => ewaldForceWGSL(KE),
-  };
-  const compileNamed = (name) => {
-    if (pipes[name]) return Promise.resolve(pipes[name]);
-    if (pipePending.has(name)) return pipePending.get(name);
-    let task;
-    if (name in modelSpecs) {
-      const src = modelSpecs[name];
-      const pbs = attnBlocks[name];
-      task = pbs ? (async () => {
-        let lastErr;
-        for (const pb of pbs) {
-          try {
-            return await compile(device, src({ ...d, PB: pb }), pb === pbs[0] ? name : `${name} (${pb} slots per block)`);
-          } catch (e) { lastErr = e; }
-        }
-        throw lastErr;
-      })() : compile(device, src(d), name);
-    } else if (name in lrSpecs) {
-      task = compile(device, lrSpecs[name](), name);
-    } else if (name in geomSpecs) {
-      task = compile(device, geomSpecs[name](), name);
-    } else {
-      return Promise.resolve(null);
-    }
-    const p = task.then((pipe) => {
-      if (pipe) pipes[name] = pipe;
-      return pipe;
-    }, (err) => {
-      if (optional.has(name)) return null;
-      pipePending.delete(name);
-      throw err;
-    });
-    pipePending.set(name, p);
-    return p;
-  };
-  const needPipes = (names) => Promise.all([...new Set(names)].map(compileNamed));
+    ...cellKernels(gc, lc),
+  }, { optional: ['pairTables', 'attn0PairFwd', 'attn0PairBwd'] });   // else the general layer-0 kernels
   // Compile only the two radial-table shaders synchronously; start universal core shaders
   // in the background right after so tablesGPU() never contends with unused size regimes.
   const tablesReady = Promise.all([
     compile(device, tablesWGSL(d), 'tables').then((p) => { pipes.tables = p; }),
-    compile(device, packPolyWGSL({ ...d, f16: useF16 }), 'packPoly').then((p) => { pipes.packPoly = p; }),
+    compile(device, packPolyWGSL(x), 'packPoly').then((p) => { pipes.packPoly = p; }),
   ]);
   tablesReady.then(() => {
     const core = ['harmonics', 'lrPrep', 'lrFinish'];
@@ -823,21 +790,12 @@ async function buildModel(key) {
   }
   return {
     pairTable: upload(device, pt),
-    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, rcLr, layers, useF16,
+    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, useF16, gc, free: { ...free, pipes, needPipes },
     pbcCache: new Map(),
-    heads: {
-      hw: uploadHalf(hw), ht: uploadHalf(ht), bias: hbias,
-    }, phiNodes: upload(device, phiNodes),
+    heads: { hw: uploadHalf(hw), ht: uploadHalf(ht), bias: hbias },
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
-    lr: {
-      elec, disp, rTab,
-      get phi() { return _phiHost ??= phiTable(rcLr, elec ? sigma : 1, PAIR_INTERVALS, rTab); },
-      ke: KE, dstart, gsc, fs, alphas: W.get('dispersion/alphas'), c6: W.get('dispersion/c6'),
-    },
-    sr: {
-      zmax: sa[0], nk: sa[2], a: W.get('nlh/a'), b: W.get('nlh/b'), rmin: W.get('nlh/rmin'),
-      floorWidth: W.num('pair_floor_width'), invNc: Math.fround(1 / W.num('avg_num_neighbors')),
-    },
+    alphas: W.get('dispersion/alphas'), c6: W.get('dispersion/c6'),
+    sr: { a: W.get('nlh/a'), b: W.get('nlh/b'), rmin: W.get('nlh/rmin') },
     perElement: {
       scale: W.get('observables_0/atomic_scales'), offset: W.get('observables_0/energy_offset'),
       eq: W.get('observables_0/electrostatic_energy/partial_charges/Embed_0/embedding'),
@@ -1007,68 +965,19 @@ function buildEwaldKvecs(pbc, eta, spacing, minCellScale = 1) {
   return new Float32Array(out);
 }
 
-async function getPbcBundle(model, pbc, minCellScale = 1) {
-  const rawCap = pbc.minHalfSpan * minCellScale * 0.985;
-  const rcLrEff = minCellScale < 1
-    ? Math.min(model.rcLr, Math.floor(rawCap * 20) / 20)
-    : Math.min(model.rcLr, rawCap);
-  const { device, W, rc, d } = model;
-  const sigma = W.num('electrostatic_energy_scale');
-  const elec = sigma !== 0, disp = W.num('dispersion_energy_scale') !== 0;
-  const ewaldEta = elec ? rcLrEff / 3.85 : 0;
-  const cacheKey = rcLrEff.toFixed(6) + ':' + ewaldEta.toFixed(6);
-  if (model.pbcCache.has(cacheKey)) return model.pbcCache.get(cacheKey);
-  let _phiHostPbc = null;
-  const phiGpu = phiTable(rcLrEff, elec ? sigma : 1, GPU_PHI_INTERVALS, rcLrEff, ewaldEta);
-  const phiNodes = new Float32Array(4 * GPU_PHI_INTERVALS);
-  const hp = phiGpu.spacing;
-  for (let i = 0; i < GPU_PHI_INTERVALS; i++) {
-    const f0 = phiGpu.phi[i], df = phiGpu.phi[i + 1] - f0, hd0 = hp * phiGpu.dphi[i], hd1 = hp * phiGpu.dphi[i + 1];
-    phiNodes.set([f0, hd0, 3 * df - 2 * hd0 - hd1, -2 * df + hd0 + hd1], 4 * i);
+// what the kernels need of a periodic system: the long range cut at half the cell's narrowest span
+// (as small as a barostat may make it), smeared for the Ewald sum
+function periodicField(model, pbc, minCellScale) {
+  const { device, W, free, gc, pbcCache } = model;
+  const cap = pbc.minHalfSpan * minCellScale * 0.985;
+  const rcLr = Math.min(free.rcLr, minCellScale < 1 ? Math.floor(cap * 20) / 20 : cap);
+  const cacheKey = rcLr.toFixed(6);
+  if (!pbcCache.has(cacheKey)) {
+    const dstart = Math.max(0.45 * rcLr, rcLr - W.num('dispersion_damping') * (rcLr / free.rcLr));
+    const field = farField(device, W, rcLr, dstart, { eta: free.elec ? rcLr / 3.85 : 0, pbc: true });
+    pbcCache.set(cacheKey, { ...field, ...pipelineSet(device, cellKernels({ ...gc, pbc: true }, field.constants), { tag: ' (pbc)' }) });
   }
-  const fs = W.num('fine_structure') ** (-4 / 21), gsc = W.num('dispersion_energy_scale');
-  const dampScale = rcLrEff / model.rcLr;
-  const dstart = Math.max(0.45 * rcLrEff, rcLrEff - W.num('dispersion_damping') * dampScale);
-  const lc = {
-    ke: KE, hartree: HARTREE, bohr: BOHR, rcLr: rcLrEff, rTab: rcLrEff, phs: phiGpu.spacing,
-    intervals: GPU_PHI_INTERVALS, dstart, dcut: rcLrEff, dstartEff: dstart,
-    fs, gsc, gamma: GAMMA_FIT, elec, disp, pbc: true,
-  };
-  const sa = W.shape('nlh/a');
-  const zm = sa[0], nk = sa[2], ps = Math.ceil((1 + 2 * nk) / 4) * 4;
-  const gc = { rc, skin: VERLET_SKIN, invNc: Math.fround(1 / W.num('avg_num_neighbors')),
-    w0: W.num('pair_floor_width'), ke: KE, nk, zm, ps, sgs: d.M + 2, pbc: true };
-  const pbcPipes = {};
-  const pbcPending = new Map();
-  const pbcSpecs = {
-    lrSg4: () => lrSg4WGSL(lc),
-    rows: () => rowsWGSL(gc), rowsVerlet: () => rowsWGSL(gc, true),
-    pruneVerlet: () => pruneVerletWGSL(gc), slots: () => slotsWGSL(gc),
-    assemble: () => assembleWGSL(true),
-    mdA: () => mdWGSL('A', VERLET_SKIN, true), mdB: () => mdWGSL('B', VERLET_SKIN, true),
-  };
-  const needPipes = (names) => Promise.all([...new Set(names)].map((name) => {
-    if (pbcPipes[name]) return Promise.resolve(pbcPipes[name]);
-    if (pbcPending.has(name)) return pbcPending.get(name);
-    const spec = pbcSpecs[name];
-    if (!spec) return Promise.resolve(null);
-    const p = compile(device, spec(), name + ' (pbc)').then((pipe) => {
-      pbcPipes[name] = pipe;
-      return pipe;
-    }, (err) => {
-      pbcPending.delete(name);
-      throw err;
-    });
-    pbcPending.set(name, p);
-    return p;
-  }));
-  const bundle = {
-    pipes: pbcPipes, needPipes, phiNodes: upload(device, phiNodes),
-    get phi() { return _phiHostPbc ??= phiTable(rcLrEff, elec ? sigma : 1, PAIR_INTERVALS, rcLrEff, ewaldEta); },
-    rcLrEff, dstart, ewaldEta,
-  };
-  model.pbcCache.set(cacheKey, bundle);
-  return bundle;
+  return pbcCache.get(cacheKey);
 }
 
 // evaluate(positions [3n] Å) -> {energy (eV), forces [3n] (eV/Å)}; evaluate.free() releases the
@@ -1079,11 +988,11 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     ? Math.max(0.86, Math.min(0.95, evalOptions.minCellScale ?? 0.92))
     : 1;
   const pbc = parsePeriodicCell(evalOptions?.cell ?? null, (model.rc + VERLET_SKIN * 0.52) / minCellScale);
-  const pbcBundle = pbc ? await getPbcBundle(model, pbc, minCellScale) : null;
+  const field = pbc ? periodicField(model, pbc, minCellScale) : model.free;   // the long range, and the kernels that differ under PBC
   const { device, pipes, d, F, M, NH, L, layers, useF16 } = model;
   const n = species.length;
   const z = Int32Array.from(species);
-  for (const v of z) if (!(v >= 1 && v <= Math.min(model.sr.zmax, 86))) throw Error('Element ' + v + ' is not supported.');
+  for (const v of z) if (!(v >= 1 && v <= Math.min(model.gc.zm, 86))) throw Error('Element ' + v + ' is not supported.');
   const zu = [...new Set(z)].sort((a, b) => a - b);
   const elem = Int32Array.from(z, (v) => zu.indexOf(v));
   const counts = zu.map((_, t) => elem.reduce((s, e) => s + (e === t), 0));
@@ -1092,9 +1001,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const maxStore = Math.min(options.filterStore, Math.floor(device.limits.maxStorageBufferBindingSize / 4));
   const useLrSym = !pbc && n >= 768 && 32 * Math.ceil(n / 64) * n <= device.limits.maxStorageBufferBindingSize;
   const useCellRows = !pbc && n >= 1500;
-  const kvecs = pbc && model.lr.elec
-    ? buildEwaldKvecs(pbc, pbcBundle.ewaldEta, 0.77 * pbcBundle.ewaldEta, minCellScale)
-    : new Float32Array(0);
+  const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, 0.77 * field.eta, minCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
   // the post blocks' and projections' kernels by system size, and their atoms per workgroup
@@ -1120,13 +1027,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     ...(ewaldNk > 0 ? ['ewaldStruct', 'ewaldForce'] : []),
     ...(useLrSym ? ['lrSym', 'lrSum'] : []),
     ...(useCellRows ? ['cellBound', 'cellCount', 'cellScan', 'cellScatter', 'rowsCell', ...(task ? ['cellBoundVerlet', 'rowsCellVerlet'] : [])] : []),
-    ...(pbc ? [] : ownNames.filter((name) => !(useLrSym && name === 'lrSg4') && !(useCellRows && /^rows/.test(name)))),
   ];
   // Compile only the exact pipelines this system needs, overlapped with host setup & uploads.
-  const pipesReady = Promise.all([
-    model.needPipes(needModel),
-    pbc ? pbcBundle.needPipes(ownNames) : null,
-  ]);
+  const pipesReady = Promise.all([model.needPipes(needModel),
+    field.needPipes(ownNames.filter((name) => !(useLrSym && name === 'lrSg4') && !(useCellRows && /^rows/.test(name))))]);
   const x0 = embedTable(model, zu, counts, charge, unpaired);
   const { xe, out: p0 } = layer0Projections(model, x0, zu.length);
   const perAtom = (table, width) => {
@@ -1146,8 +1050,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   {
     const he = model.perElement, hb = model.heads.bias;
     for (let i = 0; i < n; i++)
-      pa.set([hb[1] + he.eq[z[i]], hb[2] + he.ea[z[i]], hb[3] + he.ec[z[i]], model.lr.alphas[z[i] - 1],
-        model.lr.c6[z[i] - 1], he.scale[z[i]], he.scale[z[i]] * hb[0], 0], 8 * i);
+      pa.set([hb[1] + he.eq[z[i]], hb[2] + he.ea[z[i]], hb[3] + he.ec[z[i]], model.alphas[z[i] - 1],
+        model.c6[z[i] - 1], he.scale[z[i]], he.scale[z[i]] * hb[0], 0], 8 * i);
   }
   const B = [];          // every buffer of this system (free)
   const keep = (b) => (B.push(b), b);
@@ -1179,7 +1083,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     U0: constants([n, 0], [NT, 0]),
     ...(pbc ? { PBCS: keep(upload(device, packPbcState(pbc, { scaleMin: minCellScale }))), VIR: keep(zeros(device, n)) } : {}),
     ...(ewaldNk > 0 ? {
-      EU: constants([n, ewaldNk, 0, 0], [pbcBundle.ewaldEta, charge, 0, 0]), KVEC: keep(upload(device, kvecs)), KSF: keep(zeros(device, 4 * ewaldNk)),
+      EU: constants([n, ewaldNk, 0, 0], [field.eta, charge, 0, 0]), KVEC: keep(upload(device, kvecs)), KSF: keep(zeros(device, 4 * ewaldNk)),
     } : {}),
   };
   // GPU 3D spatial cell list buffers for medium/large N (replaces O(N^2) rows with O(N))
@@ -1219,9 +1123,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     pass.end();
     device.queue.submit([enc.finish()]);
   }
-  const ensureVerletPipes = () => pbc
-    ? pbcBundle.needPipes(['rowsVerlet', 'pruneVerlet'])
-    : model.needPipes(cell ? ['cellBoundVerlet', 'rowsCellVerlet', 'pruneVerlet'] : ['rowsVerlet', 'pruneVerlet']);
   // FE [n 4] | ST [8] (| VIR [n] under PBC): one read per evaluation
   const feRead = keep(device.createBuffer({ size: 16 * n + 32 + (pbc ? 4 * n : 0), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
   // the per-element energy offsets (float64, constant)
@@ -1287,7 +1188,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const entries = buffers.flatMap((buffer, binding) => (buffer ? [{ binding, resource: { buffer } }] : []));
     return [from[name], device.createBindGroup({ layout: from[name].getBindGroupLayout(0), entries }), dims];
   }
-  const own = (name, buffers, dims, extra = [buf.PBCS]) => (pbc ? run(name, [...buffers, ...extra], dims, pbcBundle.pipes) : run(name, buffers, dims));
+  const own = (name, buffers, dims, extra = [buf.PBCS]) => run(name, pbc ? [...buffers, ...extra] : buffers, dims, field.pipes);
   function dispatch(pass, [pipe, group, dims]) {
     pass.setPipeline(pipe);
     pass.setBindGroup(0, group);
@@ -1330,9 +1231,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const l = [
       run('lrPrep', [buf.LU, buf.HO, buf.PA, buf.QA], one),
       ...(useLrSym ? [
-        run('lrSym', [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRP], grid(1, (blocks * (blocks + 1)) / 2)),
+        run('lrSym', [buf.LU, buf.POS, buf.QA, field.cubics, buf.LRP], grid(1, (blocks * (blocks + 1)) / 2)),
         run('lrSum', [buf.LU, buf.LRP, buf.LRO], atoms),
-      ] : [own('lrSg4', [buf.LU, buf.POS, buf.QA, pbc ? pbcBundle.phiNodes : model.phiNodes, buf.LRO], grid(4), [buf.PBCS, buf.VIR])]),
+      ] : [own('lrSg4', [buf.LU, buf.POS, buf.QA, field.cubics, buf.LRO], grid(4), [buf.PBCS, buf.VIR])]),
       ...(ewaldNk > 0 ? [
         run('ewaldStruct', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF], grid(4, ewaldNk)),
         run('ewaldForce', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.KSF, buf.PBCS, buf.LRO, buf.VIR], grid(4)),
@@ -1376,7 +1277,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   };
 
   // per-evaluation host arrays
-  const sr = model.sr, lr = model.lr;
+  const { sr, gc: { nk: NK, zm: ZM, w0: W0, invNc: INV_NC } } = model;
   let nbr, rev, cnt, slot;      // rows; slot: per slot r, dce/dr, drt/dr, d(repulsion)/dr, ux, uy, uz
 
   const FAULT_SAME = 'Two atoms occupy the same position.';
@@ -1442,7 +1343,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   function geometry(x) {
     const Pf = new Float32Array(n * K * 5);
     slot = new Float64Array(n * K * 7);
-    const rc = model.rc, W0 = sr.floorWidth, sw0 = 1.5;
+    const rc = model.rc, sw0 = 1.5;
     let erep = 0;
     for (let i = 0; i < n; i++)
       for (let k = 0; k < cnt[i]; k++) {
@@ -1456,7 +1357,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const dcut = r < rc ? (-30 * xr * xr * y2) / rc : 0;
         const za = z[i], zb = z[j];
         const lo = Math.min(za, zb) - 1, hi = Math.max(za, zb) - 1;
-        const dOff = sr.rmin[lo * sr.zmax + hi] + W0;
+        const dOff = sr.rmin[lo * ZM + hi] + W0;
         let rt = r, drt = 1;
         if (r < dOff) {
           const t = Math.exp(-2 * Math.max((dOff - r) / W0, 0));
@@ -1465,9 +1366,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           drt = 1 - th * th;
         }
         // the repulsion, half from each end
-        const tb = (lo * sr.zmax + hi) * sr.nk;
+        const tb = (lo * ZM + hi) * NK;
         let screen = 0, dscreen = 0;
-        for (let q = 0; q < sr.nk; q++) {
+        for (let q = 0; q < NK; q++) {
           const e = sr.a[tb + q] * Math.exp(-sr.b[tb + q] * r);
           screen += e;
           dscreen -= sr.b[tb + q] * e;
@@ -1476,8 +1377,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const C = 0.5 * KE * za * zb;
         erep += (C * s * cut * screen) / r;
         const de = C * ((ds * cut * screen + s * dcut * screen + s * cut * dscreen) / r - (s * cut * screen) / (r * r));
-        Pf.set([cut * sr.invNc, rt, ux, uy, uz], a * 5);
-        slot.set([r, dcut * sr.invNc, drt, de, ux, uy, uz], a * 7);
+        Pf.set([cut * INV_NC, rt, ux, uy, uz], a * 5);
+        slot.set([r, dcut * INV_NC, drt, de, ux, uy, uz], a * 7);
       }
     return { Pf, erep };
   }
@@ -1485,13 +1386,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // the long range over all pairs within its cutoff: energy, d/dR, and d/d(q, a0, c6)
   function longRange(x, q, a0, c6, gR) {
     const gq = new Float64Array(n), ga = new Float64Array(n), gc = new Float64Array(n);
-    const phi = pbc ? pbcBundle.phi : lr.phi;
-    const rTab = pbc ? pbcBundle.rcLrEff : lr.rTab;
-    const sp = phi.spacing, ni = PAIR_INTERVALS;
-    const rcl = pbc ? pbcBundle.rcLrEff : model.rcLr, fc = -1 / (rcl * rcl);
-    const dstartEff = pbc ? pbcBundle.dstart : lr.dstart;
+    const { rcLr: rcl, dstart } = field, phi = field.phi(), sp = phi.spacing;
     const al = new Float64Array(n), cc = new Float64Array(n);
-    for (let i = 0; i < n; i++) { al[i] = lr.alphas[z[i] - 1] * a0[i]; cc[i] = lr.c6[z[i] - 1] * c6[i]; }
+    for (let i = 0; i < n; i++) { al[i] = model.alphas[z[i] - 1] * a0[i]; cc[i] = model.c6[z[i] - 1] * c6[i]; }
     const [b0, b1, b2, b3] = GAMMA_FIT;
     let e = 0;
     for (let i = 0; i < n; i++)
@@ -1501,37 +1398,29 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const r = Math.sqrt(dx * dx + dy * dy + dz * dz);
         if (!(r < rcl)) continue;
         let dEdr = 0;
-        if (lr.elec) {
-          let ph, dph;
-          if (r > rTab) {
-            const inv = 1 / r;
-            const [f, df] = switchFn(r, 0.45 * rcl, rcl);
-            ph = inv - 1 / rcl - (1 - f) * fc * (r - rcl);
-            dph = -inv * inv - (1 - f) * fc + df * fc * (r - rcl);
-          } else {
-            const t = r / sp;
-            const i0 = Math.min(Math.max(Math.floor(t), 0), ni - 1);
-            const u = t - i0, u2 = u * u, u3 = u2 * u;
-            const f0 = phi.phi[i0], f1 = phi.phi[i0 + 1], d0 = phi.dphi[i0], d1 = phi.dphi[i0 + 1];
-            ph = (2 * u3 - 3 * u2 + 1) * f0 + (3 * u2 - 2 * u3) * f1 + sp * ((u3 - 2 * u2 + u) * d0 + (u3 - u2) * d1);
-            dph = ((6 * u2 - 6 * u) * (f0 - f1)) / sp + (3 * u2 - 4 * u + 1) * d0 + (3 * u2 - 2 * u) * d1;
-          }
+        if (field.elec) {
+          const t = r / sp;
+          const i0 = Math.min(Math.floor(t), PAIR_INTERVALS - 1);
+          const u = t - i0, u2 = u * u, u3 = u2 * u;
+          const f0 = phi.phi[i0], f1 = phi.phi[i0 + 1], d0 = phi.dphi[i0], d1 = phi.dphi[i0 + 1];
+          const ph = (2 * u3 - 3 * u2 + 1) * f0 + (3 * u2 - 2 * u3) * f1 + sp * ((u3 - 2 * u2 + u) * d0 + (u3 - u2) * d1);
+          const dph = ((6 * u2 - 6 * u) * (f0 - f1)) / sp + (3 * u2 - 4 * u + 1) * d0 + (3 * u2 - 2 * u) * d1;
           e += KE * q[i] * q[j] * ph;
           gq[i] += KE * q[j] * ph;
           gq[j] += KE * q[i] * ph;
           dEdr += KE * q[i] * q[j] * dph;
         }
-        if (lr.disp) {
+        if (field.disp) {
           const A = al[i], Bb = al[j], Ca = cc[i], Cb = cc[j];
           const D = A * A * Cb + Bb * Bb * Ca;
           const c6p = (2 * Ca * Cb * A * Bb) / D;
           const s = 0.5 * (A + Bb);
           const a17 = Math.exp(Math.log(s) / 7);
-          const rv = lr.fs * a17;
+          const rv = field.fs * a17;
           const sg = ((b3 * rv + b2) * rv + b1) * rv + b0;
           const dsg = (3 * b3 * rv + 2 * b2) * rv + b1;
           const ig = 2 * sg * sg;
-          const p = lr.gsc * 5.08 * a17;
+          const p = field.gsc * 5.08 * a17;
           const R = r / BOHR;
           const R2 = R * R, p2 = p * p;
           const R6 = R2 * R2 * R2, p6 = p2 * p2 * p2;
@@ -1539,24 +1428,24 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           const T6 = 1 / (R6 + p6), T8 = 1 / (R8 + p8), T10 = 1 / (R10 + p10);
           const T = T6 + 5 * ig * T8 + (245 / 8) * ig * ig * T10;
           const v = -c6p * T;
-          const [w, dw] = switchFn(r, dstartEff, rcl);
+          const [w, dw] = switchFn(r, dstart, rcl);
           e += HARTREE * w * v;
           // d/d R (Bohr), p and ig
           const dTdR = -6 * R ** 5 * T6 * T6 - 5 * ig * 8 * R ** 7 * T8 * T8 - (245 / 8) * ig * ig * 10 * R ** 9 * T10 * T10;
           const dTdp = -6 * p ** 5 * T6 * T6 - 5 * ig * 8 * p ** 7 * T8 * T8 - (245 / 8) * ig * ig * 10 * p ** 9 * T10 * T10;
           const dTdig = 5 * T8 + (245 / 4) * ig * T10;
           dEdr += HARTREE * (dw * v + (w * -c6p * dTdR) / BOHR);
-          const dvda17 = -c6p * (dTdig * 4 * sg * dsg * lr.fs + dTdp * lr.gsc * 5.08);
+          const dvda17 = -c6p * (dTdig * 4 * sg * dsg * field.fs + dTdp * field.gsc * 5.08);
           const da17 = (0.5 * (1 / 7) * a17) / s;
           const k = HARTREE * w;
           const gA = k * (-T * c6p * (1 / A - (2 * A * Cb) / D) + dvda17 * da17);
           const gB = k * (-T * c6p * (1 / Bb - (2 * Bb * Ca) / D) + dvda17 * da17);
           const gCa = k * (-T * c6p * (1 / Ca - (Bb * Bb) / D));
           const gCb = k * (-T * c6p * (1 / Cb - (A * A) / D));
-          ga[i] += gA * lr.alphas[z[i] - 1];
-          ga[j] += gB * lr.alphas[z[j] - 1];
-          gc[i] += gCa * lr.c6[z[i] - 1];
-          gc[j] += gCb * lr.c6[z[j] - 1];
+          ga[i] += gA * model.alphas[z[i] - 1];
+          ga[j] += gB * model.alphas[z[j] - 1];
+          gc[i] += gCa * model.c6[z[i] - 1];
+          gc[j] += gCb * model.c6[z[j] - 1];
         }
         const fx = (dEdr * dx) / r, fy = (dEdr * dy) / r, fz = (dEdr * dz) / r;
         gR[3 * i] -= fx; gR[3 * i + 1] -= fy; gR[3 * i + 2] -= fz;
@@ -1826,7 +1715,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // for its status and, with no frame kept, a live preview. A frame is POS | XL | (V) | FE | ST. A row
   // that outgrows K (atoms crowding closer): nothing moves from that step on (webgpu-kernels.mjs
   // mdWGSL); wider rows, the same steps again. start(): writes the run's buffers, gives after and move.
-  const runSteps = async (settings, { velocities, first, to, moveFirst, target, maxPer, guess, kernels, cellKernels = [], start, onFrame, onProgress }) => {
+  const runSteps = async (settings, { velocities, first, to, moveFirst, target, maxPer, guess, kernels = [], start, onFrame, onProgress }) => {
     const unlock = await lock();
     const flight = [], pool = [], made = [];
     const mine = (b) => (made.push(b), b);     // for this run only
@@ -1834,7 +1723,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const checkCancel = () => { if (cancelled()) throw Object.assign(Error('Run cancelled.'), { cancelled: true }); };
     try {
       const keepName = velocities ? 'stageFrameMd' : 'stageFrameOpt';
-      const ready = Promise.all([ensureVerletPipes(), model.needPipes([keepName, ...kernels, ...(pbc ? [] : cellKernels)]), pbcBundle?.needPipes(cellKernels)]);
+      const ready = Promise.all([model.needPipes([keepName, ...kernels, ...(cell ? ['cellBoundVerlet', 'rowsCellVerlet'] : [])]),
+        field.needPipes(['pruneVerlet', ...(cell ? [] : ['rowsVerlet']), ...(velocities ? ['mdA', 'mdB'] : [])])]);
       const x0 = Float64Array.from(settings.x);
       if (!IDX) await sizeRows(mostNeighbours(x0));
       if (options.mdRows) await sizeRows(options.mdRows, 1);
@@ -1958,7 +1848,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // waitIfPaused. onFrame and the result: { step, x, v, energy, forces, kinetic, cell, pressure_bar }.
   // About 28 ms per submission with a live preview (35 a second), else 50 ms.
   const md = (settings, onFrame, onProgress) => runSteps(settings, {
-    velocities: true, first: settings.from, to: settings.to, target: onProgress ? 28 : 50, maxPer: 2000, guess: 10, kernels: [], cellKernels: ['mdA', 'mdB'], onFrame, onProgress,
+    velocities: true, first: settings.from, to: settings.to, target: onProgress ? 28 : 50, maxPer: 2000, guess: 10, onFrame, onProgress,
     start() {
       const v = new Float32Array(4 * n), am = new Float32Array(4 * n), ids = new Uint32Array(am.buffer);
       let massSum = 0;
