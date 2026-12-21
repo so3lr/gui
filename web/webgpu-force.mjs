@@ -884,10 +884,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     LRP: keep(zeros(device, useLrSym ? lrParts : 8)),
     LU: constants([n, 0], [charge, 0]),
     // positions' low parts (POS holds the high ones), forces and energies, atomic numbers, the status
-    // words (webgpu-kernels.mjs); for MD velocities, 1/m sqrt(kT/m) m, and the run's constants
+    // words (webgpu-kernels.mjs); for MD velocities (VF: a frame's), 1/m sqrt(kT/m) m, and the run's constants
     XL: keep(zeros(device, n * 4)), POS_REF: keep(zeros(device, n * 4)),
     FE: keep(zeros(device, n * 4)), ZB: keep(upload(device, Uint32Array.from(z))),
-    ST: keep(zeros(device, 8)), V: keep(zeros(device, n * 4)), AM: keep(zeros(device, n * 4)),
+    ST: keep(zeros(device, 8)), V: keep(zeros(device, n * 4)), VF: keep(zeros(device, n * 4)), AM: keep(zeros(device, n * 4)),
     MU: constants(Array(8).fill(0)), VU: constants([0, 0, 0, 0]),
     // layer 0 by element pairs
     XE: keep(upload(device, XE)), EL: keep(upload(device, Uint32Array.from({ length: 2 * n }, (_, k) => (k % 2 ? elem[k >> 1] : elem[k >> 1] * NT)))),
@@ -1273,11 +1273,11 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   };
 
   // Many steps per submission, for md and optimize: per step the force evaluation, `after` (which ends
-  // the step) and `move` (to the next). Each submission takes about target() ms of GPU work, two in
+  // the step; each: also where no frame is kept) and `move` (to the next). Each submission takes about target() ms of GPU work, two in
   // flight. Read back: the frames kept (run.record(step), and `to`) and each submission's last step,
   // for its status and, with no frame kept, a live preview. A frame is POS | XL | (V) | FE | ST. A row
   // that outgrows K (atoms crowding closer): nothing moves from that step on (webgpu-kernels.mjs
-  // mdWGSL); wider rows, the same steps again. start(): writes the run's buffers, gives after and move.
+  // mdWGSL); wider rows, the same steps again. start(): writes the run's buffers, gives after, move and each.
   const runSteps = async (settings, { velocities, first, to, moveFirst, target, maxPer, guess, kernels = [], start, onFrame, onProgress }) => {
     const unlock = await lock();
     const flight = [], pool = [], made = [];
@@ -1299,7 +1299,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       clearStatus(settings.from ?? 0);
       await ready;
       checkCancel();
-      const { after, move } = start(mine);
+      const { after, move, each = true } = start(mine);
       const frameBytes = (velocities ? 64 : 48) * n + 32;
       const frameU = mine(upload(device, new Uint32Array([n, frameBytes >> 4, 0, 0]), UNIFORM)), frameMeta = mine(zeros(device, 4));
       let gpuStage = null, keepFrame = null;
@@ -1331,7 +1331,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         b.bytes = b.slots * frameBytes;
         if (!gpuStage || gpuStage.size < b.bytes) {
           gpuStage = mine(device.createBuffer({ size: b.bytes, usage: STORAGE() }));
-          keepFrame = run(keepName, [frameU, buf.POS, buf.XL, buf.FE, buf.ST, gpuStage, frameMeta, ...(velocities ? [buf.V] : [])], one);
+          keepFrame = run(keepName, [frameU, buf.POS, buf.XL, buf.FE, buf.ST, gpuStage, frameMeta, ...(velocities ? [buf.VF] : [])], one);
         }
         const fits = pool.findIndex((stage) => stage.size >= b.bytes);
         b.stage = fits < 0 ? device.createBuffer({ size: b.bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : pool.splice(fits, 1)[0];
@@ -1341,8 +1341,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         if (moveFirst) { dispatch(pass, move); moveFirst = false; }
         for (let s = b.first, f = 0; s <= b.end; s++) {
           for (const item of groups.mdGpu) dispatch(pass, item);
-          dispatch(pass, after);
-          if (s === b.frames[f] || s === b.end) { dispatch(pass, keepFrame); f++; }
+          const kept = s === b.frames[f] || s === b.end;
+          if (each || kept) dispatch(pass, after);
+          if (kept) { dispatch(pass, keepFrame); f++; }
           if (s < to) dispatch(pass, move);
         }
         pass.end();
@@ -1426,7 +1427,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       write(buf.AM, am);
       write(buf.MU, uniform([n, settings.seed >>> 0, 0, 0], [0.5 * settings.dt, settings.decay, settings.noiseScale, 1 / massSum]));
       const state = [buf.MU, buf.POS, buf.XL, buf.V, buf.FE, buf.AM, buf.ST];
-      return { after: own('mdB', state.with(1, null).with(2, null), one, [buf.VIR, buf.PBCS]), move: own('mdA', [...state, buf.POS_REF], one) };
+      return { after: own('mdB', state.with(1, buf.VF).with(2, null), one, [buf.VIR, buf.PBCS]), move: own('mdA', [...state, buf.POS_REF], one),
+        each: Boolean(settings.barostat) };
     },
   });
 

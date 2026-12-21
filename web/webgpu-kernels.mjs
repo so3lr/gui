@@ -1912,12 +1912,12 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
-// One half of a BAOAB Langevin step (one workgroup), as browser-simulation.mjs takes it in float64:
-// 'B' ends step s = ST[2] (the second half kick with F(x_s), none at s = 0; the centre-of-mass
-// velocity out; the kinetic energy, plus instantaneous pressure & cell scale when pbc=true),
-// 'A' starts step s + 1 (half kick, centre-of-mass velocity out; half drift; friction and noise,
-// its centre-of-mass part out; half drift; plus C-rescale isotropic barostat step when NPT is active)
-// and sets ST[2] = s + 1.
+// BAOAB Langevin steps (one workgroup), as browser-simulation.mjs takes them in float64. 'A' goes from
+// step s = ST[2] to s + 1: the second half kick of s (none at s = 0) with the first of s + 1, both with
+// F(x_s); the centre-of-mass velocity out; half drift; friction and noise, its centre-of-mass part out;
+// half drift; plus C-rescale isotropic barostat step when NPT is active; ST[4] for the wide rows.
+// 'B' looks at step s, for a kept frame and the barostat: the velocities after its second half kick
+// (VF), the kinetic energy, plus instantaneous pressure & cell scale when pbc=true.
 export function mdWGSL(phase, skin = 0.8, pbc = false) {
   const skinHalf = 0.48 * skin;
   const skinHalf2 = skinHalf ** 2;
@@ -1926,9 +1926,9 @@ struct MD { n: u32, seed: u32, zero: u32, pad: u32, h: f32, decay: f32, ns: f32,
 const SKIN_HALF: f32 = ${fl(skinHalf)};
 const SKIN_HALF2: f32 = ${fl(skinHalf2)};
 @group(0) @binding(0) var<uniform> MU: MD;
-@group(0) @binding(1) var<storage, read_write> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> XL: array<vec4f>;
-@group(0) @binding(3) var<storage, read_write> V: array<vec4f>;
+${phase === 'A' ? `@group(0) @binding(1) var<storage, read_write> POS: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> XL: array<vec4f>;` : '@group(0) @binding(1) var<storage, read_write> VF: array<vec4f>;'}
+@group(0) @binding(3) var<storage, ${phase === 'A' ? 'read_write' : 'read'}> V: array<vec4f>;
 @group(0) @binding(4) var<storage, read> FE: array<vec4f>;
 @group(0) @binding(5) var<storage, read> AM: array<vec4f>;
 @group(0) @binding(6) var<storage, read_write> ST: array<atomic<u32>, 8>;
@@ -1964,11 +1964,11 @@ fn main(@builtin(local_invocation_index) t: u32) {
   if (workgroupUniformLoad(&w_u) != 0u) { return; }
   let n = MU.n;
   let sg = t >> 5u; let lane = t & 31u;
-  ${phase === 'B' ? /* wgsl */ `let kick = atomicLoad(&ST[2]) > 0u;
-  var p = vec4f(0.0);
+  let half = select(0.0, MU.h, atomicLoad(&ST[2]) > 0u);
+  ${phase === 'B' ? /* wgsl */ `var p = vec4f(0.0);
   for (var i = t; i < n; i += 256u) {
-    var v = V[i].xyz;
-    if (kick) { v += MU.h * FE[i].xyz * AM[i].x; V[i] = vec4f(v, 0.0); }
+    let v = V[i].xyz + half * FE[i].xyz * AM[i].x;
+    VF[i] = vec4f(v, 0.0);
     p += vec4f(AM[i].z * v, 0.0);
   }
   let ps = subgroupAdd(p);
@@ -1976,13 +1976,12 @@ fn main(@builtin(local_invocation_index) t: u32) {
   workgroupBarrier();
   var pTot = w_p[0];
   for (var k = 1u; k < 8u; k++) { pTot += w_p[k]; }
-  var vcm = vec3f(0.0);
-  if (kick) { vcm = pTot.xyz * MU.inv_m; }
+  let vcm = select(vec3f(0.0), pTot.xyz * MU.inv_m, half > 0.0);
   workgroupBarrier();
   var ke = 0.0;${pbc ? ' var vir = 0.0;' : ''}
   for (var i = t; i < n; i += 256u) {
-    let v = V[i].xyz - vcm;
-    if (kick) { V[i] = vec4f(v, 0.0); }
+    let v = VF[i].xyz - vcm;
+    VF[i] = vec4f(v, 0.0);
     ke += 0.5 * AM[i].z * dot(v, v);
     ${pbc ? 'vir += VIR[i];' : ''}
   }
@@ -1993,7 +1992,6 @@ fn main(@builtin(local_invocation_index) t: u32) {
     var tot = w_p[0];
     for (var k = 1u; k < 8u; k++) { tot += w_p[k]; }
     atomicStore(&ST[3], bitcast<u32>(tot.x));
-    atomicStore(&ST[4], 0u);
     ${pbc ? `let vol = max(1e-6, PBC.cur.z);
     let pBar = ((2.0 * tot.x - tot.y) / (3.0 * vol)) * 1602176.634;
     atomicStore(&ST[5], bitcast<u32>(PBC.cur.x));
@@ -2004,7 +2002,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   var v_first = vec3f(0.0); var g_first = vec3f(0.0);
   for (var i = t; i < n; i += 256u) {
     let am = AM[i];
-    let v = V[i].xyz + MU.h * FE[i].xyz * am.x;
+    let v = V[i].xyz + (half + MU.h) * FE[i].xyz * am.x;
     let g = gauss3(s, bitcast<u32>(am.w));
     if (i == t) { v_first = v; g_first = g; } else { V[i] = vec4f(v, 0.0); }
     p += vec4f(am.z * v, 0.0);
@@ -2074,11 +2072,8 @@ fn main(@builtin(local_invocation_index) t: u32) {
   if (subgroupAny(dirty) && lane == 0u) { atomicStore(&w_dirty, 1u); }
   workgroupBarrier();
   if (t == 0u) {
-    atomicStore(&ST[2], s);
-    if (atomicLoad(&w_dirty) != 0u) {
-      atomicStore(&ST[4], 1u);
-      ${pbc ? 'PBC.cur.w = PBC.cur.x + PBC.cur.y;' : ''}
-    }
+    atomicStore(&ST[2], s); atomicStore(&ST[4], atomicLoad(&w_dirty));
+    ${pbc ? 'if (atomicLoad(&w_dirty) != 0u) { PBC.cur.w = PBC.cur.x + PBC.cur.y; }' : ''}
   }`}
 }
 `;
