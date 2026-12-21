@@ -139,7 +139,7 @@ function farField(device, W, rcLr, dstart, { eta = 0, dcut = rcLr, dstartEff = d
 
 // the kernels that differ under PBC
 const cellKernels = (gc, lc) => ({
-  lrSg4: () => lrSg4WGSL(lc), lrSym: () => lrSymWGSL(lc), lrSum: () => lrSumWGSL(lc), rows: () => rowsWGSL(gc), rowsVerlet: () => rowsWGSL(gc, true), pruneVerlet: () => pruneVerletWGSL(gc),
+  lrSg4: () => lrSg4WGSL(lc), lrSym: () => lrSymWGSL(lc), lrSum: () => lrSumWGSL(lc), rows: () => rowsWGSL(gc), rowsVerlet: () => pruneVerletWGSL(gc, true), pruneVerlet: () => pruneVerletWGSL(gc),
   pairs: () => pairsWGSL(gc), assemble: () => assembleWGSL(lc.pbc),
   mdA: () => mdWGSL('A', VERLET_SKIN, lc.pbc), mdB: () => mdWGSL('B', VERLET_SKIN, lc.pbc),
 });
@@ -837,7 +837,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const Q = n < 64 ? 4 : 8;   // pairs per workgroup
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
-  const ownNames = [...(useLrSym ? ['lrSym', 'lrSum'] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet', 'pruneVerlet'] : [])];
+  const ownNames = [...(useLrSym ? ['lrSym', 'lrSum'] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? [useCellRows ? 'pruneVerlet' : 'rowsVerlet'] : [])];
   const needModel = [
     'postFwd' + share, 'postFwdLast' + share, 'headsFwd', 'postBwdFirst' + share, 'postBwd' + share,
     'pairStarts', 'pairFwd' + Q, 'rowFwd', 'pairBwdFirst' + Q, ...(L > 2 || !wantPairs ? ['pairBwd' + Q] : []), 'rowBwd', 'pairForce', 'lrPrep', 'lrFinish',
@@ -1050,9 +1050,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       gpu: [...rowPass, ...network],
       get mdGpu() {
         return mdGpu ??= [
-          ...(cell ? [...intoCells(run('cellBoundVerlet', [cell.U, buf.POS, cell.META, cell.CNT, buf.ST], one)), run('rowsCellVerlet', [buf.VU, ...sorted, IDX_V, buf.POS_REF], atoms)]
-            : [own('rowsVerlet', [buf.VU, buf.POS, IDX_V, buf.ST, buf.POS_REF], atoms)]),
-          own('pruneVerlet', [buf.VU, buf.POS, IDX_V, IDX, buf.ST], atoms), ...network,
+          ...(cell ? [...intoCells(run('cellBoundVerlet', [cell.U, buf.POS, cell.META, cell.CNT, buf.ST], one)), run('rowsCellVerlet', [buf.VU, ...sorted, IDX_V, buf.POS_REF], atoms),
+            own('pruneVerlet', [buf.VU, buf.POS, IDX_V, IDX, buf.ST], atoms)]
+            : [own('rowsVerlet', [buf.VU, buf.POS, IDX_V, IDX, buf.ST, buf.POS_REF], atoms)]), ...network,
         ];
       },
     };
@@ -1287,7 +1287,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     try {
       const keepName = velocities ? 'stageFrameMd' : 'stageFrameOpt';
       const ready = Promise.all([model.needPipes([keepName, ...kernels, ...(cell ? ['cellBoundVerlet', 'rowsCellVerlet'] : [])]),
-        field.needPipes(['pruneVerlet', ...(cell ? [] : ['rowsVerlet']), ...(velocities ? ['mdA', 'mdB'] : [])])]);
+        field.needPipes([cell ? 'pruneVerlet' : 'rowsVerlet', ...(velocities ? ['mdA', 'mdB'] : [])])]);
       const x0 = Float64Array.from(settings.x);
       if (!R) await sizeRows(...countNeighbours(x0));
       if (options.mdRows) await sizeRows(options.mdRows, count, 1);

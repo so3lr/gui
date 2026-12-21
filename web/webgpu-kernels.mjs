@@ -1491,7 +1491,7 @@ fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }
 
 // The rows (IDX, as the attention kernels read them; its last part here the row's atoms before i):
 // every atom within the cutoff, ascending. verlet: the wider rows (cutoff + skin) that MD and
-// relaxation prune theirs from (IDX [N KV] | cnt, -1 for a row longer than KV), made again only when
+// relaxation prune theirs from (IDX_V [N KV] | cnt, -1 for a row longer than KV), made again only when
 // ST[4] says an atom has moved more than 0.48 of the skin since the positions kept in
 // POS_REF. They take the positions' high parts: a pair's difference there is exactly the other's reversed,
 // and pairsWGSL cuts off at the exact distance.
@@ -1500,18 +1500,21 @@ struct VerletU { n: u32, k: u32, kv: u32, pad: u32 }
 @group(0) @binding(0) var<uniform> VU: VerletU;
 fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }
 `;
-const rowsHead = (c, verlet) => (verlet ? VERLET_HEAD : 'enable subgroups;\n' + GEOM_HEAD) +
-  `const RC2: f32 = ${fl((c.rc + (verlet ? c.skin : 0)) ** 2)};\n`;
-const rowSizes = (verlet) => (verlet ? 'let n = VU.n; let K = VU.kv;' : 'let n = UD.n; let K = UD.k;');
+const rowsHead = (c, verlet) => 'enable subgroups;\n' + (verlet ? VERLET_HEAD : GEOM_HEAD) +
+  `const RC2: f32 = ${fl(c.rc ** 2)}; const RC2_V: f32 = ${fl((c.rc + c.skin) ** 2)};\n`;
+const rowSizes = (verlet) => (verlet ? 'let n = VU.n; let K = VU.k; let KV = VU.kv;' : 'let n = UD.n; let K = UD.k;');
 // atom j into the row of atom i (at xi, c atoms so far) if it is within the cutoff
 const keepNear = (pbc, j, pos, verlet, on = '') => /* wgsl */ `
         let d = ${pbc ? `mic(${pos}.xyz - xi)` : `${pos}.xyz - xi`};
         let r2 = dot(d, d);
-        if (${on}r2 < RC2) {${verlet ? '' : '\n          if (r2 < 1e-8) { close = true; }'}
+        if (${on}r2 < ${verlet ? 'RC2_V' : 'RC2'}) {${verlet ? `
+          if (c < KV) { IDX_V[i * KV + c] = i32(${j}); }
+          c += 1u;` : `
+          if (r2 < 1e-8) { close = true; }
           if (c < K) { IDX[i * K + c] = i32(${j}); }
-          c += 1u;${verlet ? '' : ` if (${j} < i) { below += 1u; }`}
+          c += 1u; if (${j} < i) { below += 1u; }`}
         }`;
-const endRow = (verlet) => (verlet ? 'if (live) { IDX[n * K + i] = select(-1, i32(c), c <= K); }' : /* wgsl */ `let mc = subgroupMax(select(0u, c, live));
+const endRow = (verlet) => (verlet ? 'if (live) { IDX_V[n * KV + i] = select(-1, i32(c), c <= KV); }' : /* wgsl */ `let mc = subgroupMax(select(0u, c, live));
   if (subgroupElect()) { atomicMax(&ST[0], mc); }
   if (!live) { return; }
   IDX[2u * n * K + i] = i32(min(c, K)); IDX[(2u * K + 1u) * n + i] = i32(min(below, K));
@@ -1519,34 +1522,30 @@ const endRow = (verlet) => (verlet ? 'if (live) { IDX[n * K + i] = select(-1, i3
   if (close) { atomicOr(&ST[1], 1u); }`);
 
 // one thread per atom over all atoms in tiles of 64
-export function rowsWGSL(c, verlet = false) {
-  return rowsHead(c, verlet) + PBC_MIC(c.pbc, verlet ? 5 : 4) + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> IDX: array<i32>;
-@group(0) @binding(3) var<storage, ${verlet ? 'read> ST: array<u32, 8>' : 'read_write> ST: array<atomic<u32>, 8>'};
-${verlet ? `@group(0) @binding(4) var<storage, read_write> POS_REF: array<vec4f>;
-var<workgroup> w_dirty: u32;` : ''}
-var<workgroup> w_x: array<vec4f, 64>;
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  ${verlet ? 'if (t == 0u) { w_dirty = ST[4]; }\n  if (workgroupUniformLoad(&w_dirty) == 0u) { return; }' : ''}
-  ${rowSizes(verlet)}
-  let i = item(wg, t);
-  let live = i < n;
-  let xi = POS[min(i, n - 1u)].xyz;${verlet ? '\n  if (live) { POS_REF[i] = POS[i]; }' : ''}
-  var c = 0u; var below = 0u; var close = false;
-  for (var base = 0u; base < n; base += 64u) {
+const allAtoms = (pbc, verlet) => /* wgsl */ `for (var base = 0u; base < n; base += 64u) {
     if (base + t < n) { w_x[t] = POS[base + t]; }
     workgroupBarrier();
     if (live) {
       let m = min(64u, n - base);
       for (var q = 0u; q < m; q++) {
-        if (base + q == i) { continue; }${keepNear(c.pbc, 'base + q', 'w_x[q]', verlet)}
+        if (base + q == i) { continue; }${keepNear(pbc, 'base + q', 'w_x[q]', verlet)}
       }
     }
     workgroupBarrier();
   }
-  ${endRow(verlet)}
+  ${endRow(verlet)}`;
+export function rowsWGSL(c) {
+  return rowsHead(c) + PBC_MIC(c.pbc, 4) + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> IDX: array<i32>;
+@group(0) @binding(3) var<storage, read_write> ST: array<atomic<u32>, 8>;
+var<workgroup> w_x: array<vec4f, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  ${rowSizes()}
+  let i = item(wg, t); let live = i < n; let xi = POS[min(i, n - 1u)].xyz;
+  var c = 0u; var below = 0u; var close = false;
+  ${allAtoms(c.pbc)}
 }
 `;
 }
@@ -1685,13 +1684,14 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 
 // from the 27 cells around the atom's, or from all atoms when the grid would take too many cells
 export function rowsCellWGSL(c, verlet = false) {
+  const row = verlet ? 'IDX_V' : 'IDX';
   return rowsHead(c, verlet) + CELL_META + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> META: CellMeta;
 @group(0) @binding(2) var<storage, read> OFF: array<u32>;
 @group(0) @binding(3) var<storage, read> CID: array<u32>;
 @group(0) @binding(4) var<storage, read> ORD: array<u32>;
 @group(0) @binding(5) var<storage, read> POS_S: array<vec4f>;
-@group(0) @binding(6) var<storage, read_write> IDX: array<i32>;
+@group(0) @binding(6) var<storage, read_write> ${verlet ? 'IDX_V' : 'IDX'}: array<i32>;
 @group(0) @binding(7) var<storage, read_write> ${verlet ? 'POS_REF: array<vec4f>' : 'ST: array<atomic<u32>, 8>'};
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
@@ -1722,17 +1722,17 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       }
     }
     // ascending, for pairsWGSL's binary search (shell sort)
-    if (c <= K) {
-      let base = i * K;
+    if (c <= ${verlet ? 'KV' : 'K'}) {
+      let base = i * ${verlet ? 'KV' : 'K'};
       for (var gap = 64u; gap > 0u; gap >>= 2u) {
         for (var k = gap; k < c; k++) {
-          let v = IDX[base + k];
+          let v = ${row}[base + k];
           var p = k;
-          while (p >= gap && IDX[base + p - gap] > v) {
-            IDX[base + p] = IDX[base + p - gap];
+          while (p >= gap && ${row}[base + p - gap] > v) {
+            ${row}[base + p] = ${row}[base + p - gap];
             p -= gap;
           }
-          IDX[base + p] = v;
+          ${row}[base + p] = v;
         }
       }
     }
@@ -1742,22 +1742,30 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
-// every step's exact rows from the wider ones (an atom whose wider row overflowed: from all atoms)
-export function pruneVerletWGSL(c) {
-  return 'enable subgroups;\n' + VERLET_HEAD + PBC_MIC(c.pbc, 5) + /* wgsl */ `
-const RC2: f32 = ${fl(c.rc * c.rc)};
+// the rows from the wide ones, by one thread per atom; make: which it first makes again where ST[4]
+// says so (by cells there is a kernel of its own, rowsCellWGSL)
+export function pruneVerletWGSL(c, make = false) {
+  return rowsHead(c, true) + PBC_MIC(c.pbc, make ? 6 : 5) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read> IDX_V: array<i32>;
+@group(0) @binding(2) var<storage, ${make ? 'read_write' : 'read'}> IDX_V: array<i32>;
 @group(0) @binding(3) var<storage, read_write> IDX: array<i32>;
 @group(0) @binding(4) var<storage, read_write> ST: array<atomic<u32>, 8>;
+${make ? `@group(0) @binding(5) var<storage, read_write> POS_REF: array<vec4f>;
+var<workgroup> w_dirty: u32;
+var<workgroup> w_x: array<vec4f, 64>;` : ''}
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let n = VU.n; let K = VU.k; let KV = VU.kv;
-  let i = item(wg, t);
-  let live = i < n;
+  ${rowSizes(true)}
+  let i = item(wg, t); let live = i < n; let xi = POS[min(i, n - 1u)].xyz;
+  ${make ? /* wgsl */ `if (t == 0u) { w_dirty = atomicLoad(&ST[4]); }
+  if (workgroupUniformLoad(&w_dirty) != 0u) {
+  var c = 0u;
+  if (live) { POS_REF[i] = POS[i]; }
+  ${allAtoms(c.pbc, true)}
+  }` : ''}
   var c = 0u; var below = 0u; var close = false;
   if (live) {
-    let xi = POS[i].xyz; let cv = IDX_V[n * KV + i]; let m = select(n, u32(cv), cv >= 0);
+    let cv = IDX_V[n * KV + i]; let m = select(n, u32(cv), cv >= 0);
     // four a turn, for their loads to wait together
     for (var at = 0u; at < m; at += 4u) {
       ${[0, 1, 2, 3].map((q) => `let k${q} = min(at + ${q}u, m - 1u); let j${q} = select(k${q}, u32(IDX_V[i * KV + k${q}]), cv >= 0); let x${q} = POS[j${q}];`).join('\n      ')}
