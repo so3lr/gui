@@ -894,7 +894,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     LU: constants([n, 0], [charge, 0]),
     // positions' low parts (POS holds the high ones), forces and energies, atomic numbers, the status
     // words (webgpu-kernels.mjs); for MD velocities, 1/m sqrt(kT/m) m, and the run's constants
-    XL: keep(zeros(device, n * 4)), POS_REF: keep(zeros(device, n * 4)), XL_REF: keep(zeros(device, n * 4)),
+    XL: keep(zeros(device, n * 4)), POS_REF: keep(zeros(device, n * 4)),
     FE: keep(zeros(device, n * 4)), ZB: keep(upload(device, Uint32Array.from(z))),
     ST: keep(zeros(device, 8)), V: keep(zeros(device, n * 4)), AM: keep(zeros(device, n * 4)),
     MU: constants(Array(8).fill(0)), VU: constants([0, 0, 0, 0]),
@@ -915,7 +915,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       META: keep(zeros(device, 8)), CNT: keep(zeros(device, MAX_CELLS)),
       OFF: keep(zeros(device, MAX_CELLS + 1)), CUR: keep(zeros(device, MAX_CELLS)),
       CID: keep(zeros(device, n)), ORD: keep(zeros(device, n)),
-      POS_S: keep(zeros(device, n * 4)), XL_S: keep(zeros(device, n * 4)),
+      POS_S: keep(zeros(device, n * 4)),
     };
   }
   const per = layers.map((_, li) => ({
@@ -1048,23 +1048,23 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       bound,
       run('cellCount', [cell.U, buf.POS, cell.META, cell.CNT, cell.CID], atoms),
       run('cellScan', [cell.META, cell.CNT, cell.OFF, cell.CUR], one),
-      run('cellScatter', [cell.U, buf.POS, buf.XL, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S, cell.XL_S], atoms),
+      run('cellScatter', [cell.U, buf.POS, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S], atoms),
     ];
-    const sorted = cell && [cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S, cell.XL_S];
+    const sorted = cell && [cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S];
     const network = [run('pairStarts', [per[0].U, IDX, PL], one),
       own('pairs', [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, PL, GP, GD, Y], grid(64, n * K)), ...f, ...l, ...b,
       own('assemble', [per[0].U, IDX, FP, pbc && GP, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST], atoms, [buf.VIR])];
     const rowPass = cell ? [
       ...intoCells(run('cellBound', [cell.U, buf.POS, cell.META, cell.CNT], one)), run('rowsCell', [per[0].U, ...sorted, IDX, buf.ST], atoms),
-    ] : [own('rows', [per[0].U, buf.POS, buf.XL, IDX, buf.ST], atoms)];
+    ] : [own('rows', [per[0].U, buf.POS, IDX, buf.ST], atoms)];
     let mdGpu = null;
     return {
       gpu: [...rowPass, ...network],
       get mdGpu() {
         return mdGpu ??= [
-          ...(cell ? [...intoCells(run('cellBoundVerlet', [cell.U, buf.POS, cell.META, cell.CNT, buf.ST], one)), run('rowsCellVerlet', [buf.VU, ...sorted, IDX_V, buf.POS_REF, buf.XL_REF], atoms)]
-            : [own('rowsVerlet', [buf.VU, buf.POS, buf.XL, IDX_V, buf.ST, buf.POS_REF, buf.XL_REF], atoms)]),
-          own('pruneVerlet', [buf.VU, buf.POS, buf.XL, IDX_V, IDX, buf.ST], atoms), ...network,
+          ...(cell ? [...intoCells(run('cellBoundVerlet', [cell.U, buf.POS, cell.META, cell.CNT, buf.ST], one)), run('rowsCellVerlet', [buf.VU, ...sorted, IDX_V, buf.POS_REF], atoms)]
+            : [own('rowsVerlet', [buf.VU, buf.POS, IDX_V, buf.ST, buf.POS_REF], atoms)]),
+          own('pruneVerlet', [buf.VU, buf.POS, IDX_V, IDX, buf.ST], atoms), ...network,
         ];
       },
     };
@@ -1436,7 +1436,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       write(buf.AM, am);
       write(buf.MU, uniform([n, settings.seed >>> 0, 0, 0], [0.5 * settings.dt, settings.decay, settings.noiseScale, 1 / massSum]));
       const state = [buf.MU, buf.POS, buf.XL, buf.V, buf.FE, buf.AM, buf.ST];
-      return { after: own('mdB', state.with(1, null).with(2, null), one, [buf.VIR, buf.PBCS]), move: own('mdA', [...state, buf.POS_REF, buf.XL_REF], one) };
+      return { after: own('mdB', state.with(1, null).with(2, null), one, [buf.VIR, buf.PBCS]), move: own('mdA', [...state, buf.POS_REF], one) };
     },
   });
 
@@ -1450,7 +1450,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const U = mine(upload(device, uniform([n, 20, 0, 0], [settings.fmax * settings.fmax, settings.maxStep ?? 0.15, 1 / 70, 0]), UNIFORM));
       return {
         after: run('lbfgsCheck', [U, buf.FE, buf.ST], one),
-        move: run('lbfgsStep', [U, buf.POS, buf.XL, buf.FE, buf.ST, buf.POS_REF, buf.XL_REF, mine(zeros(device, (3 + 40) * n * 4)), mine(zeros(device, 64))], one),
+        move: run('lbfgsStep', [U, buf.POS, buf.XL, buf.FE, buf.ST, buf.POS_REF, mine(zeros(device, (3 + 40) * n * 4)), mine(zeros(device, 64))], one),
       };
     },
   });
