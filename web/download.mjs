@@ -1,0 +1,65 @@
+// Downloads for the page and its workers: gzip decoded on the way in, and the model weights kept
+// in the browser's cache.
+
+// Some static hosts deliver .gz as a file; others set Content-Encoding and Fetch has already
+// decompressed the response: the first two bytes tell.
+export async function decodedBytes(response) {
+  const reader = response.body.getReader();
+  let head = new Uint8Array(0);
+  while (head.length < 2) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const joined = new Uint8Array(head.length + value.length);
+    joined.set(head);
+    joined.set(value, head.length);
+    head = joined;
+  }
+  const stream = new ReadableStream({
+    start(controller) { if (head.length) controller.enqueue(head); },
+    async pull(controller) {
+      const { value, done } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
+  const gzip = head[0] === 0x1f && head[1] === 0x8b;
+  return new Response(gzip ? stream.pipeThrough(new DecompressionStream('gzip')) : stream).arrayBuffer();
+}
+
+const WEIGHTS_CACHE = 'so3lr-weights-v1', REVALIDATE_MS = 3600_000;
+const cacheable = () =>
+  typeof caches !== 'undefined' &&
+  location.protocol === 'https:' &&
+  !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+// response headers that change with the file, and the names the cached copy keeps them under
+const TAGS = { ETag: 'X-SO3LR-ETag', 'Last-Modified': 'X-SO3LR-Last-Modified' };
+
+// A model's weights, decoded: from the cache, which a copy older than an hour leaves (for the next
+// load) if the file on the server has changed.
+export async function fetchWeights(url) {
+  const cache = cacheable() ? await caches.open(WEIGHTS_CACHE).catch(() => null) : null;
+  const cached = await cache?.match(url).catch(() => null);
+  if (cached) {
+    const at = Number(cached.headers.get('X-SO3LR-Cached-At'));
+    if (at && Date.now() - at > REVALIDATE_MS && navigator.onLine !== false)
+      fetch(url, { method: 'HEAD' }).then((now) => {
+        const changed = ([header, kept]) => {
+          const [a, b] = [now.headers.get(header), cached.headers.get(kept)];
+          return a && b && a !== b;
+        };
+        if (now.ok && Object.entries(TAGS).some(changed)) return cache.delete(url);
+      }).catch(() => {});
+    return cached.arrayBuffer();
+  }
+  const response = await fetch(url);
+  if (!response.ok) throw Error('Could not load the browser model (' + response.status + ').');
+  const bytes = await decodedBytes(response);
+  if (cache && bytes.byteLength) {
+    const headers = { 'Content-Type': 'application/octet-stream', 'X-SO3LR-Cached-At': String(Date.now()) };
+    for (const [header, kept] of Object.entries(TAGS))
+      if (response.headers.get(header)) headers[kept] = response.headers.get(header);
+    cache.put(url, new Response(bytes.slice(0), { headers })).catch(() => {});
+  }
+  return bytes;
+}

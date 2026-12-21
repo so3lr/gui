@@ -19,6 +19,7 @@ import {
   cellBoundWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL,
   pruneVerletWGSL, slotsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
+import { fetchWeights } from './download.mjs';
 
 // the radial filters' tables: 512 intervals (about 0.01 Å), stored as per-interval cubic polynomials
 // for layers >= 1 (one row read per lookup) and Hermite nodes for layer 0 (pair tables / fallback).
@@ -33,90 +34,6 @@ const GAMMA_FIT = [-0.00433008, 0.24428889, 0.04125273, -0.00078893];
 const ROW_HEADROOM = 1.1, MD_HEADROOM = 1.3, ROW_MULTIPLE = 16, VERLET_SKIN = 0.8;
 
 // ---- the weights file (SO3LRW01, export_weights.py) -------------------------------------------
-const WEIGHTS_CACHE = 'so3lr-weights-v1';
-const WEIGHTS_REVALIDATE_MS = 3600_000;
-const canUseWeightCache = () =>
-  typeof caches !== 'undefined' &&
-  typeof location !== 'undefined' &&
-  location.protocol === 'https:' &&
-  !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
-
-async function decodeStream(response) {
-  if (response.body && typeof DecompressionStream === 'function') {
-    const reader = response.body.getReader();
-    const { value: first, done } = await reader.read();
-    if (done || !first?.byteLength) return new ArrayBuffer(0);
-    let head = first;
-    if (head.byteLength === 1) {
-      const next = await reader.read();
-      if (!next.done && next.value?.byteLength) {
-        head = new Uint8Array(1 + next.value.byteLength);
-        head[0] = first[0];
-        head.set(next.value, 1);
-      }
-    }
-    const stream = new ReadableStream({
-      start(controller) { controller.enqueue(head); },
-      async pull(controller) {
-        const { value, done: d } = await reader.read();
-        if (d) controller.close();
-        else controller.enqueue(value);
-      },
-      cancel(reason) { return reader.cancel(reason); },
-    });
-    const isGzip = head.byteLength >= 2 && head[0] === 0x1f && head[1] === 0x8b;
-    return new Response(isGzip ? stream.pipeThrough(new DecompressionStream('gzip')) : stream).arrayBuffer();
-  }
-  const bytes = await response.arrayBuffer();
-  const header = new Uint8Array(bytes, 0, Math.min(2, bytes.byteLength));
-  if (header[0] !== 0x1f || header[1] !== 0x8b) return bytes;
-  const decoded = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Response(decoded).arrayBuffer();
-}
-
-async function fetchBytes(url) {
-  const key = typeof url === 'string' ? url : url.href;
-  const useCache = canUseWeightCache();
-  let cache = null;
-  if (useCache) {
-    try {
-      cache = await caches.open(WEIGHTS_CACHE);
-      const cached = await cache.match(key);
-      if (cached) {
-        const cachedAt = Number(cached.headers.get('X-SO3LR-Cached-At') || 0);
-        if (cachedAt && Date.now() - cachedAt > WEIGHTS_REVALIDATE_MS && typeof navigator !== 'undefined' && navigator.onLine !== false) {
-          const prevTag = cached.headers.get('X-SO3LR-ETag') || '';
-          const prevMod = cached.headers.get('X-SO3LR-Last-Modified') || '';
-          fetch(url, { method: 'HEAD' }).then((head) => {
-            if (!head.ok) return;
-            const nextTag = head.headers.get('ETag') || '';
-            const nextMod = head.headers.get('Last-Modified') || '';
-            if ((nextTag && prevTag && nextTag !== prevTag) || (nextMod && prevMod && nextMod !== prevMod)) {
-              cache.delete(key).catch(() => {});
-            }
-          }).catch(() => {});
-        }
-        return cached.arrayBuffer();
-      }
-    } catch { cache = null; }
-  }
-  const response = await fetch(url);
-  if (!response.ok) throw Error('Could not load the browser model (' + response.status + ').');
-  const bytes = await decodeStream(response);
-  if (cache && bytes.byteLength > 0) {
-    const headers = {
-      'Content-Type': 'application/octet-stream',
-      'X-SO3LR-Cached-At': String(Date.now()),
-    };
-    const etag = response.headers.get('ETag');
-    const lastMod = response.headers.get('Last-Modified');
-    if (etag) headers['X-SO3LR-ETag'] = etag;
-    if (lastMod) headers['X-SO3LR-Last-Modified'] = lastMod;
-    cache.put(key, new Response(bytes.slice(0), { headers })).catch(() => {});
-  }
-  return bytes;
-}
-
 export function parseWeights(buffer) {
   const u8 = new Uint8Array(buffer);
   if (new TextDecoder().decode(u8.subarray(0, 8)) !== 'SO3LRW01') throw Error('Not an SO3LR weights file.');
@@ -404,7 +321,7 @@ async function buildModel(key) {
   const started = performance.now();
   const [device, bytes] = await Promise.all([
     webgpuDevice(),
-    fetchBytes(new URL('./browser-engine/so3lr-tauri-' + key + '.bin.gz', import.meta.url)),
+    fetchWeights(new URL('./browser-engine/so3lr-tauri-' + key + '.bin.gz', import.meta.url)),
   ]);
   const W = parseWeights(bytes);
   const L = W.num('num_layers'), F = W.num('num_features'), NH = W.num('num_heads');

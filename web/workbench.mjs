@@ -4,6 +4,7 @@ import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,
 import {alignedView} from './alignment.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
+import {decodedBytes} from './download.mjs';
 
 // Match chemistry.mjs atomLimits inline so initial boot does not pull chemistry.mjs + atomic-data.mjs.
 const atomLimits = { browser: 256, gpu: 10000 };
@@ -70,30 +71,8 @@ async function request(route,options) {
 async function loadRecording(route) {
   const response=await fetch(route);
   if(!response.ok)throw new Error('Request failed ('+response.status+').');
-  let bytes;
-  if(response.body && typeof DecompressionStream==='function'){
-    const reader=response.body.getReader();
-    const {value:first,done}=await reader.read();
-    if(done||!first?.byteLength)throw new Error('The saved recording is empty.');
-    let head=first;
-    if(head.byteLength===1){
-      const next=await reader.read();
-      if(!next.done&&next.value?.byteLength){head=new Uint8Array(1+next.value.byteLength);head[0]=first[0];head.set(next.value,1);}
-    }
-    const stream=new ReadableStream({
-      start(c){c.enqueue(head);},
-      async pull(c){const {value,done:d}=await reader.read();if(d)c.close();else c.enqueue(value);},
-      cancel(r){return reader.cancel(r);},
-    });
-    const isGzip=head.byteLength>=2&&head[0]===0x1f&&head[1]===0x8b;
-    bytes=new Uint8Array(await new Response(isGzip?stream.pipeThrough(new DecompressionStream('gzip')):stream).arrayBuffer());
-  }else{
-    bytes=new Uint8Array(await response.arrayBuffer());
-    if(bytes[0]===0x1f && bytes[1]===0x8b){
-      if(typeof DecompressionStream!=='function')throw new Error('This browser cannot open the saved recording.');
-      bytes=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
-    }
-  }
+  const bytes=new Uint8Array(await decodedBytes(response));
+  if(!bytes.length)throw new Error('The saved recording is empty.');
   const size=new DataView(bytes.buffer,bytes.byteOffset,4).getUint32(0,true);
   const saved=JSON.parse(new TextDecoder().decode(bytes.subarray(4,4+size)));
   const {frames_encoding:{decimals,frames:count,atoms},...result}=saved.result;
