@@ -1478,70 +1478,63 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const sr = model.sr, lr = model.lr;
   let nbr, rev, cnt, slot;      // rows; slot: per slot r, dce/dr, drt/dr, d(repulsion)/dr, ux, uy, uz
 
-  async function rows(x) {
-    // pairs within the cutoff by a grid of cells of the cutoff's size (or exact MIC under PBC)
-    const rc = model.rc, rc2 = rc * rc;
-    const pi = [], pj = [];
-    const count = new Int32Array(n);
-    if (pbc) {
-      for (let i = 0; i < n; i++) {
-        for (let j = i + 1; j < n; j++) {
-          const [dx, dy, dz] = pbc.mic(x[3 * j] - x[3 * i], x[3 * j + 1] - x[3 * i + 1], x[3 * j + 2] - x[3 * i + 2]);
-          const r2 = dx * dx + dy * dy + dz * dz;
-          if (r2 < 1e-8) throw Error('Two atoms occupy the same position.');
-          if (r2 < rc2) { pi.push(i); pj.push(j); count[i]++; count[j]++; }
+  const FAULT_SAME = 'Two atoms occupy the same position.';
+  // visit(i, j) for each pair within the cutoff, once, by a grid of cells at least the cutoff wide. A
+  // free system goes in a box that keeps its images out of reach.
+  function eachPair(x, visit) {
+    const rc = model.rc, rc2 = rc * rc, lo = [0, 0, 0];
+    let box = pbc;
+    if (!pbc) {
+      const hi = [-Infinity, -Infinity, -Infinity];
+      lo.fill(Infinity);
+      for (let i = 0; i < 3 * n; i++) { lo[i % 3] = Math.min(lo[i % 3], x[i]); hi[i % 3] = Math.max(hi[i % 3], x[i]); }
+      const [a, b, c] = hi.map((v, k) => v - lo[k] + 2 * rc);
+      box = { a: [a, 0, 0], b: [0, b, 0], c: [0, 0, c], invA: [1 / a, 0, 0], invB: [0, 1 / b, 0], invC: [0, 0, 1 / c] };
+    }
+    const [a0, a1, a2] = box.a, [b0, b1, b2] = box.b, [c0, c1, c2] = box.c;
+    const [p0, p1, p2] = box.invA, [q0, q1, q2] = box.invB, [r0, r1, r2] = box.invC;
+    const dims = [box.invA, box.invB, box.invC].map((v) => Math.max(1, Math.min(64, Math.floor(1 / Math.hypot(...v) / rc))));
+    const near = dims.map((m) => (m === 1 ? [0] : m === 2 ? [0, 1] : [m - 1, 0, 1]));   // each cell once
+    const first = new Int32Array(dims[0] * dims[1] * dims[2]).fill(-1), next = new Int32Array(n), at = new Int32Array(3 * n);
+    for (let i = 0; i < n; i++) {
+      const dx = x[3 * i] - lo[0], dy = x[3 * i + 1] - lo[1], dz = x[3 * i + 2] - lo[2];
+      [dx * p0 + dy * p1 + dz * p2, dx * q0 + dy * q1 + dz * q2, dx * r0 + dy * r1 + dz * r2].forEach((f, k) => {
+        at[3 * i + k] = Math.min(dims[k] - 1, Math.floor((f - Math.floor(f)) * dims[k]));
+      });
+      const c = (at[3 * i] * dims[1] + at[3 * i + 1]) * dims[2] + at[3 * i + 2];
+      next[i] = first[c];
+      first[c] = i;
+    }
+    for (let i = 0; i < n; i++)
+      for (const u of near[0]) for (const v of near[1]) for (const w of near[2]) {
+        const c = (((at[3 * i] + u) % dims[0]) * dims[1] + (at[3 * i + 1] + v) % dims[1]) * dims[2] + (at[3 * i + 2] + w) % dims[2];
+        for (let j = first[c]; j > i; j = next[j]) {   // a cell's atoms come in descending order
+          const dx = x[3 * j] - x[3 * i], dy = x[3 * j + 1] - x[3 * i + 1], dz = x[3 * j + 2] - x[3 * i + 2];
+          const fa = Math.round(dx * p0 + dy * p1 + dz * p2), fb = Math.round(dx * q0 + dy * q1 + dz * q2), fc = Math.round(dx * r0 + dy * r1 + dz * r2);
+          const ex = dx - fa * a0 - fb * b0 - fc * c0, ey = dy - fa * a1 - fb * b1 - fc * c1, ez = dz - fa * a2 - fb * b2 - fc * c2;
+          const d2 = ex * ex + ey * ey + ez * ez;
+          if (d2 < 1e-8) throw Error(FAULT_SAME);
+          if (d2 < rc2) visit(i, j);
         }
       }
-    } else {
-      let lo = [Infinity, Infinity, Infinity];
-      for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) lo[a] = Math.min(lo[a], x[3 * i + a]);
-      const cell = new Float64Array(n), dims = [1, 1, 1];      // cell numbers may pass 2^31 (sparse)
-      for (let i = 0; i < n; i++)
-        for (let a = 0; a < 3; a++) dims[a] = Math.max(dims[a], Math.floor((x[3 * i + a] - lo[a]) / rc) + 1);
-      const nc = dims[0] * dims[1] * dims[2];
-      const sparse = nc > 8 * n + 4096;
-      const first = sparse ? new Map() : new Int32Array(nc).fill(-1), next = new Int32Array(n);
-      const headOf = sparse ? (k) => first.get(k) ?? -1 : (k) => first[k];
-      for (let i = 0; i < n; i++) {
-        const c0 = Math.floor((x[3 * i] - lo[0]) / rc), c1 = Math.floor((x[3 * i + 1] - lo[1]) / rc);
-        const c2 = Math.floor((x[3 * i + 2] - lo[2]) / rc);
-        cell[i] = (c0 * dims[1] + c1) * dims[2] + c2;
-        next[i] = headOf(cell[i]);
-        if (sparse) first.set(cell[i], i); else first[cell[i]] = i;
-      }
-      for (let i = 0; i < n; i++) {
-        const c0 = Math.floor(cell[i] / (dims[1] * dims[2])), c1 = Math.floor(cell[i] / dims[2]) % dims[1], c2 = cell[i] % dims[2];
-        for (let a = Math.max(0, c0 - 1); a <= Math.min(dims[0] - 1, c0 + 1); a++)
-          for (let b = Math.max(0, c1 - 1); b <= Math.min(dims[1] - 1, c1 + 1); b++)
-            for (let c = Math.max(0, c2 - 1); c <= Math.min(dims[2] - 1, c2 + 1); c++)
-              for (let j = headOf((a * dims[1] + b) * dims[2] + c); j >= 0; j = next[j]) {
-                if (j <= i) continue;
-                const dx = x[3 * j] - x[3 * i], dy = x[3 * j + 1] - x[3 * i + 1], dz = x[3 * j + 2] - x[3 * i + 2];
-                const r2 = dx * dx + dy * dy + dz * dz;
-                if (r2 < 1e-8) throw Error('Two atoms occupy the same position.');
-                if (r2 < rc2) { pi.push(i); pj.push(j); count[i]++; count[j]++; }
-              }
-      }
-    }
-    const most = count.reduce((m, v) => Math.max(m, v), 0);
-    if (!IDX || most > K) await sizeRows(most);
+  }
+  // the most neighbours of an atom: the rows' first width
+  function mostNeighbours(x) {
+    const count = new Int32Array(n);
+    eachPair(x, (i, j) => { count[i]++; count[j]++; });
+    return count.reduce((m, v) => Math.max(m, v), 0);
+  }
+  // the rows here (checks): neighbours ascending, and each one's place in the other's row
+  async function rows(x) {
     const adj = Array.from({ length: n }, () => []);
-    for (let p = 0; p < pi.length; p++) { adj[pi[p]].push(pj[p]); adj[pj[p]].push(pi[p]); }
-    for (let i = 0; i < n; i++) adj[i].sort((a, b) => a - b);
+    eachPair(x, (i, j) => { adj[i].push(j); adj[j].push(i); });
+    for (const row of adj) row.sort((a, b) => a - b);
+    const widest = adj.reduce((m, row) => Math.max(m, row.length), 0);
+    if (!IDX || widest > K) await sizeRows(widest);
     nbr = new Int32Array(n * K);
     rev = new Int32Array(n * K);
-    cnt = new Int32Array(n);
-    for (let i = 0; i < n; i++) {
-      const row = adj[i];
-      cnt[i] = row.length;
-      for (let k = 0; k < row.length; k++) {
-        const j = row[k], rj = adj[j];
-        let lo = 0, hi = rj.length;
-        while (lo < hi) { const mid = (lo + hi) >> 1; if (rj[mid] < i) lo = mid + 1; else hi = mid; }
-        nbr[i * K + k] = j;
-        rev[i * K + k] = lo;
-      }
-    }
+    cnt = Int32Array.from(adj, (row) => row.length);
+    adj.forEach((row, i) => row.forEach((j, k) => { nbr[i * K + k] = j; rev[i * K + k] = adj[j].indexOf(i); }));
   }
 
   // per slot: ce rt u for the kernels (Pf), and what the forces need (slot); the repulsion's energy
@@ -1813,7 +1806,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     return out;
   }
   // ---- everything on the GPU -----------------------------------------------------------------
-  const FAULT_SAME = 'Two atoms occupy the same position.';
   const FAULT_NAN = 'Non-finite model output. Check the geometry and time step.';
   const centroid = (x) => {
     const c = [0, 0, 0];
@@ -1922,7 +1914,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const t = [performance.now()];
       const x = Float64Array.from(positions);
       // the first evaluation: rows here size K (and find atoms at one position)
-      if (!IDX) await rows(x);
+      if (!IDX) await sizeRows(mostNeighbours(x));
       if (debug) { if (perm) applyOrder(null); }
       else if (!perm && n >= 64) applyOrder(mortonOrder(x));
       if (pbc) device.queue.writeBuffer(buf.PBCS, 0, packPbcState(pbc, { scaleMin: minCellScale }));
@@ -2011,7 +2003,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         pbc ? pbcBundle.needPipes(['mdA', 'mdB']) : model.needPipes(['mdA', 'mdB']),
       ]);
       const x0 = Float64Array.from(run.x);
-      if (!IDX) await rows(x0);
+      if (!IDX) await sizeRows(mostNeighbours(x0));
       if (options.mdRows) await sizeRows(options.mdRows, 1);
       else if (K < rowWidth(most, MD_HEADROOM)) await sizeRows(most, MD_HEADROOM);
       if (n >= 64) applyOrder(mortonOrder(x0));
@@ -2241,7 +2233,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         model.needPipes(['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt']),
       ]);
       const x0 = Float64Array.from(run.x);
-      if (!IDX) await rows(x0);
+      if (!IDX) await sizeRows(mostNeighbours(x0));
       if (options.mdRows) await sizeRows(options.mdRows, 1);
       else if (K < rowWidth(most, MD_HEADROOM)) await sizeRows(most, MD_HEADROOM);
       if (!perm && n >= 64) applyOrder(mortonOrder(x0));
