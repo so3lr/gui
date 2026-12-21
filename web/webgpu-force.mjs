@@ -13,9 +13,8 @@
 // electrostatic pair function (here, float64). Free space only, as the other browser engines.
 import {
   attn0BwdWGSL, attn0FwdWGSL, attn0PairBwdWGSL, attn0PairFwdWGSL, attnBwdWGSL, pairTablesWGSL, attnFwdLoWGSL, attnFwdWGSL, attnOffsets,
-  headsBwd2DWGSL, headsBwdWGSL, headsFwd2DWGSL, headsFwdWGSL, postBwd2DWGSL, postBwd2x4WGSL, postBwd4x8WGSL, postBwdWGSL,
-  postFwd2DWGSL, postFwd2x4WGSL, postFwd4x8WGSL, postFwdWGSL, harmonicsWGSL, lrFinishWGSL, lrPrepWGSL, lrSg4WGSL,
-  lrSumWGSL, lrSymWGSL, lrTile8WGSL, lrWGSL, ewaldStructWGSL, ewaldForceWGSL,
+  headsBwdWGSL, headsFwdWGSL, postBwd2x4WGSL, postBwd4x8WGSL, postFwd2x4WGSL, postFwd4x8WGSL, harmonicsWGSL,
+  lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
   packPolyWGSL, postOffsets, projBwdWGSL, projFwdWGSL, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL, rowsCellWGSL,
   cellBoundWGSL, cellBoundVerletWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL,
   rowsVerletWGSL, rowsCellVerletWGSL, pruneVerletWGSL, slotsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
@@ -442,8 +441,6 @@ async function buildModel(key) {
     attnBwdSym: [8, 4], attnBwdSym1: [8, 4],
   };
   const optional = new Set(['pairTables', 'attn0PairFwd', 'attn0PairBwd']);   // else the general layer-0 kernels
-  const canHeadsFwd2D = d.HP % 128 === 0 && d.HE % 4 === 0 && d.HQ % 4 === 0 && d.HA % 4 === 0 && d.HC % 4 === 0;
-  const canHeadsBwd2D = d.HP % 4 === 0;
   const multiMid = L > 2;
   const modelSpecs = {
     attnFwd: (x) => attnFwdWGSL({ ...x, f16: useF16 }),
@@ -453,8 +450,6 @@ async function buildModel(key) {
       attnFwdS: (x) => attnFwdWGSL({ ...x, store: true, f16: false }),
       ...(multiMid ? { attnBwdS: (x) => attnBwdWGSL({ ...x, store: true, f16: false }) } : {}),
       attnBwdS1: (x) => attnBwdWGSL({ ...x, store: true, firstBwd: true, f16: false }),
-      postFwd2D4: (x) => postFwd2DWGSL({ ...x, f16: false }, 4),
-      postBwd2D4: (x) => postBwd2DWGSL({ ...x, f16: false }, 4),
     } : {
       attnFwdHi: (x) => attnFwdWGSL({ ...x, store: true, f16: true, symHi: true }),
       attnFwdLo: (x) => attnFwdLoWGSL({ ...x, f16: true }),
@@ -465,22 +460,15 @@ async function buildModel(key) {
     }),
     projFwd: (x) => projFwdWGSL({ ...x, f16: useF16 }), projBwd: (x) => projBwdWGSL({ ...x, f16: useF16 }),
     projFwd4: (x) => projFwdWGSL({ ...x, f16: useF16 }, 4), projBwd4: (x) => projBwdWGSL({ ...x, f16: useF16 }, 4),
-    postFwd: (x) => postFwdWGSL({ ...x, f16: useF16 }), postBwd: (x) => postBwdWGSL({ ...x, f16: useF16 }),
-    postFwd2D1: (x) => postFwd2DWGSL({ ...x, f16: useF16 }, 1), postBwd2D1: (x) => postBwd2DWGSL({ ...x, f16: useF16 }, 1),
     postFwd2x4: (x) => postFwd2x4WGSL({ ...x, f16: useF16 }), postBwd2x4: (x) => postBwd2x4WGSL({ ...x, f16: useF16 }),
     postFwd4x8: (x) => postFwd4x8WGSL({ ...x, f16: useF16 }), postBwd4x8: (x) => postBwd4x8WGSL({ ...x, f16: useF16 }),
-    headsFwd: headsFwdWGSL, headsBwd: headsBwdWGSL,
-    ...(canHeadsFwd2D ? { headsFwd2D1: (x) => headsFwd2DWGSL({ ...x, f16: useF16 }, 1), headsFwd2D2: (x) => headsFwd2DWGSL({ ...x, f16: useF16 }, 2) } : {}),
-    ...(canHeadsBwd2D ? {
-      headsBwd2D1: (x) => headsBwd2DWGSL({ ...x, f16: useF16 }, 1), headsBwd2D2: (x) => headsBwd2DWGSL({ ...x, f16: useF16 }, 2),
-      headsBwd2D4: (x) => headsBwd2DWGSL({ ...x, f16: useF16 }, 4),
-    } : {}),
+    headsFwd: (x) => headsFwdWGSL({ ...x, f16: useF16 }), headsBwd: (x) => headsBwdWGSL({ ...x, f16: useF16 }),
     harmonics: (x) => harmonicsWGSL({ ...x, f16: useF16 }), attn0Fwd: attn0FwdWGSL, attn0Bwd: (x) => attn0BwdWGSL({ ...x, f16: useF16 }),
     pairTables: pairTablesWGSL, attn0PairFwd: attn0PairFwdWGSL, attn0PairBwd: (x) => attn0PairBwdWGSL({ ...x, f16: useF16 }),
   };
   const lrSpecs = {
-    lrPrep: () => lrPrepWGSL(lc), lr: () => lrWGSL(lc), lrSg4: () => lrSg4WGSL(lc),
-    lrTile8: () => lrTile8WGSL(lc), lrSym: () => lrSymWGSL(lc), lrSum: () => lrSumWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
+    lrPrep: () => lrPrepWGSL(lc), lrSg4: () => lrSg4WGSL(lc), lrSym: () => lrSymWGSL(lc), lrSum: () => lrSumWGSL(lc),
+    lrFinish: () => lrFinishWGSL(lc),
   };
   const geomSpecs = {
     rows: () => rowsWGSL(gc), rowsCell: () => rowsCellWGSL(gc),
@@ -540,6 +528,7 @@ async function buildModel(key) {
     needPipes(core).catch(() => {});
   }, () => {});
 
+  const uploadHalf = (a) => upload(device, useF16 ? f32ToF16(a) : a);
   const lay = (li) => 'layers_' + li + '/';
   const ao = attnOffsets(d), po = postOffsets(d);
   const FE = F + NH;
@@ -620,9 +609,7 @@ async function buildModel(key) {
     } else attnBuf = upload(device, aw);
     layers.push({
       attn: attnBuf, attnBwd: attnBuf,
-      post: upload(device, pf), postT: upload(device, pt),
-      post16: useF16 ? upload(device, f32ToF16(pf)) : null,
-      postT16: useF16 ? upload(device, f32ToF16(pt)) : null,
+      post: uploadHalf(pf), postT: uploadHalf(pt),
       proj: upload(device, pw), projT: upload(device, pwt),
       tab: zeros(device, li === 0 ? nodes * 4 * F : (nodes - 1) * (useF16 ? 4 : 8) * F), Wproj: proj,
     });
@@ -829,12 +816,10 @@ async function buildModel(key) {
   }
   return {
     pairTable: upload(device, pt),
-    key, device, pipes, needPipes, canHeadsFwd2D, canHeadsBwd2D, d, W, L, F, NH, G, M, rc, rcLr, layers, useF16,
+    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, rcLr, layers, useF16,
     pbcCache: new Map(),
     heads: {
-      hw: upload(device, hw), ht: upload(device, ht),
-      hw16: useF16 ? upload(device, f32ToF16(hw)) : null, ht16: useF16 ? upload(device, f32ToF16(ht)) : null,
-      bias: hbias,
+      hw: uploadHalf(hw), ht: uploadHalf(ht), bias: hbias,
     }, phiNodes: upload(device, phiNodes),
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
     lr: {
@@ -1049,7 +1034,7 @@ async function getPbcBundle(model, pbc, minCellScale = 1) {
   const pbcPipes = {};
   const pbcPending = new Map();
   const pbcSpecs = {
-    lr: () => lrWGSL(lc), lrSg4: () => lrSg4WGSL(lc),
+    lrSg4: () => lrSg4WGSL(lc),
     rows: () => rowsWGSL(gc), rowsVerlet: () => rowsVerletWGSL(gc),
     pruneVerlet: () => pruneVerletWGSL(gc), slots: () => slotsWGSL(gc),
     assemble: () => assembleWGSL(true),
@@ -1105,15 +1090,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
-  const post4x8Min = useF16 ? (F >= 256 ? 256 : 900) : 2000;
-  // Kernels by system size, [name, atoms per workgroup]: enough workgroups to fill the GPU at small N,
-  // weight reads shared by 4-16 atoms above.
-  const bySize = (...tiers) => tiers.find(([least]) => n >= least).slice(1);
-  const [post, postT] = bySize([post4x8Min, '4x8', 16], [useF16 ? Infinity : 900, '2D4', 16], [64, '2x4', 8], [16, '2D1', 4], [0, '', 1]);
-  const [headsF, headsFT] = bySize(...(model.canHeadsFwd2D ? [[128, 'headsFwd2D2', 8], [32, 'headsFwd2D1', 4]] : []), [0, 'headsFwd', 1]);
-  const [headsB, headsBT] = bySize(...(model.canHeadsBwd2D ? [[900, 'headsBwd2D4', 16], [128, 'headsBwd2D2', 8], [32, 'headsBwd2D1', 4]] : []), [0, 'headsBwd', 1]);
-  const [proj, projT] = bySize([48, '4', 4], [0, '', 1]);
-  const [lrName, lrT] = bySize([pbc ? Infinity : 1024, 'lrTile8', 16], [48, 'lrSg4', 4], [0, 'lr', 1]);
+  // the post blocks' and projections' kernels by system size, and their atoms per workgroup
+  const [post, postT] = n < 1500 ? ['2x4', 8] : ['4x8', 16];
+  const [proj, projT] = n < 48 ? ['', 1] : ['4', 4];
   // the attention's: with the filters stored (options.filterStore), and by symmetric pairs then in f16
   const attnNames = (store) => {
     const sym = store && useF16, kind = sym ? 'Sym' : store ? 'S' : '';
@@ -1126,15 +1105,15 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const likelyStore = 4 * n * 64 * (F + (useF16 ? NH : 0)) <= maxStore;
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
-  const ownNames = [lrName, 'rows', 'slots', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet', 'pruneVerlet'] : [])];
+  const ownNames = ['lrSg4', 'rows', 'slots', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet', 'pruneVerlet'] : [])];
   const needModel = [
-    'postFwd' + post, 'postBwd' + post, headsF, headsB, 'harmonics', 'lrPrep', 'lrFinish', ...attnPipeNames(likelyStore),
+    'postFwd' + post, 'postBwd' + post, 'headsFwd', 'headsBwd', 'harmonics', 'lrPrep', 'lrFinish', ...attnPipeNames(likelyStore),
     ...(wantPairs ? ['pairTables', 'attn0PairFwd', 'attn0PairBwd'] : ['attn0Fwd', 'attn0Bwd']),
     ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
     ...(ewaldNk > 0 ? ['ewaldStruct', 'ewaldForce'] : []),
     ...(useLrSym ? ['lrSym', 'lrSum'] : []),
     ...(useCellRows ? ['cellBound', 'cellCount', 'cellScan', 'cellScatter', 'rowsCell', ...(task ? ['cellBoundVerlet', 'rowsCellVerlet'] : [])] : []),
-    ...(pbc ? [] : ownNames.filter((name) => !(useLrSym && name === lrName) && !(useCellRows && /^rows/.test(name)))),
+    ...(pbc ? [] : ownNames.filter((name) => !(useLrSym && name === 'lrSg4') && !(useCellRows && /^rows/.test(name)))),
   ];
   // Compile only the exact pipelines this system needs, overlapped with host setup & uploads.
   const pipesReady = Promise.all([
@@ -1176,7 +1155,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     X0E: keep(upload(device, x0e)),
     EVZ: keep(zeros(device, n * M)), HO: keep(zeros(device, n * 4)), HZ: keep(zeros(device, n * d.HP)),
     GH: keep(zeros(device, n * 4)), GXT: keep(zeros(device, n * F)), GXA: keep(zeros(device, useF16 ? Math.ceil((n * 5 * F) / 2) : n * 5 * F)),
-    // the long range: positions, per-atom constants, charges and ratios, per-atom results (lrWGSL)
+    // the long range: positions, per-atom constants, charges and ratios, per-atom results (lrSg4WGSL)
     POS: keep(zeros(device, n * 4)), PA: keep(upload(device, pa)), QA: keep(zeros(device, n * 4)),
     LRO: keep(zeros(device, n * 8)),
     LRP: keep(zeros(device, useLrSym ? Math.ceil(n / 64) * n * 8 : 8)),
@@ -1342,10 +1321,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const own = (name, buffers, dims, extra = [buf.PBCS]) => (pbc ? run(name, [...buffers, ...extra], dims, pbcBundle.pipes) : run(name, buffers, dims));
     const store = TF.length > 0, attn = attnNames(store), { sym } = attn;
     const tab = (li) => (store ? TF[li] : layers[li].tab);
-    const post16 = useF16 && post !== '';
     const one = [1, 1], atoms = grid(64), slotwise = grid(64, n * K);
-    const postF = (li, x, ev) => run('postFwd' + post, [per[li].U, x, per[li].O, ev, post16 ? layers[li].post16 : layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0E, buf.EL], grid(postT));
-    const postB = (li, gx, gev) => run('postBwd' + post, [per[li].U, gx, gev, per[li].SAVE, post16 ? layers[li].postT16 : layers[li].postT, per[li].G1], grid(postT));
+    const postF = (li, x, ev) => run('postFwd' + post, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0E, buf.EL], grid(postT));
+    const postB = (li, gx, gev) => run('postBwd' + post, [per[li].U, gx, gev, per[li].SAVE, layers[li].postT, per[li].G1], grid(postT));
     const f = [
       pairs ? run('attn0PairFwd', [buf.U0, buf.PT0, IDX, P, buf.XE, buf.EL, per[0].O]) : run('attn0Fwd', [per[0].U, layers[0].tab, IDX, P, buf.X0, per[0].O]),
       postF(0, buf.X0A, buf.EVZ),
@@ -1357,10 +1335,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (sym) f.push(run('attnFwdLo', [y.U, tab(li), IDX, P, y.X, y.O, y.G1]));
       f.push(postF(li, p.XO, p.EVO));
     }
-    const heads16 = (name, wide, narrow) => (/2D/.test(name) && wide ? wide : narrow);
-    f.push(run(headsF, [per[0].U, per[L - 1].XO, heads16(headsF, model.heads.hw16, model.heads.hw), buf.HO, buf.HZ], grid(headsFT)));
+    f.push(run('headsFwd', [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ], grid(8)));
     const b = [
-      run(headsB, [per[0].U, buf.GH, buf.HZ, heads16(headsB, model.heads.ht16, model.heads.ht), buf.GXT], grid(headsBT)),
+      run('headsBwd', [per[0].U, buf.GH, buf.HZ, model.heads.ht, buf.GXT], grid(8)),
       postB(L - 1, buf.GXT, buf.EVZ),
     ];
     for (let li = L - 1; li >= 1; li--) {
@@ -1377,7 +1354,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       ...(useLrSym ? [
         run('lrSym', [buf.LU, buf.POS, buf.QA, model.phiNodes, buf.LRP], grid(1, (blocks * (blocks + 1)) / 2)),
         run('lrSum', [buf.LU, buf.LRP, buf.LRO], atoms),
-      ] : [own(lrName, [buf.LU, buf.POS, buf.QA, pbc ? pbcBundle.phiNodes : model.phiNodes, buf.LRO], grid(lrT), [buf.PBCS, buf.VIR])]),
+      ] : [own('lrSg4', [buf.LU, buf.POS, buf.QA, pbc ? pbcBundle.phiNodes : model.phiNodes, buf.LRO], grid(4), [buf.PBCS, buf.VIR])]),
       ...(ewaldNk > 0 ? [
         run('ewaldStruct', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF], grid(4, ewaldNk)),
         run('ewaldForce', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.KSF, buf.PBCS, buf.LRO, buf.VIR], grid(4)),

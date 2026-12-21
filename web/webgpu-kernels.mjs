@@ -128,22 +128,6 @@ fn ylm24v(ux: f32, uy: f32, uz: f32) -> array<f32, 24> {
 }
 `;
 
-// the sum over the workgroup's F threads (every thread gets it); call in uniform control flow. V: f32,
-// or a vector of one value per atom (the post blocks' tiles). Uses subgroupAdd + 1 barrier.
-const WSUMV = (V) => /* wgsl */ `
-var<workgroup> w_red: array<${V}, NH>;
-fn wsum(v: ${V}, t: u32) -> ${V} {
-  let sg = subgroupAdd(v);
-  if ((t & 31u) == 0u) { w_red[t >> 5u] = sg; }
-  workgroupBarrier();
-  var r = w_red[0];
-  for (var h = 1u; h < NH; h++) { r += w_red[h]; }
-  workgroupBarrier();
-  return r;
-}
-`;
-const WSUM = WSUMV('f32');
-
 const ATTN_COMMON = (d, poly = true) => {
   const o = attnOffsets(d);
   const f16Tab = Boolean(d.f16);
@@ -1538,19 +1522,17 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 }
 
 // Tiles of T atoms per workgroup (T = 1, or 4: each thread holds feature t of four atoms as a
-// vector, reading weights once for four atoms). lanes(fn): the WGSL value of fn(a) for atoms
-// a = 0..T-1 as one V; perAtom(fn): of fn(index of atom a), missing tail atoms reading N - 1.
+// vector, reading weights once for four atoms). perAtom(fn): the WGSL value of fn(index of atom a)
+// for a = 0..T-1 as one V, missing tail atoms reading N - 1.
 function tile(T) {
   const V = T === 1 ? 'f32' : `vec${T}f`;
-  const lanes = (fn) => (T === 1 ? fn(0) : `${V}(${[...Array(T).keys()].map(fn).join(', ')})`);
-  const perAtom = (fn) => (T === 1 ? fn('i0') : lanes((a) => fn(`min(i0 + ${a}u, N - 1u)`)));
+  const perAtom = (fn) => (T === 1 ? fn('i0') : `${V}(${[...Array(T).keys()].map((a) => fn(`min(i0 + ${a}u, N - 1u)`)).join(', ')})`);
   const head = /* wgsl */ `
 const T = ${T}u;
 alias V = ${V};
 fn at(v: V, a: u32) -> f32 { return ${T === 1 ? 'v' : 'v[a]'}; }
-fn sigv(z: V) -> V { return 1.0 / (1.0 + exp(-z)); }
 `;
-  return { V, lanes, perAtom, head };
+  return { V, perAtom, head };
 }
 
 // Layer li's input x_in = lr x + l0 x0[elem] and its projections q1 k1 v1 q2 k2 (per head G x G;
@@ -1678,539 +1660,6 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       GEVP[ia * M + m] = f32(G1[2u * N * F + ia * M + m]) + GEVA[ia * M + m] + gev_lo;
     }
   }` : ''}
-}
-`;
-}
-
-// The post block: x1 = x_in + mx, ev1 = ev + mev; x = rms(x1); x += mlp(silu(x)) (silu between);
-// updates = [x, l0(ev1)] W_ex + b_ex; x_out = x + updates[:F]; ev_out = ev1 (1 + updates[F:] per degree).
-// Each of the NH subgroups reduces one equivariant update head via PW[o.wet] in parallel.
-export function postFwdWGSL(d, T = 1) {
-  const o = postOffsets(d), sv = saveOffsets(d), FE = d.F + d.NH;
-  const { V, lanes, perAtom, head } = tile(T);
-  const useF16 = Boolean(d.f16);
-  return (useF16 ? 'enable f16;\n' : '') + common(d) + WSUMV(V) + head + /* wgsl */ `
-const FE = ${FE}u; const SV = ${sv.total}u;
-@group(0) @binding(1) var<storage, read> XP: array<f32>;
-@group(0) @binding(2) var<storage, read> O: array<f32>;
-@group(0) @binding(3) var<storage, read> EVP: array<${useF16 ? 'f16' : 'f32'}>;
-@group(0) @binding(4) var<storage, read> PW: array<f32>;
-@group(0) @binding(5) var<storage, read_write> XO: array<f32>;
-@group(0) @binding(6) var<storage, read_write> EVO: array<${useF16 ? 'f16' : 'f32'}>;
-@group(0) @binding(7) var<storage, read_write> SAVE: array<f32>;
-@group(0) @binding(8) var<storage, read> X0E: array<f32>;
-@group(0) @binding(9) var<storage, read> EL: array<u32>;
-fn xin1(ia: u32, f: u32) -> f32 {
-  let el = EL[2u * ia + 1u];
-  if (UD.lr == 0.0) { return X0E[(u32(UD.l0) + el) * F + f]; }
-  return UD.lr * XP[ia * F + f] + UD.l0 * X0E[el * F + f];
-}
-var<workgroup> w_a: array<V, F>;
-var<workgroup> w_b: array<V, F>;
-var<workgroup> w_ev: array<f32, ${T * d.M}>;   // [atom][M]
-var<workgroup> w_l0: array<V, NH>;
-var<workgroup> w_eu: array<f32, ${T * d.NH}>;  // [atom][NH]
-@compute @workgroup_size(${d.F})
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let i0 = atom_id(wg) * T;
-  let N = UD.n;
-  if (i0 >= N) { return; }
-  let x1 = ${perAtom((i) => `xin1(${i}, t) + O[${i} * F + t]`)};
-  let r1 = inverseSqrt(wsum(x1 * x1, t) / f32(F) + 1e-6);
-  let xn = x1 * r1;
-  w_a[t] = xn * sigv(xn);
-  if (t < M) {
-    for (var a = 0u; a < T; a++) {
-      let i = min(i0 + a, N - 1u);
-      let ev1 = ${useF16 ? 'f32(EVP[i * M + t])' : 'EVP[i * M + t]'} + O[N * F + i * M + t];
-      w_ev[a * M + t] = ev1;
-      if (i0 + a < N) { SAVE[i * SV + ${sv.ev1}u + t] = ev1; }
-    }
-  }
-  workgroupBarrier();
-  var z1 = V(PW[${o.b1}u + t]);
-  for (var k = 0u; k < F; k++) { z1 += w_a[k] * PW[${o.w1}u + k * F + t]; }
-  w_b[t] = z1 * sigv(z1);
-  if (t < NH) {
-    var s = V(0.0);
-    for (var m = MOFF[t]; m < MOFF[t + 1u]; m++) { let e = ${lanes((a) => `w_ev[${a}u * M + m]`)}; s += e * e; }
-    w_l0[t] = s * PW[${o.cdeg}u + t];
-  }
-  workgroupBarrier();
-  var x2 = xn + PW[${o.b2}u + t];
-  for (var k = 0u; k < F; k++) { x2 += w_b[k] * PW[${o.w2}u + k * F + t]; }
-  workgroupBarrier();
-  w_a[t] = x2;
-  workgroupBarrier();
-  var u = V(PW[${o.be}u + t]);
-  for (var k = 0u; k < F; k++) { u += w_a[k] * PW[${o.we}u + k * FE + t]; }
-  for (var e = 0u; e < NH; e++) { u += w_l0[e] * PW[${o.we}u + (F + e) * FE + t]; }
-  let eh = t / G; let lane = t % G;
-  var uep = V(0.0);
-  for (var k = lane; k < F; k += G) { uep += w_a[k] * PW[${o.wet}u + eh * FE + k]; }
-  if (lane < NH) { uep += w_l0[lane] * PW[${o.wet}u + eh * FE + F + lane]; }
-  let ue = subgroupAdd(uep) + PW[${o.be}u + F + eh];
-  if (lane == 0u) {
-    for (var a = 0u; a < T; a++) {
-      w_eu[a * NH + eh] = at(ue, a);
-      if (i0 + a < N) { SAVE[(i0 + a) * SV + ${sv.eu}u + eh] = at(ue, a); }
-    }
-  }
-  workgroupBarrier();
-  for (var a = 0u; a < T; a++) {
-    let i = i0 + a;
-    if (i < N) {
-      let sv = i * SV;
-      XO[i * F + t] = at(x2 + u, a);
-      if (t < M) { EVO[i * M + t] = ${useF16 ? 'f16(' : ''}w_ev[a * M + t] * (1.0 + w_eu[a * NH + MDA[t]])${useF16 ? ')' : ''}; }
-      SAVE[sv + ${sv.xn}u + t] = at(xn, a); SAVE[sv + ${sv.z1}u + t] = at(z1, a);
-      if (t == 0u) { SAVE[sv + ${sv.r1}u] = at(r1, a); }
-    }
-  }
-}
-`;
-}
-
-// The post block's backward: (gx_out, gev_out) -> G1 = gx1 [N F] | gev1 [N M]. PT: the weights
-// transposed ([out][in]) so each thread reads along its own input.
-export function postBwdWGSL(d, T = 1) {
-  const o = postOffsets(d), sv = saveOffsets(d), FE = d.F + d.NH;
-  const { V, lanes, perAtom, head } = tile(T);
-  const useF16 = Boolean(d.f16);
-  const cvtG1 = (x) => (useF16 ? `f16(${x})` : x);
-  return (useF16 ? 'enable f16;\n' : '') + common(d) + WSUMV(V) + head + /* wgsl */ `
-const FE = ${FE}u; const SV = ${sv.total}u;
-@group(0) @binding(1) var<storage, read> GXO: array<f32>;
-@group(0) @binding(2) var<storage, read> GEVO: array<f32>;
-@group(0) @binding(3) var<storage, read> SAVE: array<f32>;
-@group(0) @binding(4) var<storage, read> PT: array<f32>;
-@group(0) @binding(5) var<storage, read_write> G1: array<${useF16 ? 'f16' : 'f32'}>;
-var<workgroup> w_gu: array<V, FE>;
-var<workgroup> w_t: array<f32, ${T * d.M}>;   // [atom][M]
-var<workgroup> w_gl0: array<V, NH>;
-var<workgroup> w_g: array<V, F>;
-@compute @workgroup_size(${d.F})
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let i0 = atom_id(wg) * T;
-  let N = UD.n;
-  if (i0 >= N) { return; }
-  let gxo = ${perAtom((i) => `GXO[${i} * F + t]`)};
-  let xn = ${perAtom((i) => `SAVE[${i} * SV + ${sv.xn}u + t]`)}; let z1 = ${perAtom((i) => `SAVE[${i} * SV + ${sv.z1}u + t]`)};
-  var gev1 = V(0.0); var ev1 = V(0.0);
-  if (t < M) {
-    let gevo = ${perAtom((i) => `GEVO[${i} * M + t]`)};
-    ev1 = ${perAtom((i) => `SAVE[${i} * SV + ${sv.ev1}u + t]`)};
-    gev1 = gevo * (1.0 + ${perAtom((i) => `SAVE[${i} * SV + ${sv.eu}u + MDA[t]]`)});
-    let tv = gevo * ev1;
-    for (var a = 0u; a < T; a++) { w_t[a * M + t] = at(tv, a); }
-  }
-  w_gu[t] = gxo;
-  workgroupBarrier();
-  if (t < NH) {
-    var s = V(0.0);
-    for (var m = MOFF[t]; m < MOFF[t + 1u]; m++) { s += ${lanes((a) => `w_t[${a}u * M + m]`)}; }
-    w_gu[F + t] = s;
-  }
-  workgroupBarrier();
-  var gx2 = gxo;
-  for (var c = 0u; c < FE; c++) { gx2 += PT[${o.we}u + c * FE + t] * w_gu[c]; }
-  let eh = t / G; let lane = t % G;
-  var glp = V(0.0);
-  for (var c = lane; c < FE; c += G) { glp += w_gu[c] * PT[${o.wet}u + eh * FE + c]; }
-  let gl = subgroupAdd(glp) * PT[${o.cdeg}u + eh];
-  if (lane == 0u) { w_gl0[eh] = gl; }
-  w_g[t] = gx2;
-  workgroupBarrier();
-  if (t < M) { gev1 += 2.0 * ev1 * w_gl0[MDA[t]]; }
-  var gh = V(0.0);
-  for (var c = 0u; c < F; c++) { gh += PT[${o.w2}u + c * F + t] * w_g[c]; }
-  let sz = sigv(z1);
-  let gz = gh * sz * (1.0 + z1 * (1.0 - sz));
-  workgroupBarrier();
-  w_g[t] = gz;
-  workgroupBarrier();
-  var gs = V(0.0);
-  for (var c = 0u; c < F; c++) { gs += PT[${o.w1}u + c * F + t] * w_g[c]; }
-  let sx = sigv(xn);
-  let gxn = gx2 + gs * sx * (1.0 + xn * (1.0 - sx));
-  let r1 = ${perAtom((i) => `SAVE[${i} * SV + ${sv.r1}u]`)};
-  let mg = wsum(gxn * xn, t) / f32(F);
-  let g1 = r1 * (gxn - xn * mg);
-  for (var a = 0u; a < T; a++) {
-    let i = i0 + a;
-    if (i < N) {
-      G1[${useF16 ? '2u * (i * F + t) + 1u' : 'i * F + t'}] = ${cvtG1('at(g1, a)')};
-      if (t < M) { G1[${useF16 ? '2u * N * F' : 'N * F'} + i * M + t] = ${cvtG1('at(gev1, a)')}; }
-    }
-  }
-}
-`;
-}
-
-// 2D 4x4 register-tiled postFwd: NAQ = 1, 2, or 4 (4, 8, or 16 atoms per workgroup), reading weights
-// as vec4<f16> (or vec4f in f32 mode) with f32 accumulators.
-export function postFwd2DWGSL(d, NAQ = 4) {
-  const o = postOffsets(d), sv = saveOffsets(d), FE = d.F + d.NH;
-  const F4 = d.F / 4, FE4 = FE / 4, T = 4 * NAQ, WG = NAQ * F4;
-  const nsgPerAq = F4 / 32;
-  const aqs = [...Array(NAQ).keys()];
-  const useF16 = Boolean(d.f16);
-  const V4 = useF16 ? 'vec4<f16>' : 'vec4f';
-  return (useF16 ? 'enable f16;\n' : '') + common(d) + /* wgsl */ `
-const FE = ${FE}u; const SV = ${sv.total}u;
-const F4 = ${F4}u; const FE4 = ${FE4}u; const NAQ = ${NAQ}u; const T = ${T}u; const WG = ${WG}u;
-const OW1_4 = ${o.w1 / 4}u; const OB1_4 = ${o.b1 / 4}u;
-const OW2_4 = ${o.w2 / 4}u; const OB2_4 = ${o.b2 / 4}u;
-const OWE_4 = ${o.we / 4}u; const OBE_4 = ${o.be / 4}u;
-const OCDEG = ${o.cdeg}u;
-@group(0) @binding(1) var<storage, read> XP: array<vec4f>;
-@group(0) @binding(2) var<storage, read> O4: array<vec4f>;
-@group(0) @binding(3) var<storage, read> EVP: array<${useF16 ? 'f16' : 'f32'}>;
-@group(0) @binding(4) var<storage, read> PW4: array<${V4}>;
-@group(0) @binding(5) var<storage, read_write> XO: array<vec4f>;
-@group(0) @binding(6) var<storage, read_write> EVO: array<${useF16 ? 'f16' : 'f32'}>;
-@group(0) @binding(7) var<storage, read_write> SAVE: array<f32>;
-@group(0) @binding(8) var<storage, read> X0E: array<vec4f>;
-@group(0) @binding(9) var<storage, read> EL: array<u32>;
-
-fn PWf(idx: u32) -> f32 { return ${useF16 ? 'f32(PW4[idx >> 2u][idx & 3u])' : 'PW4[idx >> 2u][idx & 3u]'}; }
-fn sig4(z: vec4f) -> vec4f { return 1.0 / (1.0 + exp(-z)); }
-fn pk4(a: f32, b: f32, c: f32, d: f32) -> ${V4} { return ${useF16 ? 'vec4<f16>(vec4f(a, b, c, d))' : 'vec4f(a, b, c, d)'}; }
-fn xin4(ia: u32, fg: u32) -> vec4f {
-  let el = EL[2u * ia + 1u];
-  if (UD.lr == 0.0) { return X0E[(u32(UD.l0) + el) * F4 + fg]; }
-  return UD.lr * XP[ia * F4 + fg] + UD.l0 * X0E[el * F4 + fg];
-}
-
-var<workgroup> w_a4: array<${V4}, ${NAQ * d.F}>;
-var<workgroup> w_ev: array<f32, ${T * d.M}>;
-var<workgroup> w_l0: array<vec4f, ${NAQ * d.NH}>;
-var<workgroup> w_eu: array<f32, ${T * d.NH}>;
-${nsgPerAq > 1 ? `var<workgroup> w_rms: array<vec4f, ${NAQ * nsgPerAq}>;` : ''}
-
-@compute @workgroup_size(${WG})
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let i0 = atom_id(wg) * T;
-  let N = UD.n;
-  if (i0 >= N) { return; }
-  let fg = t % F4;
-  let aq = t / F4;
-  let ia0 = min(i0 + aq * 4u + 0u, N - 1u);
-  let ia1 = min(i0 + aq * 4u + 1u, N - 1u);
-  let ia2 = min(i0 + aq * 4u + 2u, N - 1u);
-  let ia3 = min(i0 + aq * 4u + 3u, N - 1u);
-  let f0 = fg * 4u;
-
-  let x1_0 = xin4(ia0, fg) + O4[ia0 * F4 + fg];
-  let x1_1 = xin4(ia1, fg) + O4[ia1 * F4 + fg];
-  let x1_2 = xin4(ia2, fg) + O4[ia2 * F4 + fg];
-  let x1_3 = xin4(ia3, fg) + O4[ia3 * F4 + fg];
-
-  let s4 = vec4f(dot(x1_0, x1_0), dot(x1_1, x1_1), dot(x1_2, x1_2), dot(x1_3, x1_3));
-  let sg4 = subgroupAdd(s4);
-  ${nsgPerAq === 1 ? 'let rms4 = sg4;' : `if ((t & 31u) == 0u) { w_rms[aq * 2u + (fg >> 5u)] = sg4; }
-  workgroupBarrier();
-  let rms4 = w_rms[aq * 2u] + w_rms[aq * 2u + 1u];`}
-  let r1 = inverseSqrt(rms4 / f32(F) + 1e-6);
-  let xn_0 = x1_0 * r1.x; let xn_1 = x1_1 * r1.y; let xn_2 = x1_2 * r1.z; let xn_3 = x1_3 * r1.w;
-
-  let abase = aq * F;
-  let sx_0 = xn_0 * sig4(xn_0); let sx_1 = xn_1 * sig4(xn_1); let sx_2 = xn_2 * sig4(xn_2); let sx_3 = xn_3 * sig4(xn_3);
-  w_a4[abase + f0 + 0u] = pk4(sx_0.x, sx_1.x, sx_2.x, sx_3.x);
-  w_a4[abase + f0 + 1u] = pk4(sx_0.y, sx_1.y, sx_2.y, sx_3.y);
-  w_a4[abase + f0 + 2u] = pk4(sx_0.z, sx_1.z, sx_2.z, sx_3.z);
-  w_a4[abase + f0 + 3u] = pk4(sx_0.w, sx_1.w, sx_2.w, sx_3.w);
-
-  for (var idx = t; idx < T * M; idx += WG) {
-    let a = idx / M; let m = idx % M;
-    let ia = min(i0 + a, N - 1u);
-    let oi = N * F + ia * M + m;
-    let ev1 = ${useF16 ? 'f32(EVP[ia * M + m])' : 'EVP[ia * M + m]'} + O4[oi >> 2u][oi & 3u];
-    w_ev[idx] = ev1;
-    if (i0 + a < N) { SAVE[ia * SV + ${sv.ev1}u + m] = ev1; }
-  }
-  workgroupBarrier();
-
-  let b1 = vec4f(PW4[OB1_4 + fg]);
-  var z1_0 = b1; var z1_1 = b1; var z1_2 = b1; var z1_3 = b1;
-  for (var k = 0u; k < F; k++) {
-    let w = vec4f(PW4[OW1_4 + k * F4 + fg]);
-    let a = vec4f(w_a4[abase + k]);
-    z1_0 = fma(vec4f(a.x), w, z1_0); z1_1 = fma(vec4f(a.y), w, z1_1);
-    z1_2 = fma(vec4f(a.z), w, z1_2); z1_3 = fma(vec4f(a.w), w, z1_3);
-  }
-  if (t < NAQ * NH) {
-    let aql = t / NH; let e = t % NH;
-    let cd = PWf(OCDEG + e);
-    var sl = vec4f(0.0);
-    for (var m = MOFF[e]; m < MOFF[e + 1u]; m++) {
-      let ev4 = vec4f(w_ev[(aql * 4u) * M + m], w_ev[(aql * 4u + 1u) * M + m], w_ev[(aql * 4u + 2u) * M + m], w_ev[(aql * 4u + 3u) * M + m]);
-      sl = fma(ev4, ev4, sl);
-    }
-    w_l0[t] = sl * cd;
-  }
-  workgroupBarrier();
-
-  for (var a = 0u; a < 4u; a++) {
-    let gi = i0 + aq * 4u + a;
-    if (gi < N) {
-      let sb = gi * SV;
-      var xnv = xn_0; var z1v = z1_0;
-      if (a == 1u) { xnv = xn_1; z1v = z1_1; } else if (a == 2u) { xnv = xn_2; z1v = z1_2; } else if (a == 3u) { xnv = xn_3; z1v = z1_3; }
-      SAVE[sb + ${sv.xn}u + f0 + 0u] = xnv.x; SAVE[sb + ${sv.xn}u + f0 + 1u] = xnv.y; SAVE[sb + ${sv.xn}u + f0 + 2u] = xnv.z; SAVE[sb + ${sv.xn}u + f0 + 3u] = xnv.w;
-      SAVE[sb + ${sv.z1}u + f0 + 0u] = z1v.x; SAVE[sb + ${sv.z1}u + f0 + 1u] = z1v.y; SAVE[sb + ${sv.z1}u + f0 + 2u] = z1v.z; SAVE[sb + ${sv.z1}u + f0 + 3u] = z1v.w;
-      if (fg == 0u) { SAVE[sb + ${sv.r1}u] = r1[a]; }
-    }
-  }
-  let sz_0 = z1_0 * sig4(z1_0); let sz_1 = z1_1 * sig4(z1_1); let sz_2 = z1_2 * sig4(z1_2); let sz_3 = z1_3 * sig4(z1_3);
-  w_a4[abase + f0 + 0u] = pk4(sz_0.x, sz_1.x, sz_2.x, sz_3.x);
-  w_a4[abase + f0 + 1u] = pk4(sz_0.y, sz_1.y, sz_2.y, sz_3.y);
-  w_a4[abase + f0 + 2u] = pk4(sz_0.z, sz_1.z, sz_2.z, sz_3.z);
-  w_a4[abase + f0 + 3u] = pk4(sz_0.w, sz_1.w, sz_2.w, sz_3.w);
-  workgroupBarrier();
-
-  let b2 = vec4f(PW4[OB2_4 + fg]);
-  var x2_0 = xn_0 + b2; var x2_1 = xn_1 + b2; var x2_2 = xn_2 + b2; var x2_3 = xn_3 + b2;
-  for (var k = 0u; k < F; k++) {
-    let w = vec4f(PW4[OW2_4 + k * F4 + fg]);
-    let a = vec4f(w_a4[abase + k]);
-    x2_0 = fma(vec4f(a.x), w, x2_0); x2_1 = fma(vec4f(a.y), w, x2_1);
-    x2_2 = fma(vec4f(a.z), w, x2_2); x2_3 = fma(vec4f(a.w), w, x2_3);
-  }
-  workgroupBarrier();
-  w_a4[abase + f0 + 0u] = pk4(x2_0.x, x2_1.x, x2_2.x, x2_3.x);
-  w_a4[abase + f0 + 1u] = pk4(x2_0.y, x2_1.y, x2_2.y, x2_3.y);
-  w_a4[abase + f0 + 2u] = pk4(x2_0.z, x2_1.z, x2_2.z, x2_3.z);
-  w_a4[abase + f0 + 3u] = pk4(x2_0.w, x2_1.w, x2_2.w, x2_3.w);
-  workgroupBarrier();
-
-  let be = vec4f(PW4[OBE_4 + fg]);
-  x2_0 += be; x2_1 += be; x2_2 += be; x2_3 += be;
-  for (var k = 0u; k < F; k++) {
-    let w = vec4f(PW4[OWE_4 + k * FE4 + fg]);
-    let a = vec4f(w_a4[abase + k]);
-    x2_0 = fma(vec4f(a.x), w, x2_0); x2_1 = fma(vec4f(a.y), w, x2_1);
-    x2_2 = fma(vec4f(a.z), w, x2_2); x2_3 = fma(vec4f(a.w), w, x2_3);
-  }
-  for (var e = 0u; e < NH; e++) {
-    let w = vec4f(PW4[OWE_4 + (F + e) * FE4 + fg]);
-    let a = w_l0[aq * NH + e];
-    x2_0 = fma(vec4f(a.x), w, x2_0); x2_1 = fma(vec4f(a.y), w, x2_1);
-    x2_2 = fma(vec4f(a.z), w, x2_2); x2_3 = fma(vec4f(a.w), w, x2_3);
-  }
-  {
-    let nsg = WG / 32u;
-    let sgi = t >> 5u; let lane = t & 31u;
-    for (var step = 0u; step < (NH + nsg - 1u) / nsg; step++) {
-      let eh = step * nsg + sgi;
-      let ok = eh < NH;
-      let ehc = min(eh, NH - 1u);
-      ${aqs.map((a) => `var u${a} = vec4f(0.0);`).join(' ')}
-      if (ok) {
-        for (var k = lane; k < F; k += 32u) {
-          let w = PWf(${o.wet}u + ehc * FE + k);
-          ${aqs.map((a) => `u${a} = fma(vec4f(w_a4[${a}u * F + k]), vec4f(w), u${a});`).join(' ')}
-        }
-        if (lane < NH) {
-          let w = PWf(${o.wet}u + ehc * FE + F + lane);
-          ${aqs.map((a) => `u${a} = fma(w_l0[${a}u * NH + lane], vec4f(w), u${a});`).join(' ')}
-        }
-      }
-      let bh = PWf(${o.be}u + F + ehc);
-      ${aqs.map((a) => `u${a} = subgroupAdd(u${a}) + bh;`).join(' ')}
-      if (ok && lane == 0u) {
-        for (var a = 0u; a < 4u; a++) {
-          ${aqs.map((q) => `w_eu[(${q * 4}u + a) * NH + ehc] = u${q}[a]; if (i0 + ${q * 4}u + a < N) { SAVE[(i0 + ${q * 4}u + a) * SV + ${sv.eu}u + ehc] = u${q}[a]; }`).join('\n          ')}
-        }
-      }
-    }
-  }
-  workgroupBarrier();
-
-  if (i0 + aq * 4u + 0u < N) { XO[(i0 + aq * 4u + 0u) * F4 + fg] = x2_0; }
-  if (i0 + aq * 4u + 1u < N) { XO[(i0 + aq * 4u + 1u) * F4 + fg] = x2_1; }
-  if (i0 + aq * 4u + 2u < N) { XO[(i0 + aq * 4u + 2u) * F4 + fg] = x2_2; }
-  if (i0 + aq * 4u + 3u < N) { XO[(i0 + aq * 4u + 3u) * F4 + fg] = x2_3; }
-  for (var idx = t; idx < T * M; idx += WG) {
-    let a = idx / M; let m = idx % M;
-    let gi = i0 + a;
-    if (gi < N) { EVO[gi * M + m] = ${useF16 ? 'f16(' : ''}w_ev[idx] * (1.0 + w_eu[a * NH + MDA[m]])${useF16 ? ')' : ''}; }
-  }
-}
-`;
-}
-
-export function postBwd2DWGSL(d, NAQ = 4) {
-  const o = postOffsets(d), sv = saveOffsets(d), FE = d.F + d.NH;
-  const F4 = d.F / 4, FE4 = FE / 4, T = 4 * NAQ, WG = NAQ * F4;
-  const nsgPerAq = F4 / 32;
-  const aqs = [...Array(NAQ).keys()];
-  const useF16 = Boolean(d.f16);
-  const V4 = useF16 ? 'vec4<f16>' : 'vec4f';
-  const cvtG1 = (x) => (useF16 ? `f16(${x})` : x);
-  const rdSave4 = (ia, off) =>
-    `vec4f(SAVE[${ia} * SV + ${off}u + f0], SAVE[${ia} * SV + ${off}u + f0 + 1u], SAVE[${ia} * SV + ${off}u + f0 + 2u], SAVE[${ia} * SV + ${off}u + f0 + 3u])`;
-  return (useF16 ? 'enable f16;\n' : '') + common(d) + /* wgsl */ `
-const FE = ${FE}u; const SV = ${sv.total}u;
-const F4 = ${F4}u; const FE4 = ${FE4}u; const NAQ = ${NAQ}u; const T = ${T}u; const WG = ${WG}u;
-const OW1_4 = ${o.w1 / 4}u; const OW2_4 = ${o.w2 / 4}u; const OWE_4 = ${o.we / 4}u;
-const OCDEG = ${o.cdeg}u;
-@group(0) @binding(1) var<storage, read> GXO: array<vec4f>;
-@group(0) @binding(2) var<storage, read> GEVO: array<f32>;
-@group(0) @binding(3) var<storage, read> SAVE: array<f32>;
-@group(0) @binding(4) var<storage, read> PT4: array<${V4}>;
-@group(0) @binding(5) var<storage, read_write> G1: array<${useF16 ? 'f16' : 'f32'}>;
-
-fn PTf(idx: u32) -> f32 { return ${useF16 ? 'f32(PT4[idx >> 2u][idx & 3u])' : 'PT4[idx >> 2u][idx & 3u]'}; }
-fn sig4(z: vec4f) -> vec4f { return 1.0 / (1.0 + exp(-z)); }
-fn pk4(a: f32, b: f32, c: f32, d: f32) -> ${V4} { return ${useF16 ? 'vec4<f16>(vec4f(a, b, c, d))' : 'vec4f(a, b, c, d)'}; }
-
-var<workgroup> w_gu4: array<${V4}, ${NAQ * FE}>;
-var<workgroup> w_t: array<f32, ${T * d.M}>;
-var<workgroup> w_gl0: array<vec4f, ${NAQ * d.NH}>;
-${nsgPerAq > 1 ? `var<workgroup> w_rms: array<vec4f, ${NAQ * nsgPerAq}>;` : ''}
-
-@compute @workgroup_size(${WG})
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let i0 = atom_id(wg) * T;
-  let N = UD.n;
-  if (i0 >= N) { return; }
-  let fg = t % F4;
-  let aq = t / F4;
-  let ia0 = min(i0 + aq * 4u + 0u, N - 1u);
-  let ia1 = min(i0 + aq * 4u + 1u, N - 1u);
-  let ia2 = min(i0 + aq * 4u + 2u, N - 1u);
-  let ia3 = min(i0 + aq * 4u + 3u, N - 1u);
-  let f0 = fg * 4u;
-
-  let gxo_0 = GXO[ia0 * F4 + fg];
-  let gxo_1 = GXO[ia1 * F4 + fg];
-  let gxo_2 = GXO[ia2 * F4 + fg];
-  let gxo_3 = GXO[ia3 * F4 + fg];
-
-  let gbase = aq * FE;
-  w_gu4[gbase + f0 + 0u] = pk4(gxo_0.x, gxo_1.x, gxo_2.x, gxo_3.x);
-  w_gu4[gbase + f0 + 1u] = pk4(gxo_0.y, gxo_1.y, gxo_2.y, gxo_3.y);
-  w_gu4[gbase + f0 + 2u] = pk4(gxo_0.z, gxo_1.z, gxo_2.z, gxo_3.z);
-  w_gu4[gbase + f0 + 3u] = pk4(gxo_0.w, gxo_1.w, gxo_2.w, gxo_3.w);
-
-  for (var idx = t; idx < T * M; idx += WG) {
-    let a = idx / M; let m = idx % M;
-    let ia = min(i0 + a, N - 1u);
-    w_t[idx] = GEVO[ia * M + m] * SAVE[ia * SV + ${sv.ev1}u + m];
-  }
-  workgroupBarrier();
-  if (t < NAQ * NH) {
-    let aql = t / NH; let e = t % NH;
-    var sl = vec4f(0.0);
-    for (var m = MOFF[e]; m < MOFF[e + 1u]; m++) {
-      sl += vec4f(w_t[(aql * 4u) * M + m], w_t[(aql * 4u + 1u) * M + m], w_t[(aql * 4u + 2u) * M + m], w_t[(aql * 4u + 3u) * M + m]);
-    }
-    w_gu4[aql * FE + F + e] = ${useF16 ? 'vec4<f16>(sl)' : 'sl'};
-  }
-  workgroupBarrier();
-
-  var gx2_0 = gxo_0; var gx2_1 = gxo_1; var gx2_2 = gxo_2; var gx2_3 = gxo_3;
-  for (var c = 0u; c < FE; c++) {
-    let w = vec4f(PT4[OWE_4 + c * FE4 + fg]);
-    let a = vec4f(w_gu4[gbase + c]);
-    gx2_0 = fma(vec4f(a.x), w, gx2_0); gx2_1 = fma(vec4f(a.y), w, gx2_1);
-    gx2_2 = fma(vec4f(a.z), w, gx2_2); gx2_3 = fma(vec4f(a.w), w, gx2_3);
-  }
-  {
-    let nsg = WG / 32u;
-    let sgi = t >> 5u; let lane = t & 31u;
-    for (var step = 0u; step < (NH + nsg - 1u) / nsg; step++) {
-      let eh = step * nsg + sgi;
-      let ok = eh < NH;
-      let ehc = min(eh, NH - 1u);
-      ${aqs.map((a) => `var u${a} = vec4f(0.0);`).join(' ')}
-      if (ok) {
-        for (var c = lane; c < FE; c += 32u) {
-          let w = PTf(${o.wet}u + ehc * FE + c);
-          ${aqs.map((a) => `u${a} = fma(vec4f(w_gu4[${a}u * FE + c]), vec4f(w), u${a});`).join(' ')}
-        }
-      }
-      let cd = PTf(OCDEG + ehc);
-      ${aqs.map((a) => `u${a} = subgroupAdd(u${a}) * cd;`).join(' ')}
-      if (ok && lane == 0u) { ${aqs.map((a) => `w_gl0[${a}u * NH + ehc] = u${a};`).join(' ')} }
-    }
-  }
-  workgroupBarrier();
-  for (var idx = t; idx < T * M; idx += WG) {
-    let a = idx / M; let m = idx % M;
-    let gi = i0 + a;
-    if (gi < N) {
-      let e = MDA[m];
-      let gevo = GEVO[gi * M + m];
-      let ev1 = SAVE[gi * SV + ${sv.ev1}u + m];
-      let eu = SAVE[gi * SV + ${sv.eu}u + e];
-      G1[${useF16 ? '2u * N * F' : 'N * F'} + gi * M + m] = ${cvtG1('gevo * (1.0 + eu) + 2.0 * ev1 * w_gl0[(a >> 2u) * NH + e][a & 3u]')};
-    }
-  }
-  w_gu4[gbase + f0 + 0u] = pk4(gx2_0.x, gx2_1.x, gx2_2.x, gx2_3.x);
-  w_gu4[gbase + f0 + 1u] = pk4(gx2_0.y, gx2_1.y, gx2_2.y, gx2_3.y);
-  w_gu4[gbase + f0 + 2u] = pk4(gx2_0.z, gx2_1.z, gx2_2.z, gx2_3.z);
-  w_gu4[gbase + f0 + 3u] = pk4(gx2_0.w, gx2_1.w, gx2_2.w, gx2_3.w);
-  workgroupBarrier();
-
-  var gh_0 = vec4f(0.0); var gh_1 = vec4f(0.0); var gh_2 = vec4f(0.0); var gh_3 = vec4f(0.0);
-  for (var c = 0u; c < F; c++) {
-    let w = vec4f(PT4[OW2_4 + c * F4 + fg]);
-    let a = vec4f(w_gu4[gbase + c]);
-    gh_0 = fma(vec4f(a.x), w, gh_0); gh_1 = fma(vec4f(a.y), w, gh_1);
-    gh_2 = fma(vec4f(a.z), w, gh_2); gh_3 = fma(vec4f(a.w), w, gh_3);
-  }
-  let z1_0 = ${rdSave4('ia0', sv.z1)};
-  let z1_1 = ${rdSave4('ia1', sv.z1)};
-  let z1_2 = ${rdSave4('ia2', sv.z1)};
-  let z1_3 = ${rdSave4('ia3', sv.z1)};
-  let sz0 = sig4(z1_0); let gz_0 = gh_0 * sz0 * (1.0 + z1_0 * (1.0 - sz0));
-  let sz1 = sig4(z1_1); let gz_1 = gh_1 * sz1 * (1.0 + z1_1 * (1.0 - sz1));
-  let sz2 = sig4(z1_2); let gz_2 = gh_2 * sz2 * (1.0 + z1_2 * (1.0 - sz2));
-  let sz3 = sig4(z1_3); let gz_3 = gh_3 * sz3 * (1.0 + z1_3 * (1.0 - sz3));
-  workgroupBarrier();
-  w_gu4[gbase + f0 + 0u] = pk4(gz_0.x, gz_1.x, gz_2.x, gz_3.x);
-  w_gu4[gbase + f0 + 1u] = pk4(gz_0.y, gz_1.y, gz_2.y, gz_3.y);
-  w_gu4[gbase + f0 + 2u] = pk4(gz_0.z, gz_1.z, gz_2.z, gz_3.z);
-  w_gu4[gbase + f0 + 3u] = pk4(gz_0.w, gz_1.w, gz_2.w, gz_3.w);
-  workgroupBarrier();
-
-  var gs_0 = vec4f(0.0); var gs_1 = vec4f(0.0); var gs_2 = vec4f(0.0); var gs_3 = vec4f(0.0);
-  for (var c = 0u; c < F; c++) {
-    let w = vec4f(PT4[OW1_4 + c * F4 + fg]);
-    let a = vec4f(w_gu4[gbase + c]);
-    gs_0 = fma(vec4f(a.x), w, gs_0); gs_1 = fma(vec4f(a.y), w, gs_1);
-    gs_2 = fma(vec4f(a.z), w, gs_2); gs_3 = fma(vec4f(a.w), w, gs_3);
-  }
-  let xn_0 = ${rdSave4('ia0', sv.xn)};
-  let xn_1 = ${rdSave4('ia1', sv.xn)};
-  let xn_2 = ${rdSave4('ia2', sv.xn)};
-  let xn_3 = ${rdSave4('ia3', sv.xn)};
-  let sx0 = sig4(xn_0); let gxn_0 = gx2_0 + gs_0 * sx0 * (1.0 + xn_0 * (1.0 - sx0));
-  let sx1 = sig4(xn_1); let gxn_1 = gx2_1 + gs_1 * sx1 * (1.0 + xn_1 * (1.0 - sx1));
-  let sx2 = sig4(xn_2); let gxn_2 = gx2_2 + gs_2 * sx2 * (1.0 + xn_2 * (1.0 - sx2));
-  let sx3 = sig4(xn_3); let gxn_3 = gx2_3 + gs_3 * sx3 * (1.0 + xn_3 * (1.0 - sx3));
-
-  let m4 = vec4f(dot(gxn_0, xn_0), dot(gxn_1, xn_1), dot(gxn_2, xn_2), dot(gxn_3, xn_3));
-  let msg4 = subgroupAdd(m4);
-  ${nsgPerAq === 1 ? 'let mg = msg4 / f32(F);' : `if ((t & 31u) == 0u) { w_rms[aq * 2u + (fg >> 5u)] = msg4; }
-  workgroupBarrier();
-  let mg = (w_rms[aq * 2u] + w_rms[aq * 2u + 1u]) / f32(F);`}
-  let r1 = vec4f(SAVE[ia0 * SV + ${sv.r1}u], SAVE[ia1 * SV + ${sv.r1}u], SAVE[ia2 * SV + ${sv.r1}u], SAVE[ia3 * SV + ${sv.r1}u]);
-  let g1_0 = r1.x * (gxn_0 - xn_0 * mg.x);
-  let g1_1 = r1.y * (gxn_1 - xn_1 * mg.y);
-  let g1_2 = r1.z * (gxn_2 - xn_2 * mg.z);
-  let g1_3 = r1.w * (gxn_3 - xn_3 * mg.w);
-  for (var a = 0u; a < 4u; a++) {
-    let gi = i0 + aq * 4u + a;
-    if (gi < N) {
-      var v = g1_0;
-      if (a == 1u) { v = g1_1; } else if (a == 2u) { v = g1_2; } else if (a == 3u) { v = g1_3; }
-      ${useF16 ? 'let g1b = 2u * (gi * F + f0); G1[g1b + 1u] = f16(v.x); G1[g1b + 3u] = f16(v.y); G1[g1b + 5u] = f16(v.z); G1[g1b + 7u] = f16(v.w);' :
-      'G1[gi * F + f0 + 0u] = v.x; G1[gi * F + f0 + 1u] = v.y; G1[gi * F + f0 + 2u] = v.z; G1[gi * F + f0 + 3u] = v.w;'}
-    }
-  }
 }
 `;
 }
@@ -2882,48 +2331,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // The heads' hidden layer and their final dense layers without bias: per atom the energy's,
 // charge's, Hirshfeld ratio's and C6 ratio's sums (HO [N 4]); webgpu-force.mjs adds the biases
 // and per-element terms in float64. HW: W1 [F][HP] | b1 [HP] | w2 [HP] (w2: the final kernels).
+// Two quads of atoms per workgroup (HP a multiple of 128: a quad spans whole subgroups).
 export function headsFwdWGSL(d) {
-  const HP = d.HP;
-  const wg = HP % 192 === 0 ? 192 : d.F;
-  const nsg = wg / 32;
-  return common(d) + /* wgsl */ `
-const HP = ${HP}u; const H1 = ${d.HE}u; const H2 = ${d.HE + d.HQ}u; const H3 = ${d.HE + d.HQ + d.HA}u;
-const NSG = ${nsg}u;
-@group(0) @binding(1) var<storage, read> XT: array<f32>;
-@group(0) @binding(2) var<storage, read> HW: array<f32>;
-@group(0) @binding(3) var<storage, read_write> HO: array<f32>;
-@group(0) @binding(4) var<storage, read_write> HZ: array<f32>;
-var<workgroup> w_x: array<f32, F>;
-var<workgroup> w_ho: array<vec4f, NSG>;
-@compute @workgroup_size(${wg})
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let i = atom_id(wg);
-  if (i >= UD.n) { return; }
-  for (var k = t; k < F; k += ${wg}u) { w_x[k] = XT[i * F + k]; }
-  workgroupBarrier();
-  var part = vec4f(0.0);
-  for (var c = t; c < HP; c += ${wg}u) {
-    var z = HW[F * HP + c];
-    for (var k = 0u; k < F; k++) { z += w_x[k] * HW[k * HP + c]; }
-    HZ[i * HP + c] = z;
-    let v = z * sigm(z) * HW[F * HP + HP + c];
-    if (c < H1) { part.x += v; } else if (c < H2) { part.y += v; } else if (c < H3) { part.z += v; } else { part.w += v; }
-  }
-  let sp = subgroupAdd(part);
-  if ((t & 31u) == 0u) { w_ho[t >> 5u] = sp; }
-  workgroupBarrier();
-  if (t == 0u) {
-    var tot = vec4f(0.0);
-    for (var k = 0u; k < NSG; k++) { tot += w_ho[k]; }
-    HO[i * 4u] = tot.x; HO[i * 4u + 1u] = tot.y; HO[i * 4u + 2u] = tot.z; HO[i * 4u + 3u] = tot.w;
-  }
-}
-`;
-}
-
-// 2D 4x4 register-tiled headsFwd (requires HP % 128 == 0 so each atom-quad spans exact subgroups).
-export function headsFwd2DWGSL(d, NAQ = 2) {
-  const HP = d.HP, HP4 = HP / 4, T = 4 * NAQ, WG = NAQ * HP4, nsgPerAq = HP4 / 32;
+  const HP = d.HP, NAQ = 2, HP4 = HP / 4, T = 4 * NAQ, WG = NAQ * HP4, nsgPerAq = HP4 / 32;
   const useF16 = Boolean(d.f16);
   return (useF16 ? 'enable f16;\n' : '') + common(d) + /* wgsl */ `
 const HP = ${HP}u; const HP4 = ${HP4}u; const T = ${T}u; const WG = ${WG}u; const NSGA = ${nsgPerAq}u;
@@ -2993,35 +2403,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // The heads' backward: GH [N 4] (the energy's cotangents at the four sums) -> GXT [N F].
 // HT: W1 transposed [HP][F] | w2 [HP].
 export function headsBwdWGSL(d) {
-  const HP = d.HP;
-  return common(d) + /* wgsl */ `
-const HP = ${HP}u; const H1 = ${d.HE}u; const H2 = ${d.HE + d.HQ}u; const H3 = ${d.HE + d.HQ + d.HA}u;
-@group(0) @binding(1) var<storage, read> GH: array<f32>;
-@group(0) @binding(2) var<storage, read> HZ: array<f32>;
-@group(0) @binding(3) var<storage, read> HT: array<f32>;
-@group(0) @binding(4) var<storage, read_write> GXT: array<f32>;
-var<workgroup> w_gz: array<f32, HP>;
-@compute @workgroup_size(${d.F})
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let i = atom_id(wg);
-  if (i >= UD.n) { return; }
-  let g = vec4f(GH[i * 4u], GH[i * 4u + 1u], GH[i * 4u + 2u], GH[i * 4u + 3u]);
-  for (var c = t; c < HP; c += F) {
-    let z = HZ[i * HP + c]; let s = sigm(z);
-    var gc = g.w;
-    if (c < H1) { gc = g.x; } else if (c < H2) { gc = g.y; } else if (c < H3) { gc = g.z; }
-    w_gz[c] = gc * HT[HP * F + c] * s * (1.0 + z * (1.0 - s));
-  }
-  workgroupBarrier();
-  var gx = 0.0;
-  for (var c = 0u; c < HP; c++) { gx += HT[c * F + t] * w_gz[c]; }
-  GXT[i * F + t] = gx;
-}
-`;
-}
-
-export function headsBwd2DWGSL(d, NAQ = 4) {
-  const HP = d.HP, F4 = d.F / 4, T = 4 * NAQ, WG = NAQ * F4;
+  const HP = d.HP, NAQ = 2, F4 = d.F / 4, T = 4 * NAQ, WG = NAQ * F4;
   const useF16 = Boolean(d.f16);
   const V4 = useF16 ? 'vec4<f16>' : 'vec4f';
   return (useF16 ? 'enable f16;\n' : '') + common(d) + /* wgsl */ `
@@ -3236,34 +2618,25 @@ fn main(@builtin(local_invocation_index) t: u32) {
 `;
 }
 
-// Long-range pair body shared between 1-atom/WG (lrWGSL) and 4-atoms/WG tiled (lrSg4WGSL):
-// PHI holds 1-row vec4f cubic polynomial coefficients (c0, c1, c2, c3) per interval.
-const makeLrPair = (fullTab, withVir = false) => /* wgsl */ `
+// the electrostatic potential and its slope at r from PHI (per interval a cubic's c0 c1 c2 c3)
+const PHI_AT = /* wgsl */ `let tt = r * INV_PHS;
+      let i0 = min(u32(tt), NI - 1u);
+      let u = tt - f32(i0);
+      let cf = PHI[i0];
+      let ph = fma(u, fma(u, fma(u, cf.w, cf.z), cf.y), cf.x);
+      let dph = fma(u, fma(3.0 * u, cf.w, 2.0 * cf.z), cf.y) * INV_PHS;`;
+
+// One long-range pair, atom i's at d = xj - xi: energy, force and the cotangents g of i's charge,
+// polarizability and C6. sym: the pair is visited once, so all of its energy and j's share too.
+const lrPair = ({ vir = false, sym = false } = {}) => /* wgsl */ `
     let invR = inverseSqrt(r2); let r = r2 * invR;
     var epair = 0.0; var dEdr = 0.0;
     if (ELEC) {
-      ${fullTab ? `let tt = r * INV_PHS;
-      let i0 = min(u32(tt), NI - 1u);
-      let u = tt - f32(i0);
-      let c = PHI[i0];
-      let ph = fma(u, fma(u, fma(u, c.w, c.z), c.y), c.x);
-      let dph = fma(u, fma(3.0 * u, c.w, 2.0 * c.z), c.y) * INV_PHS;` : `var ph = 0.0; var dph = 0.0;
-      if (r > RTAB) {
-        let f = sw(r, 0.45 * RCL, RCL);
-        ph = invR - INV_RCL - (1.0 - f.x) * FC * (r - RCL);
-        dph = -invR * invR - (1.0 - f.x) * FC + f.y * FC * (r - RCL);
-      } else {
-        let tt = r * INV_PHS;
-        let i0 = u32(clamp(floor(tt), 0.0, f32(NI - 1u)));
-        let u = tt - f32(i0);
-        let c = PHI[i0];
-        ph = fma(u, fma(u, fma(u, c.w, c.z), c.y), c.x);
-        dph = fma(u, fma(3.0 * u, c.w, 2.0 * c.z), c.y) * INV_PHS;
-      }`}
+      ${PHI_AT}
       let qph = KE * qj.x * ph;
       epair += qi.x * qph;
       g.x += qph;
-      dEdr += KE * qi.x * qj.x * dph;
+      dEdr += KE * qi.x * qj.x * dph;${sym ? '\n      w_gj[q].x += KE * qi.x * ph;' : ''}
     }
     if (DISP && r2 < DCUT2) {
       let A = qi.y; let Bb = qj.y; let Ca = qi.z; let Cb = qj.z;
@@ -3293,15 +2666,18 @@ const makeLrPair = (fullTab, withVir = false) => /* wgsl */ `
       let dTdp = -6.0 * (p5 * T6) * T6 - 40.0 * ig * (p5 * p2 * T8) * T8 - 306.25 * ig * ig * (p5 * p2 * p2 * T10) * T10;
       let dTdig = 5.0 * T8 + (245.0 / 4.0) * ig * T10;
       dEdr += HARTREE * (w.y * v - w.x * c6p * dTdR * INV_BOHR);
-      let dvda17 = -c6p * (dTdig * 4.0 * sgv * dsg * FS + dTdp * (GSC * 5.08));
-      let k = HARTREE * w.x;
-      g.y += k * (-T * c6p * (invA - 2.0 * A * Cb * invD) + dvda17 * (a17 / (14.0 * s)));
-      g.z += k * (-T * c6p * (invCa - Bb2 * invD));
+      let ds = -c6p * (dTdig * 4.0 * sgv * dsg * FS + dTdp * (GSC * 5.08)) * (a17 / (14.0 * s));
+      let k = HARTREE * w.x; let tc = -T * c6p;
+      g.y += k * (tc * (invA - 2.0 * A * Cb * invD) + ds);
+      g.z += k * (tc * (invCa - Bb2 * invD));${sym ? `
+      w_gj[q].y += k * (tc * (w_invj[q].x - 2.0 * Bb * Ca * invD) + ds);
+      w_gj[q].z += k * (tc * (w_invj[q].y - A2 * invD));` : ''}
     }
-    ec += 0.5 * epair;
+    ec += ${sym ? 'epair' : '0.5 * epair'};
     cnt += 1u;
     if (cnt == 8u) { e = dd_add(e, vec2f(ec, 0.0)); ec = 0.0; cnt = 0u; }
-    gr -= (dEdr * invR) * d;${withVir ? '\n    vr += 0.5 * r * dEdr;' : ''}`;
+    let fv = (dEdr * invR) * d;
+    gr -= fv;${sym ? '\n    w_grj[q] += fv;' : ''}${vir ? '\n    vr += 0.5 * r * dEdr;' : ''}`;
 
 const PBC_STRUCT = /* wgsl */ `
 struct PbcState {
@@ -3339,7 +2715,6 @@ const DCUT: f32 = ${fl(dcut)}; const DCUT2: f32 = ${fl(dcut * dcut)};
 const PURE_COUL = ${pureCoul};
 const R_PURE_MIN2: f32 = ${fl(rPureMin * rPureMin)};
 const R_PURE_MAX2: f32 = ${fl(rPureMax * rPureMax)};
-const RTAB: f32 = ${fl(c.rTab)}; const PHS: f32 = ${fl(c.phs)};
 const INV_PHS: f32 = ${fl(1 / c.phs)}; const NI = ${c.intervals}u;
 const DSTART: f32 = ${fl(dstart)}; const FS: f32 = ${fl(c.fs)}; const GSC: f32 = ${fl(c.gsc)};
 const B0: f32 = ${fl(c.gamma[0])}; const B1: f32 = ${fl(c.gamma[1])}; const B2: f32 = ${fl(c.gamma[2])}; const B3: f32 = ${fl(c.gamma[3])};
@@ -3367,54 +2742,9 @@ fn sw(x: f32, on: f32, off: f32) -> vec2f {
 `;
 };
 
-// Per atom i (a workgroup), over every partner j: electrostatics and dispersion.
-export function lrWGSL(c) {
-  const LR_PAIR = makeLrPair(c.rTab >= c.rcLr, Boolean(c.pbc));
-  return LR_COMMON(c) + /* wgsl */ `
-var<workgroup> w_e: array<vec2f, 4>;
-var<workgroup> w_g: array<vec4f, 4>;
-var<workgroup> w_r: array<vec4f, 4>;
-@compute @workgroup_size(128)
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let i = wg.x + wg.y * 65535u;
-  let n = LU.n;
-  if (i >= n) { return; }
-  let pi = POS[i].xyz; let qi = QA[i];
-  let invA = select(0.0, 1.0 / qi.y, qi.y != 0.0);
-  let invCa = select(0.0, 1.0 / qi.z, qi.z != 0.0);
-  let A2 = qi.y * qi.y;
-  var e = vec2f(0.0); var g = vec4f(0.0); var gr = vec3f(0.0);
-  var ec = 0.0; var cnt = 0u;${c.pbc ? ' var vr = 0.0;' : ''}
-  for (var j = t; j < n; j += 128u) {
-    if (j == i) { continue; }
-    let d = ${c.pbc ? 'mic(POS[j].xyz - pi)' : 'POS[j].xyz - pi'};
-    let r2 = dot(d, d);
-    if (!(r2 < RCL2)) { continue; }
-    let qj = QA[j];
-${LR_PAIR}
-  }
-  if (cnt > 0u) { e = dd_add(e, vec2f(ec, 0.0)); }
-  for (var o = 1u; o < 32u; o = o << 1u) { e = dd_add(e, subgroupShuffleXor(e, o)); }
-  let gs = subgroupAdd(g); let grs = subgroupAdd(gr);${c.pbc ? ' let vrs = subgroupAdd(vr);' : ''}
-  if ((t & 31u) == 0u) { let s = t >> 5u; w_e[s] = e; w_g[s] = gs; w_r[s] = vec4f(grs, ${c.pbc ? 'vrs' : '0.0'}); }
-  workgroupBarrier();
-  if (t == 0u) {
-    let et = dd_add(dd_add(w_e[0], w_e[1]), dd_add(w_e[2], w_e[3]));
-    let gt = w_g[0] + w_g[1] + w_g[2] + w_g[3];
-    let rt = w_r[0] + w_r[1] + w_r[2] + w_r[3];
-    let o = i * 8u;
-    LRO[o] = et.x; LRO[o + 1u] = et.y; LRO[o + 2u] = gt.x; LRO[o + 3u] = gt.y; LRO[o + 4u] = gt.z;
-    LRO[o + 5u] = rt.x; LRO[o + 6u] = rt.y; LRO[o + 7u] = rt.z;
-    ${c.pbc ? 'VIR[i] = rt.w;' : ''}
-  }
-}
-`;
-}
-
 // 4 atoms per workgroup (one subgroup per atom) sharing 64-atom POS/QA tiles in workgroup memory:
 // cuts POS/QA global reads 4x and needs zero workgroup barriers for final reduction at medium N.
 export function lrSg4WGSL(c) {
-  const LR_PAIR = makeLrPair(c.rTab >= c.rcLr, Boolean(c.pbc));
   return LR_COMMON(c) + /* wgsl */ `
 var<workgroup> w_pos: array<vec4f, 64>;
 var<workgroup> w_qa: array<vec4f, 64>;
@@ -3446,7 +2776,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
         let r2 = dot(d, d);
         if (!(r2 < RCL2)) { continue; }
         let qj = w_qa[q];
-${LR_PAIR}
+${lrPair({ vir: c.pbc })}
       }
     }
     workgroupBarrier();
@@ -3464,116 +2794,30 @@ ${LR_PAIR}
 `;
 }
 
-// Zero-barrier 16-atoms-per-workgroup (128 threads = 4 subgroups x 4 atoms/subgroup in registers):
-// loads POS[j] and QA[j] once for 4 spatially-adjacent Morton atoms, issuing 4-way pipelined Horner
-// lookups into the 16 KB L1-resident PHI table on pairs beyond DCUT.
-export function lrTile8WGSL(c) {
-  const fullTab = c.rTab >= c.rcLr;
-  const LR_PAIR = makeLrPair(fullTab);
-  const A = [0, 1, 2, 3];
-  const pairOne = (a) => `if (live${a} && j != i${a}) {
-      let d = pj - pi${a};
-      let r2 = dot(d, d);
-      if (r2 < RCL2) {
-        ${fullTab ? `if (r2 >= DCUT2) {
-          let invR = inverseSqrt(r2);
-          let tt = (r2 * invR) * INV_PHS;
-          let i0 = min(u32(tt), NI - 1u);
-          let u = tt - f32(i0);
-          let cf = PHI[i0];
-          let ph = fma(u, fma(u, fma(u, cf.w, cf.z), cf.y), cf.x);
-          let dph = fma(u, fma(3.0 * u, cf.w, 2.0 * cf.z), cf.y) * INV_PHS;
-          g${a}.x += KE * qj.x * ph;
-          ec${a} += 0.5 * qix${a} * qj.x * ph;
-          gr${a} -= ((qix${a} * qj.x * dph) * invR) * d;
-        } else` : ''} {
-          let qi = qi${a}; let invA = invA${a}; let invCa = invCa${a}; let A2 = A2${a};
-          var g = g${a}; var gr = gr${a}; var e = e${a}; var ec = ec${a}; var cnt = 0u;
-${LR_PAIR}
-          g${a} = g; gr${a} = gr; e${a} = e; ec${a} = ec;
-        }
-      }
-    }`;
-  return LR_COMMON(c) + /* wgsl */ `
-@compute @workgroup_size(128)
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let n = LU.n;
-  let sg = t >> 5u; let lane = t & 31u;
-  let ibase = ((wg.x + wg.y * 65535u) * 4u + sg) * 4u;
-  ${A.map((a) => `let i${a} = ibase + ${a}u; let live${a} = i${a} < n; let ic${a} = min(i${a}, n - 1u);
-  let pi${a} = POS[ic${a}].xyz; let qi${a} = QA[ic${a}];
-  let invA${a} = select(0.0, 1.0 / qi${a}.y, qi${a}.y != 0.0);
-  let invCa${a} = select(0.0, 1.0 / qi${a}.z, qi${a}.z != 0.0);
-  let A2${a} = qi${a}.y * qi${a}.y; let qix${a} = KE * qi${a}.x;
-  var e${a} = vec2f(0.0); var g${a} = vec4f(0.0); var gr${a} = vec3f(0.0); var ec${a} = 0.0;`).join('\n  ')}
-  var step = 0u;
-  if (live0) {
-    for (var j = lane; j < n; j += 32u) {
-      let pj = POS[j].xyz;
-      ${fullTab ? `let d0 = pj - pi0; let d1 = pj - pi1; let d2 = pj - pi2; let d3 = pj - pi3;
-      let r2_0 = dot(d0, d0); let r2_1 = dot(d1, d1); let r2_2 = dot(d2, d2); let r2_3 = dot(d3, d3);
-      let rmin2 = min(min(r2_0, r2_1), min(r2_2, r2_3));
-      let rmax2 = max(max(r2_0, r2_1), max(r2_2, r2_3));
-      if (rmin2 < RCL2) {
-        if (PURE_COUL && live3 && rmin2 >= DCUT2 && rmin2 >= R_PURE_MIN2 && rmax2 <= R_PURE_MAX2) {
-          let qjx = QA[j].x; let kqj = KE * qjx;
-          let ir0 = inverseSqrt(r2_0); let ir1 = inverseSqrt(r2_1); let ir2 = inverseSqrt(r2_2); let ir3 = inverseSqrt(r2_3);
-          let p0 = ir0 - INV_RCL; let p1 = ir1 - INV_RCL; let p2 = ir2 - INV_RCL; let p3 = ir3 - INV_RCL;
-          g0.x += kqj * p0; ec0 += 0.5 * qix0 * qjx * p0; gr0 += (qix0 * qjx * (ir0 * ir0 * ir0)) * d0;
-          g1.x += kqj * p1; ec1 += 0.5 * qix1 * qjx * p1; gr1 += (qix1 * qjx * (ir1 * ir1 * ir1)) * d1;
-          g2.x += kqj * p2; ec2 += 0.5 * qix2 * qjx * p2; gr2 += (qix2 * qjx * (ir2 * ir2 * ir2)) * d2;
-          g3.x += kqj * p3; ec3 += 0.5 * qix3 * qjx * p3; gr3 += (qix3 * qjx * (ir3 * ir3 * ir3)) * d3;
-        } else if (live3 && rmin2 >= DCUT2 && rmax2 < RCL2) {
-          let qjx = QA[j].x; let kqj = KE * qjx;
-          let ir0 = inverseSqrt(r2_0); let ir1 = inverseSqrt(r2_1); let ir2 = inverseSqrt(r2_2); let ir3 = inverseSqrt(r2_3);
-          let t0 = (r2_0 * ir0) * INV_PHS; let t1 = (r2_1 * ir1) * INV_PHS; let t2 = (r2_2 * ir2) * INV_PHS; let t3 = (r2_3 * ir3) * INV_PHS;
-          let k0 = min(u32(t0), NI - 1u); let k1 = min(u32(t1), NI - 1u); let k2 = min(u32(t2), NI - 1u); let k3 = min(u32(t3), NI - 1u);
-          let u0 = t0 - f32(k0); let u1 = t1 - f32(k1); let u2 = t2 - f32(k2); let u3 = t3 - f32(k3);
-          let c0 = PHI[k0]; let c1 = PHI[k1]; let c2 = PHI[k2]; let c3 = PHI[k3];
-          let p0 = fma(u0, fma(u0, fma(u0, c0.w, c0.z), c0.y), c0.x);
-          let p1 = fma(u1, fma(u1, fma(u1, c1.w, c1.z), c1.y), c1.x);
-          let p2 = fma(u2, fma(u2, fma(u2, c2.w, c2.z), c2.y), c2.x);
-          let p3 = fma(u3, fma(u3, fma(u3, c3.w, c3.z), c3.y), c3.x);
-          let dp0 = fma(u0, fma(3.0 * u0, c0.w, 2.0 * c0.z), c0.y) * INV_PHS;
-          let dp1 = fma(u1, fma(3.0 * u1, c1.w, 2.0 * c1.z), c1.y) * INV_PHS;
-          let dp2 = fma(u2, fma(3.0 * u2, c2.w, 2.0 * c2.z), c2.y) * INV_PHS;
-          let dp3 = fma(u3, fma(3.0 * u3, c3.w, 2.0 * c3.z), c3.y) * INV_PHS;
-          g0.x += kqj * p0; ec0 += 0.5 * qix0 * qjx * p0; gr0 -= ((qix0 * qjx * dp0) * ir0) * d0;
-          g1.x += kqj * p1; ec1 += 0.5 * qix1 * qjx * p1; gr1 -= ((qix1 * qjx * dp1) * ir1) * d1;
-          g2.x += kqj * p2; ec2 += 0.5 * qix2 * qjx * p2; gr2 -= ((qix2 * qjx * dp2) * ir2) * d2;
-          g3.x += kqj * p3; ec3 += 0.5 * qix3 * qjx * p3; gr3 -= ((qix3 * qjx * dp3) * ir3) * d3;
-        } else {
-          let qj = QA[j];
-          ${A.map(pairOne).join('\n        ')}
-        }
-      }` : `{
-        let qj = QA[j];
-        ${A.map(pairOne).join('\n        ')}
-      }`}
-      step += 1u;
-      if ((step & 15u) == 0u) {
-        ${A.map((a) => `e${a} = dd_add(e${a}, vec2f(ec${a}, 0.0)); ec${a} = 0.0;`).join(' ')}
-      }
-    }
-  }
-  ${A.map((a) => `if (ec${a} != 0.0) { e${a} = dd_add(e${a}, vec2f(ec${a}, 0.0)); }
-  for (var o = 1u; o < 32u; o = o << 1u) { e${a} = dd_add(e${a}, subgroupShuffleXor(e${a}, o)); }
-  let gs${a} = subgroupAdd(g${a}); let grs${a} = subgroupAdd(gr${a});
-  if (live${a} && lane == 0u) {
-    let o = i${a} * 8u;
-    LRO[o] = e${a}.x; LRO[o + 1u] = e${a}.y; LRO[o + 2u] = gs${a}.x; LRO[o + 3u] = gs${a}.y; LRO[o + 4u] = gs${a}.z;
-    LRO[o + 5u] = grs${a}.x; LRO[o + 6u] = grs${a}.y; LRO[o + 7u] = grs${a}.z;
-  }`).join('\n  ')}
-}
-`;
-}
-
 // Symmetric 64x64 upper-triangular block-pair long-range kernel (bi <= bj): evaluates every pair
 // {i, j} ONCE instead of twice (Newton's 3rd law) with zero atomics. Uses vectorized shared tiles
 // and a workgroup-uniform analytic 1/r fast path for 16.8 <= r <= 45 Å (zero PHI reads).
 export function lrSymWGSL(c) {
-  const fullTab = c.rTab >= c.rcLr;
-  const LR_PAIR = makeLrPair(fullTab);
+  // a subgroup's threads against 32 atoms of the other block, electrostatics alone. guarded: pairs
+  // may lie past the cutoff or the last atom.
+  const charges = (potential, guarded) => /* wgsl */ `{
+        var ef = 0.0;
+        for (var s = 0u; s < 32u; s++) {
+          let q = qoff + ((lane + s) & 31u);${guarded ? '\n          if (!liveI || bj * 64u + q >= n) { continue; }' : ''}
+          let d = w_pj[q].xyz - pi;
+          let r2 = dot(d, d);${guarded ? '\n          if (!(r2 < RCL2)) { continue; }' : ''}
+          let invR = inverseSqrt(r2); let r = r2 * invR;
+          ${potential}
+          let qjx = w_qj[q].x;
+          g.x += KE * qjx * ph;
+          w_gj[q].x += qix * ph;
+          ef += qix * qjx * ph;
+          let fv = ((qix * qjx * dph) * invR) * d;
+          gr -= fv;
+          w_grj[q] += fv;
+        }
+        e = dd_add(e, vec2f(ef, 0.0));
+      }`;
   return LR_COMMON(c) + /* wgsl */ `
 var<workgroup> w_pj: array<vec4f, 64>;
 var<workgroup> w_qj: array<vec4f, 64>;
@@ -3638,7 +2882,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
           let r2 = dot(d, d);
           if (!(r2 < RCL2)) { continue; }
           let qj = w_qj[q];
-${LR_PAIR}
+${lrPair()}
         }
         if (cnt > 0u) { e = dd_add(e, vec2f(ec, 0.0)); }
       }
@@ -3653,158 +2897,22 @@ ${LR_PAIR}
   let br2max = dot(bmax, bmax);
   let full64 = (bi * 64u + 64u <= n) && (bj * 64u + 64u <= n);
   let noDisp = !DISP || (br2min >= DCUT2);
-  let fastElec = ${fullTab ? 'true' : 'false'} && full64 && noDisp && (br2max < RCL2);
+  let fastElec = full64 && noDisp && (br2max < RCL2);
   let pureCoul = PURE_COUL && fastElec && (br2min >= R_PURE_MIN2) && (br2max <= R_PURE_MAX2);
   let qix = KE * qi.x;
 
   for (var half = 0u; half < 2u; half++) {
     let qoff = ((sg ^ half) * 32u);
     if (br2min < RCL2) {
-      if (pureCoul) {
-        var ef = 0.0;
+      if (pureCoul) ${charges('let ph = invR - INV_RCL; let dph = -invR * invR;')} else if (fastElec) ${charges(PHI_AT)} else if (noDisp) ${charges(PHI_AT, true)} else {
         for (var s = 0u; s < 32u; s++) {
           let q = qoff + ((lane + s) & 31u);
+          if (!liveI || bj * 64u + q >= n) { continue; }
           let d = w_pj[q].xyz - pi;
           let r2 = dot(d, d);
-          let invR = inverseSqrt(r2);
-          let ph = invR - INV_RCL;
-          let qjx = w_qj[q].x;
-          let qph = qjx * ph;
-          g.x += KE * qph;
-          w_gj[q].x += qix * ph;
-          ef += qix * qph;
-          let fv = (-qix * qjx * (invR * invR * invR)) * d;
-          gr -= fv;
-          w_grj[q] += fv;
-        }
-        e = dd_add(e, vec2f(ef, 0.0));
-      } else if (fastElec) {
-        var ef = 0.0;
-        for (var s = 0u; s < 32u; s++) {
-          let q = qoff + ((lane + s) & 31u);
-          let d = w_pj[q].xyz - pi;
-          let r2 = dot(d, d);
-          let invR = inverseSqrt(r2);
-          let tt = (r2 * invR) * INV_PHS;
-          let i0 = min(u32(tt), NI - 1u);
-          let u = tt - f32(i0);
-          let cf = PHI[i0];
-          let ph = fma(u, fma(u, fma(u, cf.w, cf.z), cf.y), cf.x);
-          let dph = fma(u, fma(3.0 * u, cf.w, 2.0 * cf.z), cf.y) * INV_PHS;
-          let qjx = w_qj[q].x;
-          g.x += KE * qjx * ph;
-          w_gj[q].x += qix * ph;
-          ef += qix * qjx * ph;
-          let fv = ((qix * qjx * dph) * invR) * d;
-          gr -= fv;
-          w_grj[q] += fv;
-        }
-        e = dd_add(e, vec2f(ef, 0.0));
-      }${fullTab ? ` else if (noDisp) {
-        var ef = 0.0;
-        for (var s = 0u; s < 32u; s++) {
-          let q = qoff + ((lane + s) & 31u);
-          if (liveI && (bj * 64u + q) < n) {
-            let d = w_pj[q].xyz - pi;
-            let r2 = dot(d, d);
-            if (r2 < RCL2) {
-              let invR = inverseSqrt(r2);
-              let tt = (r2 * invR) * INV_PHS;
-              let i0 = min(u32(tt), NI - 1u);
-              let u = tt - f32(i0);
-              let cf = PHI[i0];
-              let ph = fma(u, fma(u, fma(u, cf.w, cf.z), cf.y), cf.x);
-              let dph = fma(u, fma(3.0 * u, cf.w, 2.0 * cf.z), cf.y) * INV_PHS;
-              let qjx = w_qj[q].x;
-              g.x += KE * qjx * ph;
-              w_gj[q].x += qix * ph;
-              ef += qix * qjx * ph;
-              let fv = ((qix * qjx * dph) * invR) * d;
-              gr -= fv;
-              w_grj[q] += fv;
-            }
-          }
-        }
-        e = dd_add(e, vec2f(ef, 0.0));
-      }` : ''} else {
-        for (var s = 0u; s < 32u; s++) {
-          let q = qoff + ((lane + s) & 31u);
-          let liveJ = (bj * 64u + q) < n;
-          if (liveI && liveJ) {
-            let d = w_pj[q].xyz - pi;
-            let r2 = dot(d, d);
-            if (r2 < RCL2) {
-              let invR = inverseSqrt(r2); let r = r2 * invR;
-              let qj = w_qj[q];
-              var epair = 0.0; var dEdr = 0.0;
-              if (ELEC) {
-                ${fullTab ? `let tt = r * INV_PHS;
-                let i0 = min(u32(tt), NI - 1u);
-                let u = tt - f32(i0);
-                let cf = PHI[i0];
-                let ph = fma(u, fma(u, fma(u, cf.w, cf.z), cf.y), cf.x);
-                let dph = fma(u, fma(3.0 * u, cf.w, 2.0 * cf.z), cf.y) * INV_PHS;` : `var ph = 0.0; var dph = 0.0;
-                if (r > RTAB) {
-                  let f = sw(r, 0.45 * RCL, RCL);
-                  ph = invR - INV_RCL - (1.0 - f.x) * FC * (r - RCL);
-                  dph = -invR * invR - (1.0 - f.x) * FC + f.y * FC * (r - RCL);
-                } else {
-                  let tt = r * INV_PHS;
-                  let i0 = u32(clamp(floor(tt), 0.0, f32(NI - 1u)));
-                  let u = tt - f32(i0);
-                  let cf = PHI[i0];
-                  ph = fma(u, fma(u, fma(u, cf.w, cf.z), cf.y), cf.x);
-                  dph = fma(u, fma(3.0 * u, cf.w, 2.0 * cf.z), cf.y) * INV_PHS;
-                }`}
-                epair += qix * qj.x * ph;
-                g.x += KE * qj.x * ph;
-                w_gj[q].x += qix * ph;
-                dEdr += qix * qj.x * dph;
-              }
-              if (DISP && r2 < DCUT2) {
-                let A = qi.y; let Bb = qj.y; let Ca = qi.z; let Cb = qj.z;
-                let Bb2 = Bb * Bb;
-                let D = A2 * Cb + Bb2 * Ca;
-                let invD = 1.0 / D;
-                let c6p = 2.0 * Ca * Cb * A * Bb * invD;
-                let sm = 0.5 * (A + Bb);
-                let a17 = exp2(log2(sm) * (1.0 / 7.0));
-                let rv = FS * a17;
-                let sgv = fma(fma(fma(B3, rv, B2), rv, B1), rv, B0);
-                let dsg = fma(fma(3.0 * B3, rv, 2.0 * B2), rv, B1);
-                let ig = 2.0 * sgv * sgv;
-                let p = (GSC * 5.08) * a17;
-                let R = r * INV_BOHR;
-                let R2 = R * R; let p2 = p * p;
-                let R6 = R2 * R2 * R2; let p6 = p2 * p2 * p2;
-                let T6 = 1.0 / (R6 + p6); let T8 = 1.0 / (R6 * R2 + p6 * p2); let T10 = 1.0 / (R6 * R2 * R2 + p6 * p2 * p2);
-                let T = T6 + 5.0 * ig * T8 + (245.0 / 8.0) * ig * ig * T10;
-                let v = -c6p * T;
-                var w = vec2f(1.0, 0.0);
-                if (r > DSTART) { w = sw(r, DSTART, DCUT); }
-                epair += HARTREE * w.x * v;
-                let R5 = R2 * R2 * R; let p5 = p2 * p2 * p;
-                let dTdR = -6.0 * (R5 * T6) * T6 - 40.0 * ig * (R5 * R2 * T8) * T8 - 306.25 * ig * ig * (R5 * R2 * R2 * T10) * T10;
-                let dTdp = -6.0 * (p5 * T6) * T6 - 40.0 * ig * (p5 * p2 * T8) * T8 - 306.25 * ig * ig * (p5 * p2 * p2 * T10) * T10;
-                let dTdig = 5.0 * T8 + (245.0 / 4.0) * ig * T10;
-                dEdr += HARTREE * (w.y * v - w.x * c6p * dTdR * INV_BOHR);
-                let dv_term = -c6p * (dTdig * 4.0 * sgv * dsg * FS + dTdp * (GSC * 5.08)) * (a17 / (14.0 * sm));
-                let tc = -T * c6p;
-                let kw = HARTREE * w.x;
-                let invJ = w_invj[q];
-                g.y += kw * (tc * (invA - 2.0 * A * Cb * invD) + dv_term);
-                g.z += kw * (tc * (invCa - Bb2 * invD));
-                w_gj[q].y += kw * (tc * (invJ.x - 2.0 * Bb * Ca * invD) + dv_term);
-                w_gj[q].z += kw * (tc * (invJ.y - A2 * invD));
-              }
-              ec += epair;
-              cnt += 1u;
-              if (cnt == 8u) { e = dd_add(e, vec2f(ec, 0.0)); ec = 0.0; cnt = 0u; }
-              let fv = (dEdr * invR) * d;
-              gr -= fv;
-              w_grj[q] += fv;
-            }
-          }
+          if (!(r2 < RCL2)) { continue; }
+          let qj = w_qj[q];
+${lrPair({ sym: true })}
         }
       }
     }
