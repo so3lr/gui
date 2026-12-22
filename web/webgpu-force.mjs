@@ -256,7 +256,8 @@ export function webgpuDevice() {
     out.destroy();
     if (flags.some((v) => v)) throw Error('The GPU lays out subgroups other than the kernels assume.');
     // work the GPU refuses (a buffer it has no memory for) is left out, and what is read back is wrong
-    device.addEventListener('uncapturederror', ({ error }) => { device.so3lrFault ??= error.message || 'out of memory'; });
+    // (of a model's buffers too: the next system loads it again)
+    device.addEventListener('uncapturederror', ({ error }) => { device.so3lrFault ??= error.message || 'out of memory'; models.clear(); });
     device.lost.then((info) => {
       console.warn('SO3LR: the WebGPU device was lost (' + info.message + ').');
       devicePromise = null;
