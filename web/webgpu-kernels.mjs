@@ -1613,7 +1613,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 
 // from the 27 cells around the atom's, or from all atoms when the grid would take too many cells
 export function rowsCellWGSL(c, verlet = false) {
-  const row = verlet ? 'IDX_V' : 'IDX';
+  const at = (k) => (verlet ? `IDX_V[base + ${k}]` : `IDX[2u * (base + ${k})]`);
   return rowsHead(c, verlet) + CELL_META + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> META: CellMeta;
 @group(0) @binding(2) var<storage, read> OFF: array<u32>;
@@ -1655,13 +1655,13 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       let base = i * ${verlet ? 'KV' : 'K'};
       for (var gap = 64u; gap > 0u; gap >>= 2u) {
         for (var k = gap; k < c; k++) {
-          let v = ${row}[base + k];
+          let v = ${at('k')};
           var p = k;
-          while (p >= gap && ${row}[base + p - gap] > v) {
-            ${row}[base + p] = ${row}[base + p - gap];
+          while (p >= gap && ${at('p - gap')} > v) {
+            ${at('p')} = ${at('p - gap')};
             p -= gap;
           }
-          ${row}[base + p] = v;
+          ${at('p')} = v;
         }
       }
     }
