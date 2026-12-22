@@ -877,7 +877,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const perPair = (floats) => keep(zeros(device, np * floats));
     if (4 * np * half * 2 * F > device.limits.maxStorageBufferBindingSize) throw Error('Too many atom pairs for this GPU\'s buffers.');
     R = {
-      IDX: keep(zeros(device, 2 * n * (K + 1))), IDX_V: keep(zeros(device, n * (KV + 1))), PL: keep(zeros(device, 2 * (np + 1))),
+      IDX: keep(zeros(device, 2 * n * (K + 1))), IDX_V: keep(zeros(device, n * (KV + 1))), PL: keep(zeros(device, 2 * (np + 2))),
       GP: perPair(8), FP: perPair(4), Y: perPair(half * M), SG: perPair(half * (4 + M)),
       TAB: layers.map((_, li) => (li > 0 || !pairs ? perPair(half * 2 * F) : null)),
       S: layers.map((_, li) => (li > 0 || !pairs ? perPair(half * 10 * NH) : null)),

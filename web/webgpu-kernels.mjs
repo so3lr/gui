@@ -1529,7 +1529,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   for (var g = 0u; g < (t >> 5u); g++) { o += w_s[g]; }
   for (var i = lo; i < hi; i++) { let below = IDX[first + 2u * i]; IDX[first + 2u * i] = o - below; o += IDX[cnt + 2u * i] - below; }
   if (t == 255u) {
-    let np = u32(o); let room = arrayLength(&PL) - 1u; PL[0] = vec2u(min(np, room), n);
+    let np = u32(o); let room = arrayLength(&PL) - 2u; PL[0] = vec2u(min(np, room), n);
     if (np > room) { atomicOr(&ST[1], 2u | ((np / 64u + 1u) << 8u)); }
   }
 }
