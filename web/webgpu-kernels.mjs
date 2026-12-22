@@ -1426,111 +1426,85 @@ fn main(@builtin(local_invocation_index) t: u32, @builtin(subgroup_invocation_id
 // Positions are hi + lo float32 pairs about a centre (POS, XL [N 4]); a pair's vector is
 // (hi_j - hi_i) + (lo_j - lo_i). ST [8] u32: 0 the most neighbours of an atom, 1 faults (1 two
 // atoms at one position, 2 a row longer than K, 4 a non-finite force or energy), 2 the MD step whose
-// forces FE holds, 3 the kinetic energy (float32 bits; from rowsWGSL: twice the pairs).
+// forces FE holds, 3 the kinetic energy (float32 bits; before it, from rowsWGSL, twice the pairs).
 const ITEM = 'fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }\n';
 const GEOM_HEAD = /* wgsl */ `
 struct Dims { n: u32, k: u32, lr: f32, l0: f32 }
 @group(0) @binding(0) var<uniform> UD: Dims;
 ${ITEM}`;
 
-// The rows (IDX, as the attention kernels read them; its last part here the row's atoms before i):
-// every atom within the cutoff, ascending. verlet: the wider rows (cutoff + skin) that MD and
-// relaxation prune theirs from (IDX_V [N KV] | cnt, -1 for a row longer than KV), made again only when
-// ST[4] says an atom has moved more than 0.48 of the skin since the positions kept in
-// POS_REF. They take the positions' high parts: a pair's difference there is exactly the other's reversed,
-// and pairsWGSL cuts off at the exact distance.
-const VERLET_HEAD = /* wgsl */ `
-struct VerletU { n: u32, k: u32, kv: u32, pad: u32 }
-@group(0) @binding(0) var<uniform> VU: VerletU;
-${ITEM}`;
-const rowsHead = (c, verlet) => 'enable subgroups;\n' + (verlet ? VERLET_HEAD : GEOM_HEAD) +
-  `const RC2: f32 = ${fl(c.rc ** 2)}; const RC2_V: f32 = ${fl((c.rc + c.skin) ** 2)};\n`;
-const rowSizes = (verlet) => (verlet ? 'let n = VU.n; let K = VU.k; let KV = VU.kv;' : 'let n = UD.n; let K = UD.k;');
-// atom j into the row of atom i (at xi, c atoms so far) if it is within the cutoff
-const keepNear = (pbc, j, pos, verlet, on = '') => /* wgsl */ `
-        let d = ${pbc ? `mic(${pos}.xyz - xi)` : `${pos}.xyz - xi`};
-        let r2 = dot(d, d);
-        if (${on}r2 < ${verlet ? 'RC2_V' : 'RC2'}) {${verlet ? `
-          if (c < KV) { IDX_V[i * KV + c] = i32(${j}); }
-          c += 1u;` : `
-          if (r2 < 1e-8) { close = true; }
-          if (c < K) { IDX[2u * (i * K + c)] = i32(${j}); }
-          c += 1u; if (${j} < i) { below += 1u; }`}
-        }`;
-const endRow = (verlet) => (verlet ? 'if (live) { IDX_V[n * KV + i] = select(-1, i32(c), c <= KV); }' : /* wgsl */ `let mc = subgroupMax(select(0u, c, live));
-  if (subgroupElect()) { atomicMax(&ST[0], mc); }
-  if (!live) { return; }
-  IDX[2u * (n * K + i)] = i32(min(c, K)); IDX[2u * (n * K + i) + 1u] = i32(min(below, K));
-  if (c > K) { atomicOr(&ST[1], 2u); }
-  if (close) { atomicOr(&ST[1], 1u); }`);
-
-// one thread per atom over all atoms in tiles of 64, but for the 32s of a tile whose box is out of reach
-const TILE = 'var<workgroup> w_x: array<vec4f, 64>;\nvar<workgroup> w_box: array<Box, 2>;';
-const allAtoms = (pbc, verlet) => /* wgsl */ `let mine = box_of(xi);
-  for (var base = 0u; base < n; base += 64u) {
-    let xj = POS[min(base + t, n - 1u)]; w_x[t] = xj;
-    let theirs = box_of(xj.xyz);
-    if ((t & 31u) == 0u) { w_box[t >> 5u] = theirs; }
-    workgroupBarrier();
-    for (var part = 0u; part < 2u; part++) {
-      let other = w_box[part];
-      if (apart2(other.mid - mine.mid, other.half + mine.half) > 1.0001 * ${verlet ? 'RC2_V' : 'RC2'}) { continue; }
-      for (var q = 32u * part; q < 32u * part + 32u; q++) {
-        if (!live || base + q >= n || base + q == i) { continue; }${keepNear(pbc, 'base + q', 'w_x[q]', verlet)}
-      }
-    }
-    workgroupBarrier();
-  }`;
+// The rows (IDX, as the attention kernels read them; its last part here the row's atoms before i), by one
+// thread per atom: every atom within the cutoff, ascending. They are pruned from wider ones (cutoff + skin,
+// IDX_V [N KV] | cnt, -1 for a row longer than KV), which are first made again where ST[4] says that an
+// atom has moved more than 0.48 of the skin since the positions kept in POS_REF. Both take the positions'
+// high parts: a pair's difference there is exactly the other's reversed, and pairsWGSL cuts off at the
+// exact distance.
 export function rowsWGSL(c) {
-  return rowsHead(c) + PBC_MIC(c.pbc, 4) + BOXES(c.pbc) + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> IDX: array<i32>;
-@group(0) @binding(3) var<storage, read_write> ST: array<atomic<u32>, 8>;
-${TILE}
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  ${rowSizes()}
-  let i = item(wg, t); let live = i < n; let xi = POS[min(i, n - 1u)].xyz;
-  var c = 0u; var below = 0u; var close = false;
-  ${allAtoms(c.pbc)}
-  let all = subgroupAdd(c);
-  if (subgroupElect()) { atomicAdd(&ST[3], all); }
-  ${endRow()}
-}
-`;
-}
-
-// the rows from the wide ones, by one thread per atom, which it first makes again where ST[4] says so
-export function rowsVerletWGSL(c) {
-  return rowsHead(c, true) + PBC_MIC(c.pbc, 6) + BOXES(c.pbc) + /* wgsl */ `
+  const from = (p) => (c.pbc ? `mic(${p}.xyz - xi)` : `${p}.xyz - xi`), eight = [0, 1, 2, 3, 4, 5, 6, 7];
+  return 'enable subgroups;\n' + ITEM + PBC_MIC(c.pbc, 6) + BOXES(c.pbc) + /* wgsl */ `
+struct Widths { n: u32, k: u32, kv: u32, pad: u32 }
+const RC2: f32 = ${fl(c.rc ** 2)}; const RC2_V: f32 = ${fl((c.rc + c.skin) ** 2)};
+@group(0) @binding(0) var<uniform> VU: Widths;
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> IDX_V: array<i32>;
 @group(0) @binding(3) var<storage, read_write> IDX: array<i32>;
 @group(0) @binding(4) var<storage, read_write> ST: array<atomic<u32>, 8>;
 @group(0) @binding(5) var<storage, read_write> POS_REF: array<vec4f>;
 var<workgroup> w_dirty: u32;
-${TILE}
+var<workgroup> w_x: array<vec4f, 64>;
+var<workgroup> w_box: array<Box, 2>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  ${rowSizes(true)}
+  let n = VU.n; let K = VU.k; let KV = VU.kv;
   let i = item(wg, t); let live = i < n; let xi = POS[min(i, n - 1u)].xyz;
+  var c = 0u;
   if (t == 0u) { w_dirty = atomicLoad(&ST[4]); }
   if (workgroupUniformLoad(&w_dirty) != 0u) {
-    var c = 0u;
-    if (live) { POS_REF[i] = POS[i]; }
-    ${allAtoms(c.pbc, true)}
-    ${endRow(true)}
+    // over all atoms in tiles of 64, but for the 32s of a tile whose box is out of reach
+    let mine = box_of(xi);
+    for (var base = 0u; base < n; base += 64u) {
+      let xj = POS[min(base + t, n - 1u)]; w_x[t] = xj;
+      let theirs = box_of(xj.xyz);
+      if ((t & 31u) == 0u) { w_box[t >> 5u] = theirs; }
+      workgroupBarrier();
+      for (var part = 0u; part < 2u; part++) {
+        let other = w_box[part];
+        if (apart2(other.mid - mine.mid, other.half + mine.half) > 1.0001 * RC2_V) { continue; }
+        for (var q = 32u * part; q < 32u * part + 32u; q++) {
+          if (!live || base + q >= n || base + q == i) { continue; }
+          let d = ${from('w_x[q]')};
+          if (dot(d, d) < RC2_V) {
+            if (c < KV) { IDX_V[i * KV + c] = i32(base + q); }
+            c += 1u;
+          }
+        }
+      }
+      workgroupBarrier();
+    }
+    if (live) { IDX_V[n * KV + i] = select(-1, i32(c), c <= KV); POS_REF[i] = POS[i]; }
   }
-  var c = 0u; var below = 0u; var close = false;
+  c = 0u; var below = 0u; var close = false;
   if (live) {
     let cv = IDX_V[n * KV + i]; let m = select(n, u32(cv), cv >= 0);
     // eight a turn, for their loads to wait together
     for (var at = 0u; at < m; at += 8u) {
-      ${[0, 1, 2, 3, 4, 5, 6, 7].map((q) => `let k${q} = min(at + ${q}u, m - 1u); let j${q} = select(k${q}, u32(IDX_V[i * KV + k${q}]), cv >= 0); let x${q} = POS[j${q}];`).join('\n      ')}
-      ${[0, 1, 2, 3, 4, 5, 6, 7].map((q) => `{${keepNear(c.pbc, 'j' + q, 'x' + q, false, `at + ${q}u < m && j${q} != i && `)}\n      }`).join('\n      ')}
+      ${eight.map((q) => `let k${q} = min(at + ${q}u, m - 1u); let j${q} = select(k${q}, u32(IDX_V[i * KV + k${q}]), cv >= 0); let x${q} = POS[j${q}];`).join('\n      ')}
+      ${eight.map((q) => /* wgsl */ `{
+        let d = ${from('x' + q)}; let r2 = dot(d, d);
+        if (at + ${q}u < m && j${q} != i && r2 < RC2) {
+          if (r2 < 1e-8) { close = true; }
+          if (c < K) { IDX[2u * (i * K + c)] = i32(j${q}); }
+          c += 1u; if (j${q} < i) { below += 1u; }
+        }
+      }`).join('\n      ')}
     }
   }
-  ${endRow()}
+  let widest = subgroupMax(c); let twice = subgroupAdd(c);
+  if (subgroupElect()) { atomicMax(&ST[0], widest); atomicAdd(&ST[3], twice); }
+  if (!live) { return; }
+  IDX[2u * (n * K + i)] = i32(min(c, K)); IDX[2u * (n * K + i) + 1u] = i32(min(below, K));
+  if (c > K) { atomicOr(&ST[1], 2u); }
+  if (close) { atomicOr(&ST[1], 1u); }
 }
 `;
 }

@@ -15,7 +15,7 @@ import {
   postBwdWGSL, postFwdWGSL,
   lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
   packPolyWGSL, postOffsets, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL,
-  rowsVerletWGSL, pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
+  pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
 import { fetchWeights } from './download.mjs';
 import { lattice } from './cell.mjs';
@@ -140,7 +140,7 @@ function farField(device, W, rcLr, { dstart, dcut = rcLr, eta = 0, pbc = false }
 // the kernels that differ under PBC
 const cellKernels = (gc, lc) => ({
   lrSg4: () => lrSg4WGSL(lc), ...Object.fromEntries([64, 128].flatMap((B) => [['lrSym' + B, () => lrSymWGSL(lc, B)], ['lrSum' + B, () => lrSumWGSL(lc, B)]])),
-  rows: () => rowsWGSL(gc), rowsVerlet: () => rowsVerletWGSL(gc),
+  rows: () => rowsWGSL(gc),
   pairs: () => pairsWGSL(gc), assemble: () => assembleWGSL(lc.pbc),
   mdA: () => mdWGSL('A', VERLET_SKIN, lc.pbc), mdB: () => mdWGSL('B', VERLET_SKIN, lc.pbc),
 });
@@ -764,7 +764,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const tile = share + 'x' + A, team = Q + 'x' + T, rowsApart = share <= A;
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
-  const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet'] : [])];
+  const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : [])];
   const pairKernels = (from) => layers.flatMap((_, li) => (li < from ? [] : ['pairFwd' + team + '_' + li, 'pairBwd' + team + '_' + li]));
   const needModel = [
     ...(L > 2 || !wantPairs ? ['postFwd' + tile] : []), ...(wantPairs ? ['postFwdTables' + tile] : []), 'postFwdEnd' + tile, 'postBwd' + tile, ...(useLrSym ? ['lrPrep', 'lrFinish', 'postBwdEnd' + tile] : ['postBwdLr' + tile]),
@@ -861,7 +861,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
 
   // the rows of width K, and room for np pairs and per layer from 1 (0 without its tables) their
   // filters (TAB) and scores (S)
-  let K = 0, KV = 0, np = 0, R = null, groups = null;
+  let K = 0, KV = 0, np = 0, R = null, steps = null;
   let most = 0, count = 0;      // the most neighbours of an atom yet, and the pairs when last counted
   const rowWidth = (m, headroom) =>
     Math.min(Math.max(ROW_MULTIPLE, Math.ceil((Math.max(m, 1) * headroom) / ROW_MULTIPLE) * ROW_MULTIPLE),
@@ -884,7 +884,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     };
     for (const { U } of per) write(U, new Uint32Array([K]), 4);
     write(buf.VU, new Uint32Array([n, K, KV, 0]));
-    groups = makeGroups();
+    steps = makeSteps();
   };
   // a kernel's dispatch. own: one that depends on the cell, from its bundle and with the extra buffers
   // under PBC.
@@ -893,7 +893,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // the workgroups for n (or items) at t per workgroup
   const one = [1, 1];
   const grid = (t, items = n) => { const w = Math.ceil(items / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
-  function makeGroups() {
+  function makeSteps() {
     const { IDX, IDX_V, PL, GP, FP, Y, SG, TAB, S } = R;
     const atoms = grid(64), tiles = grid(A), pairwise = (t) => grid(t, np);
     const byTables = (li) => pairs && li === 0;
@@ -930,16 +930,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       ...ewald,
       run('lrFinish', [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH], one),
     ] : [run('lrSg4', [buf.LU, buf.POS, buf.QA, field.table, buf.LRO, pbc && buf.PBCS, pbc && buf.VIR, buf.HO, buf.PA], grid(4), field.pipes), ...ewald];
-    // the rows and pair geometry before the model, the force sums after it; for MD and relaxation the
-    // rows are pruned from a wider list, made again only when an atom has moved far enough
-    const network = [run('pairStarts', [per[0].U, IDX, PL, buf.ST], one),
+    // the rows and pair geometry before the model, the force sums after it
+    return [own('rows', [buf.VU, buf.POS, IDX_V, IDX, buf.ST, buf.POS_REF], atoms), run('pairStarts', [per[0].U, IDX, PL, buf.ST], one),
       own('pairs', [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, PL, GP, null, Y], grid(64, n * K)), ...f, ...l, ...b,
       own('assemble', [per[0].U, IDX, FP, pbc && GP, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST], atoms, [buf.VIR])];
-    let mdGpu = null;
-    return {
-      gpu: [own('rows', [per[0].U, buf.POS, IDX, buf.ST], atoms), ...network],
-      get mdGpu() { return mdGpu ??= [own('rowsVerlet', [buf.VU, buf.POS, IDX_V, IDX, buf.ST, buf.POS_REF], atoms), ...network]; },
-    };
   }
 
   const FAULT_SAME = 'Two atoms occupy the same position.';
@@ -1040,7 +1034,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       for (let sized = Boolean(R); ; sized = true) {   // the first one's rows only count: the most neighbours of an atom, the pairs
         if (!R) await sizeRows(1, 1);
         clearStatus();
-        submitSteps(device, sized ? groups.gpu : groups.gpu.slice(0, 1), (enc) => {
+        submitSteps(device, sized ? steps : steps.slice(0, 1), (enc) => {
           enc.copyBufferToBuffer(buf.FE, 0, feRead, 0, 16 * n);
           enc.copyBufferToBuffer(buf.ST, 0, feRead, 16 * n, 32);
           if (pbc) enc.copyBufferToBuffer(buf.VIR, 0, feRead, 16 * n + 32, 4 * n);
@@ -1104,7 +1098,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const checkCancel = () => { if (cancelled()) throw Object.assign(Error('Run cancelled.'), { cancelled: true }); };
     try {
       const keepName = velocities ? 'stageFrameMd' : 'stageFrameOpt';
-      const ready = Promise.all([model.needPipes([keepName, ...kernels]), field.needPipes(['rowsVerlet', ...(velocities ? ['mdA', 'mdB'] : [])])]);
+      const ready = Promise.all([model.needPipes([keepName, ...kernels]), field.needPipes(velocities ? ['mdA', 'mdB'] : [])]);
       const x0 = Float64Array.from(settings.x);
       if (options.mdRows) await sizeRows(options.mdRows, count, 1);
       else if (K < rowWidth(most, MD_HEADROOM)) await sizeRows(most, count, MD_HEADROOM);
@@ -1156,7 +1150,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const pass = enc.beginComputePass();
         if (moveFirst) { dispatch(pass, move); moveFirst = false; }
         for (let s = b.first, f = 0; s <= b.end; s++) {
-          for (const item of groups.mdGpu) dispatch(pass, item);
+          for (const item of steps) dispatch(pass, item);
           const kept = s === b.frames[f] || s === b.end;
           if (each || kept) dispatch(pass, after);
           if (kept) { dispatch(pass, keepFrame); f++; }
