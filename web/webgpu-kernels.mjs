@@ -1696,10 +1696,10 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   var c = 0u; var below = 0u; var close = false;
   if (live) {
     let cv = IDX_V[n * KV + i]; let m = select(n, u32(cv), cv >= 0);
-    // four a turn, for their loads to wait together
-    for (var at = 0u; at < m; at += 4u) {
-      ${[0, 1, 2, 3].map((q) => `let k${q} = min(at + ${q}u, m - 1u); let j${q} = select(k${q}, u32(IDX_V[i * KV + k${q}]), cv >= 0); let x${q} = POS[j${q}];`).join('\n      ')}
-      ${[0, 1, 2, 3].map((q) => `{${keepNear(c.pbc, 'j' + q, 'x' + q, false, `at + ${q}u < m && j${q} != i && `)}\n      }`).join('\n      ')}
+    // eight a turn, for their loads to wait together
+    for (var at = 0u; at < m; at += 8u) {
+      ${[0, 1, 2, 3, 4, 5, 6, 7].map((q) => `let k${q} = min(at + ${q}u, m - 1u); let j${q} = select(k${q}, u32(IDX_V[i * KV + k${q}]), cv >= 0); let x${q} = POS[j${q}];`).join('\n      ')}
+      ${[0, 1, 2, 3, 4, 5, 6, 7].map((q) => `{${keepNear(c.pbc, 'j' + q, 'x' + q, false, `at + ${q}u < m && j${q} != i && `)}\n      }`).join('\n      ')}
     }
   }
   ${endRow()}
