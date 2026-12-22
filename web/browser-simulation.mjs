@@ -315,7 +315,8 @@ export async function simulate(structure, config, onFrame, control) {
         }, reportProgress);
         result.md.engine = 'webgpu';
       } catch (error) {
-        if (error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;
+        // (the steps here hold the cell: a run at constant pressure ends)
+        if (isNpt || error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;
         console.warn('SO3LR: the MD run left the GPU (' + error.message + '); going on step by step.');
         result.md.engine = 'webgpu-then-wasm';
         step = from;
