@@ -939,7 +939,8 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // ---- the long range (free space, every pair within its cutoff) --------------------------------
 // LU: n, a run-time 0 (opq), the total charge. PA per atom [N 8]: the charge head's bias plus its
 // per-element shift, the Hirshfeld and C6 heads' likewise, the free-atom polarizability and C6, the
-// energy scale. QA per atom [N 4]: charge, polarizability, C6.
+// energy scale. QA per atom [N 4]: charge q, polarizability a, a / C6 and 1 / a, of which a pair's C6 is
+// 2 / (u_i v_j + v_i u_j).
 const LR_HEAD = /* wgsl */ `
 struct LRD { n: u32, zero: u32, charge: f32, pad: f32 }
 @group(0) @binding(0) var<uniform> LU: LRD;
@@ -963,74 +964,53 @@ fn main(@builtin(local_invocation_index) t: u32) {
   let shift = (LU.charge - (w_s[0] + w_s[1] + w_s[2] + w_s[3])) / f32(n);
   for (var i = t; i < n; i += 128u) {
     QA[i * 4u] = HO[i * 4u + 1u] + PA[i * 8u] + shift;
-    QA[i * 4u + 1u] = abs(HO[i * 4u + 2u] + PA[i * 8u + 1u]) * PA[i * 8u + 3u];
-    QA[i * 4u + 2u] = abs(HO[i * 4u + 3u] + PA[i * 8u + 2u]) * PA[i * 8u + 4u];
-    QA[i * 4u + 3u] = 0.0;
+    let a = abs(HO[i * 4u + 2u] + PA[i * 8u + 1u]) * PA[i * 8u + 3u];
+    let c6 = abs(HO[i * 4u + 3u] + PA[i * 8u + 2u]) * PA[i * 8u + 4u];
+    QA[i * 4u + 1u] = a;
+    QA[i * 4u + 2u] = select(1e12, a / c6, c6 > 0.0);
+    QA[i * 4u + 3u] = select(1e12, 1.0 / a, a > 0.0);
   }
 }
 `;
 }
 
-// the electrostatic potential and its slope at r from PHI (per interval a cubic's c0 c1 c2 c3)
-const PHI_AT = /* wgsl */ `let tt = r * INV_PHS;
-      let i0 = min(u32(tt), NI - 1u);
-      let u = tt - f32(i0);
-      let cf = PHI[i0];
-      let ph = fma(u, fma(u, fma(u, cf.w, cf.z), cf.y), cf.x);
-      let dph = fma(u, fma(3.0 * u, cf.w, 2.0 * cf.z), cf.y) * INV_PHS;`;
+// from the long range's table (per interval two cubics c0 c1 c2 c3) at r: the electrostatic potential ph
+// and its slope dph
+const PHI_AT = /* wgsl */ `let tt = r * INV_PHS; let i0 = min(u32(tt), NI - 1u); let u = tt - f32(i0);
+        let cf = PHI[2u * i0]; let ph = fma(u, fma(u, fma(u, cf.w, cf.z), cf.y), cf.x); let dph = fma(u, fma(3.0 * u, cf.w, 2.0 * cf.z), cf.y) * INV_PHS;`;
 
 // One long-range pair, atom i's at d = xj - xi: energy, force and the cotangents g of i's charge,
-// polarizability and C6. sym: the pair is visited once, so all of its energy and j's share too.
+// a / C6, 1 / a and a (by the damping alone; dqac puts them together). sym: the pair is visited
+// once, so all of its energy and j's share too. Dispersion: -C6 / R^6 (e6 + 5 y e8 + 245 / 8 y^2 e10),
+// with x = (p / R)^2, y = gamma / R^2 and e_n = 1 / (1 + x^(n / 2)).
 const lrPair = ({ vir = false, sym = false } = {}) => /* wgsl */ `
-    let invR = inverseSqrt(r2); let r = r2 * invR;
-    var epair = 0.0; var dEdr = 0.0;
-    if (ELEC) {
-      ${PHI_AT}
-      let qph = KE * qj.x * ph;
-      epair += qi.x * qph;
-      g.x += qph;
-      dEdr += KE * qi.x * qj.x * dph;${sym ? '\n      w_gj[q].x += KE * qi.x * ph;' : ''}
-    }
-    if (DISP && r2 < DCUT2) {
-      let A = qi.y; let Bb = qj.y; let Ca = qi.z; let Cb = qj.z;
-      let Bb2 = Bb * Bb;
-      let D = A2 * Cb + Bb2 * Ca;
-      let invD = 1.0 / D;
-      let c6p = 2.0 * Ca * Cb * A * Bb * invD;
-      let s = 0.5 * (A + Bb);
-      let a17 = exp2(log2(s) * (1.0 / 7.0));
-      let rv = FS * a17;
-      let sgv = fma(fma(fma(B3, rv, B2), rv, B1), rv, B0);
-      let dsg = fma(fma(3.0 * B3, rv, 2.0 * B2), rv, B1);
-      let ig = 2.0 * sgv * sgv;
-      let p = (GSC * 5.08) * a17;
-      let R = r * INV_BOHR;
-      let R2 = R * R; let p2 = p * p;
-      let R6 = R2 * R2 * R2; let p6 = p2 * p2 * p2;
-      let T6 = 1.0 / (R6 + p6); let T8 = 1.0 / (R6 * R2 + p6 * p2); let T10 = 1.0 / (R6 * R2 * R2 + p6 * p2 * p2);
-      let T = T6 + 5.0 * ig * T8 + (245.0 / 8.0) * ig * ig * T10;
-      let v = -c6p * T;
-      var w = vec2f(1.0, 0.0);
-      if (r > DSTART) { w = sw(r, DSTART, DCUT); }
-      epair += HARTREE * w.x * v;
-      // d T / d R and d T / d p, each power over its denominator first (no float32 underflow)
-      let R5 = R2 * R2 * R; let p5 = p2 * p2 * p;
-      let dTdR = -6.0 * (R5 * T6) * T6 - 40.0 * ig * (R5 * R2 * T8) * T8 - 306.25 * ig * ig * (R5 * R2 * R2 * T10) * T10;
-      let dTdp = -6.0 * (p5 * T6) * T6 - 40.0 * ig * (p5 * p2 * T8) * T8 - 306.25 * ig * ig * (p5 * p2 * p2 * T10) * T10;
-      let dTdig = 5.0 * T8 + (245.0 / 4.0) * ig * T10;
-      dEdr += HARTREE * (w.y * v - w.x * c6p * dTdR * INV_BOHR);
-      let ds = -c6p * (dTdig * 4.0 * sgv * dsg * FS + dTdp * (GSC * 5.08)) * (a17 / (14.0 * s));
-      let k = HARTREE * w.x; let tc = -T * c6p;
-      g.y += k * (tc * (invA - 2.0 * A * Cb * invD) + ds);
-      g.z += k * (tc * (invCa - Bb2 * invD));${sym ? `
-      w_gj[q].y += k * (tc * (w_invj[q].x - 2.0 * Bb * Ca * invD) + ds);
-      w_gj[q].z += k * (tc * (w_invj[q].y - A2 * invD));` : ''}
-    }
-    ec += ${sym ? 'epair' : '0.5 * epair'};
-    cnt += 1u;
-    if (cnt == 8u) { e = dd_add(e, vec2f(ec, 0.0)); ec = 0.0; cnt = 0u; }
-    let fv = (dEdr * invR) * d;
-    gr -= fv;${sym ? '\n    w_grj[q] += fv;' : ''}${vir ? `\n    vr += ${sym ? '' : '0.5 * '}r * dEdr;` : ''}`;
+        let invR = inverseSqrt(r2); let r = r2 * invR;
+        ${PHI_AT}
+        var gi = vec4f(KE * qj.x * ph, 0.0, 0.0, 0.0);${sym ? ' var gj = vec4f(KE * qi.x * ph, 0.0, 0.0, 0.0);' : ''}
+        var epair = qi.x * gi.x; var dEdr = KE * qi.x * qj.x * dph;
+        if (r2 < DCUT2) {
+          let D = qi.z * qj.w + qi.w * qj.z; let s = 0.5 * (qi.y + qj.y);
+          let invDs = 1.0 / (D * s); let invD = invDs * s;
+          let a17 = exp2(log2(s) * (1.0 / 7.0)); let rv = FS * a17; let p = (GSC * 5.08) * a17;
+          let gm = fma(fma(fma(B3, rv, B2), rv, B1), rv, B0); let dgm = fma(fma(3.0 * B3, rv, 2.0 * B2), rv, B1);
+          let iR = BOHR * invR; let iR2 = iR * iR;
+          let x = p * p * iR2; let x2 = x * x; let y = 2.0 * gm * gm * iR2;
+          let d6 = fma(x2, x, 1.0); let d8 = fma(x2, x2, 1.0); let d10 = fma(x2 * x2, x, 1.0);
+          let d68 = d6 * d8; let all = 1.0 / (d68 * d10);
+          let e6 = all * d8 * d10; let e8 = all * d6 * d10; let e10 = all * d68;
+          let w8 = 5.0 * e8; let w10 = 30.625 * y * e10; let t8 = y * w8; let t10 = y * w10;
+          let T = e6 + t8 + t10; let h = 6.0 * e6 * e6 + 8.0 * t8 * e8 + 10.0 * t10 * e10;
+          let cw = PHI[2u * i0 + 1u];   // the switch to 0 at the cutoff
+          let c = (2.0 * HARTREE) * invD * iR2 * iR2 * iR2; let k = c * fma(u, fma(u, fma(u, cw.w, cw.z), cw.y), cw.x);
+          epair -= k * T;
+          dEdr += k * h * invR - c * T * (fma(u, fma(3.0 * u, cw.w, 2.0 * cw.z), cw.y) * INV_PHS);
+          let kd = k * T * invD;
+          let ks = k * (6.0 * e6 + 8.0 * t8 + 10.0 * t10 - h - 4.0 * gm * dgm * rv * iR2 * (w8 + 2.0 * w10)) * (invDs * D * (1.0 / 14.0));
+          gi = vec4f(gi.x, kd * qj.w, kd * qj.z, ks);${sym ? '\n          gj = vec4f(gj.x, kd * qi.w, kd * qi.z, ks);' : ''}
+        }
+        g += gi; ec += ${sym ? 'epair' : '0.5 * epair'};${sym ? ' w_gj[q] += gj;' : ''}
+        let fv = (dEdr * invR) * d;
+        gr -= fv;${sym ? ' w_grj[q] += fv;' : ''}${vir ? ` vr += ${sym ? '' : '0.5 * '}r * dEdr;` : ''}`;
 
 const PBC_STRUCT = /* wgsl */ `
 struct PbcState {
@@ -1041,58 +1021,37 @@ struct PbcState {
 }
 `;
 
-const PBC_MIC = (pbc, bind = 5) => pbc ? PBC_STRUCT + /* wgsl */ `
-@group(0) @binding(${bind}) var<storage, read> PBC: PbcState;
-fn mic(d0: vec3f) -> vec3f {
-  let f = round(vec3f(dot(d0, PBC.invA.xyz), dot(d0, PBC.invB.xyz), dot(d0, PBC.invC.xyz)));
-  return d0 - f.x * PBC.aHi.xyz - f.y * PBC.bHi.xyz - f.z * PBC.cHi.xyz;
+// the nearest image of a displacement (and of one in two parts, hi + lo); pbc is 'box' for a cell whose
+// vectors lie along x, y and z, 'cell' for any other, false without one
+const PBC_MIC = (pbc, bind = 5) => pbc ? PBC_STRUCT + `@group(0) @binding(${bind}) var<storage, read> PBC: PbcState;\n` + (pbc === 'box' ? /* wgsl */ `
+fn mic_hl(hi: vec3f, lo: vec3f) -> vec3f {
+  let f = round((hi + lo) * vec3f(PBC.invA.x, PBC.invB.y, PBC.invC.z));
+  return (hi - f * vec3f(PBC.aHi.x, PBC.bHi.y, PBC.cHi.z)) + (lo - f * vec3f(PBC.aLo.x, PBC.bLo.y, PBC.cLo.z));
 }
-fn mic_hl(dhi: vec3f, dlo: vec3f) -> vec3f {
-  let d0 = dhi + dlo;
-  let f = round(vec3f(dot(d0, PBC.invA.xyz), dot(d0, PBC.invB.xyz), dot(d0, PBC.invC.xyz)));
-  return (dhi - f.x * PBC.aHi.xyz - f.y * PBC.bHi.xyz - f.z * PBC.cHi.xyz) +
-         (dlo - f.x * PBC.aLo.xyz - f.y * PBC.bLo.xyz - f.z * PBC.cLo.xyz);
+fn mic(d: vec3f) -> vec3f { return d - round(d * vec3f(PBC.invA.x, PBC.invB.y, PBC.invC.z)) * vec3f(PBC.aHi.x, PBC.bHi.y, PBC.cHi.z); }
+` : /* wgsl */ `
+fn turns(d: vec3f) -> vec3f { return round(vec3f(dot(d, PBC.invA.xyz), dot(d, PBC.invB.xyz), dot(d, PBC.invC.xyz))); }
+fn mic(d: vec3f) -> vec3f { let f = turns(d); return d - f.x * PBC.aHi.xyz - f.y * PBC.bHi.xyz - f.z * PBC.cHi.xyz; }
+fn mic_hl(hi: vec3f, lo: vec3f) -> vec3f {
+  let f = turns(hi + lo);
+  return (hi - f.x * PBC.aHi.xyz - f.y * PBC.bHi.xyz - f.z * PBC.cHi.xyz) + (lo - f.x * PBC.aLo.xyz - f.y * PBC.bLo.xyz - f.z * PBC.cLo.xyz);
 }
-` : '';
+`) : '';
 
-const LR_COMMON = (c) => {
-  const dcut = c.dcut ?? c.rcLr;
-  const dstart = c.dstartEff ?? c.dstart;
-  const rPureMin = c.rPureMin ?? 1e9;
-  const rPureMax = c.rPureMax ?? 0;
-  const pureCoul = Boolean(c.pureCoul && !c.pbc && c.elec && rPureMin < rPureMax);
-  return 'enable subgroups;\n' + LR_HEAD + DD('LU.zero') + PBC_MIC(c.pbc, 5) + /* wgsl */ `
+const LR_COMMON = (c) => 'enable subgroups;\n' + LR_HEAD + DD('LU.zero') + PBC_MIC(c.pbc, 5) + /* wgsl */ `
 const KE: f32 = ${fl(c.ke)}; const HARTREE: f32 = ${fl(c.hartree)}; const BOHR: f32 = ${fl(c.bohr)};
-const RCL: f32 = ${fl(c.rcLr)}; const RCL2: f32 = ${fl(c.rcLr * c.rcLr)};
-const DCUT: f32 = ${fl(dcut)}; const DCUT2: f32 = ${fl(dcut * dcut)};
-const PURE_COUL = ${pureCoul};
-const R_PURE_MIN2: f32 = ${fl(rPureMin * rPureMin)};
-const R_PURE_MAX2: f32 = ${fl(rPureMax * rPureMax)};
+const RCL2: f32 = ${fl(c.rcLr ** 2)}; const DCUT2: f32 = ${fl(c.dcut ** 2)};
 const INV_PHS: f32 = ${fl(1 / c.phs)}; const NI = ${c.intervals}u;
-const DSTART: f32 = ${fl(dstart)}; const FS: f32 = ${fl(c.fs)}; const GSC: f32 = ${fl(c.gsc)};
+const FS: f32 = ${fl(c.fs)}; const GSC: f32 = ${fl(c.gsc)};
 const B0: f32 = ${fl(c.gamma[0])}; const B1: f32 = ${fl(c.gamma[1])}; const B2: f32 = ${fl(c.gamma[2])}; const B3: f32 = ${fl(c.gamma[3])};
-const ELEC = ${c.elec}; const DISP = ${c.disp};
-const INV_BOHR: f32 = ${fl(1 / c.bohr)}; const FC: f32 = ${fl(-1 / (c.rcLr * c.rcLr))}; const INV_RCL: f32 = ${fl(1 / c.rcLr)};
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read> QA: array<vec4f>;
 @group(0) @binding(3) var<storage, read> PHI: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> LRO: array<f32>;
 
-// switching_fn(x, on, off) and its derivative
-fn sw(x: f32, on: f32, off: f32) -> vec2f {
-  if (x <= on) { return vec2f(1.0, 0.0); }
-  if (x >= off) { return vec2f(0.0, 0.0); }
-  let inv = 1.0 / (off - on);
-  let c = (x - on) * inv; let p = 1.0 - c;
-  var sa = 0.0; var sb = 0.0; var da = 0.0; var db = 0.0;
-  if (p > 0.0) { sa = exp(-1.0 / p); da = -sa / (p * p) * inv; }
-  if (c > 0.0) { sb = exp(-1.0 / c); db = sb / (c * c) * inv; }
-  let den = sa + sb;
-  if (!(den > 0.0)) { return vec2f(0.0); }
-  return vec2f(sa / den, (da * sb - sa * db) / (den * den));
-}
+// dE / d(charge, polarizability, C6) from a pair sum's cotangents g and the atom's q = QA
+fn dqac(g: vec4f, q: vec4f) -> vec3f { return vec3f(g.x, g.w + q.w * (g.y * q.z - g.z * q.w), -g.y * q.z * q.z * q.w); }
 `;
-};
 
 // 4 atoms per workgroup (one subgroup per atom) sharing 64-atom POS/QA tiles in workgroup memory:
 // cuts POS/QA global reads 4x and needs zero workgroup barriers for final reduction at medium N.
@@ -1109,11 +1068,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let live = i < n;
   let ic = min(i, n - 1u);
   let pi = POS[ic].xyz; let qi = QA[ic];
-  let invA = select(0.0, 1.0 / qi.y, qi.y != 0.0);
-  let invCa = select(0.0, 1.0 / qi.z, qi.z != 0.0);
-  let A2 = qi.y * qi.y;
-  var e = vec2f(0.0); var g = vec4f(0.0); var gr = vec3f(0.0);
-  var ec = 0.0; var cnt = 0u;${c.pbc ? ' var vr = 0.0;' : ''}
+  var g = vec4f(0.0); var gr = vec3f(0.0); var ec = 0.0;${c.pbc ? ' var vr = 0.0;' : ''}
   for (var base = 0u; base < n; base += 64u) {
     if (t < 64u) {
       let idx = min(base + t, n - 1u);
@@ -1134,9 +1089,9 @@ ${lrPair({ vir: c.pbc })}
     }
     workgroupBarrier();
   }
-  if (cnt > 0u) { e = dd_add(e, vec2f(ec, 0.0)); }
+  var e = vec2f(ec, 0.0);
   for (var o = 1u; o < 32u; o = o << 1u) { e = dd_add(e, subgroupShuffleXor(e, o)); }
-  let gs = subgroupAdd(g); let grs = subgroupAdd(gr);${c.pbc ? ' let vrs = subgroupAdd(vr);' : ''}
+  let gs = dqac(subgroupAdd(g), qi); let grs = subgroupAdd(gr);${c.pbc ? ' let vrs = subgroupAdd(vr);' : ''}
   if (live && lane == 0u) {
     ${lrOut('i', 'e', 'gs', 'grs')}
     ${c.pbc ? 'VIR[i] = vrs;' : ''}
@@ -1152,46 +1107,45 @@ const lrOut = (at, e, g, f, vir) => /* wgsl */ `let o = (${at}) * ${lrStride(vir
       LRO[o] = ${e}.x; LRO[o + 1u] = ${e}.y; LRO[o + 2u] = ${g}.x; LRO[o + 3u] = ${g}.y; LRO[o + 4u] = ${g}.z;
       LRO[o + 5u] = ${f}.x; LRO[o + 6u] = ${f}.y; LRO[o + 7u] = ${f}.z;${vir ? ` LRO[o + 8u] = ${vir};` : ''}`;
 
-// Every pair once, by pairs of 64-atom blocks bi <= bj. LRO [blocks][N] here holds what each block's
-// atoms give each atom, for lrSumWGSL to add up. Without a cell, blocks too far apart are skipped, and
-// for those past the dispersion's cutoff the charges alone are taken: in full blocks within reach
-// without tests, and as 1/r where the damping has faded (a shift aside).
-export function lrSymWGSL(c) {
-  const away = c.pbc ? 'mic(w_pj[q].xyz - pi)' : 'w_pj[q].xyz - pi', vir = c.pbc;
-  // a subgroup's threads against 32 atoms of the other block, each thread with another one at a time.
-  // guarded: pairs may lie past the cutoff or the last atom.
-  const turns = (pair, guarded = true) => /* wgsl */ `for (var s = 0u; s < 32u; s++) {
-          let q = qoff + ((lane + s) & 31u);${guarded ? '\n          if (!liveI || bj * 64u + q >= n) { continue; }' : ''}
-          let d = ${away};
-          let r2 = dot(d, d);${guarded ? '\n          if (!(r2 < RCL2)) { continue; }' : ''}
-          ${pair}
-        }`;
-  const charges = (potential, guarded) => /* wgsl */ `{
-        var ef = 0.0;
-        ${turns(/* wgsl */ `let invR = inverseSqrt(r2); let r = r2 * invR;
-          ${potential}
-          let qjx = w_qj[q].x;
-          g.x += KE * qjx * ph;
-          w_gj[q].x += qix * ph;
-          ef += qix * qjx * ph;
-          let fv = ((qix * qjx * dph) * invR) * d;
-          gr -= fv;
-          w_grj[q] += fv;`, guarded)}
-        e = dd_add(e, vec2f(ef, 0.0));
+// Every pair once, by pairs of B-atom blocks bi <= bj, a subgroup's 32 atoms against 32 of the
+// other block at a time (inside a block, two sets of 32 take half of their pairs each). LRO [blocks][N] here holds what each block's atoms give each atom, for
+// lrSumWGSL to add up. Without a cell, sets of 32 too far apart are skipped, and for those past the
+// dispersion's cutoff the charges alone are taken, in full blocks within reach without tests.
+export function lrSymWGSL(c, B) {
+  const vir = c.pbc, SG = B / 32, away = (a, b) => (vir ? `mic(${a} - ${b})` : `${a} - ${b}`);
+  // each thread with another atom at a time. guarded: pairs may lie past the cutoff or the last atom.
+  const turns = (pair, guarded = true) => /* wgsl */ `for (var s = ${guarded ? 'first; s < end' : '0u; s < 32u'}; s++) {
+        let q = other * 32u + ((lane + s) & 31u);${guarded ? '\n        if (!liveI || bj * B + q >= n || (s == 16u && twice)) { continue; }' : ''}
+        let d = ${away('w_pj[q].xyz', 'pi')}; let r2 = dot(d, d);${guarded ? '\n        if (!(r2 < RCL2)) { continue; }' : ''}
+        ${pair}
       }`;
-  const all = turns(/* wgsl */ `let qj = w_qj[q];
-${lrPair({ sym: true, vir })}`);
+  const all = /* wgsl */ `{
+      var ec = 0.0;
+      ${turns('let qj = w_qj[q];' + lrPair({ sym: true, vir }))}
+      e = dd_add(e, vec2f(ec, 0.0));
+    }`;
+  // a unit charge's force and potential, each atom's times the other's charge
+  const charges = (guarded) => /* wgsl */ `{
+      var f = vec4f(0.0);
+      ${turns(/* wgsl */ `let invR = inverseSqrt(r2); let r = r2 * invR;
+        ${PHI_AT}
+        let unit = vec4f((dph * invR) * d, ph);
+        f += w_pj[q].w * unit; w_fj[q] += qi.x * unit;`, guarded)}
+      f *= KE;
+      g.x += f.w; gr -= qi.x * f.xyz; e = dd_add(e, vec2f(qi.x * f.w, 0.0));
+    }`;
   return LR_COMMON(c) + /* wgsl */ `
-var<workgroup> w_pj: array<vec4f, 64>;
-var<workgroup> w_qj: array<vec4f, 64>;
-var<workgroup> w_invj: array<vec2f, 64>;
-var<workgroup> w_gj: array<vec3f, 64>;
-var<workgroup> w_grj: array<vec3f, 64>;
-${vir ? '' : 'var<workgroup> w_box: array<vec3f, 8>;'}
-@compute @workgroup_size(64)
+const B = ${B}u;
+var<workgroup> w_pj: array<vec4f, B>;
+var<workgroup> w_qj: array<vec4f, B>;
+var<workgroup> w_gj: array<vec4f, B>;
+var<workgroup> w_grj: array<vec3f, B>;
+${vir ? '' : /* wgsl */ `var<workgroup> w_fj: array<vec4f, B>;
+struct Box { lo: vec3f, hi: vec3f }
+var<workgroup> w_box: array<Box, ${2 * SG}>;   // around each 32 of bi, then of bj`}
+@compute @workgroup_size(${B})
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let n = LU.n;
-  let nb = (n + 63u) >> 6u;
+  let n = LU.n; let nb = (n + B - 1u) / B;
   let total = (nb * (nb + 1u)) >> 1u;
   let wid = wg.x + wg.y * 65535u;
   if (wid >= total) { return; }
@@ -1203,84 +1157,44 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let bj = nb - 1u - (rem - ((rr * (rr + 1u)) >> 1u));
 
   let sg = t >> 5u; let lane = t & 31u;
-  let i = bi * 64u + t; let liveI = i < n; let ic = min(i, n - 1u);
-  let j0 = bj * 64u + t; let liveJ0 = j0 < n; let jc0 = min(j0, n - 1u);
+  let i = bi * B + t; let liveI = i < n; let ic = min(i, n - 1u);
+  let j0 = bj * B + t; let liveJ0 = j0 < n; let jc0 = min(j0, n - 1u);
   let pi = POS[ic].xyz; let qi = QA[ic];
   let pj0 = POS[jc0].xyz; let qj0 = QA[jc0];
-  let invA = select(0.0, 1.0 / qi.y, qi.y != 0.0);
-  let invCa = select(0.0, 1.0 / qi.z, qi.z != 0.0);
-  let A2 = qi.y * qi.y;
-  w_pj[t] = vec4f(pj0, 0.0);
+  w_pj[t] = vec4f(pj0, qj0.x);
   w_qj[t] = qj0;
-  w_invj[t] = vec2f(select(0.0, 1.0 / qj0.y, qj0.y != 0.0), select(0.0, 1.0 / qj0.z, qj0.z != 0.0));
-  w_gj[t] = vec3f(0.0);
-  w_grj[t] = vec3f(0.0);
-${vir ? '  workgroupBarrier();\n' : /* wgsl */ `
-  let ilo_s = subgroupMin(select(vec3f(1e30), pi, liveI));
-  let ihi_s = subgroupMax(select(vec3f(-1e30), pi, liveI));
-  let jlo_s = subgroupMin(select(vec3f(1e30), pj0, liveJ0));
-  let jhi_s = subgroupMax(select(vec3f(-1e30), pj0, liveJ0));
-  if (lane == 0u) {
-    w_box[sg] = ilo_s; w_box[2u + sg] = ihi_s;
-    w_box[4u + sg] = jlo_s; w_box[6u + sg] = jhi_s;
-  }
+  ${vir ? '' : /* wgsl */ `let boxI = Box(subgroupMin(pi), subgroupMax(pi)); let boxJ = Box(subgroupMin(pj0), subgroupMax(pj0));
+  if (lane == 0u) { w_box[sg] = boxI; w_box[${SG}u + sg] = boxJ; }`}
   workgroupBarrier();
+  var e = vec2f(0.0); var g = vec4f(0.0); var gr = vec3f(0.0);${vir ? ' var vr = 0.0;' : ''}
 
-  let ilo = min(w_box[0], w_box[1]); let ihi = max(w_box[2], w_box[3]);
-  let jlo = min(w_box[4], w_box[5]); let jhi = max(w_box[6], w_box[7]);
-  let bmin = max(vec3f(0.0), max(jlo - ihi, ilo - jhi));
-  let br2min = dot(bmin, bmin);
-`}
-  var e = vec2f(0.0); var g = vec4f(0.0); var gr = vec3f(0.0);
-  var ec = 0.0; var cnt = 0u;${vir ? ' var vr = 0.0;' : ''}
-
-  if (bi == bj) {
-    if (liveI) {
-      let mj = min(64u, n - bj * 64u);
-      for (var q = 0u; q < mj; q++) {
-        if (q == t) { continue; }
-        let d = ${away};
-        let r2 = dot(d, d);
-        if (!(r2 < RCL2)) { continue; }
-        let qj = w_qj[q];
-${lrPair({ vir })}
-      }
-      if (cnt > 0u) { e = dd_add(e, vec2f(ec, 0.0)); }
-      ${lrOut('bi * n + i', 'e', 'g', 'gr', vir && 'vr')}
-    }
-    return;
-  }
-${vir ? '' : /* wgsl */ `
-  let bmax = max(ihi - jlo, jhi - ilo);
-  let br2max = dot(bmax, bmax);
-  let full64 = (bi * 64u + 64u <= n) && (bj * 64u + 64u <= n);
-  let noDisp = !DISP || (br2min >= DCUT2);
-  let fastElec = full64 && noDisp && (br2max < RCL2);
-  let pureCoul = PURE_COUL && fastElec && (br2min >= R_PURE_MIN2) && (br2max <= R_PURE_MAX2);
-  let qix = KE * qi.x;
-`}
-  for (var half = 0u; half < 2u; half++) {
-    let qoff = ((sg ^ half) * 32u);
-    ${vir ? all : /* wgsl */ `if (br2min < RCL2) {
-      if (pureCoul) ${charges('let ph = invR - INV_RCL; let dph = -invR * invR;', false)} else if (fastElec) ${charges(PHI_AT, false)} else if (noDisp) ${charges(PHI_AT)} else {
-        ${all}
-      }
+  let own = bi == bj;${vir ? '' : ' let full = !own && bj * B + B <= n;'}
+  for (var step = 0u; step < ${SG}u; step++) {
+    let other = sg ^ step;
+    let first = select(0u, 1u, own && other <= sg); let end = select(32u, 16u + first, own); let twice = own && step == 0u && lane > 15u;
+    ${vir ? all : /* wgsl */ `let box = w_box[${SG}u + other];
+    let gap = max(vec3f(0.0), max(box.lo - boxI.hi, boxI.lo - box.hi)); let near2 = dot(gap, gap);
+    let span = max(box.hi - boxI.lo, boxI.hi - box.lo);
+    if (near2 < RCL2) {
+      if (near2 < DCUT2) ${all} else if (full && dot(span, span) < RCL2) ${charges(false)} else ${charges(true)}
     }`}
     workgroupBarrier();
   }
-  if (cnt > 0u) { e = dd_add(e, vec2f(ec, 0.0)); }
+  ${vir ? 'let gj = w_gj[t]; let grj = w_grj[t];' : 'let f = KE * w_fj[t]; let gj = w_gj[t] + vec4f(f.w, 0.0, 0.0, 0.0); let grj = w_grj[t] + qj0.x * f.xyz;'}
+  if (own) { g += gj; gr += grj; }
   if (liveI) {
-    ${lrOut('bj * n + i', 'e', 'g', 'gr', vir && 'vr')}
+    let ga = dqac(g, qi);
+    ${lrOut('bj * n + i', 'e', 'ga', 'gr', vir && 'vr')}
   }
-  if (liveJ0) {
-    let zero = vec2f(0.0); let gj = w_gj[t]; let grj = w_grj[t];
-    ${lrOut('bi * n + j0', 'zero', 'gj', 'grj', vir && '0.0')}
+  if (liveJ0 && !own) {
+    let zero = vec2f(0.0); let ga = dqac(gj, qj0);
+    ${lrOut('bi * n + j0', 'zero', 'ga', 'grj', vir && '0.0')}
   }
 }
 `;
 }
 
-export function lrSumWGSL({ pbc }) {
+export function lrSumWGSL({ pbc }, B) {
   return LR_HEAD + DD('LU.zero') + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> PART: array<f32>;
 @group(0) @binding(2) var<storage, read_write> LRO: array<f32>;
@@ -1290,7 +1204,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let n = LU.n;
   let i = (wg.x + wg.y * 65535u) * 64u + t;
   if (i >= n) { return; }
-  let nb = (n + 63u) >> 6u;
+  let nb = (n + ${B - 1}u) / ${B}u;
   var e = vec2f(0.0); var g = vec3f(0.0); var gr = vec3f(0.0);${pbc ? ' var vr = 0.0;' : ''}
   for (var b = 0u; b < nb; b++) {
     let o = (b * n + i) * ${lrStride(pbc)}u;
@@ -1820,13 +1734,11 @@ const KE: f32 = ${fl(c.ke)}; const NK = ${c.nk}u; const ZM = ${c.zm}u; const PS 
 fn sw(x: f32, on: f32, off: f32) -> vec2f {
   if (x <= on) { return vec2f(1.0, 0.0); }
   if (x >= off) { return vec2f(0.0, 0.0); }
-  let c = (x - on) / (off - on); let p = 1.0 - c;
-  var sa = 0.0; var sb = 0.0; var da = 0.0; var db = 0.0;
-  if (p > 0.0) { sa = exp(-1.0 / p); da = -sa / (p * p) / (off - on); }
-  if (c > 0.0) { sb = exp(-1.0 / c); db = sb / (c * c) / (off - on); }
-  let den = sa + sb;
-  if (!(den > 0.0)) { return vec2f(0.0); }
-  return vec2f(sa / den, (da * sb - sa * db) / (den * den));
+  let inv = 1.0 / (off - on);
+  let c = (x - on) * inv; let p = 1.0 - c;
+  let k = 1.0 / max(c * p, 1e-12); let ip = c * k; let ic = p * k;
+  let s = 1.0 / (1.0 + exp(min(ip - ic, 80.0)));
+  return vec2f(s, -s * (1.0 - s) * (ip * ip + ic * ic) * inv);
 }
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
