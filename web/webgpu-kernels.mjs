@@ -99,7 +99,7 @@ fn sigm(z: f32) -> f32 { return 1.0 / (1.0 + exp(-z)); }
 // over the atoms' rows and only add up: rowFwd the messages, rowBwd the projections' cotangents. A
 // thread holds four features, eight consecutive threads a head.
 //
-// IDX: nbr [N K] | pair [N K] | cnt [N] | first [N] (slot k of row i with j > i is pair first + k).
+// IDX: (neighbour, pair) [N K] | (count, first) [N]: slot k of row i with j > i is pair first + k.
 // PL: (pairs, N), then (i, j) per pair. GP per pair: ce, the cutoff's weight, rt 0 0 | u 1/r, u from i to j; Y: the
 // harmonics at u [M] (at -u: times the degree's parity). S per pair [4][NH] (1, 2): the scores i <- j
 // and j <- i, their cotangents (without ce) i <- j and j <- i. TAB: w1 [F] w2 [F] per pair.
@@ -116,11 +116,11 @@ const headSum = (v, S = 1) => [1, 2, 4].map((b) => `${v} += subgroupShuffleXor($
 const perPair = (Q) => (fn, sep = '\n  ') => [...Array(Q).keys()].map(fn).join(sep);
 // Over atom i's neighbours j (pair p, its geometry g; back: j < i), four a turn, for their loads to
 // wait together. After the last, `on` is false and the cutoff's weight ce is 0.
-const overRow = (body, { load = '', parts = 1, count = 'u32(IDX[2u * N * K + i])' } = {}) => /* wgsl */ `let end = i * K + ${count};
+const overRow = (body, { load = '', parts = 1, count = 'u32(IDX[N * K + i].x)' } = {}) => /* wgsl */ `let end = i * K + ${count};
   for (var at = i * K${parts > 1 ? ' + 4u * part' : ''}; at < end; at += ${4 * parts}u) {
     ${[0, 1, 2, 3].map((k) => /* wgsl */ `{
     let on = at + ${k}u < end; let a = min(at + ${k}u, end - 1u);
-    let j = u32(IDX[a]); let p = u32(IDX[N * K + a]); let back = j < i; ${load}
+    let j = u32(IDX[a].x); let p = u32(IDX[a].y); let back = j < i; ${load}
     ${body}
     }`).join(' ')}
   }`;
@@ -465,7 +465,7 @@ const rowTasks = (S, A) => {
   }
   workgroupBarrier();` };
 };
-const LIVE_ROW = 'select(0u, u32(IDX[2u * N * K + i]), live)';
+const LIVE_ROW = 'select(0u, u32(IDX[N * K + i].x), live)';
 // forward: mx into w_m, mev into w_me
 const ROW_FWD = (d, { parts, tasks }) => EV_WGSL + /* wgsl */ `
 var<workgroup> w_m: array<vec4f, ${tasks} * F4>;
@@ -491,7 +491,7 @@ fn row(i: u32, live: bool, part: u32, t: u32, to: u32) {
   let end = i * K + ${LIVE_ROW};
   ${q4((k) => `var b${k} = vec4f(0.0);`, ' ')} var y0 = vec4f(0.0); var y1 = vec4f(0.0); var y2 = 0.0;
   for (var at = i * K + c8${parts > 1 ? ' + 8u * part' : ''}; at < end; at += ${8 * parts}u) {
-    let j = u32(IDX[at]); let p = u32(IDX[N * K + at]); let z = EL[j].y; let g = GP[2u * p]; let s = pairT(row + z, g.y, h);
+    let j = u32(IDX[at].x); let p = u32(IDX[at].y); let z = EL[j].y; let g = GP[2u * p]; let s = pairT(row + z, g.y, h);
     ${q4((k) => `b${k} += select(vec4f(0.0), vec4f(g.x * s.x), vec4u(z) == vec4u(${q4((c) => 4 * k + c + 'u', ', ')}));`, ' ')}
     let s2 = g.x * s.y * select(1.0, PAR[h], j < i); let m = p * M + m0;
     ${[0, 4].map((k) => `y${k / 4} += s2 * vec4f(${q4((c) => `f32(Y[m + ${k + c}u])`, ', ')});`).join(' ')} y2 += s2 * f32(Y[m + 8u]);
@@ -510,7 +510,7 @@ fn row(i: u32, live: bool, part: u32, t: u32, to: u32) {
 // time), and gev. In workgroup memory (w_x [5 F][task], w_ge) for the teams that share a row; else a
 // kernel of its own (rowBwdWGSL) puts them in GXA [N 5F] and GEVA [N M]
 const ROW_BWD = (d, { parts, tasks }, apart = false) => EV_WGSL + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> IDX: array<i32>;
+@group(0) @binding(1) var<storage, read> IDX: array<vec2i>;
 @group(0) @binding(2) var<storage, read> X: array<V4>;
 @group(0) @binding(6) var<storage, read> G1N: array<V4>;
 @group(0) @binding(7) var<storage, read> S: array<V2>;
@@ -634,7 +634,7 @@ export function postFwdWGSL(d, S, A, { last = false, tables = false } = {}) {
     : q4((c) => `SAVE[at + 4u * fg + ${c}u] = v.${'xyzw'[c]};`, ' ');
   return head + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> XP: array<vec4f>;
-@group(0) @binding(2) var<storage, read> IDX: array<i32>;
+@group(0) @binding(2) var<storage, read> IDX: array<vec2i>;
 @group(0) @binding(5) var<storage, read> Y: array<H>;
 @group(0) @binding(7) var<storage, read_write> SAVE: array<f32>;
 ${tables ? /* wgsl */ `@group(0) @binding(3) var<storage, read> GP: array<vec4f>;
@@ -1429,13 +1429,13 @@ const keepNear = (pbc, j, pos, verlet, on = '') => /* wgsl */ `
           if (c < KV) { IDX_V[i * KV + c] = i32(${j}); }
           c += 1u;` : `
           if (r2 < 1e-8) { close = true; }
-          if (c < K) { IDX[i * K + c] = i32(${j}); }
+          if (c < K) { IDX[2u * (i * K + c)] = i32(${j}); }
           c += 1u; if (${j} < i) { below += 1u; }`}
         }`;
 const endRow = (verlet) => (verlet ? 'if (live) { IDX_V[n * KV + i] = select(-1, i32(c), c <= KV); }' : /* wgsl */ `let mc = subgroupMax(select(0u, c, live));
   if (subgroupElect()) { atomicMax(&ST[0], mc); }
   if (!live) { return; }
-  IDX[2u * n * K + i] = i32(min(c, K)); IDX[(2u * K + 1u) * n + i] = i32(min(below, K));
+  IDX[2u * (n * K + i)] = i32(min(c, K)); IDX[2u * (n * K + i) + 1u] = i32(min(below, K));
   if (c > K) { atomicOr(&ST[1], 2u); }
   if (close) { atomicOr(&ST[1], 1u); }`);
 
@@ -1705,15 +1705,15 @@ export function pairStartsWGSL() {
 var<workgroup> w_s: array<i32, 8>;
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) t: u32) {
-  let n = UD.n; let cnt = 2u * n * UD.k; let first = cnt + n;
+  let n = UD.n; let cnt = 2u * n * UD.k; let first = cnt + 1u;
   let each = (n + 255u) / 256u; let lo = min(t * each, n); let hi = min(lo + each, n);
   var s = 0;
-  for (var i = lo; i < hi; i++) { s += IDX[cnt + i] - IDX[first + i]; }
+  for (var i = lo; i < hi; i++) { s += IDX[cnt + 2u * i] - IDX[first + 2u * i]; }
   var o = subgroupExclusiveAdd(s);
   if ((t & 31u) == 31u) { w_s[t >> 5u] = o + s; }
   workgroupBarrier();
   for (var g = 0u; g < (t >> 5u); g++) { o += w_s[g]; }
-  for (var i = lo; i < hi; i++) { let below = IDX[first + i]; IDX[first + i] = o - below; o += IDX[cnt + i] - below; }
+  for (var i = lo; i < hi; i++) { let below = IDX[first + 2u * i]; IDX[first + 2u * i] = o - below; o += IDX[cnt + 2u * i] - below; }
   if (t == 255u) {
     let np = u32(o); let room = arrayLength(&PL) - 1u; PL[0] = vec2u(min(np, room), n);
     if (np > room) { atomicOr(&ST[1], 2u | ((np / 64u + 1u) << 8u)); }
@@ -1753,20 +1753,20 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let n = UD.n; let K = UD.k;
   let a = item(wg, t);
   if (a >= n * K) { return; }
-  let i = a / K; let k = a % K; let first = (2u * K + 1u) * n;
-  if (k >= u32(IDX[2u * n * K + i])) { return; }
-  let j = u32(IDX[a]);
+  let i = a / K; let k = a % K; let cnt = 2u * n * K; let first = cnt + 1u;
+  if (k >= u32(IDX[cnt + 2u * i])) { return; }
+  let j = u32(IDX[2u * a]);
   if (j < i) {
-    var lo = 0u; var hi = u32(IDX[2u * n * K + j]);
+    var lo = 0u; var hi = u32(IDX[cnt + 2u * j]);
     while (lo < hi) {
       let mid = (lo + hi) / 2u;
-      if (u32(IDX[j * K + mid]) < i) { lo = mid + 1u; } else { hi = mid; }
+      if (u32(IDX[2u * (j * K + mid)]) < i) { lo = mid + 1u; } else { hi = mid; }
     }
-    IDX[n * K + a] = IDX[first + j] + i32(lo);
+    IDX[2u * a + 1u] = IDX[first + 2u * j] + i32(lo);
     return;
   }
-  let p = u32(IDX[first + i]) + k;
-  IDX[n * K + a] = i32(p); PL[1u + p] = vec2u(i, j);
+  let p = u32(IDX[first + 2u * i]) + k;
+  IDX[2u * a + 1u] = i32(p); PL[1u + p] = vec2u(i, j);
   let d = ${c.pbc ? 'mic_hl(POS[j].xyz - POS[i].xyz, XL[j].xyz - XL[i].xyz)' : '(POS[j].xyz - POS[i].xyz) + (XL[j].xyz - XL[i].xyz)'};
   let r = length(d); let u = d / r;
   let xr = r / RC; let y = (RC - r) / RC; let y2 = y * y;
@@ -1807,7 +1807,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // the energy head's bias.
 export function assembleWGSL(withVir = false) {
   return GEOM_HEAD + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> IDX: array<i32>;
+@group(0) @binding(1) var<storage, read> IDX: array<vec2i>;
 @group(0) @binding(2) var<storage, read> FP: array<vec4f>;
 ${withVir ? '@group(0) @binding(3) var<storage, read> GP: array<vec4f>;' : ''}
 @group(0) @binding(4) var<storage, read> HO: array<f32>;
