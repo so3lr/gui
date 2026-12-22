@@ -248,14 +248,13 @@ export function webgpuDevice() {
       },
     });
     device.so3lrF16 = device.features.has('shader-f16');
-    // workgroups of 128 threads (Tauri S and M) and of 256 (L), eight of each: [8 128] then [8 256]
+    // workgroups of 128 threads and of 256, eight of each: [8 128] then [8 256]
     const sizes = [128, 256], bytes = 4 * 8 * (sizes[0] + sizes[1]), out = zeros(device, bytes / 4);
     const pipes = await Promise.all(sizes.map((size) => compile(device, subgroupCheckWGSL(size), 'subgroup check ' + size)));
     submitSteps(device, pipes.map((pipe, k) => step(device, pipe, [{ buffer: out, offset: 4 * 8 * sizes[0] * k, size: 4 * 8 * sizes[k] }], [8])));
     const flags = new Uint32Array(await readParts(device, [[out, 0, bytes]]));
     out.destroy();
-    if (flags.subarray(0, 8 * sizes[0]).some((v) => v)) throw Error('The GPU lays out subgroups other than the kernels assume.');
-    device.so3lrWide = !flags.subarray(8 * sizes[0]).some((v) => v);   // Tauri L only (buildModel refuses it)
+    if (flags.some((v) => v)) throw Error('The GPU lays out subgroups other than the kernels assume.');
     // work the GPU refuses (a buffer it has no memory for) is left out, and what is read back is wrong
     device.addEventListener('uncapturederror', ({ error }) => { device.so3lrFault ??= error.message || 'out of memory'; });
     device.lost.then((info) => {
@@ -304,7 +303,6 @@ async function buildModel(key) {
   if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH || M > F / 4 || M % 4 ||
       Math.max(...degrees) > 4 || L < 2)
     throw Error('The WebGPU kernels take the SO3LR Tauri widths only (128 or 256 features, heads of 32).');
-  if (F === 256 && !device.so3lrWide) throw Error('The GPU lays out subgroups of 256 threads other than the kernels assume.');
   const useF16 = Boolean(options.f16 && device.so3lrF16);
   const rc = W.num('cutoff'), rcLr = W.num('long_range_cutoff');
   const rMax = 1.05 * rc;

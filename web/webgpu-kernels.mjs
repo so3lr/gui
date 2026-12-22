@@ -1409,7 +1409,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 }
 
 // threads whose subgroup is not the 32 consecutive invocations the kernels assume, in workgroups of
-// `size` (the kernels': 128 for Tauri S and M, 256 for L)
+// `size` (the kernels': up to 256)
 export const subgroupCheckWGSL = (size) => /* wgsl */ `
 enable subgroups;
 @group(0) @binding(0) var<storage, read_write> OUT: array<u32>;
