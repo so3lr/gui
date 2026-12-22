@@ -1426,7 +1426,7 @@ fn main(@builtin(local_invocation_index) t: u32, @builtin(subgroup_invocation_id
 // Positions are hi + lo float32 pairs about a centre (POS, XL [N 4]); a pair's vector is
 // (hi_j - hi_i) + (lo_j - lo_i). ST [8] u32: 0 the most neighbours of an atom, 1 faults (1 two
 // atoms at one position, 2 a row longer than K, 4 a non-finite force or energy), 2 the MD step whose
-// forces FE holds, 3 the kinetic energy (float32 bits).
+// forces FE holds, 3 the kinetic energy (float32 bits; from rowsWGSL: twice the pairs).
 const ITEM = 'fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }\n';
 const GEOM_HEAD = /* wgsl */ `
 struct Dims { n: u32, k: u32, lr: f32, l0: f32 }
@@ -1480,8 +1480,7 @@ const allAtoms = (pbc, verlet) => /* wgsl */ `let mine = box_of(xi);
       }
     }
     workgroupBarrier();
-  }
-  ${endRow(verlet)}`;
+  }`;
 export function rowsWGSL(c) {
   return rowsHead(c) + PBC_MIC(c.pbc, 4) + BOXES(c.pbc) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
@@ -1494,6 +1493,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let i = item(wg, t); let live = i < n; let xi = POS[min(i, n - 1u)].xyz;
   var c = 0u; var below = 0u; var close = false;
   ${allAtoms(c.pbc)}
+  let all = subgroupAdd(c);
+  if (subgroupElect()) { atomicAdd(&ST[3], all); }
+  ${endRow()}
 }
 `;
 }
@@ -1517,6 +1519,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     var c = 0u;
     if (live) { POS_REF[i] = POS[i]; }
     ${allAtoms(c.pbc, true)}
+    ${endRow(true)}
   }
   var c = 0u; var below = 0u; var close = false;
   if (live) {

@@ -31,7 +31,7 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 
 **An evaluation** is one submission and one read of four numbers per atom, whose energies JavaScript sums in float64. Positions go to the GPU as two float32s each (a high and a low part about the centroid). From 64 atoms, the atoms are ordered so that near ones stand together. The kernels are, in order:
 
-- *Rows and pairs.* The neighbour rows come from all pairs, or from 1,500 atoms without a cell through a cell grid. Each pair within the cutoff is then taken once, for both its directions: its geometry, harmonics and short-range repulsion.
+- *Rows and pairs.* An atom's neighbours are sought only in the sets of 32 atoms whose bounding box is within reach. Each pair within the cutoff is then taken once, for both its directions: its geometry, harmonics and short-range repulsion.
 - *Attention.* `pairFwd` makes a pair's two filters and the scores of both directions, and `pairBwd` their cotangents. The filters stay in memory between the two (512 bytes per pair and layer with M). The spherical filters' hidden units that training has left without effect are taken out when the model loads.
 - *Post blocks.* `postFwd` sums the messages over an atom's row, then runs the post block and the next layer's projections, or the heads. `postBwd` takes the same way back. In large systems the sums over the rows backward are a kernel of their own (`rowBwd`).
 - *Layer 0.* Its equivariant features are zero, so its scores depend on a pair only through the two elements and the distance. A kernel tabulates them once per system, for up to 16 elements; with more, layer 0 runs as the other layers do.

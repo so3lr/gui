@@ -943,46 +943,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   }
 
   const FAULT_SAME = 'Two atoms occupy the same position.';
-  // the most neighbours of an atom and the pairs (the rows' first size), by a grid of cells at least
-  // the cutoff wide. A free system goes in a box that keeps its images out of reach.
-  function countNeighbours(x) {
-    const of = new Int32Array(n);
-    const rc = model.rc, rc2 = rc * rc, lo = [0, 0, 0];
-    let box = pbc;
-    if (!pbc) {
-      const hi = [-Infinity, -Infinity, -Infinity];
-      lo.fill(Infinity);
-      for (let i = 0; i < 3 * n; i++) { lo[i % 3] = Math.min(lo[i % 3], x[i]); hi[i % 3] = Math.max(hi[i % 3], x[i]); }
-      const [a, b, c] = hi.map((v, k) => v - lo[k] + 2 * rc);
-      box = { cell: [[a, 0, 0], [0, b, 0], [0, 0, c]], inv: [[1 / a, 0, 0], [0, 1 / b, 0], [0, 0, 1 / c]] };
-    }
-    const [[a0, a1, a2], [b0, b1, b2], [c0, c1, c2]] = box.cell, [[p0, p1, p2], [q0, q1, q2], [r0, r1, r2]] = box.inv;
-    const dims = box.inv.map((v) => Math.max(1, Math.min(64, Math.floor(1 / Math.hypot(...v) / rc))));
-    const near = dims.map((m) => (m === 1 ? [0] : m === 2 ? [0, 1] : [m - 1, 0, 1]));   // each cell once
-    const first = new Int32Array(dims[0] * dims[1] * dims[2]).fill(-1), next = new Int32Array(n), at = new Int32Array(3 * n);
-    for (let i = 0; i < n; i++) {
-      const dx = x[3 * i] - lo[0], dy = x[3 * i + 1] - lo[1], dz = x[3 * i + 2] - lo[2];
-      [dx * p0 + dy * p1 + dz * p2, dx * q0 + dy * q1 + dz * q2, dx * r0 + dy * r1 + dz * r2].forEach((f, k) => {
-        at[3 * i + k] = Math.min(dims[k] - 1, Math.floor((f - Math.floor(f)) * dims[k]));
-      });
-      const c = (at[3 * i] * dims[1] + at[3 * i + 1]) * dims[2] + at[3 * i + 2];
-      next[i] = first[c];
-      first[c] = i;
-    }
-    for (let i = 0; i < n; i++)
-      for (const u of near[0]) for (const v of near[1]) for (const w of near[2]) {
-        const c = (((at[3 * i] + u) % dims[0]) * dims[1] + (at[3 * i + 1] + v) % dims[1]) * dims[2] + (at[3 * i + 2] + w) % dims[2];
-        for (let j = first[c]; j > i; j = next[j]) {   // a cell's atoms come in descending order
-          const dx = x[3 * j] - x[3 * i], dy = x[3 * j + 1] - x[3 * i + 1], dz = x[3 * j + 2] - x[3 * i + 2];
-          const fa = Math.round(dx * p0 + dy * p1 + dz * p2), fb = Math.round(dx * q0 + dy * q1 + dz * q2), fc = Math.round(dx * r0 + dy * r1 + dz * r2);
-          const ex = dx - fa * a0 - fb * b0 - fc * c0, ey = dy - fa * a1 - fb * b1 - fc * c1, ez = dz - fa * a2 - fb * b2 - fc * c2;
-          const d2 = ex * ex + ey * ey + ez * ez;
-          if (d2 < 1e-8) throw Error(FAULT_SAME);
-          if (d2 < rc2) { of[i]++; of[j]++; }
-        }
-      }
-    return [of.reduce((m, v) => Math.max(m, v), 0), of.reduce((s, v) => s + v, 0) / 2];
-  }
   // the GPU long range's charges, ratios and their cotangents (checks)
   const lrInfo = (ho, lro, qa) => {
     const of = (f) => Float64Array.from({ length: n }, (_, i) => f(4 * i, 8 * i));
@@ -1070,17 +1030,17 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const unlock = await lock();
     try {
       const started = performance.now(), x = Float64Array.from(positions);
-      // the first evaluation: rows here size K (and find atoms at one position)
-      if (!R) await sizeRows(...countNeighbours(x));
+      if (!x.every(Number.isFinite)) throw Error('Non-finite coordinates.');
       if (debug) { if (perm) applyOrder(null); }
       else if (!perm && n >= 64) applyOrder(compactOrder(x));
       if (pbc) write(buf.PBCS, packPbcState(pbc, { scaleMin: minCellScale }));
       putPositions(x, pbc ? [0, 0, 0] : centroid(x), Boolean(pbc));
       let energy = offsetSum, virial;
       const forces = new Float64Array(3 * n);
-      for (;;) {
+      for (let sized = Boolean(R); ; sized = true) {   // the first one's rows only count: the most neighbours of an atom, the pairs
+        if (!R) await sizeRows(1, 1);
         clearStatus();
-        submitSteps(device, groups.gpu, (enc) => {
+        submitSteps(device, sized ? groups.gpu : groups.gpu.slice(0, 1), (enc) => {
           enc.copyBufferToBuffer(buf.FE, 0, feRead, 0, 16 * n);
           enc.copyBufferToBuffer(buf.ST, 0, feRead, 16 * n, 32);
           if (pbc) enc.copyBufferToBuffer(buf.VIR, 0, feRead, 16 * n + 32, 4 * n);
@@ -1090,10 +1050,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         checkFault();
         const mapped = feRead.getMappedRange();
         const st = new Uint32Array(mapped, 16 * n, 8);
-        const st0 = st[0], st1 = st[1];
-        most = Math.max(most, st0);
-        if (st1 & 1) { feRead.unmap(); throw Error(FAULT_SAME); }
-        if (st1 & 2) { feRead.unmap(); await sizeRows(st0, 64 * (st1 >>> 8)); continue; }
+        const [widest, faults, , twice] = st;
+        if (faults & 1) { feRead.unmap(); throw Error(FAULT_SAME); }
+        if (!sized || faults & 2) { feRead.unmap(); await sizeRows(widest, twice / 2); continue; }
+        most = Math.max(most, widest);
         const fe = new Float32Array(mapped, 0, 4 * n);
         energy = offsetSum;
         for (let i = 0; i < n; i++) {
@@ -1136,6 +1096,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // on (webgpu-kernels.mjs mdWGSL); wider rows, the same steps again. start(): writes the run's buffers,
   // gives after, move and each.
   const runSteps = async (settings, { velocities, first, to, moveFirst, target, maxPer, guess, kernels = [], start, onFrame, onProgress }) => {
+    if (!R) await evaluate(settings.x);
     const unlock = await lock();
     const flight = [], pool = [], made = [];
     const mine = (b) => (made.push(b), b);     // for this run only
@@ -1145,7 +1106,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const keepName = velocities ? 'stageFrameMd' : 'stageFrameOpt';
       const ready = Promise.all([model.needPipes([keepName, ...kernels]), field.needPipes(['rowsVerlet', ...(velocities ? ['mdA', 'mdB'] : [])])]);
       const x0 = Float64Array.from(settings.x);
-      if (!R) await sizeRows(...countNeighbours(x0));
       if (options.mdRows) await sizeRows(options.mdRows, count, 1);
       else if (K < rowWidth(most, MD_HEADROOM)) await sizeRows(most, count, MD_HEADROOM);
       if (n >= 64) applyOrder(compactOrder(x0));
