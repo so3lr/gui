@@ -45,7 +45,7 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 
 **The radial filters' tables** (512 intervals with half precision, 1,024 without) are built on the GPU when the model loads, in double-float arithmetic (two float32s per value), since rounding from node to node would show in the forces. Shader compilers may reassociate float arithmetic, which would cancel the error terms, so every step passes through an opaque identity (an XOR with a run-time zero). The engine checks 16 nodes per filter against float64 and builds the tables in JavaScript (about 0.6 s) if they differ.
 
-**Requirements.** The engine needs subgroups of 32 laid out as consecutive invocations (in workgroups of 128 threads, and of 256 for L), ten storage buffers per shader stage and 24 KB of workgroup memory. It checks these when the device opens. If they are missing, if the device is lost, or if the GPU refuses any work (out of memory, for instance), it throws, and `browser-force.mjs` goes on with the CPU kernels.
+**Requirements.** The engine needs subgroups of 32 laid out as consecutive invocations (in workgroups of 128 threads, and of 256 for L), ten storage buffers per shader stage and 24 KB of workgroup memory (26 KB for L without `shader-f16`). It checks these when the device opens. If they are missing, if the device is lost, or if the GPU refuses any work (out of memory, for instance), it throws, and `browser-force.mjs` goes on with the CPU kernels.
 
 ### Accuracy
 
