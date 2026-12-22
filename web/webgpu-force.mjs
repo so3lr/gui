@@ -837,7 +837,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
   // by atoms times features (measured in whole steps): the per-atom kernels' threads that share a sum and
   // atoms in a tile; the pairs in a workgroup of theirs and threads that share a sum
-  const [, share, A, Q, T] = [[8000, 1024 / F, 1, 4, 4], [16000, 4, 1, 4, 1], [36000, 4, 2, 4, 1], [90000, 2, 2, 4, 1], [Infinity, 2, 4, 8, 1]].find(([most]) => n * F < most);
+  const [, share, A, Q, T] = [[8000, 1024 / F, 1, 4, 4], [12000, 4, 1, 4, 4], [16000, 4, 1, 4, 1], [36000, 4, 2, 4, 1], [76000, 2, 2, 4, 1],
+    [Infinity, 2, 4, 8, 1]].find(([most]) => n * F < most);
   const tile = share + 'x' + A, team = Q + 'x' + T, rowsApart = share <= A;
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
