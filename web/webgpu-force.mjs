@@ -933,7 +933,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       IDX: keep(zeros(device, 2 * n * (K + 1))), IDX_V: keep(zeros(device, n * (KV + 1))), PL: keep(zeros(device, 2 * (np + 1))),
       GP: perPair(8), GD: perPair(4), FP: perPair(4), Y: perPair(half * M), SG: perPair(half * (4 + M)), GC: perPair(NH),
       TAB: layers.map((_, li) => (li > 0 || !pairs ? perPair(half * 2 * F) : null)),
-      S: layers.map((_, li) => (li > 0 || !pairs ? perPair(half * 8 * NH) : null)),
+      S: layers.map((_, li) => (li > 0 || !pairs ? perPair(half * 10 * NH) : null)),
     };
     for (const { U } of per) write(U, new Uint32Array([K]), 4);
     write(buf.VU, new Uint32Array([n, K, KV, 0]));
@@ -962,7 +962,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       run('pairFwd' + Q, [null, layers[li].attn, PL, GP, X, EV, TAB[li], S[li]], pairwise(Q)),
       run('rowFwd', [per[li].U, IDX, GP, Y, X, S[li], per[li].O]),
     ];
-    const attnB = (li, X, EV) => run('pairBwd' + (li === L - 1 ? 'First' : '') + Q, [null, layers[li].attn, PL, GP, Y, X, EV, per[li].G1, S[li], SG, GC], pairwise(Q));
+    const attnB = (li, X) => run('pairBwd' + (li === L - 1 ? 'First' : '') + Q, [null, layers[li].attn, PL, GP, Y, X, null, per[li].G1, S[li], SG, GC], pairwise(Q));
     // a post block with the next layer's projections, and the last one, whose backward starts at the heads
     const postF = (li, x, ev) => (li + 1 < L ? run('postFwd' + share, [per[li + 1].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0A, per[li + 1].X], quads)
       : run('postFwdLast' + share, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, null, per[li].SAVE], quads));
@@ -983,10 +983,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     ];
     for (let li = L - 1; li >= 1; li--) {
       const y = per[li], p = per[li - 1];
-      b.push(attnB(li, y.X, p.EVO), run('rowBwd', [y.U, IDX, GP, TAB[li], y.X, p.EVO, y.G1, S[li], GC, buf.GXA, buf.GEVA]));
+      b.push(attnB(li, y.X), run('rowBwd', [y.U, IDX, GP, TAB[li], y.X, p.EVO, y.G1, S[li], GC, buf.GXA, buf.GEVA]));
       b.push(postB(li - 1));
     }
-    b.push(pairs ? run('pairBwd0', [null, PL, GP, Y, buf.PT0, buf.XE, buf.EL, per[0].G1, SG], pairwise(4)) : attnB(0, buf.X0, buf.EVZ));
+    b.push(pairs ? run('pairBwd0', [null, PL, GP, Y, buf.PT0, buf.XE, buf.EL, per[0].G1, SG], pairwise(4)) : attnB(0, buf.X0));
     b.push(run('pairForce', [null, PL, GP, GD, SG, FP], pairwise(64)));
     const blocks = Math.ceil(n / 64);
     const l = [
