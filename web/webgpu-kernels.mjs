@@ -93,7 +93,7 @@ fn atom_id(wg: vec3u) -> u32 { return wg.x + wg.y * 65535u; }
 
 // ---- attention, by pairs and by rows ------------------------------------------------------------
 // A pair (i < j) is taken once for both its directions. Two kernels go over pairs, Q to a workgroup:
-// pairFwd makes the two filters (kept in TAB) and the scores s1 s2 of both directions, pairBwd the
+// pairFwd makes the two filters (kept in TA, TB) and the scores s1 s2 of both directions, pairBwd the
 // scores' cotangents, and from those the geometry's (SG) and the filters' inputs'. In a small system a
 // dispatch lasts as long as one workgroup, so there T threads side by side share a feature group: each
 // sums every T-th hidden unit and takes every T-th pair. What adds up over an atom's row, the messages
@@ -104,7 +104,7 @@ fn atom_id(wg: vec3u) -> u32 { return wg.x + wg.y * 65535u; }
 // drt/dr, d(repulsion)/dr | R_j - R_i, repulsion. Y: the harmonics at u, from i to j [M] (at -u: times
 // the degree's parity). S per pair [4][NH] (1, 2): the scores i <- j and j <- i, their cotangents
 // i <- j and j <- i, all times ce; then the second filter's inputs [NH], or their cotangents (float32).
-// TAB: w1 [F] w2 [F] per pair.
+// TA, TB per pair: the filters w1, w2 [F], a buffer each for GPUs that limit a buffer to 128 MB.
 const PAIR_WGSL = (d) => {
   const odd = headDegrees(d).map((l) => (l % 2 ? '-1.0' : '1.0'));
   return /* wgsl */ `
@@ -154,7 +154,8 @@ export function pairFwdWGSL(d, Q, T) {
 @group(0) @binding(2) var<storage, read> PL: array<vec2u>;
 @group(0) @binding(3) var<storage, read> GP: array<vec4f>;
 @group(0) @binding(4) var<storage, read> X: array<V4>;
-@group(0) @binding(6) var<storage, read_write> TAB: array<V4>;
+@group(0) @binding(5) var<storage, read_write> TA: array<V4>;
+@group(0) @binding(6) var<storage, read_write> TB: array<V4>;
 @group(0) @binding(7) var<storage, read_write> S: array<V2>;
 ${FILTER_WGSL}${EV_WGSL}
 var<workgroup> w_c: array<f32, ${Q * d.NH}>;
@@ -204,7 +205,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
       dot(vec4f(X[xj]) * w1, vec4f(X[xi + F4])), dot(vec4f(X[xj + 3u * F4]) * w2, vec4f(X[xi + 4u * F4])));
     ${headSum('s', T)} s *= g.x;
     if (pq < np) {
-      TAB[2u * p * F4 + f] = V4(w1); TAB[(2u * p + 1u) * F4 + f] = V4(w2);
+      TA[p * F4 + f] = V4(w1); TB[p * F4 + f] = V4(w2);
       if ((f & 7u) == 0u) { let b = p * SC + (f >> 3u); S[b] = V2(s.xy); S[b + NH] = V2(s.zw); }
     }
   }`)}
@@ -527,7 +528,8 @@ const ROW_BWD = (d, { parts, tasks }, apart = false) => EV_WGSL + /* wgsl */ `
 @group(0) @binding(2) var<storage, read> X: array<V4>;
 @group(0) @binding(6) var<storage, read> G1N: array<V4>;
 @group(0) @binding(7) var<storage, read> S: array<V2>;
-@group(0) @binding(8) var<storage, read> TAB: array<V4>;
+@group(0) @binding(8) var<storage, read> TA: array<V4>;
+@group(0) @binding(9) var<storage, read> TB: array<V4>;
 ${apart ? '' : `var<workgroup> w_x: array<H, ${tasks * 5} * F>;
 var<workgroup> w_ge: array<f32, ${tasks} * M>;`}
 fn row(i: u32, live: bool, part: u32, t: u32, to: u32) {
@@ -536,7 +538,7 @@ fn row(i: u32, live: bool, part: u32, t: u32, to: u32) {
   ${overRow(/* wgsl */ `// the scores' cotangents towards i and towards j
     let to = select(0u, NH, back); let fro = NH - to; let b = p * SC + h; let x = j * 5u * F4 + t;
     let one = f32(on); let gi = one * vec2f(S[b + 2u * NH + to]); let gj = one * vec2f(S[b + 2u * NH + fro]);
-    let w1 = vec4f(TAB[2u * p * F4 + t]); let w2 = vec4f(TAB[(2u * p + 1u) * F4 + t]);
+    let w1 = vec4f(TA[p * F4 + t]); let w2 = vec4f(TB[p * F4 + t]);
     gq1 += gi.x * w1 * vec4f(X[x + F4]); gk1 += gj.x * w1 * vec4f(X[x]);
     gq2 += gi.y * w2 * vec4f(X[x + 4u * F4]); gk2 += gj.y * w2 * vec4f(X[x + 3u * F4]);
     gv1 += (one * f32(S[b + fro].x)) * vec4f(G1N[j * F4 + t]);
