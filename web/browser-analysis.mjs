@@ -1,4 +1,6 @@
 import { alignedView } from './alignment.mjs';
+import { lattice } from './cell.mjs';
+import { assignSecondary, loadDssp } from './secondary.mjs';
 
 const MASS_O = 15.999;
 const MASS_H = 1.008;
@@ -48,60 +50,16 @@ const round = (v, digits = 4) => {
   return Number.isFinite(v) ? Math.round(v * p) / p : v;
 };
 
-function makeCellPbc(cell) {
-  if (!Array.isArray(cell) || cell.length !== 3) return null;
-  const [a, b, c] = cell;
-  if (![a, b, c].every((r) => Array.isArray(r) && r.length === 3 && r.every(Number.isFinite))) return null;
-  const cross = (u, v) => [
-    u[1] * v[2] - u[2] * v[1],
-    u[2] * v[0] - u[0] * v[2],
-    u[0] * v[1] - u[1] * v[0],
-  ];
-  const bc = cross(b, c), ca = cross(c, a), ab = cross(a, b);
-  const det = a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2];
-  const volume = Math.abs(det);
-  if (!(volume > 1e-6)) return null;
-  const ortho =
-    Math.abs(a[1]) + Math.abs(a[2]) + Math.abs(b[0]) + Math.abs(b[2]) + Math.abs(c[0]) + Math.abs(c[1]) < 1e-9 &&
-    a[0] > 0 && b[1] > 0 && c[2] > 0;
-  if (ortho) {
-    const Lx = a[0], Ly = b[1], Lz = c[2];
-    const iLx = 1 / Lx, iLy = 1 / Ly, iLz = 1 / Lz;
-    return {
-      ortho: true,
-      volume,
-      Lx, Ly, Lz, iLx, iLy, iLz,
-      hLx: 0.5 * Lx, hLy: 0.5 * Ly, hLz: 0.5 * Lz,
-      rHalf: 0.5 * Math.min(Lx, Ly, Lz),
-      boxL: Math.cbrt(volume),
-      mic(dx, dy, dz) {
-        return [dx - Lx * Math.round(dx * iLx), dy - Ly * Math.round(dy * iLy), dz - Lz * Math.round(dz * iLz)];
-      },
-    };
-  }
-  const invA = bc.map((v) => v / det);
-  const invB = ca.map((v) => v / det);
-  const invC = ab.map((v) => v / det);
-  const ha = 1 / Math.hypot(...invA), hb = 1 / Math.hypot(...invB), hc = 1 / Math.hypot(...invC);
+// a cell's volume, half its smallest height and the nearest image of a vector; null without a cell
+function periodic(cell) {
+  if (cell?.length !== 3 || !cell.every((r) => r?.length === 3 && r.every(Number.isFinite))) return null;
+  let box;
+  try { box = lattice(cell); } catch { return null; }
+  const { volume, reciprocal, cart, fractions } = box;
   return {
-    ortho: false,
-    volume,
-    a, b, c, invA, invB, invC,
-    rHalf: 0.5 * Math.min(ha, hb, hc),
-    boxL: Math.cbrt(volume),
-    mic(dx, dy, dz) {
-      let sa = dx * invA[0] + dy * invA[1] + dz * invA[2];
-      let sb = dx * invB[0] + dy * invB[1] + dz * invB[2];
-      let sc = dx * invC[0] + dy * invC[1] + dz * invC[2];
-      sa -= Math.round(sa);
-      sb -= Math.round(sb);
-      sc -= Math.round(sc);
-      return [
-        sa * a[0] + sb * b[0] + sc * c[0],
-        sa * a[1] + sb * b[1] + sc * c[1],
-        sa * a[2] + sb * b[2] + sc * c[2],
-      ];
-    },
+    cell, reciprocal, volume: Math.abs(volume),
+    half: 0.5 / Math.max(...reciprocal.map((v) => Math.hypot(...v))),
+    image: (from, to) => cart(fractions([to[0] - from[0], to[1] - from[1], to[2] - from[2]]).map((u) => u - Math.round(u))),
   };
 }
 
@@ -109,59 +67,29 @@ function findWaterTriplets(elements, frame0, pbc) {
   if (!elements || elements.length < 24 || elements.length % 3 !== 0 || !frame0 || frame0.length !== elements.length)
     return null;
   const M = elements.length / 3;
-  const maxCov2 = 1.35 * 1.35;
-  let consecutive = true;
-  for (let m = 0; m < M; m++) {
-    const o = 3 * m, h1 = o + 1, h2 = o + 2;
-    if (elements[o] !== 'O' || elements[h1] !== 'H' || elements[h2] !== 'H') {
-      consecutive = false;
-      break;
-    }
-    const pO = frame0[o], p1 = frame0[h1], p2 = frame0[h2];
-    const d1 = pbc.mic(p1[0] - pO[0], p1[1] - pO[1], p1[2] - pO[2]);
-    const d2 = pbc.mic(p2[0] - pO[0], p2[1] - pO[1], p2[2] - pO[2]);
-    if (d1[0] ** 2 + d1[1] ** 2 + d1[2] ** 2 > maxCov2 || d2[0] ** 2 + d2[1] ** 2 + d2[2] ** 2 > maxCov2) {
-      consecutive = false;
-      break;
-    }
-  }
-  if (consecutive) {
-    const out = new Int32Array(3 * M);
-    for (let i = 0; i < 3 * M; i++) out[i] = i;
-    return out;
-  }
-  const oxygens = [], hydrogens = [];
-  for (let i = 0; i < elements.length; i++) {
-    if (elements[i] === 'O') oxygens.push(i);
-    else if (elements[i] === 'H') hydrogens.push(i);
-    else return null;
-  }
+  const bond2 = (o, h) => pbc.image(frame0[o], frame0[h]).reduce((sum, v) => sum + v * v, 0), max2 = 1.35 ** 2;
+  const inOrder = Int32Array.from(elements, (_, i) => i);
+  if (inOrder.every((i) => (i % 3 ? elements[i] === 'H' && bond2(i - (i % 3), i) <= max2 : elements[i] === 'O'))) return inOrder;
+  const oxygens = inOrder.filter((i) => elements[i] === 'O'), hydrogens = inOrder.filter((i) => elements[i] === 'H');
   if (oxygens.length !== M || hydrogens.length !== 2 * M) return null;
-  const used = new Uint8Array(elements.length);
-  const out = new Int32Array(3 * M);
-  for (let m = 0; m < M; m++) {
-    const o = oxygens[m], pO = frame0[o];
-    let b1 = -1, b2 = -1, r1 = maxCov2, r2 = maxCov2;
-    for (let k = 0; k < hydrogens.length; k++) {
-      const h = hydrogens[k];
-      const pH = frame0[h];
-      const d = pbc.mic(pH[0] - pO[0], pH[1] - pO[1], pH[2] - pO[2]);
-      const d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-      if (d2 < r1) { b2 = b1; r2 = r1; b1 = h; r1 = d2; }
-      else if (d2 < r2) { b2 = h; r2 = d2; }
+  // else each oxygen's two nearest hydrogens
+  const used = new Set(), out = [];
+  for (const o of oxygens) {
+    let near = [-1, -1], r = [max2, max2];
+    for (const h of hydrogens) {
+      const d2 = bond2(o, h);
+      if (d2 < r[0]) { near = [h, near[0]]; r = [d2, r[0]]; }
+      else if (d2 < r[1]) { near[1] = h; r[1] = d2; }
     }
-    if (b1 < 0 || b2 < 0 || used[b1] || used[b2]) return null;
-    used[b1] = 1;
-    used[b2] = 1;
-    out[3 * m] = o;
-    out[3 * m + 1] = b1;
-    out[3 * m + 2] = b2;
+    if (near.some((h) => h < 0 || used.has(h))) return null;
+    near.forEach((h) => used.add(h));
+    out.push(o, ...near);
   }
-  return out;
+  return Int32Array.from(out);
 }
 
-function smoothRdf(r, gRaw, sigma, coreCutoff) {
-  const n = r.length, dr = r[1] - r[0];
+function smoothRdf(r, gRaw, coreCutoff) {
+  const sigma = 0.05, n = r.length, dr = r[1] - r[0];
   const half = Math.max(1, Math.round((3.5 * sigma) / dr));
   const weights = new Float64Array(2 * half + 1);
   for (let k = -half; k <= half; k++) weights[k + half] = Math.exp(-0.5 * ((k * dr) / sigma) ** 2);
@@ -224,6 +152,18 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
 
   const tauPs = [0];
   const msdA2 = [0];
+  // sum over molecules of the squared displacement between production frames f0 and f1
+  const squared = (f0, f1) => {
+    const a = (fStart + f0) * M * 3, b = (fStart + f1) * M * 3;
+    let sum = 0;
+    for (let k = 0; k < 3 * M; k += 3) {
+      const dx = comUnwrapped[b + k] - comUnwrapped[a + k];
+      const dy = comUnwrapped[b + k + 1] - comUnwrapped[a + k + 1];
+      const dz = comUnwrapped[b + k + 2] - comUnwrapped[a + k + 2];
+      sum += dx * dx + dy * dy + dz * dz;
+    }
+    return sum;
+  };
 
   if (uniform) {
     const dtPs = dt0 / 1000;
@@ -241,16 +181,7 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
     for (const l of lagList) {
       const origins = Fp - l;
       let acc = 0;
-      for (let f = 0; f < origins; f++) {
-        const baseA = (fStart + f) * M * 3, baseB = (fStart + f + l) * M * 3;
-        for (let m = 0; m < M; m++) {
-          const oA = baseA + 3 * m, oB = baseB + 3 * m;
-          const dx = comUnwrapped[oB] - comUnwrapped[oA];
-          const dy = comUnwrapped[oB + 1] - comUnwrapped[oA + 1];
-          const dz = comUnwrapped[oB + 2] - comUnwrapped[oA + 2];
-          acc += dx * dx + dy * dy + dz * dz;
-        }
-      }
+      for (let f = 0; f < origins; f++) acc += squared(f, f + l);
       tauPs.push(round(l * dtPs, 5));
       msdA2.push(round(acc / (origins * M), 5));
     }
@@ -263,17 +194,8 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
         const dtPs = (tSlice[f1] - tSlice[f0]) / 1000;
         if (dtPs > maxLagPs * 1.001) break;
         const b = Math.min(nBins - 1, Math.max(0, Math.floor((dtPs - 1e-9) / bw)));
-        let acc = 0;
-        const baseA = (fStart + f0) * M * 3, baseB = (fStart + f1) * M * 3;
-        for (let m = 0; m < M; m++) {
-          const oA = baseA + 3 * m, oB = baseB + 3 * m;
-          const dx = comUnwrapped[oB] - comUnwrapped[oA];
-          const dy = comUnwrapped[oB + 1] - comUnwrapped[oA + 1];
-          const dz = comUnwrapped[oB + 2] - comUnwrapped[oA + 2];
-          acc += dx * dx + dy * dy + dz * dz;
-        }
         tauSum[b] += dtPs;
-        msdSum[b] += acc / M;
+        msdSum[b] += squared(f0, f1) / M;
         cnt[b]++;
       }
     }
@@ -361,11 +283,23 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
   };
 }
 
+// A frame's pairs of sites of different molecules, by distance. (Within analyzeWater this loop is several
+// times slower in Safari.)
+function countPairs(sites, cell, rMax2, invDr, { rawOO, rawOH, rawHH }) {
+  const [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = cell;
+  for (let p = 0; p < sites.length; p += 3) for (let q = 9 * (Math.floor(p / 9) + 1); q < sites.length; q += 3) {
+    let u = sites[q] - sites[p], v = sites[q + 1] - sites[p + 1], w = sites[q + 2] - sites[p + 2];
+    u -= Math.round(u); v -= Math.round(v); w -= Math.round(w);
+    const dx = u * ax + v * bx + w * cx, dy = u * ay + v * by + w * cy, dz = u * az + v * bz + w * cz;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < rMax2) (p % 9 ? (q % 9 ? rawHH : rawOH) : (q % 9 ? rawOH : rawOO))[(Math.sqrt(d2) * invDr) | 0]++;
+  }
+}
+
 export function analyzeWater(structure, frames, { times_fs, cells, temperature_K = 300 } = {}) {
   const F = frames?.length ?? 0;
   if (!F) return null;
-  const baseCell = cells?.[0] ?? structure?.cell;
-  const pbc0 = makeCellPbc(baseCell);
+  const pbc0 = periodic(cells?.[0] ?? structure?.cell);
   if (!pbc0) return null;
   const triplets = findWaterTriplets(structure?.elements, frames[0], pbc0);
   if (!triplets) return null;
@@ -375,174 +309,52 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
   // Discard initial 25% equilibration window on all multi-frame MD trajectories (F >= 8)
   const prodStart = F >= 8 ? Math.max(1, Math.floor(0.25 * F)) : 0;
 
-  // Choose up to 200 evenly spaced production frames for RDFs and tetrahedral order distribution
-  const maxSample = 200;
-  const sampleSet = new Set();
-  const Fprod = F - prodStart;
-  if (Fprod <= maxSample) {
-    for (let f = prodStart; f < F; f++) sampleSet.add(f);
-  } else {
-    for (let k = 0; k < maxSample; k++) {
-      sampleSet.add(prodStart + Math.round((k * (Fprod - 1)) / (maxSample - 1)));
-    }
-  }
+  // up to 200 evenly spaced production frames for the RDFs
+  const production = F - prodStart, picked = Math.min(200, production);
+  const sampled = new Set(Array.from({ length: picked }, (_, k) =>
+    prodStart + (picked < production ? Math.round((k * (production - 1)) / (picked - 1)) : k)));
 
-  let minHalf = pbc0.rHalf;
-  if (Array.isArray(cells) && cells.length === F) {
-    for (const c of cells) {
-      const p = makeCellPbc(c);
-      if (p && p.rHalf < minHalf) minHalf = p.rHalf;
-    }
-  }
+  const boxes = frames.map((_, f) => (cells?.[f] && periodic(cells[f])) || pbc0);
   const dr = 0.05;
+  const minHalf = Math.min(...(cells?.length === F ? boxes : [pbc0]).map((b) => b.half));
   const rMax = Math.max(4.0, Math.min(8.0, Math.floor(minHalf * 20) / 20));
   const nBins = Math.round(rMax / dr);
   const invDr = 1 / dr;
   const rMax2 = (nBins * dr) ** 2;
-  const rawOO = new Float64Array(nBins);
-  const rawOH = new Float64Array(nBins);
-  const rawHH = new Float64Array(nBins);
+  const rawOO = new Float64Array(nBins), rawOH = new Float64Array(nBins), rawHH = new Float64Array(nBins);
 
-  const densitySeries = new Array(F);
-
-  const comPrev = new Float64Array(3 * M);
+  const densitySeries = boxes.map((b) => round((M * MASS_H2O * AMU_A3_TO_G_CM3) / b.volume, 5));
   const comUnwrapped = new Float64Array(F * M * 3);
-
-  const oxW = new Float64Array(M), oyW = new Float64Array(M), ozW = new Float64Array(M);
-  const h1xW = new Float64Array(M), h1yW = new Float64Array(M), h1zW = new Float64Array(M);
-  const h2xW = new Float64Array(M), h2yW = new Float64Array(M), h2zW = new Float64Array(M);
-
-  let volSumRdf = 0, nRdf = 0;
+  let before = [];
+  const sites = new Float64Array(9 * M); // O, H, H of each molecule, in fractions of the cell
+  let volSumRdf = 0;
 
   for (let f = 0; f < F; f++) {
-    const frame = frames[f];
-    const pbc = cells?.[f] ? (makeCellPbc(cells[f]) ?? pbc0) : pbc0;
-    densitySeries[f] = round((M * MASS_H2O * AMU_A3_TO_G_CM3) / pbc.volume, 5);
-    const isSample = sampleSet.has(f);
-    if (isSample) {
-      volSumRdf += pbc.volume;
-      nRdf++;
-    }
-
-    let comMeanX = 0, comMeanY = 0, comMeanZ = 0;
-    const fBase = f * M * 3;
-
+    const frame = frames[f], pbc = boxes[f], base = f * M * 3;
+    const centers = [], drift = [0, 0, 0];
     for (let m = 0; m < M; m++) {
-      const iO = triplets[3 * m], iH1 = triplets[3 * m + 1], iH2 = triplets[3 * m + 2];
-      const pO = frame[iO], pH1 = frame[iH1], pH2 = frame[iH2];
-      const d1 = pbc.mic(pH1[0] - pO[0], pH1[1] - pO[1], pH1[2] - pO[2]);
-      const d2 = pbc.mic(pH2[0] - pO[0], pH2[1] - pO[1], pH2[2] - pO[2]);
-
-      const cx = pO[0] + H_COM_WEIGHT * (d1[0] + d2[0]);
-      const cy = pO[1] + H_COM_WEIGHT * (d1[1] + d2[1]);
-      const cz = pO[2] + H_COM_WEIGHT * (d1[2] + d2[2]);
-
-      if (f === 0) {
-        comPrev[3 * m] = cx; comPrev[3 * m + 1] = cy; comPrev[3 * m + 2] = cz;
-        comUnwrapped[fBase + 3 * m] = cx;
-        comUnwrapped[fBase + 3 * m + 1] = cy;
-        comUnwrapped[fBase + 3 * m + 2] = cz;
-      } else {
-        const step = pbc.mic(cx - comPrev[3 * m], cy - comPrev[3 * m + 1], cz - comPrev[3 * m + 2]);
-        const prevBase = (f - 1) * M * 3;
-        comUnwrapped[fBase + 3 * m] = comUnwrapped[prevBase + 3 * m] + step[0];
-        comUnwrapped[fBase + 3 * m + 1] = comUnwrapped[prevBase + 3 * m + 1] + step[1];
-        comUnwrapped[fBase + 3 * m + 2] = comUnwrapped[prevBase + 3 * m + 2] + step[2];
-        comPrev[3 * m] = cx; comPrev[3 * m + 1] = cy; comPrev[3 * m + 2] = cz;
+      const O = frame[triplets[3 * m]];
+      const d1 = pbc.image(O, frame[triplets[3 * m + 1]]), d2 = pbc.image(O, frame[triplets[3 * m + 2]]);
+      const center = O.map((v, k) => v + H_COM_WEIGHT * (d1[k] + d2[k]));
+      const step = f ? pbc.image(before[m], center) : center;
+      for (let k = 0; k < 3; k++) {
+        const at = base + 3 * m + k;
+        comUnwrapped[at] = step[k] + (f ? comUnwrapped[at - 3 * M] : 0);
+        drift[k] += comUnwrapped[at] / M;
       }
-      comMeanX += comUnwrapped[fBase + 3 * m];
-      comMeanY += comUnwrapped[fBase + 3 * m + 1];
-      comMeanZ += comUnwrapped[fBase + 3 * m + 2];
-
-      if (isSample) {
-        if (pbc.ortho) {
-          const { Lx, Ly, Lz, iLx, iLy, iLz } = pbc;
-          oxW[m] = pO[0] - Lx * Math.floor(pO[0] * iLx);
-          oyW[m] = pO[1] - Ly * Math.floor(pO[1] * iLy);
-          ozW[m] = pO[2] - Lz * Math.floor(pO[2] * iLz);
-          const x1 = pO[0] + d1[0], y1 = pO[1] + d1[1], z1 = pO[2] + d1[2];
-          const x2 = pO[0] + d2[0], y2 = pO[1] + d2[1], z2 = pO[2] + d2[2];
-          h1xW[m] = x1 - Lx * Math.floor(x1 * iLx);
-          h1yW[m] = y1 - Ly * Math.floor(y1 * iLy);
-          h1zW[m] = z1 - Lz * Math.floor(z1 * iLz);
-          h2xW[m] = x2 - Lx * Math.floor(x2 * iLx);
-          h2yW[m] = y2 - Ly * Math.floor(y2 * iLy);
-          h2zW[m] = z2 - Lz * Math.floor(z2 * iLz);
-        } else {
-          oxW[m] = pO[0]; oyW[m] = pO[1]; ozW[m] = pO[2];
-          h1xW[m] = pO[0] + d1[0]; h1yW[m] = pO[1] + d1[1]; h1zW[m] = pO[2] + d1[2];
-          h2xW[m] = pO[0] + d2[0]; h2yW[m] = pO[1] + d2[1]; h2zW[m] = pO[2] + d2[2];
-        }
-      }
+      centers.push(center);
+      if (sampled.has(f)) [O, O.map((v, k) => v + d1[k]), O.map((v, k) => v + d2[k])].forEach((p, a) =>
+        pbc.reciprocal.forEach((r, k) => { sites[9 * m + 3 * a + k] = p[0] * r[0] + p[1] * r[1] + p[2] * r[2]; }));
     }
+    before = centers;
+    // displacements are about the box's centre of mass
+    for (let at = 0; at < 3 * M; at++) comUnwrapped[base + at] -= drift[at % 3];
+    if (!sampled.has(f)) continue;
 
-    // Remove instantaneous net box COM drift on every frame f >= 0
-    const driftX = comMeanX / M, driftY = comMeanY / M, driftZ = comMeanZ / M;
-    for (let m = 0; m < M; m++) {
-      comUnwrapped[fBase + 3 * m] -= driftX;
-      comUnwrapped[fBase + 3 * m + 1] -= driftY;
-      comUnwrapped[fBase + 3 * m + 2] -= driftZ;
-    }
-
-    if (!isSample) continue;
-
-    if (pbc.ortho) {
-      const { Lx, Ly, Lz, hLx, hLy, hLz } = pbc;
-      const binPair = (ax, ay, az, bx, by, bz, hist) => {
-        let dx = bx - ax, dy = by - ay, dz = bz - az;
-        if (dx > hLx) dx -= Lx; else if (dx < -hLx) dx += Lx;
-        if (dy > hLy) dy -= Ly; else if (dy < -hLy) dy += Ly;
-        if (dz > hLz) dz -= Lz; else if (dz < -hLz) dz += Lz;
-        const d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 < rMax2) hist[(Math.sqrt(d2) * invDr) | 0]++;
-      };
-
-      for (let i = 0; i < M; i++) {
-        const oxi = oxW[i], oyi = oyW[i], ozi = ozW[i];
-        for (let j = i + 1; j < M; j++) {
-          let dx = oxW[j] - oxi, dy = oyW[j] - oyi, dz = ozW[j] - ozi;
-          if (dx > hLx) dx -= Lx; else if (dx < -hLx) dx += Lx;
-          if (dy > hLy) dy -= Ly; else if (dy < -hLy) dy += Ly;
-          if (dz > hLz) dz -= Lz; else if (dz < -hLz) dz += Lz;
-          const d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 >= 1e-8 && d2 < rMax2) rawOO[(Math.sqrt(d2) * invDr) | 0]++;
-
-          binPair(oxi, oyi, ozi, h1xW[j], h1yW[j], h1zW[j], rawOH);
-          binPair(oxi, oyi, ozi, h2xW[j], h2yW[j], h2zW[j], rawOH);
-          binPair(oxW[j], oyW[j], ozW[j], h1xW[i], h1yW[i], h1zW[i], rawOH);
-          binPair(oxW[j], oyW[j], ozW[j], h2xW[i], h2yW[i], h2zW[i], rawOH);
-
-          binPair(h1xW[i], h1yW[i], h1zW[i], h1xW[j], h1yW[j], h1zW[j], rawHH);
-          binPair(h1xW[i], h1yW[i], h1zW[i], h2xW[j], h2yW[j], h2zW[j], rawHH);
-          binPair(h2xW[i], h2yW[i], h2zW[i], h1xW[j], h1yW[j], h1zW[j], rawHH);
-          binPair(h2xW[i], h2yW[i], h2zW[i], h2xW[j], h2yW[j], h2zW[j], rawHH);
-        }
-      }
-    } else {
-      const binPairGen = (ax, ay, az, bx, by, bz, hist) => {
-        const [dx, dy, dz] = pbc.mic(bx - ax, by - ay, bz - az);
-        const d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 < rMax2) hist[(Math.sqrt(d2) * invDr) | 0]++;
-      };
-      for (let i = 0; i < M; i++) {
-        for (let j = i + 1; j < M; j++) {
-          const [dx, dy, dz] = pbc.mic(oxW[j] - oxW[i], oyW[j] - oyW[i], ozW[j] - ozW[i]);
-          const d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 >= 1e-8 && d2 < rMax2) rawOO[(Math.sqrt(d2) * invDr) | 0]++;
-
-          binPairGen(oxW[i], oyW[i], ozW[i], h1xW[j], h1yW[j], h1zW[j], rawOH);
-          binPairGen(oxW[i], oyW[i], ozW[i], h2xW[j], h2yW[j], h2zW[j], rawOH);
-          binPairGen(oxW[j], oyW[j], ozW[j], h1xW[i], h1yW[i], h1zW[i], rawOH);
-          binPairGen(oxW[j], oyW[j], ozW[j], h2xW[i], h2yW[i], h2zW[i], rawOH);
-
-          binPairGen(h1xW[i], h1yW[i], h1zW[i], h1xW[j], h1yW[j], h1zW[j], rawHH);
-          binPairGen(h1xW[i], h1yW[i], h1zW[i], h2xW[j], h2yW[j], h2zW[j], rawHH);
-          binPairGen(h2xW[i], h2yW[i], h2zW[i], h1xW[j], h1yW[j], h1zW[j], rawHH);
-          binPairGen(h2xW[i], h2yW[i], h2zW[i], h2xW[j], h2yW[j], h2zW[j], rawHH);
-        }
-      }
-    }
+    volSumRdf += pbc.volume;
+    countPairs(sites, pbc.cell, rMax2, invDr, { rawOO, rawOH, rawHH });
   }
+  const nRdf = sampled.size;
 
   // Normalize RDFs
   const meanVolRdf = volSumRdf / Math.max(1, nRdf);
@@ -561,11 +373,8 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
     gHHRaw[b] = rawHH[b] / (nRdf * pairsInter * volFrac);
   }
 
-  const enoughStats = nRdf * M >= 3000;
-  const sigma = enoughStats ? 0 : 0.05;
-  const gOO = enoughStats ? Array.from(gOORaw, (v) => round(v, 4)) : smoothRdf(rGrid, gOORaw, sigma, 2.2);
-  const gOH = enoughStats ? Array.from(gOHRaw, (v) => round(v, 4)) : smoothRdf(rGrid, gOHRaw, sigma, 1.3);
-  const gHH = enoughStats ? Array.from(gHHRaw, (v) => round(v, 4)) : smoothRdf(rGrid, gHHRaw, sigma, 1.55);
+  const shown = (raw, core) => (nRdf * M >= 3000 ? Array.from(raw, (v) => round(v, 4)) : smoothRdf(rGrid, raw, core));
+  const gOO = shown(gOORaw, 2.2), gOH = shown(gOHRaw, 1.3), gHH = shown(gHHRaw, 1.55);
 
   const ooPeak = findExtrema(rGrid, gOO, 2.45, 3.15, 'max') ?? { r: 2.8, g: 0 };
   const ooMin = findExtrema(rGrid, gOO, Math.max(3.15, ooPeak.r + 0.25), 3.85, 'min') ?? { r: 3.36, g: 0 };
@@ -636,41 +445,13 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
   };
 }
 
-// Atom order in the bundled Ac-(Ala)15-NHMe XYZ. Each Ala contributes ten
-// atoms. The incomplete caps do not participate in the DSSP topology.
+// The bundled Ac-(Ala)15-NHMe: each Ala is ten atoms, N first; the caps have no DSSP class.
 async function ala15Dssp(frames) {
-  const { default: load } = await import('./vendor/mdtraj/dssp.mjs');
-  const runtime = await load();
-  const residues = 15;
-  const atoms = residues * 4;
-  const nco = runtime._malloc(residues * 3 * 4);
-  const ca = runtime._malloc(residues * 4);
-  const zeros = runtime._malloc(residues * 4);
-  const xyz = runtime._malloc(atoms * 3 * 4);
-  const output = runtime._malloc(residues);
-  const indices = [];
-  for (let i = 0; i < residues; i++) {
-    const n = 6 + i * 10;
-    indices.push(n, n + 2, n + 8, n + 9);
-    runtime.HEAP32.set([4 * i, 4 * i + 2, 4 * i + 3], nco / 4 + 3 * i);
-    runtime.HEAP32[ca / 4 + i] = 4 * i + 1;
-  }
-  runtime.HEAP32.fill(0, zeros / 4, zeros / 4 + residues);
-  const fractions = Object.fromEntries(Array.from('HGTCBEIS', (code) => [code, []]));
-  for (const frame of frames) {
-    indices.forEach((atom, i) => {
-      for (let k = 0; k < 3; k++) runtime.HEAPF32[xyz / 4 + 3 * i + k] = frame[atom][k] * 0.1;
-    });
-    runtime._dssp(xyz, nco, ca, zeros, zeros, 1, atoms, residues, output);
-    const codes = String.fromCharCode(
-      ...runtime.HEAPU8.subarray(output, output + residues),
-    ).replaceAll(' ', 'C');
-    for (const [code, values] of Object.entries(fractions)) {
-      values.push(Array.from(codes).filter((value) => value === code).length / residues);
-    }
-  }
-  for (const ptr of [nco, ca, zeros, xyz, output]) runtime._free(ptr);
-  return { method: 'DSSP (MDTraj)', residue_count: residues, fractions };
+  await loadDssp();
+  const residues = Array.from({ length: 15 }, (_, i) => ({ n: 6 + 10 * i, ca: 8 + 10 * i, c: 14 + 10 * i, o: 15 + 10 * i }));
+  const codes = frames.map((frame) => assignSecondary({ chains: [{ residues }] }, frame));
+  const fractions = Object.fromEntries(Array.from('HGTCBEIS', (code) => [code, codes.map((row) => (row.split(code).length - 1) / 15)]));
+  return { method: 'DSSP (MDTraj)', residue_count: 15, fractions };
 }
 
 export async function analyzeFrames(structure, frames, options = {}) {

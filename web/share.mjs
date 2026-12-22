@@ -48,51 +48,20 @@ export function packTrajectoryPayload(payload, decimals = 3) {
   delete result.frames;
   delete result.velocities;
   const F = frames.length, N = F ? frames[0].length : 0;
-  let maxAbs = 0;
-  const deltas = [new Int32Array(F * N), new Int32Array(F * N), new Int32Array(F * N)];
+  const total = 3 * F * N, deltas = new Int32Array(total);
+  let maxAbs = 0, k = 0;
   for (let axis = 0; axis < 3; axis++) {
     const prev = new Int32Array(N);
-    const dst = deltas[axis];
-    for (let f = 0; f < F; f++) {
-      const frame = frames[f];
-      const base = f * N;
-      for (let i = 0; i < N; i++) {
-        const cur = Math.round(frame[i][axis] * scale);
-        const d = cur - prev[i];
-        prev[i] = cur;
-        dst[base + i] = d;
-        const ad = Math.abs(d);
-        if (ad > maxAbs) maxAbs = ad;
-      }
+    for (const frame of frames) for (let i = 0; i < N; i++, k++) {
+      const cur = Math.round(frame[i][axis] * scale);
+      deltas[k] = cur - prev[i];
+      prev[i] = cur;
+      maxAbs = Math.max(maxAbs, Math.abs(deltas[k]));
     }
   }
-  const wide = maxAbs >= 32767;
-  const total = 3 * F * N;
-  const planeBytes = new Uint8Array(total * (wide ? 4 : 2));
-  if (!wide) {
-    let k = 0;
-    for (let axis = 0; axis < 3; axis++) {
-      const src = deltas[axis];
-      for (let idx = 0; idx < src.length; idx++, k++) {
-        const u = src[idx] & 0xffff;
-        planeBytes[k] = u & 0xff;
-        planeBytes[total + k] = (u >>> 8) & 0xff;
-      }
-    }
-  } else {
-    let k = 0;
-    for (let axis = 0; axis < 3; axis++) {
-      const src = deltas[axis];
-      for (let idx = 0; idx < src.length; idx++, k++) {
-        const u = src[idx] >>> 0;
-        planeBytes[k] = u & 0xff;
-        planeBytes[total + k] = (u >>> 8) & 0xff;
-        planeBytes[2 * total + k] = (u >>> 16) & 0xff;
-        planeBytes[3 * total + k] = (u >>> 24) & 0xff;
-      }
-    }
-  }
-  result.frames_encoding = { decimals, frames: F, atoms: N, bytes_per_val: wide ? 4 : 2 };
+  const bytes = maxAbs >= 32767 ? 4 : 2, planeBytes = new Uint8Array(total * bytes);
+  for (let b = 0; b < bytes; b++) for (k = 0; k < total; k++) planeBytes[b * total + k] = deltas[k] >>> (8 * b);
+  result.frames_encoding = { decimals, frames: F, atoms: N, bytes_per_val: bytes };
   const jsonBytes = new TextEncoder().encode(JSON.stringify({ ...payload, result }));
   const out = new Uint8Array(4 + jsonBytes.length + planeBytes.length);
   new DataView(out.buffer).setUint32(0, jsonBytes.length, true);
@@ -119,13 +88,9 @@ export function unpackTrajectoryPayload(raw) {
     for (let f = 0; f < F; f++) {
       const frame = frames[f];
       for (let i = 0; i < N; i++, k++) {
-        let d;
-        if (bpv === 4) {
-          d = (data[k] | (data[total + k] << 8) | (data[2 * total + k] << 16) | (data[3 * total + k] << 24)) | 0;
-        } else {
-          const u = data[k] | (data[total + k] << 8);
-          d = (u << 16) >> 16;
-        }
+        let d = 0;
+        for (let b = 0; b < bpv; b++) d |= data[b * total + k] << (8 * b);
+        if (bpv === 2) d = (d << 16) >> 16;
         acc[i] += d;
         frame[i][axis] = acc[i] * inv;
       }
@@ -273,9 +238,7 @@ export async function encodeShareUrl({ entry, view, note = '', dsspCodes = null,
       dsspCodes: codes,
       result,
     };
-    const packed = packTrajectoryPayload(doc, 3);
-    const gz = await gzipBytes(packed);
-    encoded = toBase64Url(gz);
+    encoded = toBase64Url(await gzipBytes(packTrajectoryPayload(doc, 3)));
     if (encoded.length <= 28000 || cap <= 8) break;
     cap = Math.max(8, Math.floor(cap * 0.55));
     subsampled = true;
@@ -287,9 +250,7 @@ export async function encodeShareUrl({ entry, view, note = '', dsspCodes = null,
 export async function decodeShareHash(hash = location.hash) {
   const m = /^#share=([A-Za-z0-9_-]+)$/.exec(hash || '');
   if (!m) return null;
-  const gz = fromBase64Url(m[1]);
-  const raw = await gunzipBytes(gz);
-  return unpackTrajectoryPayload(raw);
+  return unpackTrajectoryPayload(await gunzipBytes(fromBase64Url(m[1])));
 }
 
 // Strip ES module import/export wrappers so fetched live modules can execute inside isolated IIFE closures
@@ -308,14 +269,9 @@ function stripModuleSyntax(source, neutralizeDssp = false) {
 let moduleBundlePromise = null;
 function loadViewerBundleSources() {
   return (moduleBundlePromise ??= Promise.all([
-    fetch(new URL('./cell.mjs', import.meta.url)).then(r => r.text()),
-    fetch(new URL('./secondary.mjs', import.meta.url)).then(r => r.text()),
-    fetch(new URL('./renderer.mjs', import.meta.url)).then(r => r.text()),
-    fetch(new URL('./alignment.mjs', import.meta.url)).then(r => r.text()),
-    fetch(new URL('./analysis.mjs', import.meta.url)).then(r => r.text()),
-    fetch(new URL('./glyphs.mjs', import.meta.url)).then(r => r.text()),
-    fetch(new URL('./analysis.css', import.meta.url)).then(r => r.text()),
-  ]).then(([cellSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
+    './cell.mjs', './secondary.mjs', './renderer.mjs', './alignment.mjs',
+    './analysis.mjs', './glyphs.mjs', './analysis.css',
+  ].map(path => fetch(new URL(path, import.meta.url)).then(r => r.text()))).then(([cellSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
     js: [
       `const __cell = (() => {\n${stripModuleSyntax(cellSrc)}\nreturn { lattice, cellGeometry };\n})();`,
       `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary };\n})();`,
@@ -361,8 +317,7 @@ export async function buildInteractiveReportHtml({
     openUrl: shareLinkInfo.url || workbenchUrl,
     result: cleanResult,
   };
-  const packed = packTrajectoryPayload(payloadDoc, 3);
-  const gz = await gzipBytes(packed);
+  const gz = await gzipBytes(packTrajectoryPayload(payloadDoc, 3));
   const safeJs = js.replace(/<\/script/gi, '<\\/script');
   const safeCss = anaCss.replace(/<\/style/gi, '<\\/style');
 
@@ -510,46 +465,9 @@ const byId = id => document.getElementById(id);
 const prettyFormula = t => String(t || '').replace(/\\d/g, n => '₀₁₂₃₄₅₆₇₈₉'[n]);
 const atomNames = {C:'Carbon',H:'Hydrogen',O:'Oxygen',N:'Nitrogen',F:'Fluorine',S:'Sulfur',P:'Phosphorus',Cl:'Chlorine',Na:'Sodium'};
 
-async function decodePayload() {
-  const b64 = byId('so3lr-payload').textContent.trim();
-  const bin = atob(b64);
-  const gz = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i);
-  let raw = gz;
-  if (gz[0] === 0x1f && gz[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
-    const s = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
-    raw = new Uint8Array(await new Response(s).arrayBuffer());
-  }
-  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const jsonLen = dv.getUint32(0, true);
-  const doc = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + jsonLen)));
-  const enc = doc.result?.frames_encoding;
-  if (enc) {
-    delete doc.result.frames_encoding;
-    const { decimals, frames: F, atoms: N, bytes_per_val: bpv = 2 } = enc;
-    const inv = 1 / 10 ** decimals, total = 3 * F * N, data = raw.subarray(4 + jsonLen);
-    const frames = Array.from({ length: F }, () => Array.from({ length: N }, () => [0, 0, 0]));
-    let k = 0;
-    for (let axis = 0; axis < 3; axis++) {
-      const acc = new Int32Array(N);
-      for (let f = 0; f < F; f++) {
-        const frame = frames[f];
-        for (let i = 0; i < N; i++, k++) {
-          let d;
-          if (bpv === 4) d = (data[k] | (data[total + k] << 8) | (data[2 * total + k] << 16) | (data[3 * total + k] << 24)) | 0;
-          else { const u = data[k] | (data[total + k] << 8); d = (u << 16) >> 16; }
-          acc[i] += d;
-          frame[i][axis] = acc[i] * inv;
-        }
-      }
-    }
-    doc.result.frames = frames;
-  }
-  return doc;
-}
-
-const doc = await decodePayload();
-if (!doc.structure.coordinates && doc.result?.frames?.length) doc.structure.coordinates = doc.result.frames[0];
+// the decoder of share.mjs
+${[fromBase64, gunzipBytes, unpackTrajectoryPayload].join('\n')}
+const doc = unpackTrajectoryPayload(await gunzipBytes(fromBase64(byId('so3lr-payload').textContent.trim())));
 const { structure: s, result: r, config: c = {}, view = {}, dsspCodes = null } = doc;
 if (typeof doc.openUrl === 'string' && (doc.openUrl.startsWith('https://') || doc.openUrl.startsWith('http://'))) byId('open-workbench').href = doc.openUrl;
 if (doc.note) { byId('note-box').hidden = false; byId('note-text').textContent = doc.note; }
@@ -595,6 +513,20 @@ else mode.value = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : (s.el
 const vColor = ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto'}[view.color] ?? view.color);
 if (vColor && [...colorMode.options].some(o => o.value === vColor && !o.disabled)) colorMode.value = vColor;
 
+// a legend entry: a swatch (a colour, or a class for the rainbow), its text and a count
+function legendItem(text, {color, className = '', count} = {}) {
+  const item = document.createElement('span');
+  if (color || className) {
+    const swatch = document.createElement('i');
+    swatch.className = className;
+    if (color) swatch.style.background = color;
+    item.append(swatch);
+  }
+  item.append(text);
+  if (count !== undefined) { const b = document.createElement('b'); b.textContent = String(count); item.append(' ', b); }
+  return item;
+}
+
 const isPaper = () => paperOverride !== null ? paperOverride : !['3d','cartoon'].includes(mode.value);
 function renderSecondaryLegend(codes) {
   lastCodes = codes;
@@ -607,42 +539,16 @@ function renderSecondaryLegend(codes) {
   const pal = (cVal === 'auto' || cVal === 'so3lr') ? 'so3lr' : (['pymol','jmol'].includes(cVal) ? cVal : null);
   const items = [];
   if (pal === 'so3lr') {
-    for (const k of listed) {
-      const sp = document.createElement('span'), sw = document.createElement('i'), b = document.createElement('b');
-      sw.style.background = cartoonColor(k, 'so3lr');
-      b.textContent = String(counts[k] ?? 0);
-      sp.append(sw, document.createTextNode(secondaryClasses[k].name + ' '), b);
-      items.push(sp);
-    }
+    for (const k of listed) items.push(legendItem(secondaryClasses[k].name, {color: cartoonColor(k, pal), count: counts[k] ?? 0}));
   } else if (pal) {
-    const threeState = [['H', (counts.H ?? 0) + (counts.G ?? 0)], ...(counts.E > 0 ? [['E', counts.E]] : []), ['C', counts.C ?? 0]];
-    for (const [k, n] of threeState) {
-      const sp = document.createElement('span'), sw = document.createElement('i'), b = document.createElement('b');
-      sw.style.background = cartoonColor(k, pal);
-      b.textContent = String(n);
-      sp.append(sw, document.createTextNode(cartoonLabels[k] + ' '), b);
-      items.push(sp);
+    for (const [k, count] of [['H', (counts.H ?? 0) + (counts.G ?? 0)], ...(counts.E > 0 ? [['E', counts.E]] : []), ['C', counts.C ?? 0]]) {
+      items.push(legendItem(cartoonLabels[k], {color: cartoonColor(k, pal), count}));
     }
   } else {
     if (cVal === 'chain' && loaded.chains > 1) {
-      for (let cIdx = 0; cIdx < Math.min(loaded.chains, 6); cIdx++) {
-        const sp = document.createElement('span'), sw = document.createElement('i');
-        sw.style.background = chainColor(cIdx);
-        sp.append(sw, document.createTextNode('Chain ' + String.fromCharCode(65 + cIdx)));
-        items.push(sp);
-      }
-    } else if (cVal === 'rainbow') {
-      const sp = document.createElement('span'), sw = document.createElement('i');
-      sw.className = 'rainbow-bar';
-      sp.append(sw, document.createTextNode('N → C'));
-      items.push(sp);
-    }
-    for (const k of listed) {
-      const sp = document.createElement('span'), b = document.createElement('b');
-      b.textContent = String(counts[k] ?? 0);
-      sp.append(document.createTextNode(secondaryClasses[k].name + ' '), b);
-      items.push(sp);
-    }
+      for (let i = 0; i < Math.min(loaded.chains, 6); i++) items.push(legendItem('Chain ' + String.fromCharCode(65 + i), {color: chainColor(i)}));
+    } else if (cVal === 'rainbow') items.push(legendItem('N → C', {className: 'rainbow-bar'}));
+    for (const k of listed) items.push(legendItem(secondaryClasses[k].name, {count: counts[k] ?? 0}));
   }
   host.replaceChildren(...items);
   host.hidden = !items.length;
@@ -657,12 +563,7 @@ function applyStyle() {
   const isBackbone = (ribbonOnlyModes.has(mode.value) || (mode.value === 'tube' && loaded.residues >= MIN_CARTOON_RESIDUES)) && loaded.residues >= MIN_CARTOON_RESIDUES;
   const elHost = byId('elements');
   const shownSyms = [...new Set(s.elements)].sort().filter(sym => !isBackbone || loaded.otherElements?.has(sym));
-  elHost.replaceChildren(...shownSyms.map(sym => {
-    const sp = document.createElement('span'), sw = document.createElement('i');
-    sw.style.background = tint(sym);
-    sp.append(sw, document.createTextNode(sym));
-    return sp;
-  }));
+  elHost.replaceChildren(...shownSyms.map(sym => legendItem(sym, {color: tint(sym)})));
   elHost.hidden = !shownSyms.length;
   renderSecondaryLegend(lastCodes);
 }

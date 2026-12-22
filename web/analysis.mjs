@@ -86,34 +86,6 @@ function niceScale(min, max, { zero = false, divs = 3, minSpan = 1e-3 } = {}) {
   return { range: [low, ticks.at(-1)], ticks };
 }
 
-function logScale(minPos, maxPos) {
-  const loVal = Math.max(1e-6, minPos);
-  const hiVal = Math.max(loVal * 1.5, maxPos);
-  let eMin = Math.floor(Math.log10(loVal) + 1e-6);
-  let eMax = Math.ceil(Math.log10(hiVal) - 1e-6);
-  if (eMax <= eMin) eMax = eMin + 1;
-  const step = eMax - eMin > 5 ? 2 : 1;
-  if (step === 2 && (eMax - eMin) % 2 === 1) eMax += 1;
-  const ticks = [];
-  for (let e = eMin; e <= eMax; e += step) ticks.push(Number((10 ** e).toPrecision(6)));
-  const minor = [];
-  if (eMax - eMin <= 5) {
-    for (let e = eMin; e < eMax; e++) {
-      for (const m of [2, 5]) minor.push(Number((m * 10 ** e).toPrecision(6)));
-    }
-  }
-  return { range: [10 ** eMin, 10 ** eMax], ticks, minor };
-}
-
-function formatLogTick(v) {
-  if (v >= 1e4 || v < 1e-3) {
-    const e = Math.round(Math.log10(v));
-    const sup = String(e).replace('-', '⁻').replace(/\d/g, (d) => '⁰¹²³⁴⁵⁶⁷⁸⁹'[d]);
-    return '10' + sup;
-  }
-  return Number(v.toPrecision(4)).toString();
-}
-
 function sampleAt(xs, ys, x) {
   if (!xs?.length || !ys?.length || x < xs[0] - 1e-6 || x > xs.at(-1) + 1e-6) return null;
   if (xs.length === 2) {
@@ -121,6 +93,22 @@ function sampleAt(xs, ys, x) {
     return ys[0] + Math.max(0, Math.min(1, t)) * (ys[1] - ys[0]);
   }
   return ys[closest(xs, x)];
+}
+
+// A legend entry; with onToggle, a button that shows and hides what it names.
+function legendItem(label, {color,mark='pa-swatch',badge,title}, onToggle) {
+  const button=element(onToggle?'button':'span','pa-legend-item');
+  if(color)button.style.setProperty('--ss-color',color);
+  button.append(element('i',mark),label);
+  if(badge!==undefined)button.append(element('span','pa-value',badge));
+  if(!onToggle)return button;
+  button.type='button';button.setAttribute('aria-pressed','true');
+  if(title)button.title=title;
+  button.onclick=()=>{
+    const visible=button.getAttribute('aria-pressed')!=='true';
+    button.setAttribute('aria-pressed',String(visible));onToggle(visible);
+  };
+  return button;
 }
 
 function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,step=false,small=false}) {
@@ -216,30 +204,19 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
   return {move,render,dispose:()=>resize.disconnect()};
 }
 
-// Static/hoverable equilibrium curve & distribution chart (supports both linear and log10 axes + shaded fit bands).
+// A curve against a quantity other than time, read by hovering; with guides and a shaded fit window.
 function curveChart(host, {
-  xRange, xTicks, xMinorTicks = [], yRange, yTicks, yMinorTicks = [], xLabel, yLabel = '',
-  logX = false, logY = false, shadeX = null,
-  series, hGuides = [], vGuides = [], markers = [], small = false, onHover,
+  xRange, xTicks, yRange, yTicks, xLabel, yLabel = '', shadeX = null, series, hGuides = [], vGuides = [], onHover,
 }) {
   const [lo, hi] = xRange;
-  const logLoX = logX ? Math.log10(Math.max(1e-9, lo)) : 0;
-  const logHiX = logX ? Math.log10(Math.max(1e-8, hi)) : 1;
-  const logLoY = logY ? Math.log10(Math.max(1e-9, yRange[0])) : 0;
-  const logHiY = logY ? Math.log10(Math.max(1e-8, yRange[1])) : 1;
   const svg = vector('svg', { class: 'pa-chart pa-static-chart', 'aria-label': xLabel });
   host.append(svg);
   let width = 0, end = 0, hoverLine = null, hoverDots = [];
-  const height = small ? 166 : 204, top = 12, bottom = height - 38;
-  const fmtY = logY ? formatLogTick : (t) => Number(t.toPrecision(6)).toString();
-  const fmtX = logX ? formatLogTick : (t) => numeric(t, 2);
+  const height = 204, top = 12, bottom = height - 38;
+  const fmtY = (t) => Number(t.toPrecision(6)).toString();
   const start = Math.max(32, Math.max(...yTicks.map((t) => fmtY(t).length)) * 7.3 + 11);
-  const px = (v) => logX
-    ? start + ((Math.log10(Math.max(1e-12, v)) - logLoX) / (logHiX - logLoX || 1)) * (end - start)
-    : start + ((v - lo) / (hi - lo || 1)) * (end - start);
-  const py = (v) => logY
-    ? bottom - ((Math.log10(Math.max(1e-12, v)) - logLoY) / (logHiY - logLoY || 1)) * (bottom - top)
-    : bottom - ((v - yRange[0]) / (yRange[1] - yRange[0] || 1)) * (bottom - top);
+  const px = (v) => start + ((v - lo) / (hi - lo || 1)) * (end - start);
+  const py = (v) => bottom - ((v - yRange[0]) / (yRange[1] - yRange[0] || 1)) * (bottom - top);
 
   function render() {
     width = Math.max(160, Math.floor(host.clientWidth));
@@ -268,23 +245,6 @@ function curveChart(host, {
       }
     }
 
-    for (const mt of yMinorTicks) {
-      if (mt <= yRange[0] || mt >= yRange[1]) continue;
-      const y = py(mt);
-      svg.append(vector('line', { x1: start, y1: y, x2: end, y2: y, class: 'pa-grid-minor' }));
-    }
-    for (const mt of xMinorTicks) {
-      if (mt <= lo || mt >= hi) continue;
-      const x = px(mt);
-      svg.append(vector('line', { x1: x, y1: top, x2: x, y2: bottom, class: 'pa-grid-minor' }));
-    }
-    if (logX && xTicks?.length) {
-      for (const xt of xTicks) {
-        if (xt < lo - 1e-9 || xt > hi + 1e-9) continue;
-        const x = px(xt);
-        svg.append(vector('line', { x1: x, y1: top, x2: x, y2: bottom, class: 'pa-grid' }));
-      }
-    }
     for (const tick of yTicks) {
       const y = py(tick);
       svg.append(
@@ -302,20 +262,14 @@ function curveChart(host, {
       svg.append(line);
     }
     for (const g of vGuides) {
-      if (g.visible === false || g.x < lo || g.x > hi) continue;
+      if (g.x < lo || g.x > hi) continue;
       const x = px(g.x);
-      const hasTag = Boolean(g.tag && x > start + 24 && x < end - 24);
       const line = vector('line', {
-        x1: x, y1: hasTag ? top + 14 : top, x2: x, y2: bottom,
+        x1: x, y1: top, x2: x, y2: bottom,
         stroke: g.color ?? '#647082', 'stroke-width': 1.15, 'stroke-dasharray': g.dash ?? '4 3', opacity: 0.85,
       });
       if (g.label) line.append(vector('title', {}, g.label));
       svg.append(line);
-      if (hasTag) {
-        svg.append(vector('text', {
-          x, y: top + 9, 'text-anchor': 'middle', class: 'pa-guide-tag', fill: g.color ?? '#586273',
-        }, g.tag));
-      }
     }
 
     const ticks = xTicks ?? (width < 320
@@ -325,7 +279,7 @@ function curveChart(host, {
       if (v < lo - 1e-9 || v > hi + 1e-9) continue;
       const pos = px(v);
       const align = Math.abs(pos - start) < 3 ? 'start' : Math.abs(pos - end) < 3 ? 'end' : 'middle';
-      svg.append(vector('text', { x: pos, y: bottom + 18, 'text-anchor': align }, fmtX(v)));
+      svg.append(vector('text', { x: pos, y: bottom + 18, 'text-anchor': align }, numeric(v, 2)));
     }
     svg.append(vector('text', {
       x: (start + end) / 2, y: height - 2, 'text-anchor': 'middle', class: 'pa-axis-title',
@@ -335,44 +289,19 @@ function curveChart(host, {
     svg.append(plotLayer);
 
     for (const s of series.filter((item) => item.visible !== false)) {
-      let d = '', firstX = null, lastX = null;
+      let d = '';
       for (let i = 0; i < s.x.length; i++) {
         const xv = s.x[i], yv = s.y[i];
         if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
-        if ((logX && xv <= 0) || (logY && yv <= 0)) continue;
-        const sx = numeric(px(xv), 2), sy = numeric(py(yv), 2);
-        if (firstX === null) { d += `M${sx},${sy}`; firstX = sx; }
-        else d += `L${sx},${sy}`;
-        lastX = sx;
+        d += `${d ? 'L' : 'M'}${numeric(px(xv), 2)},${numeric(py(yv), 2)}`;
       }
       if (!d) continue;
-      if (s.fill && !logY) {
-        const base = numeric(py(Math.max(0, yRange[0])), 2);
-        plotLayer.append(vector('path', {
-          d: `${d}L${lastX},${base}L${firstX},${base}Z`,
-          fill: s.color, 'fill-opacity': s.fillOpacity ?? 0.14, stroke: 'none',
-        }));
-      }
       const attrs = {
         d, stroke: s.color, fill: 'none', 'stroke-width': s.width ?? 1.85,
         'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke',
       };
       if (s.dash) attrs['stroke-dasharray'] = s.dash;
       plotLayer.append(vector('path', attrs));
-    }
-
-    for (const m of markers) {
-      if (!Number.isFinite(m.x) || !Number.isFinite(m.y)) continue;
-      const mx = px(m.x), my = py(m.y);
-      plotLayer.append(
-        vector('circle', { cx: mx, cy: my, r: 7, fill: m.color ?? '#32769a', 'fill-opacity': 0.2 }),
-        vector('circle', { cx: mx, cy: my, r: 4.1, fill: m.color ?? '#32769a', stroke: '#fff', 'stroke-width': 1.5 }),
-      );
-      if (m.tag && mx > start + 26 && mx < end - 26) {
-        svg.append(vector('text', {
-          x: mx, y: Math.max(top + 11, my - 9), 'text-anchor': 'middle', class: 'pa-guide-tag', fill: m.color ?? '#32769a',
-        }, m.tag));
-      }
     }
 
     hoverLine = vector('line', { y1: top, y2: bottom, class: 'pa-marker', visibility: 'hidden' });
@@ -395,7 +324,7 @@ function curveChart(host, {
       return;
     }
     const frac = Math.max(0, Math.min(1, (xSvg - start) / (end - start || 1)));
-    const xVal = logX ? 10 ** (logLoX + frac * (logHiX - logLoX)) : lo + frac * (hi - lo);
+    const xVal = lo + frac * (hi - lo);
     const cx = px(xVal);
     hoverLine.setAttribute('x1', cx);
     hoverLine.setAttribute('x2', cx);
@@ -403,7 +332,7 @@ function curveChart(host, {
     const sampled = {};
     for (const [dot, s] of hoverDots) {
       const yVal = sampleAt(s.x, s.y, xVal);
-      if (Number.isFinite(yVal) && (!logY || yVal > 0) && yVal >= yRange[0] && yVal <= yRange[1]) {
+      if (Number.isFinite(yVal) && yVal >= yRange[0] && yVal <= yRange[1]) {
         dot.setAttribute('cx', cx);
         dot.setAttribute('cy', py(yVal));
         dot.setAttribute('visibility', 'visible');
@@ -462,17 +391,10 @@ export function createAnalysis(host,{onFrame}={}) {
       const values=peptide.fractions[code];
       if(!['H','G','T','C'].includes(code)&&!values.some(v=>v>0))continue;
       const series={values,color:type.color,visible:true};fractionSeries.push(series);
-      const item=element(n>1?'button':'span','pa-legend-item');
-      item.style.setProperty('--ss-color',type.color);
-      const mean=values.reduce((sum,value)=>sum+value,0)/values.length;
-      const percent=mean*100;
-      const label=percent>0 && percent<0.05?'<0.1%':numeric(percent,1)+'%';
-      const value=element('span','pa-value',label);
-      item.append(element('i','pa-swatch'),document.createTextNode(type.name),value);legend.append(item);
-      if(n>1){
-        item.type='button';item.setAttribute('aria-pressed','true');item.title='Toggle '+type.name;
-        item.onclick=()=>{series.visible=!series.visible;item.setAttribute('aria-pressed',String(series.visible));populationGraph.render();};
-      }
+      const percent=values.reduce((sum,value)=>sum+value,0)/values.length*100;
+      const badge=percent>0 && percent<0.05?'<0.1%':numeric(percent,1)+'%';
+      legend.append(legendItem(type.name,{color:type.color,badge,title:'Toggle '+type.name},
+        n>1&&(visible=>{series.visible=visible;populationGraph.render();})));
     }
     if(n>1){
       section.append(element('div','pa-axis-caption','Fraction of residues'));
@@ -552,19 +474,9 @@ export function createAnalysis(host,{onFrame}={}) {
       const legend = element('div', 'pa-legend pa-compact-legend');
       section.append(legend);
       for (const s of rdfSeries) {
-        const btn = element('button', 'pa-legend-item');
-        btn.type = 'button';
-        btn.setAttribute('aria-pressed', 'true');
-        btn.title = 'Toggle ' + s.label;
-        btn.style.setProperty('--ss-color', s.color);
-        const swatch = element('i', s.dash ? 'pa-swatch pa-swatch-dashed' : 'pa-swatch');
-        btn.append(swatch, document.createTextNode(s.label), element('span', 'pa-value', s.badge));
-        btn.onclick = () => {
-          s.visible = !s.visible;
-          btn.setAttribute('aria-pressed', String(s.visible));
-          rdfGraph?.render();
-        };
-        legend.append(btn);
+        legend.append(legendItem(s.label, {
+          color: s.color, mark: s.dash ? 'pa-swatch pa-swatch-dashed' : 'pa-swatch', badge: s.badge, title: 'Toggle ' + s.label,
+        }, (visible) => { s.visible = visible; rdfGraph.render(); }));
       }
 
       const topG = Math.max(2.65, ...gOOSub, ...gOHSub, ...gHHSub);
@@ -655,29 +567,12 @@ export function createAnalysis(host,{onFrame}={}) {
 
       let linGraph = null;
       const msdLegend = element('div', 'pa-legend pa-compact-legend');
-      const toggles = [
-        { label: 'COM MSD(τ)', color: '#1f6f8b', targets: [linMsdSeries] },
-        { label: `Einstein fit (${fitLabel})`, color: '#c95715', dashed: true, targets: [linFitSeries] },
-        { label: 'Exp (230 Å²/ns)', color: '#6b7280', dashed: true, targets: [linExpSeries] },
-        { label: 'Fit window', band: true, targets: [shadeBand] },
-      ];
-      for (const item of toggles) {
-        const btn = element('button', 'pa-legend-item');
-        btn.type = 'button';
-        btn.setAttribute('aria-pressed', 'true');
-        if (item.color) btn.style.setProperty('--ss-color', item.color);
-        const sw = item.band
-          ? element('i', 'pa-swatch-band')
-          : element('i', item.dashed ? 'pa-swatch pa-swatch-dashed' : 'pa-swatch');
-        btn.append(sw, document.createTextNode(item.label));
-        btn.onclick = () => {
-          const next = btn.getAttribute('aria-pressed') !== 'true';
-          btn.setAttribute('aria-pressed', String(next));
-          for (const t of item.targets) t.visible = next;
-          linGraph?.render();
-        };
-        msdLegend.append(btn);
-      }
+      for (const [label, color, mark, target] of [
+        ['COM MSD(τ)', '#1f6f8b', 'pa-swatch', linMsdSeries],
+        [`Einstein fit (${fitLabel})`, '#c95715', 'pa-swatch pa-swatch-dashed', linFitSeries],
+        ['Exp (230 Å²/ns)', '#6b7280', 'pa-swatch pa-swatch-dashed', linExpSeries],
+        ['Fit window', undefined, 'pa-swatch-band', shadeBand],
+      ]) msdLegend.append(legendItem(label, { color, mark }, (visible) => { target.visible = visible; linGraph.render(); }));
       group.append(msdLegend);
 
       const surface = element('div', 'pa-surface pa-scalar');
@@ -724,13 +619,8 @@ export function createAnalysis(host,{onFrame}={}) {
     group.append(head,captionRef?subtitle(caption+' · ',refLink(captionRef.label,captionRef.href,captionRef.title)):element('p','pa-sub',caption));
     const surface=element('div','pa-surface pa-scalar');group.append(surface);grid.append(group);
     const min=Math.min(...values,reference??Infinity),max=Math.max(...values,reference??-Infinity);
-    const span=Math.max(max-(zero?0:min),Math.abs(max)*1e-6,unit==='K'?1:.001);
-    const power=10**Math.floor(Math.log10(span/3));
-    const increment=([1,2,2.5,5,10].find(m=>m*power>=span/3)??10)*power;
-    const low=zero?0:Math.floor(min/increment)*increment;
-    const high=Math.max(low+increment,Math.ceil(max/increment)*increment);
-    const ticks=Array.from({length:Math.round((high-low)/increment)+1},(_,i)=>low+i*increment);
-    graphs.push(chart(surface,{axis,yRange:[low,high],yTicks:ticks,series:[{values,color}],
+    const {range,ticks}=niceScale(min,max,{zero,minSpan:unit==='K'?1:.001});
+    graphs.push(chart(surface,{axis,yRange:range,yTicks:ticks,series:[{values,color}],
       name:name+' ('+unit+')',onFrame:go,reference,eqEnd,small:true}));
   }
 

@@ -39,10 +39,8 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-static-chart{cursor:default}
 .pa-chart text{fill:#616872;font:11px var(--mono)}
 .pa-chart .pa-axis-title{font:12px var(--type);fill:#4e5561}
-.pa-chart .pa-guide-tag{font:600 10px var(--mono)}
 .pa-reference{stroke:#568097;stroke-width:1.1;stroke-dasharray:5 4;opacity:.8}
 .pa-grid{stroke:#d6dbe2;stroke-width:1}
-.pa-grid-minor{stroke:#edf0f4;stroke-width:1}
 .pa-marker{stroke:#606a7a;stroke-width:1;stroke-dasharray:3 3;pointer-events:none}
 .pa-group+.pa-group{margin-top:12px}
 .pa-plots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
