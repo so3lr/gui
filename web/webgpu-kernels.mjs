@@ -2011,10 +2011,12 @@ fn main(@builtin(local_invocation_index) t: u32) {
 }
 
 // GPU-resident ASE fixed-step L-BFGS (m = 20, H0 = 1/70, max atom step 0.15 Å, no line search),
-// matching browser-simulation.mjs lbfgsStep(). Uses double-float inner products + subgroup shuffles
-// so curvature and two-loop dot products stay accurate near convergence (fmax <= 0.01 eV/Å).
+// as browser-simulation.mjs lbfgsStep() takes it.
 // phase 'check': computes max ||F_i||, clears ST[4] = 0, sets ST[1] |= 8u when converged.
-// phase 'step':  runs two-loop recursion, updates POS/XL (hi+lo), checks Verlet half-skin, ST[2] += 1.
+// phase 'step': updates POS/XL (hi+lo), checks Verlet half-skin, ST[2] += 1. SY [2 20][n] keeps the last
+// 20 pairs s y; DOTS [2][20][20] their products s·y (older with newer) and y·y, so that the two loops of
+// the recursion run on the pairs' coefficients and the history is read twice a step, not 80 times. AT:
+// a move was made, pairs kept, the slot of the next (which holds the last move and the forces before it).
 const OPT_U = /* wgsl */ `
 struct OptU { n: u32, m: u32, zero: u32, pad: u32, fmax2: f32, maxStep: f32, invH0: f32, pad2: f32 }
 @group(0) @binding(0) var<uniform> OU: OptU;
@@ -2050,140 +2052,94 @@ fn main(@builtin(local_invocation_index) t: u32) {
 }
 `;
   }
-  // the inner product of two atom vectors, in double floats
-  const dotOf = (name, a, b) => `var acc = vec2f(0.0);
-    for (var i = t; i < n; i += 256u) {
-      let a = ${a}; let b = ${b};
-      for (var k = 0u; k < 3u; k++) { acc = dd_add(acc, two_prod(a[k], b[k])); }
-    }
-    let ${name} = wg_dd_sum(acc, sg, lane);`;
   return 'enable subgroups;\n' + DD('OU.zero') + OPT_U + /* wgsl */ `
-const M_HIST: u32 = 20u;
+const M: u32 = 20u;
 const SKIN_HALF2: f32 = ${fl((0.48 * skin) ** 2)};
 @group(0) @binding(1) var<storage, read_write> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> XL: array<vec4f>;
 @group(0) @binding(3) var<storage, read> FE: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> ST: array<atomic<u32>, 8>;
 @group(0) @binding(5) var<storage, read> POS_REF: array<vec4f>;
-@group(0) @binding(6) var<storage, read_write> WORK: array<vec4f>;
-@group(0) @binding(7) var<storage, read_write> LSTATE: array<f32>;
-var<workgroup> w_dd: array<vec2f, 8>;
+@group(0) @binding(6) var<storage, read_write> SY: array<vec4f>;
+@group(0) @binding(7) var<storage, read_write> DOTS: array<f32>;
+@group(0) @binding(8) var<storage, read_write> AT: vec4u;
+var<workgroup> w_at: vec4u;
+var<workgroup> w_dot: array<vec4f, 24>;
+var<workgroup> w_m: array<f32, 2u * M * M>;
+var<workgroup> w_c: array<vec2f, M>;
 var<workgroup> w_s: array<f32, 8>;
-var<workgroup> w_rho: array<vec2f, 20>;
-var<workgroup> w_alpha: array<vec2f, 20>;
-var<workgroup> w_u: u32;
-var<workgroup> w_hasPrev: u32;
-var<workgroup> w_hcnt: u32;
-var<workgroup> w_hnext: u32;
-var<workgroup> w_push: u32;
 var<workgroup> w_dirty: atomic<u32>;
-fn sg_dd_sum(v: vec2f) -> vec2f {
-  var a = v;
-  ${[16, 8, 4, 2, 1].map((k) => `a = dd_add(a, subgroupShuffleXor(a, ${k}u));`).join(' ')}
-  return a;
-}
-fn wg_dd_sum(v: vec2f, sg: u32, lane: u32) -> vec2f {
-  let s = sg_dd_sum(v);
-  if (lane == 0u) { w_dd[sg] = s; }
-  workgroupBarrier();
-  var tot = w_dd[0];
-  for (var k = 1u; k < 8u; k++) { tot = dd_add(tot, w_dd[k]); }
-  workgroupBarrier();
-  return tot;
-}
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) t: u32) {
-  if (t == 0u) {
-    w_u = atomicLoad(&ST[1]);
-    w_hasPrev = bitcast<u32>(LSTATE[0]);
-    w_hcnt = bitcast<u32>(LSTATE[1]);
-    w_hnext = bitcast<u32>(LSTATE[2]);
+  if (t == 0u) { w_at = vec4u(AT.xyz, atomicLoad(&ST[1])); }
+  let was = workgroupUniformLoad(&w_at);
+  if (was.w != 0u) { return; }
+  let n = OU.n; let sg = t >> 5u; let lane = t & 31u;
+  // the last move and the forces before it, left in slot q, become its pair
+  let q = was.z;
+  if (was.x != 0u) { for (var i = t; i < n; i += 256u) { SY[(M + q) * n + i] -= FE[i]; } }
+  storageBarrier();
+  // three slots a subgroup: s and y with the forces and with the new y
+  ${[0, 1, 2].map((k) => `var d${k} = vec4f(0.0); let k${k} = min(sg + ${8 * k}u, M - 1u);`).join(' ')}
+  for (var i = lane; i < n; i += 32u) {
+    let f = FE[i].xyz; let yq = SY[(M + q) * n + i].xyz;
+    ${[0, 1, 2].map((k) => `let s${k} = SY[k${k} * n + i].xyz; let y${k} = SY[(M + k${k}) * n + i].xyz;`).join(' ')}
+    ${[0, 1, 2].map((k) => `d${k} += vec4f(dot(s${k}, f), dot(y${k}, f), dot(s${k}, yq), dot(y${k}, yq));`).join(' ')}
+  }
+  ${[0, 1, 2].map((k) => `d${k} = subgroupAdd(d${k});`).join(' ')}
+  if (lane == 0u) { ${[0, 1, 2].map((k) => `w_dot[sg + ${8 * k}u] = d${k};`).join(' ')} }
+  for (var e = t; e < 2u * M * M; e += 256u) { w_m[e] = DOTS[e]; }
+  workgroupBarrier();
+  if (t < M) {
+    let d = w_dot[t];
+    w_m[t * M + q] = d.z; DOTS[t * M + q] = d.z;
+    w_m[(M + t) * M + q] = d.w; DOTS[(M + t) * M + q] = d.w;
+    if (t != q) { w_m[(M + q) * M + t] = d.w; DOTS[(M + q) * M + t] = d.w; }
+  }
+  if (t == 0u) {   // kept if its curvature is positive; else the oldest slot is given up for the next
+    let good = was.x != 0u && w_dot[q].z > 1e-12;
+    w_at = select(vec4u(1u, min(was.y, M - 1u), q, 0u), vec4u(1u, min(was.y + 1u, M), (q + 1u) % M, 0u), good);
     atomicStore(&w_dirty, 0u);
   }
-  if (t < M_HIST) { w_rho[t] = vec2f(LSTATE[4u + t], LSTATE[24u + t]); }
-  if (workgroupUniformLoad(&w_u) != 0u) { return; }
-  let hasPrev = workgroupUniformLoad(&w_hasPrev);
-  let n = OU.n;
-  let sg = t >> 5u; let lane = t & 31u;
-  let offPrev = 0u;
-  let offDisp = n;
-  let offQ = 2u * n;
-  let offS = 3u * n;
-  let offY = (3u + M_HIST) * n;
-  if (hasPrev != 0u) {
-    ${dotOf('curv', 'WORK[offDisp + i].xyz', 'WORK[offPrev + i].xyz - FE[i].xyz')}
-    if (t == 0u) {
-      let ok = curv.x + curv.y > 1e-12;
-      w_push = select(0u, 1u, ok);
-      if (ok) {
-        let slot = w_hnext;
-        let rho = dd_rcp(curv);
-        w_rho[slot] = rho;
-        LSTATE[4u + slot] = rho.x;
-        LSTATE[24u + slot] = rho.y;
-      }
-    }
-    if (workgroupUniformLoad(&w_push) != 0u) {
-      let slot = workgroupUniformLoad(&w_hnext);
-      let baseS = offS + slot * n;
-      let baseY = offY + slot * n;
-      for (var i = t; i < n; i += 256u) {
-        WORK[baseS + i] = WORK[offDisp + i];
-        WORK[baseY + i] = vec4f(WORK[offPrev + i].xyz - FE[i].xyz, 0.0);
-      }
-      if (t == 0u) {
-        w_hnext = (slot + 1u) % M_HIST;
-        w_hcnt = min(w_hcnt + 1u, M_HIST);
-      }
-    }
+  let now = workgroupUniformLoad(&w_at); let count = now.y; let next = now.z;
+  // the two loops on the coefficients, a slot to a lane. age: pairs newer than it
+  let me = min(lane, M - 1u); let age = (next + 2u * M - 1u - me) % M;
+  var p = w_dot[me].x; var u = w_dot[me].y; var alpha = 0.0; var beta = 0.0;
+  for (var r = 0u; r < count; r++) {
+    let b = (next + 2u * M - 1u - r) % M;
+    let a = subgroupShuffle(p, b) / w_m[b * M + b];
+    if (age == r) { alpha = a; }
+    if (age > r) { p -= a * w_m[me * M + b]; }
+    u -= a * w_m[(M + me) * M + b];
   }
-  let hcnt = workgroupUniformLoad(&w_hcnt);
-  let hnext = workgroupUniformLoad(&w_hnext);
-  for (var i = t; i < n; i += 256u) { WORK[offQ + i] = vec4f(FE[i].xyz, 0.0); }
-  for (var r = 0u; r < hcnt; r++) {
-    let idx = hcnt - 1u - r;
-    let slot = (hnext + M_HIST - hcnt + idx) % M_HIST;
-    let baseS = offS + slot * n;
-    ${dotOf('sq', 'WORK[baseS + i].xyz', 'WORK[offQ + i].xyz')}
-    let a = dd_mul(sq, w_rho[slot]);
-    if (t == 0u) { w_alpha[idx] = a; }
-    let af = a.x + a.y;
-    let baseY = offY + slot * n;
-    for (var i = t; i < n; i += 256u) {
-      WORK[offQ + i] = vec4f(WORK[offQ + i].xyz - af * WORK[baseY + i].xyz, 0.0);
-    }
+  u *= OU.invH0;
+  for (var r = count; r > 0u; r--) {
+    let b = (next + 2u * M - r) % M;
+    let c = subgroupShuffle(alpha, b) - subgroupShuffle(u, b) / w_m[b * M + b];
+    if (age == r - 1u) { beta = c; }
+    if (age + 1u < r) { u += c * w_m[b * M + me]; }
   }
-  for (var i = t; i < n; i += 256u) { WORK[offQ + i] = vec4f(WORK[offQ + i].xyz * OU.invH0, 0.0); }
+  if (t < M) { w_c[t] = select(vec2f(0.0), vec2f(beta, -OU.invH0 * alpha), age < count); }
   workgroupBarrier();
-  for (var idx = 0u; idx < hcnt; idx++) {
-    let slot = (hnext + M_HIST - hcnt + idx) % M_HIST;
-    let baseY = offY + slot * n;
-    ${dotOf('yq', 'WORK[baseY + i].xyz', 'WORK[offQ + i].xyz')}
-    let beta = dd_mul(yq, w_rho[slot]);
-    let diff = dd_add(w_alpha[idx], vec2f(-beta.x, -beta.y));
-    let df = diff.x + diff.y;
-    let baseS = offS + slot * n;
-    for (var i = t; i < n; i += 256u) {
-      WORK[offQ + i] = vec4f(WORK[offQ + i].xyz + df * WORK[baseS + i].xyz, 0.0);
-    }
-  }
-  var maxD2 = 0.0;
+  var m2 = 0.0;
   for (var i = t; i < n; i += 256u) {
-    let q = WORK[offQ + i].xyz;
-    maxD2 = max(maxD2, dot(q, q));
+    var d = OU.invH0 * FE[i].xyz;
+    for (var k = 0u; k < M; k += 4u) {
+      ${[0, 1, 2, 3].map((e) => `let s${e} = SY[(k + ${e}u) * n + i].xyz; let y${e} = SY[(M + k + ${e}u) * n + i].xyz;`).join(' ')}
+      d += ${[0, 1, 2, 3].map((e) => `w_c[k + ${e}u].x * s${e} + w_c[k + ${e}u].y * y${e}`).join(' + ')};
+    }
+    SY[next * n + i] = vec4f(d, 0.0); SY[(M + next) * n + i] = FE[i];
+    m2 = max(m2, dot(d, d));
   }
-  let sm = subgroupMax(maxD2);
-  if (lane == 0u) { w_s[sg] = sm; }
+  m2 = subgroupMax(m2);
+  if (lane == 0u) { w_s[sg] = m2; }
   workgroupBarrier();
-  var gMaxD2 = w_s[0];
-  for (var k = 1u; k < 8u; k++) { gMaxD2 = max(gMaxD2, w_s[k]); }
-  let maxD = sqrt(gMaxD2);
-  let scale = select(1.0, min(1.0, OU.maxStep / maxD), maxD > 0.0);
+  let longest = sqrt(${[1, 2, 3, 4, 5, 6, 7].reduce((e, k) => `max(${e}, w_s[${k}])`, 'w_s[0]')});
+  let scale = select(1.0, min(1.0, OU.maxStep / longest), longest > 0.0);
   var dirty = false;
   for (var i = t; i < n; i += 256u) {
-    let d = WORK[offQ + i].xyz * scale;
-    WORK[offDisp + i] = vec4f(d, 0.0);
-    WORK[offPrev + i] = vec4f(FE[i].xyz, 0.0);
+    let d = SY[next * n + i].xyz * scale;
+    SY[next * n + i] = vec4f(d, 0.0);
     var x = POS[i].xyz; var xl = XL[i].xyz;
     for (var c = 0u; c < 3u; c++) {
       let xd = dd_add(vec2f(x[c], xl[c]), vec2f(d[c], 0.0));
@@ -2196,9 +2152,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   if (subgroupAny(dirty) && lane == 0u) { atomicStore(&w_dirty, 1u); }
   workgroupBarrier();
   if (t == 0u) {
-    LSTATE[0] = bitcast<f32>(1u);
-    LSTATE[1] = bitcast<f32>(hcnt);
-    LSTATE[2] = bitcast<f32>(hnext);
+    AT = now;
     atomicStore(&ST[2], atomicLoad(&ST[2]) + 1u);
     if (atomicLoad(&w_dirty) != 0u) { atomicStore(&ST[4], 1u); }
   }

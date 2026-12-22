@@ -1432,7 +1432,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const U = mine(upload(device, uniform([n, 20, 0, 0], [settings.fmax * settings.fmax, settings.maxStep ?? 0.15, 1 / 70, 0]), UNIFORM));
       return {
         after: run('lbfgsCheck', [U, buf.FE, buf.ST], one),
-        move: run('lbfgsStep', [U, buf.POS, buf.XL, buf.FE, buf.ST, buf.POS_REF, mine(zeros(device, (3 + 40) * n * 4)), mine(zeros(device, 64))], one),
+        move: run('lbfgsStep', [U, buf.POS, buf.XL, buf.FE, buf.ST, buf.POS_REF, mine(zeros(device, 40 * n * 4)), mine(zeros(device, 800)), mine(zeros(device, 4))], one),
       };
     },
   });
