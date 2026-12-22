@@ -943,7 +943,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     if (4 * np * half * 2 * F > device.limits.maxStorageBufferBindingSize) throw Error('Too many atom pairs for this GPU\'s buffers.');
     R = {
       IDX: keep(zeros(device, 2 * n * (K + 1))), IDX_V: keep(zeros(device, n * (KV + 1))), PL: keep(zeros(device, 2 * (np + 1))),
-      GP: perPair(8), GD: perPair(4), FP: perPair(4), Y: perPair(half * M), SG: perPair(half * (4 + M)),
+      GP: perPair(8), FP: perPair(4), Y: perPair(half * M), SG: perPair(half * (4 + M)),
       TAB: layers.map((_, li) => (li > 0 || !pairs ? perPair(half * 2 * F) : null)),
       S: layers.map((_, li) => (li > 0 || !pairs ? perPair(half * 10 * NH) : null)),
     };
@@ -968,7 +968,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const one = [1, 1];
   const grid = (t, items = n) => { const w = Math.ceil(items / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
   function makeGroups() {
-    const { IDX, IDX_V, PL, GP, GD, FP, Y, SG, TAB, S } = R;
+    const { IDX, IDX_V, PL, GP, FP, Y, SG, TAB, S } = R;
     const atoms = grid(64), tiles = grid(A), pairwise = (t) => grid(t, np);
     const byTables = (li) => pairs && li === 0;
     // forward a layer's pairs and its post block, which starts with the sums over each atom's neighbours
@@ -991,8 +991,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (prev) b.push(run('postBwd' + tile, [y.U, rowsApart ? buf.GXA : IDX, rowsApart ? buf.GEVA : y.X, prev.SAVE, layers[li - 1].postT, prev.G1, y.G1,
         ...(rowsApart ? [] : [S[li], TAB[li]])], tiles));
     }
-    b.push(pairs ? run('pairForce0', [null, PL, GP, GD, SG, FP, Y, buf.PT0, buf.EL, per[0].SAVE, per[0].G1], pairwise(64))
-      : run('pairForce', [null, PL, GP, GD, SG, FP], pairwise(64)));
+    b.push(pairs ? run('pairForce0', [null, PL, GP, null, SG, FP, Y, buf.PT0, buf.EL, per[0].SAVE, per[0].G1], pairwise(64))
+      : run('pairForce', [null, PL, GP, null, SG, FP], pairwise(64)));
     const ewald = ewaldNk > 0 ? [
       run('ewaldStruct', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF], grid(4, ewaldNk)),
       run('ewaldForce', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.KSF, buf.PBCS, buf.LRO, buf.VIR], grid(4)),
@@ -1014,7 +1014,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     ];
     const sorted = cell && [cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S];
     const network = [run('pairStarts', [per[0].U, IDX, PL, buf.ST], one),
-      own('pairs', [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, PL, GP, GD, Y], grid(64, n * K)), ...f, ...l, ...b,
+      own('pairs', [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, PL, GP, null, Y], grid(64, n * K)), ...f, ...l, ...b,
       own('assemble', [per[0].U, IDX, FP, pbc && GP, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST], atoms, [buf.VIR])];
     const rowPass = cell ? [
       ...intoCells(run('cellBound', [cell.U, buf.POS, cell.META, cell.CNT], one)), run('rowsCell', [per[0].U, ...sorted, IDX, buf.ST], atoms),
@@ -1235,13 +1235,13 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (!debug) return { energy, forces, ...(pbc ? { virial, virial_pressure_bar: (-virial / (3 * pbc.vol)) * 1602176.634 } : {}) };
       // the energy's parts and the long range's inputs, read again (checks)
       const ho = await readBack(buf.HO, 4 * n), lro = await readBack(buf.LRO, 8 * n);
-      const np = new Uint32Array((await readBack(R.PL, 2)).buffer)[0], gd = await readBack(R.GD, 4 * np);
+      const np = new Uint32Array((await readBack(R.PL, 2)).buffer)[0], gp = await readBack(R.GP, 8 * np);
       let eloc = 0, erep = 0, elr = 0;
       for (let i = 0; i < n; i++) {
         eloc += (ho[4 * i] + model.heads.bias[0]) * pa[8 * i + 5] + model.perElement.offset[z[i]];
         elr += lro[8 * i] + lro[8 * i + 1];
       }
-      for (let p = 0; p < np; p++) erep += 2 * gd[4 * p + 3];
+      for (let p = 0; p < np; p++) erep += 2 * gp[8 * p + 7];
       return { energy, forces, parts: { e_loc: eloc, e_rep: erep, e_lr: elr }, ...lrInfo(ho, lro, await readBack(buf.QA, 4 * n)),
         K, read: (b, len) => readBack(b, len), buffers: { buf, per } };
     } finally {

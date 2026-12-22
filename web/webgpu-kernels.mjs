@@ -100,9 +100,11 @@ fn sigm(z: f32) -> f32 { return 1.0 / (1.0 + exp(-z)); }
 // thread holds four features, eight consecutive threads a head.
 //
 // IDX: (neighbour, pair) [N K] | (count, first) [N]: slot k of row i with j > i is pair first + k.
-// PL: (pairs, N), then (i, j) per pair. GP per pair: ce, the cutoff's weight, rt 0 0 | u 1/r, u from i to j; Y: the
-// harmonics at u [M] (at -u: times the degree's parity). S per pair [4][NH] (1, 2): the scores i <- j
-// and j <- i, their cotangents (without ce) i <- j and j <- i. TAB: w1 [F] w2 [F] per pair.
+// PL: (pairs, N), then (i, j) per pair. GP per pair: ce, the cutoff's weight, the floored distance rt,
+// drt/dr, d(repulsion)/dr | R_j - R_i, repulsion. Y: the harmonics at u, from i to j [M] (at -u: times
+// the degree's parity). S per pair [4][NH] (1, 2): the scores i <- j and j <- i, their cotangents
+// i <- j and j <- i, all times ce; then the second filter's inputs [NH], or their cotangents (float32).
+// TAB: w1 [F] w2 [F] per pair.
 const PAIR_WGSL = (d) => {
   const odd = headDegrees(d).map((l) => (l % 2 ? '-1.0' : '1.0'));
   return /* wgsl */ `
@@ -338,8 +340,12 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 }
 
 
+// d ln ce / dr, the cutoff's weight being y^3 (1 + 3 x + 6 x^2), x = r / RC, y = 1 - x
+const DLN_CE = /* wgsl */ `
+fn dln_ce(r: f32) -> f32 { let x = r / RC; return -30.0 * x * x / (max(RC - r, 1e-6) * (1.0 + x * (3.0 + 6.0 * x))); }
+`;
 // Per pair (one thread each): dE/d(R_j - R_i) from SG, the harmonics' cotangents contracted with
-// their gradients, and the repulsion's energy: FP [pairs] = g, e. GD: dce/dr drt/dr d(repulsion)/dr e.
+// their gradients, and the repulsion's energy: FP [pairs] = g, e.
 // tables: layer 0's part as well. Nothing reads its inputs' cotangents, and a partner's values depend
 // on its element alone, so the scores' cotangents come from sums per atom and element, the end of layer 0's
 // SAVE (GE).
@@ -388,10 +394,9 @@ export function pairForceWGSL(d, tables) {
   { let ga = vec4f(dot(GE[gi + ${e}u], vec2f(1.0)), ${over(e, 'yi')}, dot(GE[gj + ${e}u], vec2f(1.0)), ${over(e, 'yj')});
     r += ce * vec2f(dot(ga, vec4f(si${e}.xy, sj${e}.xy)), dot(ga, vec4f(si${e}.zw, sj${e}.zw))); }`).join('\n  ')}
   ${fours.map((k) => `c${k} += ce * (${four(k, (e) => `si${e}.y`)} * mi${k} + ${four(k, (e) => `sj${e}.y`)} * mj${k});`).join(' ')}`;
-  return common(d) + /* wgsl */ `
+  return common(d) + DLN_CE + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> PL: array<vec2u>;
 @group(0) @binding(2) var<storage, read> GP: array<vec4f>;
-@group(0) @binding(3) var<storage, read> GD: array<vec4f>;
 @group(0) @binding(4) var<storage, read> SG: array<V4>;
 @group(0) @binding(5) var<storage, read_write> FP: array<vec4f>;
 ${tables ? /* wgsl */ `@group(0) @binding(6) var<storage, read> Y: array<V4>;
@@ -406,7 +411,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   if (p >= PL[0].x) { return; }
   let b = p * ${1 + d.M / 4}u; var r = ${d.f16 ? 'bitcast<vec2f>(SG[b])' : 'SG[b].xy'};
   ${fours.map((k) => `var c${k} = vec4f(SG[b + ${k + 1}u]);`).join(' ')}${tables ? layer0 : ''}
-  let ur = GP[2u * p + 1u]; let u = ur.xyz; let x = u.x; let y = u.y; let z = u.z; let gd = GD[p];
+  let gp = GP[2u * p]; let de = GP[2u * p + 1u]; let R = length(de.xyz); let u = de.xyz / R; let x = u.x; let y = u.y; let z = u.z;
   var gux = 0.0; var guy = 0.0; var guz = 0.0;
   let xx = x * x; let yy = y * y; let zz = z * z;
   let xy = x * y; let xz = x * z; let yz = y * z; let xmy = xx - yy;
@@ -415,7 +420,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   ${b3}
   ${b4}
   let gu = vec3f(gux, guy, guz);
-  FP[p] = vec4f((r.x * gd.x + r.y * gd.y + gd.z) * u + (gu - dot(gu, u) * u) * ur.w, gd.w);
+  FP[p] = vec4f((r.x * dln_ce(R) + r.y * gp.z + gp.w) * u + (gu - dot(gu, u) * u) / R, de.w);
 }
 `;
 }
@@ -1723,7 +1728,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
 }
 
 // per slot (one thread each) its pair, and for j > i the pair: its atoms (PL), what the attention
-// takes (GP, Y) and what the forces need (GD: dce/dr drt/dr d(repulsion)/dr, repulsion). PT per
+// takes (GP, Y; the harmonics Y at u, the unit vector from i to j). PT per
 // element pair (lower Z first, both from 1): r_min + floor width, a [NK], b [NK].
 export function pairsWGSL(c) {
   const d = c.d, H = d.f16 ? 'f16' : 'f32';
@@ -1737,9 +1742,8 @@ const KE: f32 = ${fl(c.ke)}; const NK = ${c.nk}u; const ZM = ${c.zm}u; const PS 
 @group(0) @binding(5) var<storage, read> PT: array<f32>;
 @group(0) @binding(6) var<storage, read_write> PL: array<vec2u>;
 @group(0) @binding(7) var<storage, read_write> GP: array<vec4f>;
-@group(0) @binding(8) var<storage, read_write> GD: array<vec4f>;
 @group(0) @binding(9) var<storage, read_write> Y: array<${H}>;
-fn sw(x: f32, on: f32, off: f32) -> vec2f {
+${DLN_CE}fn sw(x: f32, on: f32, off: f32) -> vec2f {
   if (x <= on) { return vec2f(1.0, 0.0); }
   if (x >= off) { return vec2f(0.0, 0.0); }
   let inv = 1.0 / (off - on);
@@ -1769,9 +1773,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   IDX[2u * a + 1u] = i32(p); PL[1u + p] = vec2u(i, j);
   let d = ${c.pbc ? 'mic_hl(POS[j].xyz - POS[i].xyz, XL[j].xyz - XL[i].xyz)' : '(POS[j].xyz - POS[i].xyz) + (XL[j].xyz - XL[i].xyz)'};
   let r = length(d); let u = d / r;
-  let xr = r / RC; let y = (RC - r) / RC; let y2 = y * y;
-  var cut = 0.0; var dcut = 0.0;
-  if (r < RC) { cut = y2 * y * (1.0 + xr * (3.0 + 6.0 * xr)); dcut = -30.0 * xr * xr / (RC * y * (1.0 + xr * (3.0 + 6.0 * xr))); }
+  let xr = r / RC; let y = max(RC - r, 0.0) / RC; let cut = y * y * y * (1.0 + xr * (3.0 + 6.0 * xr));
   let za = Z[i]; let zb = Z[j];
   let o = ((min(za, zb) - 1u) * ZM + max(za, zb) - 1u) * PS;
   let dOff = PT[o];
@@ -1792,10 +1794,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     let s = sw(r, 0.0, 1.5);
     let C = 0.5 * KE * f32(za) * f32(zb);
     erep = C * s.x * cut * sc / r;
-    de = C * cut * ((s.y * sc + s.x * dcut * sc + s.x * dsc) / r - s.x * sc / (r * r));
+    de = C * cut * ((s.y * sc + s.x * dln_ce(r) * sc + s.x * dsc) / r - s.x * sc / (r * r));
   }
-  GP[2u * p] = vec4f(cut * INV_NC, rt, 0.0, 0.0); GP[2u * p + 1u] = vec4f(u, 1.0 / r);
-  GD[p] = vec4f(dcut, drt, 2.0 * de, erep);
+  GP[2u * p] = vec4f(cut * INV_NC, rt, drt, 2.0 * de); GP[2u * p + 1u] = vec4f(d, erep);
   let x = u.x; let uy = u.y; let z = u.z; let xx = x * x; let yy = uy * uy; let zz = z * z; let b = p * ${d.M}u;
   ${d.yc.map((v, m) => `Y[b + ${m}u] = ${H}(${YLM[v]});`).join(' ')}
 }
@@ -1826,7 +1827,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   var g = vec3f(LRO[i * 8u + 5u], LRO[i * 8u + 6u], LRO[i * 8u + 7u]);
   var e = 0.0;
   ${withVir ? 'var vr = VIR[i];' : ''}
-  ${overRow(`g += select(-f.xyz, f.xyz, back); e += f.w;${withVir ? ' let ur = GP[2u * p + 1u]; vr += 0.5 * dot(f.xyz, ur.xyz) / ur.w;' : ''}`,
+  ${overRow(`g += select(-f.xyz, f.xyz, back); e += f.w;${withVir ? ' vr += 0.5 * dot(f.xyz, GP[2u * p + 1u].xyz);' : ''}`,
     { load: 'let f = select(vec4f(0.0), FP[p], on);' })}
   ${withVir ? 'VIR[i] = vr;' : ''}
   let et = PA[i * 8u + 5u] * HO[i * 4u] + PA[i * 8u + 6u] + e + LRO[i * 8u] + LRO[i * 8u + 1u];
