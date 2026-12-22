@@ -7,7 +7,7 @@
 </head>
 <body>
 <p>The WebGPU force engine against float64 references (browser-engine/webgpu_reference.py):
-<code>?ref=&lt;json&gt;&amp;cases=a,b&amp;stages=1&amp;fd=1</code> (<code>&amp;f16=0</code>: float32 throughout, which <code>stages</code> needs; <code>&amp;pairs=0</code>: layer 0 without element-pair tables).</p>
+<code>?ref=&lt;json&gt;&amp;cases=a,b&amp;stages=1&amp;fd=1</code> (<code>&amp;f16=0</code>: float32 throughout, as with <code>stages=1</code>; <code>&amp;pairs=0</code>: layer 0 without element-pair tables).</p>
 <pre id="out">running…</pre>
 <script type="module">
 import { createWebGPUEvaluator, options } from './webgpu-force.mjs';
@@ -16,6 +16,8 @@ const qs = new URLSearchParams(location.search);
 if (qs.get('tables')) options.tables = qs.get('tables');
 if (qs.get('f16')) options.f16 = qs.get('f16') !== '0';
 if (qs.get('pairs')) options.pairTables = qs.get('pairs') !== '0';
+const stages = qs.get('stages') === '1';
+if (stages) options.f16 = false;   // (reads the buffers as float32)
 const out = document.getElementById('out');
 const lines = [];
 const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
@@ -38,7 +40,7 @@ try {
     const r = await ev(c.R, true);
     const row = { name: c.name, n: c.n, K: r.K, setup_ms: +(t1 - t0).toFixed(1),
       dE: +(r.energy - c.energy).toExponential(2), F: cmp(r.forces, c.forces) };
-    if (c.layers && qs.get('stages') !== '0') {
+    if (c.layers && stages) {
       const { buf, per } = r.buffers;
       const n = c.n, F = c.x0.length / n, M = c.layers[0].gev1.length / n, L = c.layers.length;
       row.parts = { e_loc: +(r.parts.e_loc - (c.parts?.e_loc ?? 0)).toExponential(2), e_rep: +(r.parts.e_rep - c.parts.e_rep).toExponential(2), e_lr: +(r.parts.e_lr - c.parts.e_lr).toExponential(2) };
