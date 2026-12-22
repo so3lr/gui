@@ -262,7 +262,7 @@ const models = new Map();
 // tables: 'gpu' (double-float on the GPU, checked against float64 here at a few nodes; float64 here
 // if they differ) or 'f64' (float64 here). mdRows: the rows' width an MD run starts with (0: from the
 // most neighbours seen; else a check of the widening when they outgrow it). pairTables: layer 0 by
-// element pairs (up to 16 elements and 64 MB of tables, 15 elements with Tauri L; false: by the
+// element pairs (up to 16 elements, 15 with Tauri L in float32, 64 MB of tables; false: by the
 // other layers' kernels, a check). f16: weights and features in memory as f16, and the pairs'
 // filters computed in it, when shader-f16 is available (false: pure f32).
 export const options = { tables: 'gpu', mdRows: 0, pairTables: true, f16: true };
