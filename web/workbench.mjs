@@ -271,14 +271,16 @@ function probeGPU() {
     getBrowserWorker().postMessage({probe:'gpu'});
   }).then(usable=>{gpuUsable=usable;updateAction();});
 }
-// Loading a model and compiling its GPU programs takes a second or more: the worker starts on it when
-// the run panel is first used, not on landing.
+// Loading a model and compiling the GPU programs for a system of this size takes a second or more: the
+// worker starts on it when the run panel is first used, not on landing.
 let warmed=null;
 function warmUp() {
-  const {model}=settings();
-  if(engine || browserForces!=='webgpu' || working || model===warmed || !molecule || !(canCalculate(molecule)||runParts(molecule)))return;
-  warmed=model;
-  getBrowserWorker().postMessage({warmup:{model}});
+  if(engine || browserForces!=='webgpu' || working || !molecule || !(canCalculate(molecule)||runParts(molecule)))return;
+  const {model,task,ensemble}=settings(), {elements,cell}=runParts(molecule)?.[0].item??molecule;
+  const key=[model,task,ensemble,elements?.length,cell].join();
+  if(key===warmed)return;
+  warmed=key;
+  getBrowserWorker().postMessage({warmup:{model,task,elements,cell,barostat:ensemble==='npt'}});
 }
 for(const type of ['pointerenter','focusin','change'])byId('setup').addEventListener(type,warmUp);
 function onGPU(structure) {

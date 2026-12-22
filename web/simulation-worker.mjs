@@ -1,4 +1,5 @@
 import { simulate } from './browser-simulation.mjs';
+import { symbols } from './atomic-data.mjs';
 
 function createRunControl() {
   let paused = false;
@@ -68,7 +69,12 @@ self.onmessage = async ({ data }) => {
   }
   if (warmup?.model) {
     const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[warmup.model];
-    if (key) import('./webgpu-force.mjs').then((m) => m.loadWebGPUModel(key)).catch(() => {});
+    const { elements, task, cell, barostat } = warmup;
+    if (key) import('./webgpu-force.mjs').then(async (m) => {
+      if (!elements) return m.loadWebGPUModel(key);
+      const evaluate = await m.createWebGPUEvaluator(key, elements.map((el) => symbols.indexOf(el)), 0, 0, { task, cell, barostat });
+      return evaluate.free();
+    }).catch(() => {});
     return;
   }
   const control = createRunControl();
