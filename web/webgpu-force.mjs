@@ -336,8 +336,9 @@ async function buildModel(key) {
       ['pairBwd' + Q, () => pairBwdWGSL(x, Q)], ['pairBwdFirst' + Q, () => pairBwdWGSL(x, Q, true)]])),
     rowFwd: () => rowFwdWGSL(x), rowBwd: () => rowBwdWGSL(x), pairForce: () => pairForceWGSL(x),
     pairTables: () => pairTablesWGSL(d), rowFwd0: () => rowFwd0WGSL(x), pairBwd0: () => pairBwd0WGSL(x), pairStarts: () => pairStartsWGSL(),
-    ...Object.fromEntries([2, 4, 8].flatMap((S) => [['postFwd' + S, () => postFwdWGSL(x, S)], ['postFwdLast' + S, () => postFwdWGSL(x, S, true)],
-      ['postBwd' + S, () => postBwdWGSL(x, S)], ['postBwdFirst' + S, () => postBwdWGSL(x, S, true)]])), headsFwd: () => headsFwdWGSL(x, 2),
+    // threads that share a sum, by atoms in a tile
+    ...Object.fromEntries([[8, 2], [4, 2], [2, 2], [2, 4]].flatMap(([S, A]) => [['postFwd', postFwdWGSL], ['postBwd', postBwdWGSL]].flatMap(([k, f]) =>
+      [[k + S + 'x' + A, () => f(x, S, A)], [k + 'End' + S + 'x' + A, () => f(x, S, A, true)]]))), headsFwd4: () => headsFwdWGSL(x, 2, 4), headsFwd2: () => headsFwdWGSL(x, 2, 2),
     lrPrep: () => lrPrepWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
     rowsCell: () => rowsCellWGSL(gc), rowsCellVerlet: () => rowsCellWGSL(gc, true),
     cellBound: () => cellBoundWGSL(), cellBoundVerlet: () => cellBoundWGSL(true),
@@ -805,15 +806,14 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, 0.77 * field.eta, minCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
-  // the per-atom kernels' threads that share a sum: up to 256 threads per workgroup, and for the
-  // projections a head (8 groups of features) within a subgroup
-  const share = Math.min(1024 / F, n * F < 25600 ? 8 : n * F < 51200 ? 4 : 2);
+  // the per-atom kernels' threads that share a sum, by atoms in a tile (measured in whole steps)
+  const [share, A] = n <= 144 ? [1024 / F, 2] : n <= 300 ? [512 / F, 2] : [2, n * F < 90000 ? 2 : 4], tile = share + 'x' + A;
   const Q = n < 64 ? 4 : 8;   // pairs per workgroup
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
   const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? [useCellRows ? 'pruneVerlet' : 'rowsVerlet'] : [])];
   const needModel = [
-    'postFwd' + share, 'postFwdLast' + share, 'headsFwd', 'postBwdFirst' + share, 'postBwd' + share,
+    'postFwd' + tile, 'postFwdEnd' + tile, 'headsFwd' + A, 'postBwdEnd' + tile, 'postBwd' + tile,
     'pairStarts', 'pairFwd' + Q, 'rowFwd', 'pairBwdFirst' + Q, ...(L > 2 || !wantPairs ? ['pairBwd' + Q] : []), 'rowBwd', 'pairForce', 'lrPrep', 'lrFinish',
     ...(wantPairs ? ['pairTables', 'rowFwd0', 'pairBwd0'] : []),
     ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
@@ -960,17 +960,17 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const grid = (t, items = n) => { const w = Math.ceil(items / t); return [Math.min(w, 65535), Math.ceil(w / 65535)]; };
   function makeGroups() {
     const { IDX, IDX_V, PL, GP, GD, FP, Y, SG, GC, TAB, S } = R;
-    const atoms = grid(64), quads = grid(4), pairwise = (t) => grid(t, np);
+    const atoms = grid(64), tiles = grid(A), pairwise = (t) => grid(t, np);
     const attnF = (li, X, EV) => [
       run('pairFwd' + Q, [null, layers[li].attn, PL, GP, X, EV, TAB[li], S[li]], pairwise(Q)),
       run('rowFwd', [per[li].U, IDX, GP, Y, X, S[li], per[li].O]),
     ];
     const attnB = (li, X) => run('pairBwd' + (li === L - 1 ? 'First' : '') + Q, [null, layers[li].attn, PL, GP, Y, X, null, per[li].G1, S[li], SG, GC], pairwise(Q));
     // a post block with the next layer's projections, and the last one, whose backward starts at the heads
-    const postF = (li, x, ev) => (li + 1 < L ? run('postFwd' + share, [per[li + 1].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0A, per[li + 1].X], quads)
-      : run('postFwdLast' + share, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, null, per[li].SAVE], quads));
-    const postB = (li) => (li + 1 < L ? run('postBwd' + share, [per[li + 1].U, buf.GXA, per[li + 1].X, per[li].SAVE, layers[li].postT, per[li].G1, per[li + 1].G1, buf.GEVA], quads)
-      : run('postBwdFirst' + share, [per[li].U, buf.GH, buf.HZ, per[li].SAVE, layers[li].postT, per[li].G1, model.heads.ht], quads));
+    const postF = (li, x, ev) => (li + 1 < L ? run('postFwd' + tile, [per[li + 1].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0A, per[li + 1].X], tiles)
+      : run('postFwdEnd' + tile, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, null, per[li].SAVE], tiles));
+    const postB = (li) => (li + 1 < L ? run('postBwd' + tile, [per[li + 1].U, buf.GXA, per[li + 1].X, per[li].SAVE, layers[li].postT, per[li].G1, per[li + 1].G1, buf.GEVA], tiles)
+      : run('postBwdEnd' + tile, [per[li].U, buf.GH, buf.HZ, per[li].SAVE, layers[li].postT, per[li].G1, model.heads.ht], tiles));
     const f = [
       ...(pairs ? [run('rowFwd0', [per[0].U, IDX, GP, Y, buf.PT0, buf.XE, buf.EL, per[0].O])] : attnF(0, buf.X0, buf.EVZ)),
       postF(0, buf.XEA, buf.EVZ),
@@ -980,7 +980,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       f.push(...attnF(li, y.X, p.EVO));
       f.push(postF(li, p.XO, p.EVO));
     }
-    f.push(run('headsFwd', [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ], quads));
+    f.push(run('headsFwd' + A, [per[0].U, per[L - 1].XO, model.heads.hw, buf.HO, buf.HZ], tiles));
     const b = [
       postB(L - 1),
     ];
