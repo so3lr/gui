@@ -238,7 +238,7 @@ function withinLimits(structure) {
 }
 // One persistent worker serves WebGPU probing and browser runs, so the GPUDevice, compiled
 // pipelines, and model tables stay warm across runs, pauses, and cooperative cancels.
-let browserWorker=null, browserRunId=0, activeRunHandler=null;
+let browserWorker=null, browserRunId=0, activeRunHandler=null, warmed=null;   // warmed: warmUp's, of this worker
 const probeListeners=new Set();
 function getBrowserWorker() {
   if(browserWorker)return browserWorker;
@@ -257,7 +257,7 @@ function getBrowserWorker() {
     for(const fn of probeListeners)fn({gpu:false});
     h?.onError(event);
   };
-  browserWorker=w;
+  browserWorker=w;warmed=null;
   return w;
 }
 // Up to atomLimits.gpu atoms (and 3D periodic cells) in the browser on this device's GPU, once the
@@ -273,14 +273,14 @@ function probeGPU() {
 }
 // Loading a model and compiling the GPU programs for a system of this size takes a second or more: the
 // worker starts on it when the run panel is first used, not on landing.
-let warmed=null;
 function warmUp() {
   if(engine || browserForces!=='webgpu' || working || !molecule || !(canCalculate(molecule)||runParts(molecule)))return;
   const {model,task,ensemble}=settings(), {elements,cell}=runParts(molecule)?.[0].item??molecule;
   const key=[model,task,ensemble,elements?.length,cell].join();
+  const worker=getBrowserWorker();
   if(key===warmed)return;
   warmed=key;
-  getBrowserWorker().postMessage({warmup:{model,task,elements,cell,barostat:ensemble==='npt'}});
+  worker.postMessage({warmup:{model,task,elements,cell,barostat:ensemble==='npt'}});
 }
 for(const type of ['pointerenter','focusin','change'])byId('setup').addEventListener(type,warmUp);
 function onGPU(structure) {

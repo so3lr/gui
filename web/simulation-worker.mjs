@@ -45,8 +45,10 @@ function createRunControl() {
 }
 
 let activeControl = null;
-let runTail = Promise.resolve();
 const pendingControls = new Map();
+// one system on the GPU at a time: when it refuses work, it does not say whose
+let runTail = Promise.resolve();
+const inTurn = (task) => (runTail = runTail.catch(() => {}).then(task));
 
 self.onmessage = async ({ data }) => {
   if (data?.control) {
@@ -71,16 +73,17 @@ self.onmessage = async ({ data }) => {
     const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[warmup.model];
     const { elements, task, cell, barostat } = warmup;
     if (key) import('./webgpu-force.mjs').then(async (m) => {
-      if (!elements) return m.loadWebGPUModel(key);
-      const evaluate = await m.createWebGPUEvaluator(key, elements.map((el) => symbols.indexOf(el)), 0, 0, { task, cell, barostat });
-      return evaluate.free();
+      await m.loadWebGPUModel(key);
+      // (a run asked for meanwhile sets up its own system)
+      if (elements && !pendingControls.size) await inTurn(async () =>
+        (await m.createWebGPUEvaluator(key, elements.map((el) => symbols.indexOf(el)), 0, 0, { task, cell, barostat })).free());
     }).catch(() => {});
     return;
   }
   const control = createRunControl();
   if (runId != null) pendingControls.set(runId, control);
   const tag = runId !== undefined ? { runId } : {};
-  runTail = runTail.catch(() => {}).then(async () => {
+  inTurn(async () => {
     if (control.isCancelled()) {
       postMessage({ ...tag, cancelled: true });
       if (runId != null) pendingControls.delete(runId);
