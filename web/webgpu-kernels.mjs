@@ -53,6 +53,7 @@ export function saveOffsets(d) {
   return o;
 }
 
+const YK = Object.fromEntries(Object.entries(YC).map(([n, v]) => [n, fl(v)]));
 // the real harmonics of degrees 1 to 4 at the unit vector (x, uy, z), squares xx yy zz
 const YLM = ((k) => [`uy * ${k.c1}`, `z * ${k.c1}`, `x * ${k.c1}`,
   `x * uy * ${k.a2}`, `uy * z * ${k.a2}`, `(3.0 * zz - 1.0) * ${k.b2}`, `x * z * ${k.a2}`, `(xx - yy) * ${k.c2}`,
@@ -60,8 +61,7 @@ const YLM = ((k) => [`uy * ${k.c1}`, `z * ${k.c1}`, `x * ${k.c1}`,
   `x * (5.0 * zz - 1.0) * ${k.d2}`, `(xx - yy) * z * ${k.d5}`, `x * (xx - 3.0 * yy) * ${k.d0}`,
   `x * uy * (xx - yy) * ${k.e0}`, `uy * (3.0 * xx - yy) * z * ${k.e1}`, `x * uy * (7.0 * zz - 1.0) * ${k.e2}`, `uy * z * (7.0 * zz - 3.0) * ${k.e3}`,
   `((35.0 * zz - 30.0) * zz + 3.0) * ${k.e4}`, `x * z * (7.0 * zz - 3.0) * ${k.e3}`, `(xx - yy) * (7.0 * zz - 1.0) * ${k.e6}`,
-  `x * (xx - 3.0 * yy) * z * ${k.e1}`, `(xx * (xx - 3.0 * yy) - yy * (3.0 * xx - yy)) * ${k.e8}`])(Object.fromEntries(Object.entries(YC).map(([n, v]) => [n, fl(v)])));
-const YK = Object.fromEntries(Object.entries(YC).map(([n, v]) => [n, fl(v)]));
+  `x * (xx - 3.0 * yy) * z * ${k.e1}`, `(xx * (xx - 3.0 * yy) - yy * (3.0 * xx - yy)) * ${k.e8}`])(YK);
 const headDegrees = (d) => Array.from({ length: d.NH }, (_, e) => {
   const c = d.yc[d.md.indexOf(e)];
   return c < 3 ? 1 : c < 8 ? 2 : c < 15 ? 3 : 4;
@@ -85,7 +85,6 @@ var<private> MOFF: array<u32, ${moff.length}> = array<u32, ${moff.length}>(${mof
 struct Dims { n: u32, k: u32, lr: f32, l0: f32 }
 @group(0) @binding(0) var<uniform> UD: Dims;
 fn atom_id(wg: vec3u) -> u32 { return wg.x + wg.y * 65535u; }
-fn sigm(z: f32) -> f32 { return 1.0 / (1.0 + exp(-z)); }
 `;
 }
 
