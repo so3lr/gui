@@ -1118,27 +1118,32 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   };
   let perm = null;      // the GPU's atom i is atom at(i) here
   const at = (i) => (perm ? perm[i] : i);
-  // the atoms along a Morton curve through the cell, or through the box around them
-  function mortonOrder(x) {
-    const spread = (v) => {
-      v &= 0x3ff;
-      v = (v | (v << 16)) & 0x030000ff;
-      v = (v | (v << 8)) & 0x0300f00f;
-      v = (v | (v << 4)) & 0x030c30c3;
-      return (v | (v << 2)) & 0x09249249;
+  // the atoms by halving the cell, or the box around them, across its longest side again and again:
+  // blocks of 128 and sets of 32 that lie close together, for the long range and the caches
+  function compactOrder(x) {
+    const p = Float64Array.from(x), order = Int32Array.from({ length: n }, (_, i) => i);
+    if (pbc) [[pbc.a, pbc.invA], [pbc.b, pbc.invB], [pbc.c, pbc.invC]].forEach(([edge, inv], k) => {
+      for (let i = 0; i < n; i++) {
+        const f = x[3 * i] * inv[0] + x[3 * i + 1] * inv[1] + x[3 * i + 2] * inv[2];
+        p[3 * i + k] = (f - Math.floor(f)) * Math.hypot(...edge);
+      }
+    });
+    const halve = (from, to) => {
+      if (to - from < 2) return;
+      const part = order.subarray(from, to);
+      const sides = [0, 1, 2].map((k) => {
+        let lo = Infinity, hi = -Infinity;
+        for (const i of part) { lo = Math.min(lo, p[3 * i + k]); hi = Math.max(hi, p[3 * i + k]); }
+        return hi - lo;
+      });
+      const k = sides.indexOf(Math.max(...sides)), unit = part.length > 128 ? 128 : part.length > 32 ? 32 : 1;
+      part.sort((i, j) => p[3 * i + k] - p[3 * j + k] || i - j);
+      const mid = from + Math.ceil(part.length / 2 / unit) * unit;
+      halve(from, mid);
+      halve(mid, to);
     };
-    let place;   // a position's cell of 1024 along each axis
-    if (pbc) {
-      place = (p) => [pbc.invA, pbc.invB, pbc.invC].map((v) => { const f = p[0] * v[0] + p[1] * v[1] + p[2] * v[2]; return (f - Math.floor(f)) * 1024; });
-    } else {
-      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
-      for (let i = 0; i < 3 * n; i++) { lo[i % 3] = Math.min(lo[i % 3], x[i]); hi[i % 3] = Math.max(hi[i % 3], x[i]); }
-      const scale = hi.map((v, a) => 1023 / Math.max(v - lo[a], 1e-6));
-      place = (p) => scale.map((v, a) => (p[a] - lo[a]) * v);
-    }
-    const keys = Uint32Array.from({ length: n }, (_, i) =>
-      place(x.subarray(3 * i, 3 * i + 3)).reduce((key, f, a) => key | (spread(Math.min(1023, Math.max(0, f | 0))) << a), 0));
-    return Int32Array.from({ length: n }, (_, i) => i).sort((a, b) => keys[a] - keys[b]);
+    halve(0, n);
+    return order;
   }
   function applyOrder(newPerm) {
     if (!perm && !newPerm) return;
@@ -1187,7 +1192,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       // the first evaluation: rows here size K (and find atoms at one position)
       if (!R) await sizeRows(...countNeighbours(x));
       if (debug) { if (perm) applyOrder(null); }
-      else if (!perm && n >= 64) applyOrder(mortonOrder(x));
+      else if (!perm && n >= 64) applyOrder(compactOrder(x));
       if (pbc) write(buf.PBCS, packPbcState(pbc, { scaleMin: minCellScale }));
       putPositions(x, pbc ? [0, 0, 0] : centroid(x), Boolean(pbc));
       let energy = offsetSum, virial;
@@ -1265,7 +1270,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (!R) await sizeRows(...countNeighbours(x0));
       if (options.mdRows) await sizeRows(options.mdRows, count, 1);
       else if (K < rowWidth(most, MD_HEADROOM)) await sizeRows(most, count, MD_HEADROOM);
-      if (n >= 64) applyOrder(mortonOrder(x0));
+      if (n >= 64) applyOrder(compactOrder(x0));
       const c = pbc ? [0, 0, 0] : centroid(x0);
       putPositions(x0, c);
       if (pbc) write(buf.PBCS, packPbcState(pbc, { barostat: settings.barostat ?? null, scaleMin: minCellScale }));
