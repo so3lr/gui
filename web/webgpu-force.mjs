@@ -244,6 +244,8 @@ export function webgpuDevice() {
     read.destroy();
     out.destroy();
     if (narrowBad) throw Error('The GPU lays out subgroups other than the kernels assume.');
+    // work the GPU refuses (a buffer it has no memory for) is left out, and what is read back is wrong
+    device.addEventListener('uncapturederror', ({ error }) => { device.so3lrFault ??= error.message || 'out of memory'; });
     device.lost.then((info) => {
       console.warn('SO3LR: the WebGPU device was lost (' + info.message + ').');
       devicePromise = null;
@@ -789,6 +791,10 @@ function periodicField(model, pbc, minCellScale) {
 // GPU buffers. Throws when WebGPU cannot serve the model.
 export async function createWebGPUEvaluator(key, species, charge = 0, unpaired = 0, evalOptions = {}) {
   const model = await loadWebGPUModel(key);
+  if (model.device.so3lrFault) {   // of a system before this one: its last errors are in once its work is done
+    await model.device.queue.onSubmittedWorkDone();
+    model.device.so3lrFault = null;
+  }
   const minCellScale = evalOptions?.barostat
     ? Math.max(0.86, Math.min(0.95, evalOptions.minCellScale ?? 0.92))
     : 1;
@@ -1185,6 +1191,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     return () => { busy = null; done(); };
   };
 
+  const checkFault = () => { if (device.so3lrFault) throw Error('The GPU refused work: ' + device.so3lrFault); };
   const evaluate = async (positions, debug) => {
     const unlock = await lock();
     try {
@@ -1207,6 +1214,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         });
         t.push(performance.now());
         await feRead.mapAsync(GPUMapMode.READ);
+        if (device.so3lrFault) feRead.unmap();
+        checkFault();
         t.push(performance.now());
         const mapped = feRead.getMappedRange();
         const st = new Uint32Array(mapped, 16 * n, 8);
@@ -1347,6 +1356,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         b.stage.unmap();
         if (pool.length < 3) pool.push(b.stage); else b.stage.destroy();
         if (cancelled()) break;
+        checkFault();
         if (!data) throw Error('The GPU did not return the steps.');
         // steps per submission at the rate so far
         const now = performance.now(), ms = (now - since) / (b.end - b.first + 1);
