@@ -18,39 +18,27 @@ function instance(key) {
   return modules.get(name);
 }
 
-// precision: 0 float32 (model and positions), 2 float32 model with float64 positions
-export function loadKernelModel(key, precision = 0) {
-  const id = key + ':' + precision;
-  if (!models.has(id)) {
+function loadKernelModel(key) {
+  if (!models.has(key)) {
     const loading = (async () => {
-      const started = performance.now();
-      const [module, weights] = await Promise.all([
-        instance(key),
-        fetchWeights(new URL('./browser-engine/so3lr-tauri-' + key + '.bin.gz', import.meta.url)),
-      ]);
-      const fetched = performance.now();
+      const [module, weights] = await Promise.all([instance(key), fetchWeights(key)]);
       const blob = module._malloc(weights.byteLength);
       module.HEAPU8.set(new Uint8Array(weights), blob);
-      const model = module._so3lr_model_load(blob, weights.byteLength, precision);
+      const model = module._so3lr_model_load(blob, weights.byteLength, 0);   // 0: float32
       module._free(blob);
       if (!model) throw Error('Could not load SO3LR: ' + module.UTF8ToString(module._so3lr_error()));
-      return {
-        module,
-        model,
-        cutoff: module._so3lr_model_info(model, 0),
-        timing: { fetchMs: fetched - started, tablesMs: module._so3lr_model_info(model, 4) },
-      };
+      return { module, model };
     })();
-    models.set(id, loading);
-    loading.catch(() => models.delete(id));
+    models.set(key, loading);
+    loading.catch(() => models.delete(key));
   }
-  return models.get(id);
+  return models.get(key);
 }
 
 // evaluate(positions [3n] in Å) -> {energy (eV), forces [3n] (eV/Å)} for atoms of atomic numbers
 // `species`, total charge `charge` and `unpaired` unpaired electrons (multiplicity - 1)
-export async function createKernelEvaluator(key, species, charge, unpaired = 0, precision = 0) {
-  const { module, model } = await loadKernelModel(key, precision);
+export async function createKernelEvaluator(key, species, charge, unpaired = 0) {
+  const { module, model } = await loadKernelModel(key);
   const n = species.length;
   const z = module._malloc(4 * n);
   module.HEAP32.set(Int32Array.from(species), z / 4);
@@ -75,6 +63,5 @@ export async function createKernelEvaluator(key, species, charge, unpaired = 0, 
     module._free(r);
     module._free(out);
   };
-  evaluate.rows = () => module._so3lr_system_info(system, 0);
   return evaluate;
 }

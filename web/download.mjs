@@ -35,9 +35,10 @@ const cacheable = () =>
 // response headers that change with the file, and the names the cached copy keeps them under
 const TAGS = { ETag: 'X-SO3LR-ETag', 'Last-Modified': 'X-SO3LR-Last-Modified' };
 
-// A model's weights, decoded: from the cache, which a copy older than an hour leaves (for the next
-// load) if the file on the server has changed.
-export async function fetchWeights(url) {
+// The weights of Tauri S, M or L (key s, m or l), decoded: from the cache, which a copy older than an
+// hour leaves (for the next load) if the file on the server has changed.
+export async function fetchWeights(key) {
+  const url = new URL('./browser-engine/so3lr-tauri-' + key + '.bin.gz', import.meta.url);
   const cache = cacheable() ? await caches.open(WEIGHTS_CACHE).catch(() => null) : null;
   const cached = await cache?.match(url).catch(() => null);
   if (cached) {

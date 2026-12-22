@@ -2,6 +2,7 @@ import { atomLimits, validate } from './chemistry.mjs';
 import { analyzeFrames } from './browser-analysis.mjs';
 import { createForceEvaluator } from './browser-force.mjs';
 import { symbols, masses } from './atomic-data.mjs';
+import { lattice } from './cell.mjs';
 
 const fsInAseUnits = 0.09822694788464063;
 const backends = {
@@ -129,11 +130,6 @@ export async function simulate(structure, config, onFrame, control) {
   const isNpt = config.task === 'md' && Boolean(structure.cell) && String(config.ensemble || 'nvt').toLowerCase() === 'npt';
   const targetPressureBar = Number.isFinite(Number(config.pressure)) ? Number(config.pressure) : 1.0;
   let currentCell = structure.cell ?? null;
-  const cellVol = (c) => {
-    if (!c) return 1;
-    const [[a0, a1, a2], [b0, b1, b2], [c0, c1, c2]] = c;
-    return Math.abs(a0 * (b1 * c2 - b2 * c1) - a1 * (b0 * c2 - b2 * c0) + a2 * (b0 * c1 - b1 * c0));
-  };
   const forces = createForceEvaluator(config.model, z, config.charge, {
     engine: config.engine,
     multiplicity: config.multiplicity,
@@ -281,7 +277,7 @@ export async function simulate(structure, config, onFrame, control) {
     } else draw(velocity);
     const ke0 = kinetic();
     const p0Bar = currentCell && state.virial !== undefined
-      ? ((2 * ke0 - state.virial) / (3 * cellVol(currentCell))) * 1602176.634
+      ? ((2 * ke0 - state.virial) / (3 * Math.abs(lattice(currentCell).volume))) * 1602176.634
       : undefined;
     record(ke0, currentCell, p0Bar);
     let stride = Math.max(1, Math.ceil(config.steps / (config.steps > 2000 ? 1000 : 100)),
@@ -298,7 +294,7 @@ export async function simulate(structure, config, onFrame, control) {
     stepStart = performance.now();
     if (gpu) {
       try {
-        const last = await gpu.md({
+        await gpu.md({
           x, v: velocity, mass, thermal, dt, decay, noiseScale, seed: config.seed, from: 0, to: config.steps,
           barostat: isNpt ? {
             pressure_bar: targetPressureBar,
@@ -308,18 +304,15 @@ export async function simulate(structure, config, onFrame, control) {
             compressibility_per_bar: 4.5e-5,
           } : null,
           record: (s) => s % stride === 0,
-          isPaused: () => Boolean(control?.isPaused()),
-          isCancelled: () => Boolean(control?.isCancelled?.()),
-          waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
+          ...control,
         }, (frame) => {
           x.set(frame.x);
           velocity.set(frame.v);
           if (frame.cell) currentCell = frame.cell;
           step = from = frame.step;
-          state = { energy: frame.energy, forces: state.forces, engine: 'webgpu' };
+          state = { energy: frame.energy, forces: frame.forces, engine: 'webgpu' };
           record(frame.kinetic, currentCell, frame.pressure_bar);
         }, reportProgress);
-        state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
         result.md.engine = 'webgpu';
       } catch (error) {
         if (error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;
@@ -363,23 +356,16 @@ export async function simulate(structure, config, onFrame, control) {
     let doneOnGpu = false;
     if (gpu?.optimize) {
       try {
-        const last = await gpu.optimize({
+        await gpu.optimize({
           x, forces: state.forces, steps: config.steps, fmax: config.fmax,
           record: (s) => s % stride === 0,
-          isPaused: () => Boolean(control?.isPaused()),
-          isCancelled: () => Boolean(control?.isCancelled?.()),
-          waitIfPaused: (onSettled) => (control ? control.waitIfPaused(onSettled) : Promise.resolve()),
+          ...control,
         }, (frame) => {
           x.set(frame.x);
           step = frame.step;
           state = { energy: frame.energy, forces: frame.forces, engine: 'webgpu' };
           record();
         }, reportProgress);
-        if (last) {
-          x.set(last.x);
-          step = last.step;
-          state = { energy: last.energy, forces: last.forces, engine: 'webgpu' };
-        }
         doneOnGpu = true;
       } catch (error) {
         if (error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;

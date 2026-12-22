@@ -3,7 +3,7 @@
 // short-range repulsion (positions as hi + lo float32 pairs), the model (its attention layers, post
 // blocks and heads, forward and backward), the charge equilibration, the long range (electrostatics
 // and dispersion over all pairs within the long-range cutoff) and the per-atom forces and energies;
-// here the energy's float64 sum. One submission per evaluation, one read of [N 4]. evaluate.md runs
+// here the energy's float64 sum. One submission and one read per evaluation. evaluate.md runs
 // whole Langevin MD runs on the GPU and evaluate.optimize whole relaxations, many steps per
 // submission, reading back only the frames kept.
 //
@@ -179,10 +179,10 @@ const STORAGE = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBuff
 // weights and features in memory: half precision, or as they are
 const asHalf = (a, f16) => (f16 ? new Float16Array(a) : a);
 
-// data in a buffer with room for `count` of its numbers
-function upload(device, data, usage = STORAGE(), count = data.length) {
+// data in a buffer of its own
+function upload(device, data, usage = STORAGE()) {
   const f = ArrayBuffer.isView(data) && !(data instanceof Float64Array) ? data : Float32Array.from(data);
-  const b = device.createBuffer({ size: Math.max(16, Math.ceil((count * f.BYTES_PER_ELEMENT) / 16) * 16), usage, mappedAtCreation: true });
+  const b = device.createBuffer({ size: Math.max(16, Math.ceil(f.byteLength / 16) * 16), usage, mappedAtCreation: true });
   new Uint8Array(b.getMappedRange()).set(new Uint8Array(f.buffer, f.byteOffset, f.byteLength));
   b.unmap();
   return b;
@@ -290,10 +290,7 @@ export function loadWebGPUModel(key) {
 }
 
 async function buildModel(key) {
-  const [device, bytes] = await Promise.all([
-    webgpuDevice(),
-    fetchWeights(new URL('./browser-engine/so3lr-tauri-' + key + '.bin.gz', import.meta.url)),
-  ]);
+  const [device, bytes] = await Promise.all([webgpuDevice(), fetchWeights(key)]);
   const W = parseWeights(bytes);
   const L = W.num('num_layers'), F = W.num('num_features'), NH = W.num('num_heads');
   const degrees = W.statics.degrees.split(',').map(Number);
@@ -380,14 +377,13 @@ async function buildModel(key) {
       postFwd: () => postFwdWGSL(x, S, A), postFwdTables: () => postFwdWGSL(x, S, A, { tables: true }), postFwdEnd: () => postFwdWGSL(x, S, A, { last: true }), postBwd: () => postBwdWGSL(x, S, A),
       postBwdEnd: () => postBwdWGSL(x, S, A, true), postBwdLr: () => postBwdWGSL(x, S, A, true, true),
     }).map(([k, make]) => [k + S + 'x' + A, make]))),
-    lrPrep: () => lrPrepWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
+    lrPrep: () => lrPrepWGSL(), lrFinish: () => lrFinishWGSL(),
     lbfgsCheck: () => lbfgsWGSL('check', VERLET_SKIN), lbfgsStep: () => lbfgsWGSL('step', VERLET_SKIN),
     stageFrameMd: () => stageFrameWGSL(true), stageFrameOpt: () => stageFrameWGSL(false),
     ewaldStruct: () => ewaldStructWGSL(KE), ewaldForce: () => ewaldForceWGSL(KE),
     ...cellKernels(gc, lc),
   }, { optional: ['pairTables', 'pairForce0'] });   // else the other layers' kernels
-  // Compile only the two radial-table shaders synchronously; start universal core shaders
-  // in the background right after so tablesGPU() never contends with unused size regimes.
+  // the radial tables' two kernels first, then those that most systems need
   const tablesReady = Promise.all([
     compile(device, tablesWGSL(d), 'tables').then((p) => { pipes.tables = p; }),
     compile(device, packPolyWGSL(x), 'packPoly').then((p) => { pipes.packPoly = p; }),
@@ -407,6 +403,7 @@ async function buildModel(key) {
     for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) T[c * rows + r] = A[r * cols + c];
     return T;
   };
+  const projections = (li) => ['Wq1', 'Wk1', 'Wv1', 'Wq2', 'Wk2'].map((n) => W.get(lay(li) + 'attention_block/' + n));
   const layers = [];
   for (let li = 0; li < L; li++) {
     const o = attnOffsets(attnSizes(li)), aw = new Float32Array(o.total - o.wa), biases = new Float64Array(o.S);
@@ -434,7 +431,6 @@ async function buildModel(key) {
       for (let e = 0; e < NH; e++) for (let k = 0; k < FE; k++) arr[po.wet + e * FE + k] = weM[k * FE + F + e];
     }
     // the next layer's projections: [5 NH G(in) G(out)] forward, transposed backward
-    const projections = (li) => ['Wq1', 'Wk1', 'Wv1', 'Wq2', 'Wk2'].map((n) => W.get(lay(li) + 'attention_block/' + n));
     if (li + 1 < L) projections(li + 1).map((Wc) => evened(Wc, F, 1)).forEach((Wc, c) => {
       for (let h = 0; h < NH; h++)
         for (let i = 0; i < G; i++)
@@ -443,7 +439,7 @@ async function buildModel(key) {
             pf[po.total + ((c * NH + h) * G + j) * G + i] = Wc[(h * G + i) * G + j];
           }
     });
-    layers.push({ attn, post: uploadHalf(pf), postT: uploadHalf(pt), Wproj: projections(li) });
+    layers.push({ attn, post: uploadHalf(pf), postT: uploadHalf(pt) });
   }
 
   // the radial filters' tables, on the GPU from the float64 basis (or here in float64): layer 0's
@@ -516,19 +512,18 @@ async function buildModel(key) {
     const bBuf = upload(device, B);
     const hTabs = layers.map((_, li) => (li === 0 ? tab0 : zeros(device, nodes * 4 * F)));
     const ddBuf = zeros(device, nodes * 4 * F * 2);
-    const u0z = upload(device, new Uint32Array([0, 0, 0, 0]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    const temp = [bBuf, ddBuf, u0z, ...hTabs.slice(1)];
+    const us = [0, 1].map((c) => upload(device, new Uint32Array([c, 0, 0, 0]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST));
+    const temp = [bBuf, ddBuf, ...us, ...hTabs.slice(1)];
     const steps = [];
     for (let li = 0; li < L; li++) {
       for (let c = 0; c < 2; c++) {
         const { w1, c1, w2, c2 } = filter(li, c), weights = new Float32Array(NB * HR + HR + HR * F + F);
         [w1, c1, w2, c2].reduce((at, a) => (weights.set(a, at), at + a.length), 0);   // (spreads would take 0.1 s)
         const rw = upload(device, weights);
-        const u = upload(device, new Uint32Array([c, 0, 0, 0]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-        temp.push(rw, u);
-        steps.push(step(device, pipes.tables, [u, bBuf, rw, hTabs[li], ddBuf], [nodes]));
+        temp.push(rw);
+        steps.push(step(device, pipes.tables, [us[c], bBuf, rw, hTabs[li], ddBuf], [nodes]));
       }
-      steps.push(step(device, pipes.packPoly, [u0z, ddBuf, layers[li].attn], [nodes - 1]));
+      steps.push(step(device, pipes.packPoly, [us[0], ddBuf, layers[li].attn], [nodes - 1]));
     }
     submitSteps(device, steps);
     // a few nodes back, against float64: the double-float arithmetic needs each rounding kept as
@@ -594,7 +589,7 @@ async function buildModel(key) {
   }
   return {
     pairTable: upload(device, pt),
-    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, tab0, useF16, gc, free: { ...free, pipes, needPipes },
+    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, Wproj0: projections(0), tab0, useF16, gc, free: { ...free, pipes, needPipes },
     pbcCache: new Map(),
     heads: { hw: uploadHalf(hw), ht: uploadHalf(ht), bias: hbias },
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
@@ -643,9 +638,9 @@ function embedTable(model, zu, counts, charge, unpaired) {
 
 // layer 0's projections per element (its input is x0 per element; ev is zero)
 function layer0Projections(model, x0, NT) {
-  const { F, NH, G, lambdas, layers } = model;
+  const { F, NH, G, lambdas, Wproj0 } = model;
   const xe = x0.map((v) => lambdas.resid[0] * v + lambdas.x0[0] * v);
-  const out = layers[0].Wproj.map((Wc, c) => {
+  const out = Wproj0.map((Wc, c) => {
     const o = new Float64Array(NT * F);
     for (let t = 0; t < NT; t++)
       for (let h = 0; h < NH; h++) {
@@ -682,7 +677,7 @@ function parsePeriodicCell(rows, minHalfRequired) {
 
 // webgpu-kernels.mjs PbcState: the vectors (each hi, lo) and their reciprocals as they are now and as the
 // run starts, the scale between the two, the barostat's constants and limits
-function packPbcState({ cell, inv, vol }, { barostat = null, scaleMin = 0.90, scaleMax = 1.25 } = {}) {
+function packPbcState({ cell, inv, vol }, scaleMin, barostat = null) {
   const f = new Float32Array(84);
   for (const at of [0, 40]) cell.forEach((v, k) => {
     f.set(v, at + 8 * k);
@@ -698,15 +693,15 @@ function packPbcState({ cell, inv, vol }, { barostat = null, scaleMin = 0.90, sc
   const dtFs = barostat?.timestep_fs ?? 1;
   const tauFs = Math.max(50, barostat?.tau_p_fs ?? 1000);
   f.set([vol, p0, kT, (beta * dtFs) / tauFs], 76);
-  f.set([scaleMin, scaleMax, 2.2 * Math.max(...cell.map((v) => Math.hypot(...v))), barostat ? 1.0 : 0.0], 80);
+  f.set([scaleMin, 1.25, 2.2 * Math.max(...cell.map((v) => Math.hypot(...v))), barostat ? 1.0 : 0.0], 80);
   return f;
 }
 
 // the Ewald sum's k-vectors [kx ky kz weight]: of k and -k one, with weight 2, where the mesh has both
-function buildEwaldKvecs(pbc, eta, spacing, minCellScale = 1) {
+function buildEwaldKvecs(pbc, eta, spacing, minCellScale) {
   const rec = pbc.inv.map((v) => v.map((x) => x * 2 * Math.PI)), size = pbc.cell.map((v) => Math.max(1, Math.ceil(Math.hypot(...v) / spacing)));
   const lo = size.map((m) => -Math.floor(m / 2)), hi = size.map((m) => Math.floor((m - 1) / 2));
-  const etaMin2 = (eta * Math.min(1, minCellScale)) ** 2, out = [];
+  const etaMin2 = (eta * minCellScale) ** 2, out = [];
   for (let a = lo[0]; a <= hi[0]; a++) for (let b = lo[1]; b <= hi[1]; b++) for (let c = lo[2]; c <= hi[2]; c++) {
     const both = [a, b, c].every((v, k) => -v >= lo[k] && -v <= hi[k]), lead = a || b || c;
     if (!lead || (both && lead < 0)) continue;
@@ -739,10 +734,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     await model.device.queue.onSubmittedWorkDone();
     model.device.so3lrFault = null;
   }
-  const minCellScale = evalOptions?.barostat
-    ? Math.max(0.86, Math.min(0.95, evalOptions.minCellScale ?? 0.92))
-    : 1;
-  const pbc = parsePeriodicCell(evalOptions?.cell ?? null, (model.rc + VERLET_SKIN * 0.52) / minCellScale);
+  const minCellScale = evalOptions.barostat ? 0.92 : 1;
+  const pbc = parsePeriodicCell(evalOptions.cell, (model.rc + VERLET_SKIN * 0.52) / minCellScale);
   const field = pbc ? periodicField(model, pbc, minCellScale) : model.free;   // the long range, and the kernels that differ under PBC
   const { device, pipes, d, F, M, NH, L, layers, useF16 } = model, half = useF16 ? 0.5 : 1;   // float32s per weight or feature in memory
   const n = species.length;
@@ -762,7 +755,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const [, share, A, Q, T] = [[8000, 1024 / F, 1, 4, 4], [12000, 4, 1, 4, 4], [16000, 4, 1, 4, 1], [36000, 4, 2, 4, 1], [76000, 2, 2, 4, 1],
     [Infinity, 2, 4, 8, 1]].find(([most]) => n * F < most);
   const tile = share + 'x' + A, team = Q + 'x' + T, rowsApart = share <= A;
-  const task = evalOptions?.task;
+  const task = evalOptions.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
   const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : [])];
   const pairKernels = (from) => layers.flatMap((_, li) => (li < from ? [] : ['pairFwd' + team + '_' + li, 'pairBwd' + team + '_' + li]));
@@ -819,7 +812,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     // layer 0 by element pairs
     XE: keep(upload(device, XE)), EL: keep(upload(device, Uint32Array.from({ length: 2 * n }, (_, k) => (k % 2 ? elem[k >> 1] : elem[k >> 1] * NT)))),
     PT0: null,
-    ...(pbc ? { PBCS: keep(upload(device, packPbcState(pbc, { scaleMin: minCellScale }))), VIR: keep(zeros(device, n)) } : {}),
+    ...(pbc ? { PBCS: keep(upload(device, packPbcState(pbc, minCellScale))), VIR: keep(zeros(device, n)) } : {}),
     ...(ewaldNk > 0 ? {
       EU: constants([n, ewaldNk, 0, 0], [field.eta, charge, 0, 0]), KVEC: keep(upload(device, kvecs)), KSF: keep(zeros(device, 4 * ewaldNk)),
     } : {}),
@@ -1028,7 +1021,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (!x.every(Number.isFinite)) throw Error('Non-finite coordinates.');
       if (debug) { if (perm) applyOrder(null); }
       else if (!perm && n >= 64) applyOrder(compactOrder(x));
-      if (pbc) write(buf.PBCS, packPbcState(pbc, { scaleMin: minCellScale }));
+      if (pbc) write(buf.PBCS, packPbcState(pbc, minCellScale));
       putPositions(x, pbc ? [0, 0, 0] : centroid(x), Boolean(pbc));
       let energy = offsetSum, virial;
       const forces = new Float64Array(3 * n);
@@ -1085,7 +1078,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
 
   // Many steps per submission, for md and optimize: per step the force evaluation, `after` (which ends
   // the step; each: also where no frame is kept) and `move` (to the next). Each submission takes about
-  // target() ms of GPU work, two in flight. Read back: the frames kept (run.record(step), and `to`) and
+  // target() ms of GPU work, two in flight. Read back: the frames kept (settings.record(step), and `to`) and
   // each submission's last step, for its status and, with no frame kept, a live preview. A frame is
   // POS | XL | (V) | FE | ST. A row that outgrows K (atoms crowding closer): nothing moves from that step
   // on (webgpu-kernels.mjs mdWGSL); wider rows, the same steps again. start(): writes the run's buffers,
@@ -1106,7 +1099,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (n >= 64) applyOrder(compactOrder(x0));
       const c = pbc ? [0, 0, 0] : centroid(x0);
       putPositions(x0, c);
-      if (pbc) write(buf.PBCS, packPbcState(pbc, { barostat: settings.barostat ?? null, scaleMin: minCellScale }));
+      if (pbc) write(buf.PBCS, packPbcState(pbc, minCellScale, settings.barostat));
       clearStatus(settings.from ?? 0);
       await ready;
       checkCancel();
@@ -1217,7 +1210,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     }
   };
 
-  // Langevin BAOAB MD, as browser-simulation.mjs takes it step by step in float64. run: x, v (Å and Å
+  // Langevin BAOAB MD, as browser-simulation.mjs takes it step by step in float64. settings: x, v (Å and Å
   // per ASE time unit: step `from`'s positions and its velocities before its second half kick; at
   // from = 0 there is none, v are the starting velocities), mass (amu), thermal (sqrt(kT/m)), dt (ASE
   // time units), decay, noiseScale, seed, from, to, barostat, record(step), isPaused, isCancelled,
@@ -1244,14 +1237,14 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     },
   });
 
-  // ASE's fixed-step L-BFGS (m = 20, H0 = 1/70, largest atom step 0.15 Å; the cell fixed). run: x and
-  // forces (step 0's), steps (at most), fmax (eV/Å), maxStep, record(step), isPaused, isCancelled,
+  // ASE's fixed-step L-BFGS (m = 20, H0 = 1/70, largest atom step 0.15 Å; the cell fixed). settings: x
+  // and forces (step 0's), steps (at most), fmax (eV/Å), record(step), isPaused, isCancelled,
   // waitIfPaused. onFrame and the result: { step, x, energy, forces, converged }.
   const optimize = (settings, onFrame, onProgress) => runSteps(settings, {
     velocities: false, first: 1, to: settings.steps, moveFirst: true, target: onProgress ? 24 : 40, maxPer: n < 64 ? 16 : 32, guess: 5, kernels: ['lbfgsCheck', 'lbfgsStep'], onFrame, onProgress,
     start(mine) {
       write(buf.FE, Float32Array.from({ length: 4 * n }, (_, k) => ((k & 3) < 3 ? settings.forces[3 * at(k >> 2) + (k & 3)] : 0)));
-      const U = mine(upload(device, uniform([n, 20, 0, 0], [settings.fmax * settings.fmax, settings.maxStep ?? 0.15, 1 / 70, 0]), UNIFORM));
+      const U = mine(upload(device, uniform([n, 20, 0, 0], [settings.fmax * settings.fmax, 0.15, 1 / 70, 0]), UNIFORM));
       return {
         after: run('lbfgsCheck', [U, buf.FE, buf.ST], one),
         move: run('lbfgsStep', [U, buf.POS, buf.XL, buf.FE, buf.ST, buf.POS_REF, mine(zeros(device, 40 * n * 4)), mine(zeros(device, 800)), mine(zeros(device, 4))], one),

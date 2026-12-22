@@ -439,7 +439,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // thread holds a group fg of four features, one vector v_a for each atom a. S threads side by side share
 // a dense layer's sum over its inputs, thread kp every S-th one.
 const q4 = (fn, sep = '\n  ') => [0, 1, 2, 3].map(fn).join(sep);
-const atoms = (A) => ({ each: (fn, sep = '\n  ') => [...Array(A).keys()].map(fn).join(sep), vec: (fn) => `vec4f(${q4((a) => (a < A ? fn(a) : '0.0'), ', ')})` });
+const atoms = (A) => ({ each: perPair(A), vec: (fn) => `vec4f(${q4((a) => (a < A ? fn(a) : '0.0'), ', ')})` });
 const denseTile = (S, A, H4, w_q = 'w_q', { each, vec } = atoms(A), input = (k) => `vec4f(${w_q}[${k}])`) => ({
   place: `let fg = t / ${S}u; let kp = t % ${S}u;`,
   // y_a += the inputs w_q[from + k], k below count, times the rows of weights at `at` + k stride, for each
@@ -481,7 +481,7 @@ const rowTasks = (S, A) => {
 };
 const LIVE_ROW = 'select(0u, u32(IDX[N * K + i].x), live)';
 // forward: mx into w_m, mev into w_me
-const ROW_FWD = (d, { parts, tasks }) => EV_WGSL + /* wgsl */ `
+const ROW_FWD = ({ parts, tasks }) => EV_WGSL + /* wgsl */ `
 var<workgroup> w_m: array<vec4f, ${tasks} * F4>;
 var<workgroup> w_me: array<f32, ${tasks} * M>;
 fn row(i: u32, live: bool, part: u32, t: u32, to: u32) {
@@ -495,7 +495,7 @@ fn row(i: u32, live: bool, part: u32, t: u32, to: u32) {
 }
 `;
 // the same for layer 0 by element. EL per atom: its row of element pairs, its element
-const ROW_FWD0 = (d, { parts, tasks }) => PAIR_COMMON + /* wgsl */ `
+const ROW_FWD0 = ({ parts, tasks }) => PAIR_COMMON + /* wgsl */ `
 var<workgroup> w_m: array<vec4f, ${tasks} * F4>;
 var<workgroup> w_me: array<f32, ${tasks} * M>;
 fn row(i: u32, live: bool, part: u32, t: u32, to: u32) {
@@ -594,10 +594,8 @@ var<workgroup> w_sum: array<vec4f, ${SG}>;
 }
 // The five projections in rounds. A head's features (8 threads) stay in one subgroup, so at most 4
 // threads share a sum; with 8 to a sum in the post block, its threads make two teams of a matrix each.
-// Their inputs in workgroup memory (H4) are half precision backward: that is 5 F features, and the
-// memory limits how many workgroups run at once.
-const PROJ = (d, S, A, H4) => {
-  const SP = Math.min(S, 4), team = (d.F / 4) * SP, tile = denseTile(SP, A, H4, 'w_x');
+const PROJ = (d, S, A) => {
+  const SP = Math.min(S, 4), team = (d.F / 4) * SP, tile = denseTile(SP, A, 'vec4f', 'w_x');
   return { ...tile, rounds: S > SP ? [[0, 3], [1, 4], [2, 2]] : [[0], [1], [2], [3], [4]],
     sum: (v) => headSum(v, SP), place: `let fg = t % ${team}u / ${SP}u; let kp = t % ${SP}u;
   let h = fg >> 3u; let o = fg & 7u;`,
@@ -641,7 +639,7 @@ var<workgroup> w_ho: array<mat4x4f, ${SG}>;`, main: /* wgsl */ `
 };
 
 export function postFwdWGSL(d, S, A, { last = false, tables = false } = {}) {
-  const rows = rowTasks(S, A), { o, sv, WG, place, head, put, times, total, perHead, each, vec } = postTile(d, S, A), proj = PROJ(d, S, A, 'vec4f'), heads = HEADS(d, S, A);
+  const rows = rowTasks(S, A), { o, sv, WG, place, head, put, times, total, perHead, each, vec } = postTile(d, S, A), proj = PROJ(d, S, A), heads = HEADS(d, S, A);
   const keep = d.f16 ? 'let b = bitcast<vec2f>(V4(v)); SAVE[at + 2u * fg] = b.x; SAVE[at + 2u * fg + 1u] = b.y;'
     : q4((c) => `SAVE[at + 4u * fg + ${c}u] = v.${'xyzw'[c]};`, ' ');
   return head + /* wgsl */ `
@@ -653,9 +651,9 @@ ${tables ? /* wgsl */ `@group(0) @binding(3) var<storage, read> GP: array<vec4f>
 @group(0) @binding(6) var<storage, read> PT: array<vec4f>;
 @group(0) @binding(8) var<storage, read> XE: array<vec4f>;
 @group(0) @binding(10) var<storage, read> EL: array<vec2u>;
-${ROW_FWD0(d, rows)}` : /* wgsl */ `@group(0) @binding(6) var<storage, read> S: array<V2>;
+${ROW_FWD0(rows)}` : /* wgsl */ `@group(0) @binding(6) var<storage, read> S: array<V2>;
 @group(0) @binding(10) var<storage, read> X: array<V4>;
-${ROW_FWD(d, rows)}`}
+${ROW_FWD(rows)}`}
 ${last ? heads.vars : `${tables ? '' : '@group(0) @binding(8) var<storage, read> X0: array<vec4f>;\n'}@group(0) @binding(9) var<storage, read_write> XN: array<V4>;
 var<workgroup> w_eu: array<f32, ${A} * NH>;
 var<workgroup> w_x: array<vec4f, F>;`}
@@ -670,7 +668,7 @@ ${TILE_MAIN(WG, A)}
   ${put('sx')}
   for (var k = t; k < ${A}u * M; k += WG) {
     let ia = min(i0 + k / M, N - 1u);
-    let ev1 = ${tables ? '' : 'ev(ia, k % M, N) + '}${[...Array(rows.parts).keys()].map((r) => `w_me[${r * A}u * M + k]`).join(' + ')};
+    let ev1 = ${tables ? '' : 'ev(ia, k % M, N) + '}${rows.of((task) => `w_me[${task} * M + k]`, 0)};
     w_ev[k] = ev1;
     if (i0 + k / M < N) { SAVE[kept(ia) + ${sv.ev1}u + k % M] = ev1; }
   }
@@ -760,7 +758,7 @@ ${apart ? /* wgsl */ `@group(0) @binding(1) var<storage, read> GXA: array<H>;
 @group(0) @binding(6) var<storage, read> G1N: array<V4>;` : ROW_BWD(d, rows)}
 fn gevo(a: u32, i: u32, m: u32) -> f32 {
   let k = UD.n * F + i * M + m; let b = a * M + m;
-  return f32(G1N[k >> 2u][k & 3u]) + ${apart ? 'GEVA[i * M + m]' : [...Array(rows.parts).keys()].map((r) => `w_ge[${r * A}u * M + b]`).join(' + ')};
+  return f32(G1N[k >> 2u][k & 3u]) + ${apart ? 'GEVA[i * M + m]' : rows.of((task) => `w_ge[${task} * M + b]`, 0)};
 }`}
 fn load(at: u32, fg: u32) -> vec4f { return ${d.f16 ? 'vec4f(bitcast<V4>(vec2f(SAVE[at + 2u * fg], SAVE[at + 2u * fg + 1u])))' : `vec4f(${q4((c) => `SAVE[at + 4u * fg + ${c}u]`, ', ')})`}; }
 fn dsilu(z: vec4f) -> vec4f { let g = sig(z); return g * (1.0 + z * (1.0 - g)); }
@@ -951,7 +949,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
-// ---- the long range (free space, every pair within its cutoff) --------------------------------
+// ---- the long range (every pair within its cutoff) --------------------------------------------
 // LU: n, a run-time 0 (opq), the total charge. PA per atom [N 8]: the charge head's bias plus its
 // per-element shift, the Hirshfeld and C6 heads' likewise, the free-atom polarizability and C6, the
 // energy scale. QA per atom [N 4]: charge q, polarizability a, a / C6 and 1 / a, of which a pair's C6 is
@@ -1427,8 +1425,10 @@ fn main(@builtin(local_invocation_index) t: u32, @builtin(subgroup_invocation_id
 // ---- the pair geometry, the force sums and MD steps on the GPU ---------------------------------
 // Positions are hi + lo float32 pairs about a centre (POS, XL [N 4]); a pair's vector is
 // (hi_j - hi_i) + (lo_j - lo_i). ST [8] u32: 0 the most neighbours of an atom, 1 faults (1 two
-// atoms at one position, 2 a row longer than K, 4 a non-finite force or energy), 2 the MD step whose
-// forces FE holds, 3 the kinetic energy (float32 bits; before it, from rowsWGSL, twice the pairs).
+// atoms at one position, 2 a row longer than K or more pairs than there is room for, from bit 8 up
+// their number / 64, 4 a non-finite force or energy) and 8, a relaxation has converged, 2 the step whose
+// forces FE holds, 3 the kinetic energy or a relaxation's largest force (float32 bits; before it, from
+// rowsWGSL, twice the pairs), 4 the rows must be made again, 5 6 the cell's scale (hi, lo), 7 the pressure.
 const ITEM = 'fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }\n';
 const GEOM_HEAD = /* wgsl */ `
 struct Dims { n: u32, k: u32, lr: f32, l0: f32 }
