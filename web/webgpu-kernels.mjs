@@ -1272,14 +1272,16 @@ fn main(@builtin(local_invocation_index) t: u32) {
 // V(r) = erf(r/sigma)/r - erf(r/(sqrt(2)*eta))/r in PHI).
 // Pass 1 (ewaldStructWGSL): 1 subgroup per half-space k-vector (4 k-vectors/WG), computes structure
 // factor C_k + i S_k and stores KSF[k] = (G_k C_k, G_k S_k, 0.5 G_k |S_k|^2, 0.5 G_k (eta^2 k^2 - 1) |S_k|^2).
-export function ewaldStructWGSL(ke) {
-  return 'enable subgroups;\n' + PBC_STRUCT + /* wgsl */ `
+const EWALD_HEAD = 'enable subgroups;\n' + PBC_STRUCT + /* wgsl */ `
 struct EwaldU { n: u32, nk: u32, zero: u32, pad: u32, eta: f32, charge: f32, pad0: f32, pad1: f32 }
-const FOUR_PI_KE: f32 = ${fl(4 * Math.PI * ke)};
 @group(0) @binding(0) var<uniform> EU: EwaldU;
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read> QA: array<vec4f>;
 @group(0) @binding(3) var<storage, read> KVEC: array<vec4f>;
+`;
+export function ewaldStructWGSL(ke) {
+  return EWALD_HEAD + /* wgsl */ `
+const FOUR_PI_KE: f32 = ${fl(4 * Math.PI * ke)};
 @group(0) @binding(4) var<storage, read> PBC: PbcState;
 @group(0) @binding(5) var<storage, read_write> KSF: array<vec4f>;
 var<workgroup> w_pq: array<vec4f, 64>;
@@ -1327,15 +1329,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // Pass 2 (ewaldForceWGSL): 1 subgroup per atom (4 atoms/WG), accumulates k-space + self + background
 // energy, dE/dq_i, dE/dR_i into LRO (before lrFinishWGSL!) and k-space isotropic virial into VIR[0].
 export function ewaldForceWGSL(ke) {
-  return 'enable subgroups;\n' + PBC_STRUCT + /* wgsl */ `
-struct EwaldU { n: u32, nk: u32, zero: u32, pad: u32, eta: f32, charge: f32, pad0: f32, pad1: f32 }
-` + DD('EU.zero') + /* wgsl */ `
+  return EWALD_HEAD + DD('EU.zero') + /* wgsl */ `
 const SELF_PREF: f32 = ${fl((2 * ke) / Math.sqrt(2 * Math.PI))};
 const BG_PREF: f32 = ${fl(Math.PI * ke)};
-@group(0) @binding(0) var<uniform> EU: EwaldU;
-@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read> QA: array<vec4f>;
-@group(0) @binding(3) var<storage, read> KVEC: array<vec4f>;
 @group(0) @binding(4) var<storage, read> KSF: array<vec4f>;
 @group(0) @binding(5) var<storage, read> PBC: PbcState;
 @group(0) @binding(6) var<storage, read_write> LRO: array<f32>;
