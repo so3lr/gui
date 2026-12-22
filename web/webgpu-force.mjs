@@ -19,6 +19,7 @@ import {
   pruneVerletWGSL, pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
 import { fetchWeights } from './download.mjs';
+import { lattice } from './cell.mjs';
 
 const GPU_PHI_INTERVALS = 1024;
 const KE = 14.399645351950548, HARTREE = 27.211386024367243, BOHR = 0.5291772105638411;
@@ -691,65 +692,30 @@ function layer0Projections(model, x0, NT) {
   return { xe, out };
 }
 
-function parsePeriodicCell(cell, minHalfRequired) {
-  if (!cell) return null;
-  if (!Array.isArray(cell) || cell.length !== 3 || !cell.every((r) => Array.isArray(r) && r.length === 3 && r.every(Number.isFinite)))
+// a periodic system's cell: its vectors, their reciprocals, the volume, how near the closest faces are
+// and the nearest image of a displacement
+function parsePeriodicCell(rows, minHalfRequired) {
+  if (!rows) return null;
+  if (!Array.isArray(rows) || rows.length !== 3 || !rows.every((r) => Array.isArray(r) && r.length === 3 && r.every(Number.isFinite)))
     throw Error('Supply three finite lattice vectors in ångströms.');
-  const [a, b, c] = cell.map((r) => r.map(Number));
-  const cr = (u, v) => [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-  const dt = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-  const bc = cr(b, c), ca = cr(c, a), ab = cr(a, b);
-  const vol = dt(a, bc);
-  if (!Number.isFinite(vol) || vol <= 1e-6) throw Error('The periodic cell must be three-dimensional and right-handed.');
-  const invA = bc.map((v) => v / vol), invB = ca.map((v) => v / vol), invC = ab.map((v) => v / vol);
-  const minHalfSpan = 0.5 / Math.max(Math.hypot(...invA), Math.hypot(...invB), Math.hypot(...invC));
-  if (!(minHalfSpan > minHalfRequired)) {
-    throw Error('The periodic cell is narrower than twice the ' + minHalfRequired.toFixed(1) + ' Å cutoff.');
-  }
-  const split = (vec) => {
-    const hi = vec.map(Math.fround);
-    return [hi, vec.map((v, k) => v - hi[k])];
-  };
-  const [aHi, aLo] = split(a), [bHi, bLo] = split(b), [cHi, cLo] = split(c);
-  const mic = (dx, dy, dz) => {
-    const fa = Math.round(dx * invA[0] + dy * invA[1] + dz * invA[2]);
-    const fb = Math.round(dx * invB[0] + dy * invB[1] + dz * invB[2]);
-    const fc = Math.round(dx * invC[0] + dy * invC[1] + dz * invC[2]);
-    return [
-      dx - fa * a[0] - fb * b[0] - fc * c[0],
-      dy - fa * a[1] - fb * b[1] - fc * c[1],
-      dz - fa * a[2] - fb * b[2] - fc * c[2],
-    ];
-  };
-  const fracWrap = (px, py, pz) => {
-    let fa = px * invA[0] + py * invA[1] + pz * invA[2];
-    let fb = px * invB[0] + py * invB[1] + pz * invB[2];
-    let fc = px * invC[0] + py * invC[1] + pz * invC[2];
-    fa -= Math.floor(fa); fb -= Math.floor(fb); fc -= Math.floor(fc);
-    return [
-      fa * a[0] + fb * b[0] + fc * c[0],
-      fa * a[1] + fb * b[1] + fc * c[1],
-      fa * a[2] + fb * b[2] + fc * c[2],
-    ];
-  };
-  const kind = [...a, ...b, ...c].every((v, k) => k % 4 === 0 || v === 0) ? 'box' : 'cell';
-  return { a, b, c, kind, vol, maxEdge: Math.max(Math.hypot(...a), Math.hypot(...b), Math.hypot(...c)),
-    aHi, aLo, bHi, bLo, cHi, cLo, invA, invB, invC, minHalfSpan, mic, fracWrap,
-    scaleCell: (s) => [a.map((v) => v * s), b.map((v) => v * s), c.map((v) => v * s)],
-    key: [...a, ...b, ...c].map((v) => v.toFixed(6)).join(',') };
+  const cell = rows.map((r) => [...r]), { reciprocal: inv, volume: vol, cart, fractions } = lattice(cell);
+  if (!(vol > 1e-6)) throw Error('The periodic cell must be three-dimensional and right-handed.');
+  const minHalfSpan = 0.5 / Math.max(...inv.map((v) => Math.hypot(...v)));
+  if (!(minHalfSpan > minHalfRequired)) throw Error('The periodic cell is narrower than twice the ' + minHalfRequired.toFixed(1) + ' Å cutoff.');
+  const mic = (d) => { const image = cart(fractions(d).map(Math.round)); return d.map((v, k) => v - image[k]); };
+  return { cell, inv, vol, minHalfSpan, mic, kind: cell.flat().every((v, k) => k % 4 === 0 || v === 0) ? 'box' : 'cell' };
 }
 
-function packPbcState(pbc, { barostat = null, scaleMin = 0.90, scaleMax = 1.25 } = {}) {
+// webgpu-kernels.mjs PbcState: the vectors (each hi, lo) and their reciprocals as they are now and as the
+// run starts, the scale between the two, the barostat's constants and limits
+function packPbcState({ cell, inv, vol }, { barostat = null, scaleMin = 0.90, scaleMax = 1.25 } = {}) {
   const f = new Float32Array(84);
-  f.set(pbc.aHi, 0);  f.set(pbc.aLo, 4);
-  f.set(pbc.bHi, 8);  f.set(pbc.bLo, 12);
-  f.set(pbc.cHi, 16); f.set(pbc.cLo, 20);
-  f.set(pbc.invA, 24); f.set(pbc.invB, 28); f.set(pbc.invC, 32);
-  f.set([1.0, 0.0, pbc.vol, 1.0], 36);
-  f.set(pbc.aHi, 40); f.set(pbc.aLo, 44);
-  f.set(pbc.bHi, 48); f.set(pbc.bLo, 52);
-  f.set(pbc.cHi, 56); f.set(pbc.cLo, 60);
-  f.set(pbc.invA, 64); f.set(pbc.invB, 68); f.set(pbc.invC, 72);
+  for (const at of [0, 40]) cell.forEach((v, k) => {
+    f.set(v, at + 8 * k);
+    f.set(v.map((x) => x - Math.fround(x)), at + 8 * k + 4);
+    f.set(inv[k], at + 24 + 4 * k);
+  });
+  f.set([1.0, 0.0, vol, 1.0], 36);
   const BAR_TO_EV_A3 = 6.241509074e-7;
   const KB_EV_K = 8.617333262e-5;
   const p0 = (barostat?.pressure_bar ?? 1) * BAR_TO_EV_A3;
@@ -757,38 +723,21 @@ function packPbcState(pbc, { barostat = null, scaleMin = 0.90, scaleMax = 1.25 }
   const beta = (barostat?.compressibility_per_bar ?? 4.5e-5) / BAR_TO_EV_A3;
   const dtFs = barostat?.timestep_fs ?? 1;
   const tauFs = Math.max(50, barostat?.tau_p_fs ?? 1000);
-  f.set([pbc.vol, p0, kT, (beta * dtFs) / tauFs], 76);
-  f.set([scaleMin, scaleMax, 2.2 * pbc.maxEdge, barostat ? 1.0 : 0.0], 80);
+  f.set([vol, p0, kT, (beta * dtFs) / tauFs], 76);
+  f.set([scaleMin, scaleMax, 2.2 * Math.max(...cell.map((v) => Math.hypot(...v))), barostat ? 1.0 : 0.0], 80);
   return f;
 }
 
+// the Ewald sum's k-vectors [kx ky kz weight]: of k and -k one, with weight 2, where the mesh has both
 function buildEwaldKvecs(pbc, eta, spacing, minCellScale = 1) {
-  const twoPi = 2 * Math.PI;
-  const recA = pbc.invA.map((v) => v * twoPi);
-  const recB = pbc.invB.map((v) => v * twoPi);
-  const recC = pbc.invC.map((v) => v * twoPi);
-  const na = Math.max(1, Math.ceil(Math.hypot(...pbc.a) / spacing));
-  const nb = Math.max(1, Math.ceil(Math.hypot(...pbc.b) / spacing));
-  const nc = Math.max(1, Math.ceil(Math.hypot(...pbc.c) / spacing));
-  const loA = -Math.floor(na / 2), hiA = Math.floor((na - 1) / 2);
-  const loB = -Math.floor(nb / 2), hiB = Math.floor((nb - 1) / 2);
-  const loC = -Math.floor(nc / 2), hiC = Math.floor((nc - 1) / 2);
-  const etaMin2 = (eta * Math.min(1, minCellScale)) ** 2;
-  const out = [];
-  for (let ma = loA; ma <= hiA; ma++) {
-    for (let mb = loB; mb <= hiB; mb++) {
-      for (let mc = loC; mc <= hiC; mc++) {
-        if (ma === 0 && mb === 0 && mc === 0) continue;
-        const hasNeg = -ma >= loA && -ma <= hiA && -mb >= loB && -mb <= hiB && -mc >= loC && -mc <= hiC;
-        if (hasNeg && !(ma > 0 || (ma === 0 && mb > 0) || (ma === 0 && mb === 0 && mc > 0))) continue;
-        const kx = ma * recA[0] + mb * recB[0] + mc * recC[0];
-        const ky = ma * recA[1] + mb * recB[1] + mc * recC[1];
-        const kz = ma * recA[2] + mb * recB[2] + mc * recC[2];
-        const k2 = kx * kx + ky * ky + kz * kz;
-        if (0.5 * etaMin2 * k2 > 13.5) continue;
-        out.push(kx, ky, kz, hasNeg ? 2.0 : 1.0);
-      }
-    }
+  const rec = pbc.inv.map((v) => v.map((x) => x * 2 * Math.PI)), size = pbc.cell.map((v) => Math.max(1, Math.ceil(Math.hypot(...v) / spacing)));
+  const lo = size.map((m) => -Math.floor(m / 2)), hi = size.map((m) => Math.floor((m - 1) / 2));
+  const etaMin2 = (eta * Math.min(1, minCellScale)) ** 2, out = [];
+  for (let a = lo[0]; a <= hi[0]; a++) for (let b = lo[1]; b <= hi[1]; b++) for (let c = lo[2]; c <= hi[2]; c++) {
+    const both = [a, b, c].every((v, k) => -v >= lo[k] && -v <= hi[k]), lead = a || b || c;
+    if (!lead || (both && lead < 0)) continue;
+    const k = [0, 1, 2].map((e) => a * rec[0][e] + b * rec[1][e] + c * rec[2][e]);
+    if (0.5 * etaMin2 * (k[0] ** 2 + k[1] ** 2 + k[2] ** 2) <= 13.5) out.push(...k, both ? 2 : 1);
   }
   return new Float32Array(out);
 }
@@ -1082,11 +1031,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       lo.fill(Infinity);
       for (let i = 0; i < 3 * n; i++) { lo[i % 3] = Math.min(lo[i % 3], x[i]); hi[i % 3] = Math.max(hi[i % 3], x[i]); }
       const [a, b, c] = hi.map((v, k) => v - lo[k] + 2 * rc);
-      box = { a: [a, 0, 0], b: [0, b, 0], c: [0, 0, c], invA: [1 / a, 0, 0], invB: [0, 1 / b, 0], invC: [0, 0, 1 / c] };
+      box = { cell: [[a, 0, 0], [0, b, 0], [0, 0, c]], inv: [[1 / a, 0, 0], [0, 1 / b, 0], [0, 0, 1 / c]] };
     }
-    const [a0, a1, a2] = box.a, [b0, b1, b2] = box.b, [c0, c1, c2] = box.c;
-    const [p0, p1, p2] = box.invA, [q0, q1, q2] = box.invB, [r0, r1, r2] = box.invC;
-    const dims = [box.invA, box.invB, box.invC].map((v) => Math.max(1, Math.min(64, Math.floor(1 / Math.hypot(...v) / rc))));
+    const [[a0, a1, a2], [b0, b1, b2], [c0, c1, c2]] = box.cell, [[p0, p1, p2], [q0, q1, q2], [r0, r1, r2]] = box.inv;
+    const dims = box.inv.map((v) => Math.max(1, Math.min(64, Math.floor(1 / Math.hypot(...v) / rc))));
     const near = dims.map((m) => (m === 1 ? [0] : m === 2 ? [0, 1] : [m - 1, 0, 1]));   // each cell once
     const first = new Int32Array(dims[0] * dims[1] * dims[2]).fill(-1), next = new Int32Array(n), at = new Int32Array(3 * n);
     for (let i = 0; i < n; i++) {
@@ -1153,7 +1101,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // blocks of 128 and sets of 32 that lie close together, for the long range and the caches
   function compactOrder(x) {
     const p = Float64Array.from(x), order = Int32Array.from({ length: n }, (_, i) => i);
-    if (pbc) [[pbc.a, pbc.invA], [pbc.b, pbc.invB], [pbc.c, pbc.invC]].forEach(([edge, inv], k) => {
+    if (pbc) pbc.inv.forEach((inv, k) => {
+      const edge = pbc.cell[k];
       for (let i = 0; i < n; i++) {
         const f = x[3 * i] * inv[0] + x[3 * i + 1] * inv[1] + x[3 * i + 2] * inv[2];
         p[3 * i + k] = (f - Math.floor(f)) * Math.hypot(...edge);
@@ -1191,7 +1140,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     for (let i = 0; i < n; i++) {
       const oi = at(i);
       const pt = wrap && pbc
-        ? pbc.mic(x[3 * oi], x[3 * oi + 1], x[3 * oi + 2])
+        ? pbc.mic([...x.subarray(3 * oi, 3 * oi + 3)])
         : [x[3 * oi] - c[0], x[3 * oi + 1] - c[1], x[3 * oi + 2] - c[2]];
       for (let a = 0; a < 3; a++) {
         const v = pt[a], h = Math.fround(v);
@@ -1330,7 +1279,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         }
         if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
         return { step: new Uint32Array(data, st.byteOffset, 3)[2], x, v, energy, forces, kinetic: st[3],
-          ...(pbc && velocities ? { cell: pbc.scaleCell(st[5] + st[6] || 1), pressure_bar: st[7] } : {}) };
+          ...(pbc && velocities ? { cell: pbc.cell.map((v) => v.map((e) => e * (st[5] + st[6] || 1))), pressure_bar: st[7] } : {}) };
       };
       const perStep = (ms) => Math.max(4, Math.min(maxPer, Math.round(target / ms)));
       let next = first, per = perStep(evaluate.timing?.total ?? guess), rate = null, since = performance.now(), last = null;
