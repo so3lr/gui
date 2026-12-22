@@ -146,12 +146,12 @@ const cellKernels = (gc, lc) => ({
 });
 
 // Pipelines by name, compiled when first asked for (needPipes(names)) and then in pipes. specs: a
-// name's WGSL; optional: names that may fail.
-function pipelineSet(device, specs, { tag = '', optional = [] } = {}) {
+// name's WGSL; optional: matches the names that may fail.
+function pipelineSet(device, specs, { tag = '', optional = null } = {}) {
   const pipes = {}, pending = new Map();
   const make = async (name) => {
     try { return (pipes[name] = await compile(device, specs[name](), name + tag)); } catch (error) {
-      if (!optional.includes(name)) { pending.delete(name); throw error; }
+      if (!optional?.test(name)) { pending.delete(name); throw error; }
     }
     return null;
   };
@@ -380,7 +380,7 @@ async function buildModel(key) {
     stageFrameMd: () => stageFrameWGSL(true), stageFrameOpt: () => stageFrameWGSL(false),
     ewaldStruct: () => ewaldStructWGSL(KE), ewaldForce: () => ewaldForceWGSL(KE),
     ...cellKernels(gc, lc),
-  }, { optional: ['pairTables', 'pairForce0'] });   // else the other layers' kernels
+  }, { optional: /^(pairTables|pairForce0|postFwdTables)/ });   // else the other layers' kernels
   // the radial tables' two kernels first, then those that most systems need
   const tablesReady = Promise.all([
     compile(device, tablesWGSL(d), 'tables').then((p) => { pipes.tables = p; }),
