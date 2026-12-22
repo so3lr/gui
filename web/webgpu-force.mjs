@@ -14,9 +14,8 @@ import {
   attnOffsets, pairFwdWGSL, pairBwdWGSL, rowBwdWGSL, pairTablesWGSL, pairForceWGSL,
   postBwdWGSL, postFwdWGSL,
   lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
-  packPolyWGSL, postOffsets, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL, rowsCellWGSL,
-  cellBoundWGSL, cellCountWGSL, cellScanWGSL, cellScatterWGSL,
-  pruneVerletWGSL, pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
+  packPolyWGSL, postOffsets, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL,
+  rowsVerletWGSL, pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
 import { fetchWeights } from './download.mjs';
 import { lattice } from './cell.mjs';
@@ -141,7 +140,7 @@ function farField(device, W, rcLr, { dstart, dcut = rcLr, eta = 0, pbc = false }
 // the kernels that differ under PBC
 const cellKernels = (gc, lc) => ({
   lrSg4: () => lrSg4WGSL(lc), ...Object.fromEntries([64, 128].flatMap((B) => [['lrSym' + B, () => lrSymWGSL(lc, B)], ['lrSum' + B, () => lrSumWGSL(lc, B)]])),
-  rows: () => rowsWGSL(gc), rowsVerlet: () => pruneVerletWGSL(gc, true), pruneVerlet: () => pruneVerletWGSL(gc),
+  rows: () => rowsWGSL(gc), rowsVerlet: () => rowsVerletWGSL(gc),
   pairs: () => pairsWGSL(gc), assemble: () => assembleWGSL(lc.pbc),
   mdA: () => mdWGSL('A', VERLET_SKIN, lc.pbc), mdB: () => mdWGSL('B', VERLET_SKIN, lc.pbc),
 });
@@ -382,9 +381,6 @@ async function buildModel(key) {
       postBwdEnd: () => postBwdWGSL(x, S, A, true), postBwdLr: () => postBwdWGSL(x, S, A, true, true),
     }).map(([k, make]) => [k + S + 'x' + A, make]))),
     lrPrep: () => lrPrepWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
-    rowsCell: () => rowsCellWGSL(gc), rowsCellVerlet: () => rowsCellWGSL(gc, true),
-    cellBound: () => cellBoundWGSL(), cellBoundVerlet: () => cellBoundWGSL(true),
-    cellCount: () => cellCountWGSL(), cellScan: () => cellScanWGSL(), cellScatter: () => cellScatterWGSL(),
     lbfgsCheck: () => lbfgsWGSL('check', VERLET_SKIN), lbfgsStep: () => lbfgsWGSL('step', VERLET_SKIN),
     stageFrameMd: () => stageFrameWGSL(true), stageFrameOpt: () => stageFrameWGSL(false),
     ewaldStruct: () => ewaldStructWGSL(KE), ewaldForce: () => ewaldForceWGSL(KE),
@@ -758,7 +754,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const NT = zu.length;
   const lrBlock = n < 2500 ? 64 : 128, lrBlocks = Math.ceil(n / lrBlock);
   const lrParts = lrBlocks * n * (pbc ? 9 : 8), useLrSym = n >= 768 && 4 * lrParts <= device.limits.maxStorageBufferBindingSize;
-  const useCellRows = !pbc && n >= 1500;
   const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, 0.77 * field.eta, minCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
@@ -769,7 +764,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const tile = share + 'x' + A, team = Q + 'x' + T, rowsApart = share <= A;
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
-  const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? [useCellRows ? 'pruneVerlet' : 'rowsVerlet'] : [])];
+  const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? ['rowsVerlet'] : [])];
   const pairKernels = (from) => layers.flatMap((_, li) => (li < from ? [] : ['pairFwd' + team + '_' + li, 'pairBwd' + team + '_' + li]));
   const needModel = [
     ...(L > 2 || !wantPairs ? ['postFwd' + tile] : []), ...(wantPairs ? ['postFwdTables' + tile] : []), 'postFwdEnd' + tile, 'postBwd' + tile, ...(useLrSym ? ['lrPrep', 'lrFinish', 'postBwdEnd' + tile] : ['postBwdLr' + tile]),
@@ -777,11 +772,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     ...(wantPairs ? ['pairTables', 'pairForce0'] : ['pairForce']),
     ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
     ...(ewaldNk > 0 ? ['ewaldStruct', 'ewaldForce'] : []),
-    ...(useCellRows ? ['cellBound', 'cellCount', 'cellScan', 'cellScatter', 'rowsCell', ...(task ? ['cellBoundVerlet', 'rowsCellVerlet'] : [])] : []),
   ];
   // Compile only the exact pipelines this system needs, overlapped with host setup & uploads.
-  const pipesReady = Promise.all([model.needPipes(needModel),
-    field.needPipes(ownNames.filter((name) => !(useCellRows && /^rows/.test(name))))]);
+  const pipesReady = Promise.all([model.needPipes(needModel), field.needPipes(ownNames)]);
   const x0 = embedTable(model, zu, counts, charge, unpaired);
   const { xe, out: p0 } = layer0Projections(model, x0, zu.length);
   // the elements' rows of a table, per atom in the engine's order
@@ -831,18 +824,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       EU: constants([n, ewaldNk, 0, 0], [field.eta, charge, 0, 0]), KVEC: keep(upload(device, kvecs)), KSF: keep(zeros(device, 4 * ewaldNk)),
     } : {}),
   };
-  // GPU 3D spatial cell list buffers for medium/large N (replaces O(N^2) rows with O(N))
-  const MAX_CELLS = 16384;
-  let cell = null;
-  if (useCellRows) {
-    cell = {
-      U: constants([n, MAX_CELLS], [1 / Math.max(model.rc + VERLET_SKIN, 6), 0]),
-      META: keep(zeros(device, 8)), CNT: keep(zeros(device, MAX_CELLS)),
-      OFF: keep(zeros(device, MAX_CELLS + 1)), CUR: keep(zeros(device, MAX_CELLS)),
-      CID: keep(zeros(device, n)), ORD: keep(zeros(device, n)),
-      POS_S: keep(zeros(device, n * 4)),
-    };
-  }
   try {
     await pipesReady;
   } catch (err) {
@@ -951,29 +932,13 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     ] : [run('lrSg4', [buf.LU, buf.POS, buf.QA, field.table, buf.LRO, pbc && buf.PBCS, pbc && buf.VIR, buf.HO, buf.PA], grid(4), field.pipes), ...ewald];
     // the rows and pair geometry before the model, the force sums after it; for MD and relaxation the
     // rows are pruned from a wider list, made again only when an atom has moved far enough
-    const intoCells = (bound) => [
-      bound,
-      run('cellCount', [cell.U, buf.POS, cell.META, cell.CNT, cell.CID], atoms),
-      run('cellScan', [cell.META, cell.CNT, cell.OFF, cell.CUR], one),
-      run('cellScatter', [cell.U, buf.POS, cell.META, cell.CID, cell.CUR, cell.ORD, cell.POS_S], atoms),
-    ];
-    const sorted = cell && [cell.META, cell.OFF, cell.CID, cell.ORD, cell.POS_S];
     const network = [run('pairStarts', [per[0].U, IDX, PL, buf.ST], one),
       own('pairs', [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, PL, GP, null, Y], grid(64, n * K)), ...f, ...l, ...b,
       own('assemble', [per[0].U, IDX, FP, pbc && GP, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST], atoms, [buf.VIR])];
-    const rowPass = cell ? [
-      ...intoCells(run('cellBound', [cell.U, buf.POS, cell.META, cell.CNT], one)), run('rowsCell', [per[0].U, ...sorted, IDX, buf.ST], atoms),
-    ] : [own('rows', [per[0].U, buf.POS, IDX, buf.ST], atoms)];
     let mdGpu = null;
     return {
-      gpu: [...rowPass, ...network],
-      get mdGpu() {
-        return mdGpu ??= [
-          ...(cell ? [...intoCells(run('cellBoundVerlet', [cell.U, buf.POS, cell.META, cell.CNT, buf.ST], one)), run('rowsCellVerlet', [buf.VU, ...sorted, IDX_V, buf.POS_REF], atoms),
-            own('pruneVerlet', [buf.VU, buf.POS, IDX_V, IDX, buf.ST], atoms)]
-            : [own('rowsVerlet', [buf.VU, buf.POS, IDX_V, IDX, buf.ST, buf.POS_REF], atoms)]), ...network,
-        ];
-      },
+      gpu: [own('rows', [per[0].U, buf.POS, IDX, buf.ST], atoms), ...network],
+      get mdGpu() { return mdGpu ??= [own('rowsVerlet', [buf.VU, buf.POS, IDX_V, IDX, buf.ST, buf.POS_REF], atoms), ...network]; },
     };
   }
 
@@ -1178,8 +1143,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const checkCancel = () => { if (cancelled()) throw Object.assign(Error('Run cancelled.'), { cancelled: true }); };
     try {
       const keepName = velocities ? 'stageFrameMd' : 'stageFrameOpt';
-      const ready = Promise.all([model.needPipes([keepName, ...kernels, ...(cell ? ['cellBoundVerlet', 'rowsCellVerlet'] : [])]),
-        field.needPipes([cell ? 'pruneVerlet' : 'rowsVerlet', ...(velocities ? ['mdA', 'mdB'] : [])])]);
+      const ready = Promise.all([model.needPipes([keepName, ...kernels]), field.needPipes(['rowsVerlet', ...(velocities ? ['mdA', 'mdB'] : [])])]);
       const x0 = Float64Array.from(settings.x);
       if (!R) await sizeRows(...countNeighbours(x0));
       if (options.mdRows) await sizeRows(options.mdRows, count, 1);

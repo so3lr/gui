@@ -1066,6 +1066,24 @@ fn mic_hl(hi: vec3f, lo: vec3f) -> vec3f {
 }
 `) : '';
 
+// Boxes around 32 atoms, a subgroup's (under PBC around their images nearest to its first), and the least
+// distance squared between the atoms of two whose middles lie d apart, `half` their half sides' sum: in
+// a tilted cell the most that a pair of its faces tells
+const BOXES = (pbc) => /* wgsl */ `
+struct Box { mid: vec3f, half: vec3f }
+fn box_of(p: vec3f) -> Box {
+  ${pbc ? 'let at = subgroupBroadcastFirst(p); let d = mic(p - at);' : 'let at = vec3f(0.0); let d = p;'}
+  let lo = subgroupMin(d); let hi = subgroupMax(d);
+  return Box(at + 0.5 * (lo + hi), 0.5 * (hi - lo));
+}
+fn apart2(d: vec3f, half: vec3f) -> f32 {
+  ${pbc === 'cell' ? /* wgsl */ `let inv = mat3x3f(PBC.invA.xyz, PBC.invB.xyz, PBC.invC.xyz); let f = d * inv;
+  let g = max(vec3f(0.0), abs(f - round(f)) - half * mat3x3f(abs(inv[0]), abs(inv[1]), abs(inv[2])));
+  let far = g * g / vec3f(dot(inv[0], inv[0]), dot(inv[1], inv[1]), dot(inv[2], inv[2]));
+  return max(far.x, max(far.y, far.z));` : `let g = max(vec3f(0.0), abs(${pbc ? 'mic(d)' : 'd'}) - half); return dot(g, g);`}
+}
+`;
+
 const LR_COMMON = (c, qa = 'read') => 'enable subgroups;\n' + LR_HEAD + DD('LU.zero') + PBC_MIC(c.pbc, 5) + /* wgsl */ `
 const KE: f32 = ${fl(c.ke)}; const HARTREE: f32 = ${fl(c.hartree)}; const BOHR: f32 = ${fl(c.bohr)};
 const RCL2: f32 = ${fl(c.rcLr ** 2)}; const DCUT2: f32 = ${fl(c.dcut ** 2)};
@@ -1142,15 +1160,15 @@ const lrOut = (at, e, g, f, vir) => /* wgsl */ `let o = (${at}) * ${lrStride(vir
 
 // Every pair once, by pairs of B-atom blocks bi <= bj, a subgroup's 32 atoms against 32 of the other
 // block at a time (inside a block, two sets of 32 take half of their pairs each). LRO [blocks][N] here
-// holds what each block's atoms give each atom, for lrSumWGSL to add up. Without a cell, sets of 32 too
-// far apart are skipped, and for those past the dispersion's cutoff the charges alone are taken, in full
-// blocks within reach without tests.
+// holds what each block's atoms give each atom, for lrSumWGSL to add up. Sets of 32 too far
+// apart are skipped. Without a cell, for those past the dispersion's cutoff the charges alone are taken, in
+// full blocks within reach without tests.
 export function lrSymWGSL(c, B) {
-  const vir = c.pbc, SG = B / 32, away = (a, b) => (vir ? `mic(${a} - ${b})` : `${a} - ${b}`);
+  const vir = c.pbc, SG = B / 32;
   // each thread with another atom at a time. guarded: pairs may lie past the cutoff or the last atom.
   const turns = (pair, guarded = true) => /* wgsl */ `for (var s = ${guarded ? 'first; s < end' : '0u; s < 32u'}; s++) {
         let q = other * 32u + ((lane + s) & 31u);${guarded ? '\n        if (!liveI || bj * B + q >= n || (s == 16u && twice)) { continue; }' : ''}
-        let d = ${away('w_pj[q].xyz', 'pi')}; let r2 = dot(d, d);${guarded ? '\n        if (!(r2 < RCL2)) { continue; }' : ''}
+        let d = ${vir ? 'mic(w_pj[q].xyz - pi)' : 'w_pj[q].xyz - pi'}; let r2 = dot(d, d);${guarded ? '\n        if (!(r2 < RCL2)) { continue; }' : ''}
         ${pair}
       }`;
   const all = /* wgsl */ `{
@@ -1168,15 +1186,14 @@ export function lrSymWGSL(c, B) {
       f *= KE;
       g.x += f.w; gr -= qi.x * f.xyz; e = dd_add(e, vec2f(qi.x * f.w, 0.0));
     }`;
-  return LR_COMMON(c) + /* wgsl */ `
+  return LR_COMMON(c) + BOXES(c.pbc) + /* wgsl */ `
 const B = ${B}u;
 var<workgroup> w_pj: array<vec4f, B>;
 var<workgroup> w_qj: array<vec4f, B>;
 var<workgroup> w_gj: array<vec3f, B>;
 var<workgroup> w_fg: array<vec4f, B>;
-${vir ? '' : /* wgsl */ `var<workgroup> w_fj: array<vec4f, B>;
-struct Box { lo: vec3f, hi: vec3f }
-var<workgroup> w_box: array<Box, ${2 * SG}>;   // around each 32 of bi, then of bj`}
+${vir ? '' : 'var<workgroup> w_fj: array<vec4f, B>;'}
+var<workgroup> w_box: array<Box, ${SG}>;   // around each 32 of bj
 @compute @workgroup_size(${B})
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
   let n = LU.n; let nb = (n + B - 1u) / B;
@@ -1197,8 +1214,8 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let pj0 = POS[jc0].xyz; let qj0 = QA[jc0];
   w_pj[t] = vec4f(pj0, qj0.x);
   w_qj[t] = qj0;
-  ${vir ? '' : /* wgsl */ `let boxI = Box(subgroupMin(pi), subgroupMax(pi)); let boxJ = Box(subgroupMin(pj0), subgroupMax(pj0));
-  if (lane == 0u) { w_box[sg] = boxI; w_box[${SG}u + sg] = boxJ; }`}
+  let boxI = box_of(pi); let boxJ = box_of(pj0);
+  if (lane == 0u) { w_box[sg] = boxJ; }
   workgroupBarrier();
   var e = vec2f(0.0); var g = vec4f(0.0); var gr = vec3f(0.0);${vir ? ' var vr = 0.0;' : ''}
 
@@ -1206,10 +1223,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   for (var step = 0u; step < ${SG}u; step++) {
     let other = sg ^ step;
     let first = select(0u, 1u, own && other <= sg); let end = select(32u, 16u + first, own); let twice = own && step == 0u && lane > 15u;
-    ${vir ? all : /* wgsl */ `let box = w_box[${SG}u + other];
-    let gap = max(vec3f(0.0), max(box.lo - boxI.hi, boxI.lo - box.hi)); let near2 = dot(gap, gap);
-    let span = max(box.hi - boxI.lo, boxI.hi - box.lo);
-    if (near2 < RCL2) {
+    let box = w_box[other]; let mids = box.mid - boxI.mid; let halves = box.half + boxI.half; let near2 = apart2(mids, halves);
+    if (near2 < RCL2) ${vir ? all : /* wgsl */ `{
+      let span = abs(mids) + halves;
       if (near2 < DCUT2) ${all} else if (full && dot(span, span) < RCL2) ${charges(false)} else ${charges(true)}
     }`}
     workgroupBarrier();
@@ -1448,25 +1464,30 @@ const endRow = (verlet) => (verlet ? 'if (live) { IDX_V[n * KV + i] = select(-1,
   if (c > K) { atomicOr(&ST[1], 2u); }
   if (close) { atomicOr(&ST[1], 1u); }`);
 
-// one thread per atom over all atoms in tiles of 64
-const allAtoms = (pbc, verlet) => /* wgsl */ `for (var base = 0u; base < n; base += 64u) {
-    if (base + t < n) { w_x[t] = POS[base + t]; }
+// one thread per atom over all atoms in tiles of 64, but for the 32s of a tile whose box is out of reach
+const TILE = 'var<workgroup> w_x: array<vec4f, 64>;\nvar<workgroup> w_box: array<Box, 2>;';
+const allAtoms = (pbc, verlet) => /* wgsl */ `let mine = box_of(xi);
+  for (var base = 0u; base < n; base += 64u) {
+    let xj = POS[min(base + t, n - 1u)]; w_x[t] = xj;
+    let theirs = box_of(xj.xyz);
+    if ((t & 31u) == 0u) { w_box[t >> 5u] = theirs; }
     workgroupBarrier();
-    if (live) {
-      let m = min(64u, n - base);
-      for (var q = 0u; q < m; q++) {
-        if (base + q == i) { continue; }${keepNear(pbc, 'base + q', 'w_x[q]', verlet)}
+    for (var part = 0u; part < 2u; part++) {
+      let other = w_box[part];
+      if (apart2(other.mid - mine.mid, other.half + mine.half) > 1.0001 * ${verlet ? 'RC2_V' : 'RC2'}) { continue; }
+      for (var q = 32u * part; q < 32u * part + 32u; q++) {
+        if (!live || base + q >= n || base + q == i) { continue; }${keepNear(pbc, 'base + q', 'w_x[q]', verlet)}
       }
     }
     workgroupBarrier();
   }
   ${endRow(verlet)}`;
 export function rowsWGSL(c) {
-  return rowsHead(c) + PBC_MIC(c.pbc, 4) + /* wgsl */ `
+  return rowsHead(c) + PBC_MIC(c.pbc, 4) + BOXES(c.pbc) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> IDX: array<i32>;
 @group(0) @binding(3) var<storage, read_write> ST: array<atomic<u32>, 8>;
-var<workgroup> w_x: array<vec4f, 64>;
+${TILE}
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
   ${rowSizes()}
@@ -1477,213 +1498,26 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
-// GPU 3D spatial cell list for large N (eliminates O(N^2) neighbour search in rows while falling
-// back seamlessly to an exact O(N^2) scan if atoms span more than maxCells grid cells).
-const CELL_META = 'struct CellMeta { lo: vec3f, ok: u32, dims: vec3u, nCells: u32 }'; // ok: 1 grid, 0 none, 2 rows still good
-const CELL_HEAD = /* wgsl */ `
-struct CellU { n: u32, maxCells: u32, invCell: f32, pad: f32 }
-${CELL_META}
-${ITEM}`;
-
-export function cellBoundWGSL(verlet = false) {
-  return 'enable subgroups;\n' + CELL_HEAD + /* wgsl */ `
-@group(0) @binding(0) var<uniform> CU: CellU;
+// the rows from the wide ones, by one thread per atom, which it first makes again where ST[4] says so
+export function rowsVerletWGSL(c) {
+  return rowsHead(c, true) + PBC_MIC(c.pbc, 6) + BOXES(c.pbc) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> META: CellMeta;
-@group(0) @binding(3) var<storage, read_write> CNT: array<u32>;
-${verlet ? '@group(0) @binding(4) var<storage, read> ST: array<u32, 8>;' : ''}
-var<workgroup> w_lo: array<vec3f, 8>;
-var<workgroup> w_hi: array<vec3f, 8>;
-var<workgroup> w_nc: u32;
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_index) t: u32) {
-  ${verlet ? `if (t == 0u) { w_nc = ST[4]; }
-  if (workgroupUniformLoad(&w_nc) == 0u) {
-    if (t == 0u) { META.ok = 2u; }
-    return;
-  }` : ''}
-  let n = CU.n;
-  var lo = vec3f(1e30); var hi = vec3f(-1e30);
-  for (var i = t; i < n; i += 256u) {
-    let p = POS[i].xyz;
-    lo = min(lo, p); hi = max(hi, p);
-  }
-  ${overThreads(256, ['lo', 'Min', 'w_lo'], ['hi', 'Max', 'w_hi'])}
-  if (t == 0u) {
-    let span = max(vec3f(0.0), (hi - lo) * CU.invCell);
-    let df = floor(span) + vec3f(1.0);
-    let ok = all(df <= vec3f(f32(CU.maxCells))) && (df.x * df.y * df.z <= f32(CU.maxCells));
-    let d = select(vec3u(1u), vec3u(df), ok);
-    let nc = select(0u, d.x * d.y * d.z, ok);
-    META.lo = lo; META.dims = d; META.nCells = nc;
-    META.ok = select(0u, 1u, ok);
-    w_nc = nc;
-  }
-  let nc = workgroupUniformLoad(&w_nc);
-  for (var c = t; c < nc; c += 256u) { CNT[c] = 0u; }
-}
-`;
-}
-
-export function cellCountWGSL() {
-  return CELL_HEAD + /* wgsl */ `
-@group(0) @binding(0) var<uniform> CU: CellU;
-@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read> META: CellMeta;
-@group(0) @binding(3) var<storage, read_write> CNT: array<atomic<u32>>;
-@group(0) @binding(4) var<storage, read_write> CID: array<u32>;
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let i = item(wg, t);
-  if (i >= CU.n || META.ok != 1u) { return; }
-  let c = min(vec3u(max(vec3f(0.0), floor((POS[i].xyz - META.lo) * CU.invCell))), META.dims - vec3u(1u));
-  let cid = (c.x * META.dims.y + c.y) * META.dims.z + c.z;
-  CID[i] = cid;
-  atomicAdd(&CNT[cid], 1u);
-}
-`;
-}
-
-export function cellScanWGSL() {
-  return 'enable subgroups;\n' + CELL_HEAD + /* wgsl */ `
-@group(0) @binding(0) var<storage, read> META: CellMeta;
-@group(0) @binding(1) var<storage, read> CNT: array<u32>;
-@group(0) @binding(2) var<storage, read_write> OFF: array<u32>;
-@group(0) @binding(3) var<storage, read_write> CUR: array<u32>;
-var<workgroup> w_sg: array<u32, 8>;
-var<workgroup> w_tot: u32;
-var<workgroup> w_nc: u32;
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_index) t: u32) {
-  if (t == 0u) { w_nc = select(0u, META.nCells, META.ok == 1u); w_tot = 0u; }
-  let nc = workgroupUniformLoad(&w_nc);
-  if (nc == 0u) { return; }
-  let sg = t >> 5u; let lane = t & 31u;
-  for (var base = 0u; base < nc; base += 256u) {
-    let idx = base + t;
-    let v = select(0u, CNT[idx], idx < nc);
-    let p = subgroupExclusiveAdd(v);
-    if (lane == 31u) { w_sg[sg] = p + v; }
-    workgroupBarrier();
-    var sgOff = 0u;
-    for (var s = 0u; s < sg; s++) { sgOff += w_sg[s]; }
-    let gOff = w_tot + sgOff + p;
-    if (idx < nc) { OFF[idx] = gOff; CUR[idx] = gOff; }
-    workgroupBarrier();
-    if (t == 0u) {
-      var bt = 0u;
-      for (var s = 0u; s < 8u; s++) { bt += w_sg[s]; }
-      w_tot += bt;
-    }
-    workgroupBarrier();
-  }
-  if (t == 0u) { OFF[nc] = w_tot; }
-}
-`;
-}
-
-export function cellScatterWGSL() {
-  return CELL_HEAD + /* wgsl */ `
-@group(0) @binding(0) var<uniform> CU: CellU;
-@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read> META: CellMeta;
-@group(0) @binding(3) var<storage, read> CID: array<u32>;
-@group(0) @binding(4) var<storage, read_write> CUR: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read_write> ORD: array<u32>;
-@group(0) @binding(6) var<storage, read_write> POS_S: array<vec4f>;
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let i = item(wg, t);
-  if (i >= CU.n || META.ok == 2u) { return; }
-  var dst = i;
-  if (META.ok == 1u) { dst = atomicAdd(&CUR[CID[i]], 1u); }
-  ORD[dst] = i;
-  POS_S[dst] = POS[i];
-}
-`;
-}
-
-// from the 27 cells around the atom's, or from all atoms when the grid would take too many cells
-export function rowsCellWGSL(c, verlet = false) {
-  const at = (k) => (verlet ? `IDX_V[base + ${k}]` : `IDX[2u * (base + ${k})]`);
-  return rowsHead(c, verlet) + CELL_META + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> META: CellMeta;
-@group(0) @binding(2) var<storage, read> OFF: array<u32>;
-@group(0) @binding(3) var<storage, read> CID: array<u32>;
-@group(0) @binding(4) var<storage, read> ORD: array<u32>;
-@group(0) @binding(5) var<storage, read> POS_S: array<vec4f>;
-@group(0) @binding(6) var<storage, read_write> ${verlet ? 'IDX_V' : 'IDX'}: array<i32>;
-@group(0) @binding(7) var<storage, read_write> ${verlet ? 'POS_REF: array<vec4f>' : 'ST: array<atomic<u32>, 8>'};
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  ${verlet ? 'if (META.ok == 2u) { return; }' : ''}
-  let s = item(wg, t);
-  ${rowSizes(verlet)}
-  let live = s < n;
-  var c = 0u; var below = 0u; var close = false; var i = 0u;
-  if (live) {
-    i = ORD[s];
-    let xi = POS_S[s].xyz;${verlet ? ' POS_REF[i] = POS_S[s];' : ''}
-    // the runs of cells along z around the atom's; without a grid, one run of all atoms
-    let grid = META.ok == 1u;
-    let dim = vec3i(META.dims);
-    let cid = i32(select(0u, CID[i], grid));
-    let at = vec3i(cid / (dim.y * dim.z), (cid / dim.z) % dim.y, cid % dim.z);
-    let first = max(vec3i(0), at - 1); let last = min(dim - 1, at + 1);
-    for (var ax = first.x; ax <= last.x; ax++) {
-      for (var ay = first.y; ay <= last.y; ay++) {
-        var q = 0u; var end = n;
-        if (grid) {
-          let row = (ax * dim.y + ay) * dim.z;
-          q = OFF[row + first.z]; end = OFF[row + last.z + 1];
-        }
-        for (; q < end; q++) {
-          if (q == s) { continue; }${keepNear(false, 'ORD[q]', 'POS_S[q]', verlet)}
-        }
-      }
-    }
-    // ascending, for pairsWGSL's binary search (shell sort)
-    if (c <= ${verlet ? 'KV' : 'K'}) {
-      let base = i * ${verlet ? 'KV' : 'K'};
-      for (var gap = 64u; gap > 0u; gap >>= 2u) {
-        for (var k = gap; k < c; k++) {
-          let v = ${at('k')};
-          var p = k;
-          while (p >= gap && ${at('p - gap')} > v) {
-            ${at('p')} = ${at('p - gap')};
-            p -= gap;
-          }
-          ${at('p')} = v;
-        }
-      }
-    }
-  }
-  ${endRow(verlet)}
-}
-`;
-}
-
-// the rows from the wide ones, by one thread per atom; make: which it first makes again where ST[4]
-// says so (by cells there is a kernel of its own, rowsCellWGSL)
-export function pruneVerletWGSL(c, make = false) {
-  return rowsHead(c, true) + PBC_MIC(c.pbc, make ? 6 : 5) + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, ${make ? 'read_write' : 'read'}> IDX_V: array<i32>;
+@group(0) @binding(2) var<storage, read_write> IDX_V: array<i32>;
 @group(0) @binding(3) var<storage, read_write> IDX: array<i32>;
 @group(0) @binding(4) var<storage, read_write> ST: array<atomic<u32>, 8>;
-${make ? `@group(0) @binding(5) var<storage, read_write> POS_REF: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> POS_REF: array<vec4f>;
 var<workgroup> w_dirty: u32;
-var<workgroup> w_x: array<vec4f, 64>;` : ''}
+${TILE}
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
   ${rowSizes(true)}
   let i = item(wg, t); let live = i < n; let xi = POS[min(i, n - 1u)].xyz;
-  ${make ? /* wgsl */ `if (t == 0u) { w_dirty = atomicLoad(&ST[4]); }
+  if (t == 0u) { w_dirty = atomicLoad(&ST[4]); }
   if (workgroupUniformLoad(&w_dirty) != 0u) {
-  var c = 0u;
-  if (live) { POS_REF[i] = POS[i]; }
-  ${allAtoms(c.pbc, true)}
-  }` : ''}
+    var c = 0u;
+    if (live) { POS_REF[i] = POS[i]; }
+    ${allAtoms(c.pbc, true)}
+  }
   var c = 0u; var below = 0u; var close = false;
   if (live) {
     let cv = IDX_V[n * KV + i]; let m = select(n, u32(cv), cv >= 0);
