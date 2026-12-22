@@ -1,11 +1,11 @@
 // SO3LR energies and forces on the GPU through WebGPU (Tauri S, M and L). Everything per atom and
-// per pair runs in WGSL kernels (webgpu-kernels.mjs) in float32: the neighbour rows, the pair
-// geometry and the short-range repulsion (positions as hi + lo float32 pairs), the model (its
-// attention layers, their projections and post blocks, the heads; forward and backward), the charge
-// equilibration and the long range (electrostatics and dispersion over all pairs within the
-// long-range cutoff), and the per-atom forces and energies; here the energy's float64 sum. One
-// submission per evaluation, one read of [N 4]. evaluate.md runs whole Langevin MD runs on the GPU,
-// many steps per submission, reading back only the frames kept.
+// per pair runs in WGSL kernels (webgpu-kernels.mjs): the neighbour rows, the pair geometry and the
+// short-range repulsion (positions as hi + lo float32 pairs), the model (its attention layers, post
+// blocks and heads, forward and backward), the charge equilibration, the long range (electrostatics
+// and dispersion over all pairs within the long-range cutoff) and the per-atom forces and energies;
+// here the energy's float64 sum. One submission per evaluation, one read of [N 4]. evaluate.md runs
+// whole Langevin MD runs on the GPU and evaluate.optimize whole relaxations, many steps per
+// submission, reading back only the frames kept.
 //
 // The weights file is the CPU kernels' (browser-engine/export_weights.py); the tables the model
 // needs are made from it when it loads: the radial filters' (on the GPU) and the long range's
@@ -835,7 +835,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     order.forEach((from, i) => a.set(table.subarray(elem[from] * width, (elem[from] + 1) * width), i * width));
     return a;
   };
-  // layer 0 by element pairs (rowFwd0WGSL): the per-element projections XE [NT 5F], per atom its row
+  // layer 0 by element pairs (pairTablesWGSL): the per-element projections XE [NT 5F], per atom its row
   // of element pairs and its element (EL), and the pairs' tables (PT0, made here once)
   const XE = new Float32Array(NT * 5 * F);
   for (let t = 0; t < NT; t++) for (let c = 0; c < 5; c++) XE.set(p0[c].subarray(t * F, t * F + F), (t * 5 + c) * F);
@@ -900,7 +900,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   buf.PT0 = keep(zeros(device, pairs ? NT * NT * (d.nodes - 1) * NH * 8 : 4));
   // per layer: what its attention takes (X: [N 5F] | [N M]), its block's output and what the backward needs
   // of it (SAVE: [N F] | [N sv]; layer 0's, by element pairs, ends with the elements' values [NT F] and
-  // [N NT 2NH] of the backward, the last one's with the heads' hidden inputs [N HP]) and its inputs' cotangents (G1: [N F] | [N M])
+  // [N NT 2NH] of the backward, the last one's with the heads' hidden inputs [N HP]) and its inputs'
+  // cotangents (G1: [N F] | [N M])
   const per = layers.map((_, li) => ({
     X: li || !pairs ? keep(zeros(device, half * n * (5 * F + M))) : null, G1: keep(zeros(device, half * n * (F + M))),
     SAVE: keep(zeros(device, n * (F + sv.total) + (li === L - 1 ? n * d.HP : li || !pairs ? 0 : NT * (F + n * 2 * NH)))),
@@ -1251,11 +1252,12 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   };
 
   // Many steps per submission, for md and optimize: per step the force evaluation, `after` (which ends
-  // the step; each: also where no frame is kept) and `move` (to the next). Each submission takes about target() ms of GPU work, two in
-  // flight. Read back: the frames kept (run.record(step), and `to`) and each submission's last step,
-  // for its status and, with no frame kept, a live preview. A frame is POS | XL | (V) | FE | ST. A row
-  // that outgrows K (atoms crowding closer): nothing moves from that step on (webgpu-kernels.mjs
-  // mdWGSL); wider rows, the same steps again. start(): writes the run's buffers, gives after, move and each.
+  // the step; each: also where no frame is kept) and `move` (to the next). Each submission takes about
+  // target() ms of GPU work, two in flight. Read back: the frames kept (run.record(step), and `to`) and
+  // each submission's last step, for its status and, with no frame kept, a live preview. A frame is
+  // POS | XL | (V) | FE | ST. A row that outgrows K (atoms crowding closer): nothing moves from that step
+  // on (webgpu-kernels.mjs mdWGSL); wider rows, the same steps again. start(): writes the run's buffers,
+  // gives after, move and each.
   const runSteps = async (settings, { velocities, first, to, moveFirst, target, maxPer, guess, kernels = [], start, onFrame, onProgress }) => {
     const unlock = await lock();
     const flight = [], pool = [], made = [];

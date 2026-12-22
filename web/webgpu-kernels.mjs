@@ -1,16 +1,13 @@
-// The WGSL kernels of the WebGPU force engine (webgpu-force.mjs): SO3LR Tauri's per-atom and
-// per-pair work, forward and backward, float32. One workgroup of F threads per atom: thread f
-// holds feature f, and in the attention, projection and head-wise norms one subgroup of 32 is one
-// head (webgpu-force.mjs checks the device lays subgroups out so, and falls back otherwise).
+// The WGSL kernels of the WebGPU force engine (webgpu-force.mjs): SO3LR Tauri's per-pair and per-atom
+// work, forward and backward. In an evaluation: the rows of neighbours, the pairs and their geometry; per
+// layer pairFwd (the filters and scores) and postFwd (the messages, the post block, the next layer's
+// projections or the heads); the long range; back through postBwd, pairBwd and rowBwd; pairForce, assemble.
 //
-// The attention kernels follow so3lr's CPU engine's (so3lr/flash/cpp/attn.cc): per slot (an atom's
-// partner) the cutoff weight ce, the floored distance rt and the unit vector u; per atom the
-// projections q1 k1 v1 q2 k2 and the equivariant features ev. Forward: messages mx, mev. Backward:
-// one kernel that pulls each atom's gradients from its partners' slots (the filters are symmetric
-// in the pair; the partner's score cotangent is formed in place, its harmonics at -u by parity),
-// with no atomics. The backward keeps each slot's cotangent of its harmonics' values; one kernel
-// (harmonicsWGSL) turns them into the gradient in u once per evaluation, not once per layer. N and K (atoms, slots per atom) are run-time values; everything else is the
-// model's and compiled in.
+// Weights, features and what a pair keeps are half precision in memory where the device has it (H), and
+// so are the sums over the filters' hidden units; the other arithmetic is float32. A thread holds four
+// features of a pair or an atom and the threads of a head lie in one subgroup of 32 (webgpu-force.mjs
+// checks that the device lays subgroups out so, and falls back otherwise). N, K (atoms, slots per row) and
+// the pairs are run-time values; everything else is the model's and compiled in.
 
 const YC = {
   c1: Math.sqrt(3 / (4 * Math.PI)), a2: 0.5 * Math.sqrt(15 / Math.PI),
@@ -95,9 +92,10 @@ fn sigm(z: f32) -> f32 { return 1.0 / (1.0 + exp(-z)); }
 // ---- attention, by pairs and by rows ------------------------------------------------------------
 // A pair (i < j) is taken once for both its directions. Two kernels go over pairs, Q to a workgroup:
 // pairFwd makes the two filters (kept in TAB) and the scores s1 s2 of both directions, pairBwd the
-// scores' cotangents, and from those the geometry's (SG) and the filters' hidden inputs' (GC). Two go
-// over the atoms' rows and only add up: rowFwd the messages, rowBwd the projections' cotangents. A
-// thread holds four features, eight consecutive threads a head.
+// scores' cotangents, and from those the geometry's (SG) and the filters' inputs'. In a small system a
+// dispatch lasts as long as one workgroup, so there T threads side by side share a feature group: each
+// sums every T-th hidden unit and takes every T-th pair. What adds up over an atom's row, the messages
+// and the projections' cotangents, the post blocks do (ROW_FWD, ROW_BWD), or rowBwd.
 //
 // IDX: (neighbour, pair) [N K] | (count, first) [N]: slot k of row i with j > i is pair first + k.
 // PL: (pairs, N), then (i, j) per pair. GP per pair: ce, the cutoff's weight, the floored distance rt,
@@ -213,10 +211,11 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 }
 
 
-// From G1 = gmx [N F] | gmev [N M]: ga, the cotangents without ce of the scores (s1 s2 i <- j, s1 s2
-// j <- i). SG per pair: gce grt (float32, 4 H) | the harmonics' cotangents [M]; first: written, else added
-// to. The filters' inputs in S become their cotangents. The filters' last layers are taken by Wb
-// transposed: a thread sums four hidden units of a filter over its share of the features.
+// From G1 = gmx [N F] | gmev [N M]: the cotangents of the scores s1 s2 of both directions (in S, times
+// the cutoff's weight), of the pair's geometry (SG: of the weight and the distance, float32 in 4 H, and
+// of the harmonics [M]; first: written, else added to) and of the filters' inputs (in S, in place of
+// them). The filters' last layers are taken by Wb transposed: a thread sums four hidden units of a
+// filter over its share of the features.
 export function pairBwdWGSL(d, Q, T, first) {
   const o = attnOffsets(d), S4 = o.S / 4, each = perPair(Q), WG = (d.F / 4) * T, sgs = WG / 32, blocks = [...Array(Q / 4).keys()];
   return common(d) + PAIR_WGSL(d) + /* wgsl */ `
@@ -299,8 +298,8 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // Layer 0's equivariant features are zero, so its spherical filters see zero and are a constant per
 // feature, which webgpu-force.mjs folds into the radial table, and its projections are the elements'.
 // So a pair's score is a function of distance for each head and pair of elements: PT [zi zj][interval]
-// [head] holds the cubic's coefficients for s1 and s2 (1 to 16 elements; for more, webgpu-force.mjs
-// runs the kernels above for layer 0 too).
+// [head] holds the cubic's coefficients for s1 and s2 (1 to 16 elements; with more, layer 0 takes the
+// kernels above).
 const PAIR_COMMON = /* wgsl */ `
 const NINT = NODES - 1u;
 fn pairT(pz: u32, rt: f32, h: u32) -> vec4f {
@@ -432,10 +431,10 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
-// The per-atom kernels (post blocks, projections, heads) take a tile of A atoms per workgroup, four for
-// one read of the weights to serve them all, two where there are few atoms to spread over the GPU: a
-// thread holds a group fg of four features, one vector v_a for each atom a. S threads share a dense layer's sum over its inputs, thread kp every S-th one: a small
-// system's dispatch lasts as long as one workgroup. A subgroup holds S sums for each of 32 / S groups.
+// The per-atom kernels (post blocks, projections, heads) take a tile of A atoms per workgroup: four, for
+// one read of the weights to serve them all, fewer where there are few atoms to spread over the GPU. A
+// thread holds a group fg of four features, one vector v_a for each atom a. S threads side by side share
+// a dense layer's sum over its inputs, thread kp every S-th one.
 const q4 = (fn, sep = '\n  ') => [0, 1, 2, 3].map(fn).join(sep);
 const atoms = (A) => ({ each: (fn, sep = '\n  ') => [...Array(A).keys()].map(fn).join(sep), vec: (fn) => `vec4f(${q4((a) => (a < A ? fn(a) : '0.0'), ', ')})` });
 const denseTile = (S, A, H4, w_q = 'w_q', { each, vec } = atoms(A), input = (k) => `vec4f(${w_q}[${k}])`) => ({
@@ -739,8 +738,7 @@ ${TILE_MAIN(WG, A)}
 // The post block's backward: (gx_out, gev_out) -> G1 = gx1 [N F] | gev1 [N M]. Ahead of it the
 // projections' backward: from the next layer's attention, gq1 ... gk2 (GXA) and gev (GEVA), and its
 // post block (G1N). In the last layer (first) the heads': GH [N 4], the energy's cotangents at the
-// four sums, and HT, W1 transposed [HP][F] | w2 [HP].
-// first: the last layer's, from the heads. lr: with their cotangents, from the long range and the charges
+// four sums (lr: made here, from the long range and the charges), and HT, W1 transposed [HP][F] | w2 [HP].
 export function postBwdWGSL(d, S, A, first = false, lr = false) {
   const rows = rowTasks(S, A), apart = rows.parts === 1, { o, sv, WG, place, head, put, times, total, perHead, each, vec } = postTile(d, S, A), G = d.G;
   const inX = first ? denseTile(S, A, 'V4', 'w_x') : denseTile(S, A, '', '', atoms(A), (k) => vec((a) => (apart ? `f32(GXA[i${a} * 5u * F + ${k}])`
@@ -821,7 +819,7 @@ ${TILE_MAIN(WG, A)}
   ${each((a) => `let v_${a} = SAVE[kept(i${a}) + ${sv.r1}u] * (gn_${a} - xn_${a} * mg[${a}]);
   if (kp == 0u && i0 + ${a}u < N) { ${q4((c) => `G1[i${a} * F + fg * 4u + ${c}u] = H(v_${a}.${'xyzw'[c]});`, ' ')} }`)}${first ? '' : /* wgsl */ `
   // layer 0 by element: also their products with the elements' values, summed over half a head. SAVE ends
-  // with the values [types F] and these [N types 2 NH] 
+  // with the values [types F] and these [N types 2 NH]
   let end = kept(N); let types = (arrayLength(&SAVE) - end) / (F + N * 2u * NH);
   for (var z = 0u; z < types; z++) {
     let v = end + z * F + 4u * fg; let ve = vec4f(SAVE[v], SAVE[v + 1u], SAVE[v + 2u], SAVE[v + 3u]);
@@ -1139,10 +1137,11 @@ const lrOut = (at, e, g, f, vir) => /* wgsl */ `let o = (${at}) * ${lrStride(vir
       LRO[o] = ${e}.x; LRO[o + 1u] = ${e}.y; LRO[o + 2u] = ${g}.x; LRO[o + 3u] = ${g}.y; LRO[o + 4u] = ${g}.z;
       LRO[o + 5u] = ${f}.x; LRO[o + 6u] = ${f}.y; LRO[o + 7u] = ${f}.z;${vir ? ` LRO[o + 8u] = ${vir};` : ''}`;
 
-// Every pair once, by pairs of B-atom blocks bi <= bj, a subgroup's 32 atoms against 32 of the
-// other block at a time (inside a block, two sets of 32 take half of their pairs each). LRO [blocks][N] here holds what each block's atoms give each atom, for
-// lrSumWGSL to add up. Without a cell, sets of 32 too far apart are skipped, and for those past the
-// dispersion's cutoff the charges alone are taken, in full blocks within reach without tests.
+// Every pair once, by pairs of B-atom blocks bi <= bj, a subgroup's 32 atoms against 32 of the other
+// block at a time (inside a block, two sets of 32 take half of their pairs each). LRO [blocks][N] here
+// holds what each block's atoms give each atom, for lrSumWGSL to add up. Without a cell, sets of 32 too
+// far apart are skipped, and for those past the dispersion's cutoff the charges alone are taken, in full
+// blocks within reach without tests.
 export function lrSymWGSL(c, B) {
   const vir = c.pbc, SG = B / 32, away = (a, b) => (vir ? `mic(${a} - ${b})` : `${a} - ${b}`);
   // each thread with another atom at a time. guarded: pairs may lie past the cutoff or the last atom.
@@ -1734,9 +1733,9 @@ fn main(@builtin(local_invocation_index) t: u32) {
 `;
 }
 
-// per slot (one thread each) its pair, and for j > i the pair: its atoms (PL), what the attention
-// takes (GP, Y; the harmonics Y at u, the unit vector from i to j). PT per
-// element pair (lower Z first, both from 1): r_min + floor width, a [NK], b [NK].
+// per slot (one thread each) its pair, and for j > i the pair: its atoms (PL) and what the attention
+// takes (GP; the harmonics Y at u, the unit vector from i to j). PT per element pair (lower Z first,
+// both from 1): r_min + floor width, a [NK], b [NK].
 export function pairsWGSL(c) {
   const d = c.d, H = d.f16 ? 'f16' : 'f32';
   return (d.f16 ? 'enable f16;\n' : '') + GEOM_HEAD + PBC_MIC(c.pbc, 10) + /* wgsl */ `
