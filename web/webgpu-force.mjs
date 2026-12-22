@@ -336,9 +336,12 @@ async function buildModel(key) {
       ['pairBwd' + Q, () => pairBwdWGSL(x, Q)], ['pairBwdFirst' + Q, () => pairBwdWGSL(x, Q, true)]])),
     rowFwd: () => rowFwdWGSL(x), rowBwd: () => rowBwdWGSL(x), pairForce: () => pairForceWGSL(x), pairForce0: () => pairForceWGSL(x, true),
     pairTables: () => pairTablesWGSL(d), rowFwd0: () => rowFwd0WGSL(x), pairStarts: () => pairStartsWGSL(),
-    // threads that share a sum, by atoms in a tile
-    ...Object.fromEntries([[8, 2], [4, 2], [2, 2], [2, 4]].flatMap(([S, A]) => [['postFwd', postFwdWGSL], ['postBwd', postBwdWGSL]].flatMap(([k, f]) =>
-      [[k + S + 'x' + A, () => f(x, S, A)], [k + 'End' + S + 'x' + A, () => f(x, S, A, true)]]))), headsFwd4: () => headsFwdWGSL(x, 2, 4), headsFwd2: () => headsFwdWGSL(x, 2, 2),
+    // the dense layers' kernels, by threads that share a sum and atoms in a tile
+    ...Object.fromEntries([[8, 2], [4, 2], [2, 2], [2, 4]].flatMap(([S, A]) => Object.entries({
+      postFwd: () => postFwdWGSL(x, S, A), postFwdEnd: () => postFwdWGSL(x, S, A, true), postBwd: () => postBwdWGSL(x, S, A),
+      postBwdEnd: () => postBwdWGSL(x, S, A, true), postBwdLr: () => postBwdWGSL(x, S, A, true, true),
+    }).map(([k, make]) => [k + S + 'x' + A, make]))),
+    headsFwd2: () => headsFwdWGSL(x, 2, 2), headsFwd4: () => headsFwdWGSL(x, 2, 4),
     lrPrep: () => lrPrepWGSL(lc), lrFinish: () => lrFinishWGSL(lc),
     rowsCell: () => rowsCellWGSL(gc), rowsCellVerlet: () => rowsCellWGSL(gc, true),
     cellBound: () => cellBoundWGSL(), cellBoundVerlet: () => cellBoundWGSL(true),
@@ -355,7 +358,7 @@ async function buildModel(key) {
     compile(device, packPolyWGSL(x), 'packPoly').then((p) => { pipes.packPoly = p; }),
   ]);
   tablesReady.then(() => {
-    const core = ['pairStarts', 'rowFwd', 'rowBwd', 'lrPrep', 'lrFinish'];
+    const core = ['pairStarts', 'rowFwd', 'rowBwd'];
     core.push(...(options.pairTables ? ['pairTables', 'rowFwd0', 'pairForce0'] : ['pairForce']));
     needPipes(core).catch(() => {});
   }, () => {});
@@ -813,8 +816,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
   const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? [useCellRows ? 'pruneVerlet' : 'rowsVerlet'] : [])];
   const needModel = [
-    'postFwd' + tile, 'postFwdEnd' + tile, 'headsFwd' + A, 'postBwdEnd' + tile, 'postBwd' + tile,
-    'pairStarts', 'pairFwd' + Q, 'rowFwd', 'pairBwdFirst' + Q, ...(L > 2 || !wantPairs ? ['pairBwd' + Q] : []), 'rowBwd', 'lrPrep', 'lrFinish',
+    'postFwd' + tile, 'postFwdEnd' + tile, 'headsFwd' + A, 'postBwd' + tile, ...(useLrSym ? ['lrPrep', 'lrFinish', 'postBwdEnd' + tile] : ['postBwdLr' + tile]),
+    'pairStarts', 'pairFwd' + Q, 'rowFwd', 'pairBwdFirst' + Q, ...(L > 2 || !wantPairs ? ['pairBwd' + Q] : []), 'rowBwd',
     ...(wantPairs ? ['pairTables', 'rowFwd0', 'pairForce0'] : ['pairForce']),
     ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
     ...(ewaldNk > 0 ? ['ewaldStruct', 'ewaldForce'] : []),
@@ -971,7 +974,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const postF = (li, x, ev) => (li + 1 < L ? run('postFwd' + tile, [per[li + 1].U, x, per[li].O, ev, layers[li].post, per[li].XO, per[li].EVO, per[li].SAVE, buf.X0A, per[li + 1].X], tiles)
       : run('postFwdEnd' + tile, [per[li].U, x, per[li].O, ev, layers[li].post, per[li].XO, null, per[li].SAVE], tiles));
     const postB = (li) => (li + 1 < L ? run('postBwd' + tile, [per[li + 1].U, buf.GXA, per[li + 1].X, per[li].SAVE, layers[li].postT, per[li].G1, per[li + 1].G1, buf.GEVA, pairs && li === 0 ? buf.XE : buf.NONE, buf.GE], tiles)
-      : run('postBwdEnd' + tile, [per[li].U, buf.GH, buf.HZ, per[li].SAVE, layers[li].postT, per[li].G1, model.heads.ht], tiles));
+      : useLrSym ? run('postBwdEnd' + tile, [per[li].U, buf.GH, buf.HZ, per[li].SAVE, layers[li].postT, per[li].G1, model.heads.ht], tiles)
+        : run('postBwdLr' + tile, [per[li].U, buf.LRO, buf.HZ, per[li].SAVE, layers[li].postT, per[li].G1, model.heads.ht, buf.HO, buf.PA], tiles));
     const f = [
       ...(pairs ? [run('rowFwd0', [per[0].U, IDX, GP, Y, buf.PT0, buf.XE, buf.EL, per[0].O])] : attnF(0, buf.X0, buf.EVZ)),
       postF(0, buf.XEA, buf.EVZ),
@@ -992,18 +996,17 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     }
     b.push(...(pairs ? [run('pairForce0', [null, PL, GP, GD, SG, FP, Y, buf.PT0, buf.EL, buf.GE, per[0].G1], pairwise(64))]
       : [attnB(0, buf.X0), run('pairForce', [null, PL, GP, GD, SG, FP], pairwise(64))]));
-    const l = [
+    const ewald = ewaldNk > 0 ? [
+      run('ewaldStruct', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF], grid(4, ewaldNk)),
+      run('ewaldForce', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.KSF, buf.PBCS, buf.LRO, buf.VIR], grid(4)),
+    ] : [];
+    const l = useLrSym ? [
       run('lrPrep', [buf.LU, buf.HO, buf.PA, buf.QA], one),
-      ...(useLrSym ? [
-        own('lrSym' + lrBlock, [buf.LU, buf.POS, buf.QA, field.table, buf.LRP], grid(1, (lrBlocks * (lrBlocks + 1)) / 2)),
-        own('lrSum' + lrBlock, [buf.LU, buf.LRP, buf.LRO], atoms, [buf.VIR]),
-      ] : [own('lrSg4', [buf.LU, buf.POS, buf.QA, field.table, buf.LRO], grid(4), [buf.PBCS, buf.VIR])]),
-      ...(ewaldNk > 0 ? [
-        run('ewaldStruct', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF], grid(4, ewaldNk)),
-        run('ewaldForce', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.KSF, buf.PBCS, buf.LRO, buf.VIR], grid(4)),
-      ] : []),
+      own('lrSym' + lrBlock, [buf.LU, buf.POS, buf.QA, field.table, buf.LRP], grid(1, (lrBlocks * (lrBlocks + 1)) / 2)),
+      own('lrSum' + lrBlock, [buf.LU, buf.LRP, buf.LRO], atoms, [buf.VIR]),
+      ...ewald,
       run('lrFinish', [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH], one),
-    ];
+    ] : [run('lrSg4', [buf.LU, buf.POS, buf.QA, field.table, buf.LRO, pbc && buf.PBCS, pbc && buf.VIR, buf.HO, buf.PA], grid(4), field.pipes), ...ewald];
     // the rows and pair geometry before the model, the force sums after it; for MD and relaxation the
     // rows are pruned from a wider list, made again only when an atom has moved far enough
     const intoCells = (bound) => [

@@ -683,13 +683,17 @@ ${TILE_MAIN(WG, A)}
 // projections' backward: from the next layer's attention, gq1 ... gk2 (GXA) and gev (GEVA), and its
 // post block (G1N). In the last layer (first) the heads': GH [N 4], the energy's cotangents at the
 // four sums, and HT, W1 transposed [HP][F] | w2 [HP].
-export function postBwdWGSL(d, S, A, first = false) {
+// first: the last layer's, from the heads. lr: with their cotangents, from the long range and the charges
+export function postBwdWGSL(d, S, A, first = false, lr = false) {
   const { o, sv, WG, place, head, put, times, total, perHead, each, vec } = postTile(d, S, A), proj = PROJ(d, S, A, 'V4'), inX = denseTile(S, A, 'V4', 'w_x'), G = d.G;
   return head + /* wgsl */ `
 @group(0) @binding(3) var<storage, read> SAVE: array<f32>;
 @group(0) @binding(5) var<storage, read_write> G1: array<H>;
 ${first ? `const HP = ${d.HP}u;
-@group(0) @binding(1) var<storage, read> GH: array<f32>;
+${lr ? /* wgsl */ `@group(0) @binding(1) var<storage, read> LRO: array<f32>;
+@group(0) @binding(7) var<storage, read> HO: array<f32>;
+@group(0) @binding(8) var<storage, read> PA: array<f32>;
+var<workgroup> w_s: array<f32, ${WG / 32}>;${HEADS_BACK}` : '@group(0) @binding(1) var<storage, read> GH: array<vec4f>;'}
 @group(0) @binding(2) var<storage, read> HZ: array<f32>;
 @group(0) @binding(6) var<storage, read> HT: array<V4>;
 var<workgroup> w_x: array<V4, HP>;
@@ -705,9 +709,11 @@ fn gevo(b: u32) -> f32 { let k = UD.n * F + b; return f32(G1N[k >> 2u][k & 3u]) 
 fn load(at: u32, fg: u32) -> vec4f { return ${d.f16 ? 'vec4f(bitcast<V4>(vec2f(SAVE[at + 2u * fg], SAVE[at + 2u * fg + 1u])))' : `vec4f(${q4((c) => `SAVE[at + 4u * fg + ${c}u]`, ', ')})`}; }
 fn dsilu(z: vec4f) -> vec4f { let g = sig(z); return g * (1.0 + z * (1.0 - g)); }
 ${TILE_MAIN(WG, A)}
-  ${first ? /* wgsl */ `for (var c = t; c < HP; c += WG) {
+  ${first ? /* wgsl */ `${lr ? overAtoms('sum', 'LRO[i * 8u + 2u]', 'N', WG) : ''}
+  ${each((a) => `let gh_${a} = ${lr ? `heads_back(i${a}, sum / f32(N))` : `GH[i${a}]`};`, ' ')}
+  for (var c = t; c < HP; c += WG) {
     let ch = select(select(select(3u, 2u, c < ${d.HE + d.HQ + d.HA}u), 1u, c < ${d.HE + d.HQ}u), 0u, c < ${d.HE}u);
-    let gc = ${vec((a) => `GH[i${a} * 4u + ch]`)};
+    let gc = ${vec((a) => `gh_${a}[ch]`)};
     let z = ${vec((a) => `HZ[i${a} * HP + c]`)};
     let k = HP * F + c;
     w_x[c] = V4(gc * f32(HT[k >> 2u][k & 3u]) * dsilu(z));
@@ -942,30 +948,40 @@ struct LRD { n: u32, zero: u32, charge: f32, pad: f32 }
 @group(0) @binding(0) var<uniform> LU: LRD;
 `;
 
-// the charges equilibrated to the total charge, and the dispersion's per-atom inputs (one workgroup)
+// `of` (of atom i) summed over all atoms by a workgroup of WG threads
+const overAtoms = (sum, of, n, WG) => /* wgsl */ `var share = 0.0;
+  for (var i = t; i < ${n}; i += ${WG}u) { share += ${of}; }
+  share = subgroupAdd(share);
+  if ((t & 31u) == 0u) { w_s[t >> 5u] = share; }
+  workgroupBarrier();
+  let ${sum} = ${[...Array(WG / 32).keys()].map((k) => `w_s[${k}]`).join(' + ')};`;
+// An atom's QA from the heads HO, `shift` the charges' for the total charge; and the heads' cotangents:
+// the energy's per-element scale, dE/dq less its mean (the shift's), the ratios' through their abs and
+// free-atom values
+const CHARGES = /* wgsl */ `
+fn raw_charge(i: u32) -> f32 { return HO[i * 4u + 1u] + PA[i * 8u]; }
+fn charges(i: u32, shift: f32) -> vec4f {
+  let a = abs(HO[i * 4u + 2u] + PA[i * 8u + 1u]) * PA[i * 8u + 3u]; let c6 = abs(HO[i * 4u + 3u] + PA[i * 8u + 2u]) * PA[i * 8u + 4u];
+  return vec4f(raw_charge(i) + shift, a, select(1e12, a / c6, c6 > 0.0), select(1e12, 1.0 / a, a > 0.0));
+}`, HEADS_BACK = /* wgsl */ `
+fn heads_back(i: u32, mean: f32) -> vec4f {
+  return vec4f(PA[i * 8u + 5u], LRO[i * 8u + 2u] - mean, sign(HO[i * 4u + 2u] + PA[i * 8u + 1u]) * LRO[i * 8u + 3u] * PA[i * 8u + 3u],
+    sign(HO[i * 4u + 3u] + PA[i * 8u + 2u]) * LRO[i * 8u + 4u] * PA[i * 8u + 4u]);
+}`;
+
+// The charges (one workgroup) and GH [N 4], the heads' cotangents (one workgroup), for the long range
+// by blocks; lrSg4WGSL and the last post block's backward make their own
 export function lrPrepWGSL() {
   return 'enable subgroups;\n' + LR_HEAD + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> HO: array<f32>;
 @group(0) @binding(2) var<storage, read> PA: array<f32>;
-@group(0) @binding(3) var<storage, read_write> QA: array<f32>;
-var<workgroup> w_s: array<f32, 4>;
+@group(0) @binding(3) var<storage, read_write> QA: array<vec4f>;
+var<workgroup> w_s: array<f32, 4>;${CHARGES}
 @compute @workgroup_size(128)
 fn main(@builtin(local_invocation_index) t: u32) {
   let n = LU.n;
-  var s = 0.0;
-  for (var i = t; i < n; i += 128u) { s += HO[i * 4u + 1u] + PA[i * 8u]; }
-  let sg = subgroupAdd(s);
-  if ((t & 31u) == 0u) { w_s[t >> 5u] = sg; }
-  workgroupBarrier();
-  let shift = (LU.charge - (w_s[0] + w_s[1] + w_s[2] + w_s[3])) / f32(n);
-  for (var i = t; i < n; i += 128u) {
-    QA[i * 4u] = HO[i * 4u + 1u] + PA[i * 8u] + shift;
-    let a = abs(HO[i * 4u + 2u] + PA[i * 8u + 1u]) * PA[i * 8u + 3u];
-    let c6 = abs(HO[i * 4u + 3u] + PA[i * 8u + 2u]) * PA[i * 8u + 4u];
-    QA[i * 4u + 1u] = a;
-    QA[i * 4u + 2u] = select(1e12, a / c6, c6 > 0.0);
-    QA[i * 4u + 3u] = select(1e12, 1.0 / a, a > 0.0);
-  }
+  ${overAtoms('sum', 'raw_charge(i)', 'n', 128)}
+  for (var i = t; i < n; i += 128u) { QA[i] = charges(i, (LU.charge - sum) / f32(n)); }
 }
 `;
 }
@@ -1034,14 +1050,14 @@ fn mic_hl(hi: vec3f, lo: vec3f) -> vec3f {
 }
 `) : '';
 
-const LR_COMMON = (c) => 'enable subgroups;\n' + LR_HEAD + DD('LU.zero') + PBC_MIC(c.pbc, 5) + /* wgsl */ `
+const LR_COMMON = (c, qa = 'read') => 'enable subgroups;\n' + LR_HEAD + DD('LU.zero') + PBC_MIC(c.pbc, 5) + /* wgsl */ `
 const KE: f32 = ${fl(c.ke)}; const HARTREE: f32 = ${fl(c.hartree)}; const BOHR: f32 = ${fl(c.bohr)};
 const RCL2: f32 = ${fl(c.rcLr ** 2)}; const DCUT2: f32 = ${fl(c.dcut ** 2)};
 const INV_PHS: f32 = ${fl(1 / c.phs)}; const NI = ${c.intervals}u;
 const FS: f32 = ${fl(c.fs)}; const GSC: f32 = ${fl(c.gsc)};
 const B0: f32 = ${fl(c.gamma[0])}; const B1: f32 = ${fl(c.gamma[1])}; const B2: f32 = ${fl(c.gamma[2])}; const B3: f32 = ${fl(c.gamma[3])};
 @group(0) @binding(1) var<storage, read> POS: array<vec4f>;
-@group(0) @binding(2) var<storage, read> QA: array<vec4f>;
+@group(0) @binding(2) var<storage, ${qa}> QA: array<vec4f>;
 @group(0) @binding(3) var<storage, read> PHI: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> LRO: array<f32>;
 
@@ -1049,11 +1065,14 @@ const B0: f32 = ${fl(c.gamma[0])}; const B1: f32 = ${fl(c.gamma[1])}; const B2: 
 fn dqac(g: vec4f, q: vec4f) -> vec3f { return vec3f(g.x, g.w + q.w * (g.y * q.z - g.z * q.w), -g.y * q.z * q.z * q.w); }
 `;
 
-// 4 atoms per workgroup (one subgroup per atom) sharing 64-atom POS/QA tiles in workgroup memory:
-// cuts POS/QA global reads 4x and needs zero workgroup barriers for final reduction at medium N.
+// Every pair twice, for small systems: four atoms per workgroup, a subgroup each, that share 64 atoms
+// at a time in workgroup memory; with the charges, which QA keeps
 export function lrSg4WGSL(c) {
-  return LR_COMMON(c) + /* wgsl */ `
+  return LR_COMMON(c, 'read_write') + /* wgsl */ `
 ${c.pbc ? '@group(0) @binding(6) var<storage, read_write> VIR: array<f32>;' : ''}
+@group(0) @binding(7) var<storage, read> HO: array<f32>;
+@group(0) @binding(8) var<storage, read> PA: array<f32>;
+var<workgroup> w_s: array<f32, 4>;${CHARGES}
 var<workgroup> w_pos: array<vec4f, 64>;
 var<workgroup> w_qa: array<vec4f, 64>;
 @compute @workgroup_size(128)
@@ -1063,12 +1082,13 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let i = (wg.x + wg.y * 65535u) * 4u + sg;
   let live = i < n;
   let ic = min(i, n - 1u);
-  let pi = POS[ic].xyz; let qi = QA[ic];
+  ${overAtoms('sum', 'raw_charge(i)', 'n', 128)}
+  let shift = (LU.charge - sum) / f32(n); let pi = POS[ic].xyz; let qi = charges(ic, shift);
   var g = vec4f(0.0); var gr = vec3f(0.0); var ec = 0.0;${c.pbc ? ' var vr = 0.0;' : ''}
   for (var base = 0u; base < n; base += 64u) {
     if (t < 64u) {
       let idx = min(base + t, n - 1u);
-      w_pos[t] = POS[idx]; w_qa[t] = QA[idx];
+      w_pos[t] = POS[idx]; w_qa[t] = charges(idx, shift);
     }
     workgroupBarrier();
     if (live) {
@@ -1089,6 +1109,7 @@ ${lrPair({ vir: c.pbc })}
   for (var o = 1u; o < 32u; o = o << 1u) { e = dd_add(e, subgroupShuffleXor(e, o)); }
   let gs = dqac(subgroupAdd(g), qi); let grs = subgroupAdd(gr);${c.pbc ? ' let vrs = subgroupAdd(vr);' : ''}
   if (live && lane == 0u) {
+    QA[i] = qi;
     ${lrOut('i', 'e', 'gs', 'grs')}
     ${c.pbc ? 'VIR[i] = vrs;' : ''}
   }
@@ -1214,30 +1235,18 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 `;
 }
 
-// The heads' cotangents GH [N 4] (one workgroup): the energy's per-element scale, dE/dq through the
-// equilibration (minus its mean), the ratios' through their abs and free-atom values.
 export function lrFinishWGSL() {
   return 'enable subgroups;\n' + LR_HEAD + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> HO: array<f32>;
 @group(0) @binding(2) var<storage, read> PA: array<f32>;
 @group(0) @binding(3) var<storage, read> LRO: array<f32>;
-@group(0) @binding(4) var<storage, read_write> GH: array<f32>;
-var<workgroup> w_s: array<f32, 4>;
+@group(0) @binding(4) var<storage, read_write> GH: array<vec4f>;
+var<workgroup> w_s: array<f32, 4>;${HEADS_BACK}
 @compute @workgroup_size(128)
 fn main(@builtin(local_invocation_index) t: u32) {
   let n = LU.n;
-  var s = 0.0;
-  for (var i = t; i < n; i += 128u) { s += LRO[i * 8u + 2u]; }
-  let sg = subgroupAdd(s);
-  if ((t & 31u) == 0u) { w_s[t >> 5u] = sg; }
-  workgroupBarrier();
-  let mean = (w_s[0] + w_s[1] + w_s[2] + w_s[3]) / f32(n);
-  for (var i = t; i < n; i += 128u) {
-    GH[i * 4u] = PA[i * 8u + 5u];
-    GH[i * 4u + 1u] = LRO[i * 8u + 2u] - mean;
-    GH[i * 4u + 2u] = sign(HO[i * 4u + 2u] + PA[i * 8u + 1u]) * LRO[i * 8u + 3u] * PA[i * 8u + 3u];
-    GH[i * 4u + 3u] = sign(HO[i * 4u + 3u] + PA[i * 8u + 2u]) * LRO[i * 8u + 4u] * PA[i * 8u + 4u];
-  }
+  ${overAtoms('sum', 'LRO[i * 8u + 2u]', 'n', 128)}
+  for (var i = t; i < n; i += 128u) { GH[i] = heads_back(i, sum / f32(n)); }
 }
 `;
 }
