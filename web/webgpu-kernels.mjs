@@ -996,12 +996,13 @@ const PHI_AT = /* wgsl */ `let tt = r * INV_PHS; let i0 = min(u32(tt), NI - 1u);
 
 // One long-range pair, atom i's at d = xj - xi: energy, force and the cotangents g of i's charge,
 // a / C6, 1 / a and a (by the damping alone; dqac puts them together). sym: the pair is visited
-// once, so all of its energy and j's share too. Dispersion: -C6 / R^6 (e6 + 5 y e8 + 245 / 8 y^2 e10),
-// with x = (p / R)^2, y = gamma / R^2 and e_n = 1 / (1 + x^(n / 2)).
+// once, so all of its energy and j's share too (w_fg: force and charge, w_gj: the other three).
+// Dispersion: -C6 / R^6 (e6 + 5 y e8 + 245 / 8 y^2 e10), with x = (p / R)^2, y = gamma / R^2 and
+// e_n = 1 / (1 + x^(n / 2)).
 const lrPair = ({ vir = false, sym = false } = {}) => /* wgsl */ `
         let invR = inverseSqrt(r2); let r = r2 * invR;
         ${PHI_AT}
-        var gi = vec4f(KE * qj.x * ph, 0.0, 0.0, 0.0);${sym ? ' var gj = vec4f(KE * qi.x * ph, 0.0, 0.0, 0.0);' : ''}
+        var gi = vec4f(KE * qj.x * ph, 0.0, 0.0, 0.0);
         var epair = qi.x * gi.x; var dEdr = KE * qi.x * qj.x * dph;
         if (r2 < DCUT2) {
           let D = qi.z * qj.w + qi.w * qj.z; let s = 0.5 * (qi.y + qj.y);
@@ -1021,11 +1022,11 @@ const lrPair = ({ vir = false, sym = false } = {}) => /* wgsl */ `
           dEdr += k * h * invR - c * T * (fma(u, fma(3.0 * u, cw.w, 2.0 * cw.z), cw.y) * INV_PHS);
           let kd = k * T * invD;
           let ks = k * (6.0 * e6 + 8.0 * t8 + 10.0 * t10 - h - 4.0 * gm * dgm * rv * iR2 * (w8 + 2.0 * w10)) * (invDs * D * (1.0 / 14.0));
-          gi = vec4f(gi.x, kd * qj.w, kd * qj.z, ks);${sym ? '\n          gj = vec4f(gj.x, kd * qi.w, kd * qi.z, ks);' : ''}
+          gi = vec4f(gi.x, kd * qj.w, kd * qj.z, ks);${sym ? '\n          w_gj[q] += vec3f(kd * qi.w, kd * qi.z, ks);' : ''}
         }
-        g += gi; ec += ${sym ? 'epair' : '0.5 * epair'};${sym ? ' w_gj[q] += gj;' : ''}
+        g += gi; ec += ${sym ? 'epair' : '0.5 * epair'};
         let fv = (dEdr * invR) * d;
-        gr -= fv;${sym ? ' w_grj[q] += fv;' : ''}${vir ? ` vr += ${sym ? '' : '0.5 * '}r * dEdr;` : ''}`;
+        gr -= fv;${sym ? ' w_fg[q] += vec4f(fv, KE * qi.x * ph);' : ''}${vir ? ` vr += ${sym ? '' : '0.5 * '}r * dEdr;` : ''}`;
 
 const PBC_STRUCT = /* wgsl */ `
 struct PbcState {
@@ -1158,8 +1159,8 @@ export function lrSymWGSL(c, B) {
 const B = ${B}u;
 var<workgroup> w_pj: array<vec4f, B>;
 var<workgroup> w_qj: array<vec4f, B>;
-var<workgroup> w_gj: array<vec4f, B>;
-var<workgroup> w_grj: array<vec3f, B>;
+var<workgroup> w_gj: array<vec3f, B>;
+var<workgroup> w_fg: array<vec4f, B>;
 ${vir ? '' : /* wgsl */ `var<workgroup> w_fj: array<vec4f, B>;
 struct Box { lo: vec3f, hi: vec3f }
 var<workgroup> w_box: array<Box, ${2 * SG}>;   // around each 32 of bi, then of bj`}
@@ -1200,7 +1201,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     }`}
     workgroupBarrier();
   }
-  ${vir ? 'let gj = w_gj[t]; let grj = w_grj[t];' : 'let f = KE * w_fj[t]; let gj = w_gj[t] + vec4f(f.w, 0.0, 0.0, 0.0); let grj = w_grj[t] + qj0.x * f.xyz;'}
+  let fj = w_fg[t]${vir ? '' : ' + KE * w_fj[t] * vec4f(qj0.xxx, 1.0)'}; let gj = vec4f(fj.w, w_gj[t]); let grj = fj.xyz;
   if (own) { g += gj; gr += grj; }
   if (liveI) {
     let ga = dqac(g, qi);
