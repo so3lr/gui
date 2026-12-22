@@ -112,6 +112,9 @@ const F4 = ${d.F / 4}u; const SS = ${4 + d.M}u; const SC = ${5 * d.NH}u; const L
 var<private> PAR: array<f32, ${d.NH}> = array<f32, ${d.NH}>(${odd.join(', ')});
 `;
 };
+// v summed over a team, T threads side by side; and the thread kp's of a team's T vectors
+const teamSum = (v, T) => [1, 2, 4, 8, 16].filter((b) => b < T).map((b) => `${v} += subgroupShuffleXor(${v}, ${b}u);`).join(' ');
+const pickOf = (vs) => vs.reduce((a, v, k) => (k ? `select(${a}, ${v}, kp == ${k}u)` : v));
 // v summed over the thread's head, of eight groups of S threads
 const headSum = (v, S = 1) => [1, 2, 4].map((b) => `${v} += subgroupShuffleXor(${v}, ${b * S}u);`).join(' ');
 // each(fn): fn(q) for the workgroup's pairs
@@ -127,7 +130,7 @@ const overRow = (body, { load = '', parts = 1, count = 'u32(IDX[N * K + i].x)' }
     }`).join(' ')}
   }`;
 // a head's harmonics (3 to 9) over its threads: thread c the c-th, the first the ninth too
-const HEAD_M = /* wgsl */ `let h = t >> 3u; let c8 = t & 7u; let mc = MOFF[h + 1u] - MOFF[h]; let par = PAR[h];
+const HEAD_M = /* wgsl */ `let h = f >> 3u; let c8 = f & 7u; let mc = MOFF[h + 1u] - MOFF[h]; let par = PAR[h];
   let has1 = c8 < mc; let m1 = MOFF[h] + min(c8, mc - 1u); let has2 = c8 == 0u && mc == 9u; let m2 = MOFF[h] + min(8u, mc - 1u);`;
 
 // the filters' weights and radial tables: per interval [3][F] coefficients of 1, u, 256 u^2 for each
@@ -142,9 +145,9 @@ fn radialAt(i: f32) -> u32 { return u32(i) * 6u * F4; }
 const EV_WGSL = 'fn ev(i: u32, m: u32, N: u32) -> f32 { let k = (N * 5u * F) + i * M + m; return f32(X[k >> 2u][k & 3u]); }';
 // a float32 in S, the pairs' half-precision pairs of numbers
 const inS = (d) => (d.f16 ? 'bitcast<V2>(s)' : 'V2(s, 0.0)'), ofS = (d, at) => (d.f16 ? `bitcast<f32>(S[${at}])` : `S[${at}].x`);
-export function pairFwdWGSL(d, Q) {
-  const o = attnOffsets(d), { n1, n2 } = o, each = perPair(Q), WG = d.F / 4, B = Q / 4, blocks = [...Array(B).keys()];
-  const weights = (unit) => `W[${o.wb / 4}u + (${unit}) * F4 + t]`;
+export function pairFwdWGSL(d, Q, T) {
+  const o = attnOffsets(d), { n1, n2 } = o, each = perPair(Q), WG = (d.F / 4) * T, B = Q / 4, blocks = [...Array(B).keys()];
+  const weights = (unit) => `W[${o.wb / 4}u + (${unit}) * F4 + f]`;
   const add = (to, h, w) => each((q) => `${to}${q} = fma(V4(${h}${q >> 2}.${'xyzw'[q & 3]}), ${w}, ${to}${q});`, ' ');
   return common(d) + PAIR_WGSL(d) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> W: array<V4>;
@@ -178,28 +181,31 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     w_h[idx] = V4(z / (1.0 + exp(-z)));
   }
   workgroupBarrier();
+  let f = t / ${T}u; let kp = t % ${T}u;
   ${each((q) => `var a${q} = V4(); var b${q} = V4();`, ' ')}
-  for (var s = 0u; s < ${Math.min(n1, n2)}u; s++) {
+  for (var s = kp; s < ${Math.min(n1, n2)}u; s += ${T}u) {
     let w1 = ${weights('s')}; let w2 = ${weights(o.second + 'u + s')};
     ${blocks.map((k) => `let h${k} = w_h[s * ${B}u + ${k}u]; let g${k} = w_h[(${n1}u + s) * ${B}u + ${k}u];`).join(' ')}
     ${add('a', 'h', 'w1')}
     ${add('b', 'g', 'w2')}
   }
-  for (var s = ${Math.min(n1, n2)}u; s < ${Math.max(n1, n2)}u; s++) {
+  for (var s = ${Math.min(n1, n2)}u + kp; s < ${Math.max(n1, n2)}u; s += ${T}u) {
     let w = ${weights(n1 < n2 ? o.second + 'u + s' : 's')}; ${blocks.map((k) => `let h${k} = w_h[(${n1 < n2 ? n1 : 0}u + s) * ${B}u + ${k}u];`).join(' ')}
     ${add(n1 < n2 ? 'b' : 'a', 'h', 'w')}
   }
-  ${each((q) => /* wgsl */ `{
-    let p = min(p0 + ${q}u, np - 1u); let ij = PL[1u + p]; let g = GP[2u * p]; let r = radial(g.y); let u = r.y; let tb = radialAt(r.x) + t;
+  ${T > 1 ? each((q) => ['a', 'b'].map((v) => teamSum(v + q, T)).join(' ')) : ''}
+  ${perPair(Q / T)((q) => /* wgsl */ `{
+    ${T > 1 ? ['a', 'b'].map((v) => `${v}${q} = ${pickOf([...Array(T).keys()].map((k) => v + (q * T + k)))};`).join(' ') : ''}
+    let pq = p0 + ${q * T}u + kp; let p = min(pq, np - 1u); let ij = PL[1u + p]; let g = GP[2u * p]; let r = radial(g.y); let u = r.y; let tb = radialAt(r.x) + f;
     let w1 = vec4f(a${q}) + Wv(tb) + u * (Wv(tb + F4) + (u / 256.0) * Wv(tb + 2u * F4));
     let w2 = vec4f(b${q}) + Wv(tb + 3u * F4) + u * (Wv(tb + 4u * F4) + (u / 256.0) * Wv(tb + 5u * F4));
-    let xi = ij.x * 5u * F4 + t; let xj = ij.y * 5u * F4 + t;
+    let xi = ij.x * 5u * F4 + f; let xj = ij.y * 5u * F4 + f;
     var s = vec4f(dot(vec4f(X[xi]) * w1, vec4f(X[xj + F4])), dot(vec4f(X[xi + 3u * F4]) * w2, vec4f(X[xj + 4u * F4])),
       dot(vec4f(X[xj]) * w1, vec4f(X[xi + F4])), dot(vec4f(X[xj + 3u * F4]) * w2, vec4f(X[xi + 4u * F4])));
-    ${headSum('s')} s *= g.x;
-    if (p0 + ${q}u < np) {
-      TAB[2u * p * F4 + t] = V4(w1); TAB[(2u * p + 1u) * F4 + t] = V4(w2);
-      if ((t & 7u) == 0u) { let b = p * SC + (t >> 3u); S[b] = V2(s.xy); S[b + NH] = V2(s.zw); }
+    ${headSum('s', T)} s *= g.x;
+    if (pq < np) {
+      TAB[2u * p * F4 + f] = V4(w1); TAB[(2u * p + 1u) * F4 + f] = V4(w2);
+      if ((f & 7u) == 0u) { let b = p * SC + (f >> 3u); S[b] = V2(s.xy); S[b + NH] = V2(s.zw); }
     }
   }`)}
 }
@@ -211,8 +217,8 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // j <- i). SG per pair: gce grt (float32, 4 H) | the harmonics' cotangents [M]; first: written, else added
 // to. The filters' inputs in S become their cotangents. The filters' last layers are taken by Wb
 // transposed: a thread sums four hidden units of a filter over its share of the features.
-export function pairBwdWGSL(d, Q, first) {
-  const o = attnOffsets(d), S4 = o.S / 4, each = perPair(Q), WG = d.F / 4, sgs = WG / 32, blocks = [...Array(Q / 4).keys()];
+export function pairBwdWGSL(d, Q, T, first) {
+  const o = attnOffsets(d), S4 = o.S / 4, each = perPair(Q), WG = (d.F / 4) * T, sgs = WG / 32, blocks = [...Array(Q / 4).keys()];
   return common(d) + PAIR_WGSL(d) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> W: array<V4>;
 @group(0) @binding(2) var<storage, read> PL: array<vec2u>;
@@ -239,26 +245,27 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     let sg = 1.0 / (1.0 + exp(-z));
     w_z[idx] = V4(sg * (1.0 + z * (1.0 - sg)));
   }
+  let f = t / ${T}u;
   ${HEAD_M}
   // the first atom's rows of X and G1, read when it changes: most of a workgroup's pairs share it
   var held = 0xffffffffu; ${[0, 1, 2, 3, 4].map((c) => `var i${c} = V4();`).join(' ')} var gi = V4();
-  for (var q = 0u; q < ${Q}u; q++) {
-    let live = p0 + q < np; let p = min(p0 + q, np - 1u); let ij = PL[1u + p]; let g0 = GP[2u * p]; let ce = select(0.0, g0.x, live);
-    if (ij.x != held) { held = ij.x; ${[0, 1, 2, 3, 4].map((c) => `i${c} = X[(ij.x * 5u + ${c}u) * F4 + t];`).join(' ')} gi = G1[ij.x * F4 + t]; }
-    let xj = ij.y * 5u * F4 + t; let ei = NF + ij.x * M; let ej = NF + ij.y * M;
+  for (var turn = 0u; turn < ${Q / T}u; turn++) {
+    let q = turn * ${T}u + t % ${T}u; let live = p0 + q < np; let p = min(p0 + q, np - 1u); let ij = PL[1u + p]; let g0 = GP[2u * p]; let ce = select(0.0, g0.x, live);
+    if (ij.x != held) { held = ij.x; ${[0, 1, 2, 3, 4].map((c) => `i${c} = X[(ij.x * 5u + ${c}u) * F4 + f];`).join(' ')} gi = G1[ij.x * F4 + f]; }
+    let xj = ij.y * 5u * F4 + f; let ei = NF + ij.x * M; let ej = NF + ij.y * M;
     let gi1 = gmev(ei + m1); let gj1 = par * gmev(ej + m1); let y1 = select(0.0, f32(Y[p * M + m1]), has1);
     let gi2 = gmev(ei + m2); let gj2 = par * gmev(ej + m2); let y2 = select(0.0, f32(Y[p * M + m2]), has2);
     var ga = vec4f(dot(vec4f(gi), vec4f(X[xj + 2u * F4])), gi1 * y1 + gi2 * y2,
-      dot(vec4f(G1[ij.y * F4 + t]), vec4f(i2)), gj1 * y1 + gj2 * y2);
-    ${headSum('ga')}
+      dot(vec4f(G1[ij.y * F4 + f]), vec4f(i2)), gj1 * y1 + gj2 * y2);
+    ${headSum('ga', T)}
     let b = p * SC + h; let s = vec4f(vec2f(S[b]), vec2f(S[b + NH])); let g = ce * ga;
     let gw1 = g.x * vec4f(i0) * vec4f(X[xj + F4]) + g.z * vec4f(X[xj]) * vec4f(i1);
     let gw2 = g.y * vec4f(i3) * vec4f(X[xj + 4u * F4]) + g.w * vec4f(X[xj + 3u * F4]) * vec4f(i4);
-    w_g[q * F4 + t] = V4(gw1); w_g[(${Q}u + q) * F4 + t] = V4(gw2);
-    let r = radial(g0.y); let u = r.y / 128.0; let tb = radialAt(r.x) + t;
+    w_g[q * F4 + f] = V4(gw1); w_g[(${Q}u + q) * F4 + f] = V4(gw2);
+    let r = radial(g0.y); let u = r.y / 128.0; let tb = radialAt(r.x) + f;
     let grt = dot(gw1, Wv(tb + F4) + u * Wv(tb + 2u * F4)) + dot(gw2, Wv(tb + 4u * F4) + u * Wv(tb + 5u * F4));
-    let sum = subgroupAdd(vec2f(select(0.0, dot(ga, s), c8 == 0u), grt * INV_SP));
-    if ((t & 31u) == 0u) { w_r[q * ${sgs}u + (t >> 5u)] = sum; }
+    var sum = vec2f(select(0.0, dot(ga, s), c8 == 0u), grt * INV_SP); ${T > 1 ? headSum('sum', T) : 'sum = subgroupAdd(sum);'}
+    if ((t & 31u) ${T > 1 ? `< ${T}u` : '== 0u'}) { w_r[q * ${sgs}u + (t >> 5u)] = sum; }
     if (live && c8 == 0u) { S[b + 2u * NH] = V2(g.xy); S[b + 3u * NH] = V2(g.zw); }
     ${[1, 2].map((k) => `if (live && has${k}) { SG[p * SS + 4u + m${k}] ${first ? '=' : '+='} H(s.y * gi${k} + s.w * gj${k}); }`).join('\n    ')}
   }

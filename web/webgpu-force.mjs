@@ -346,9 +346,9 @@ async function buildModel(key) {
   const free = farField(device, W, rcLr, near ? { dstart: Math.min(dstart, 17), dcut: 20 } : { dstart });
   const lc = free.constants;
   const { pipes, needPipes } = pipelineSet(device, {
-    // the pairs' kernels, by pairs per workgroup and layer
-    ...Object.fromEntries([4, 8].flatMap((Q) => spherical.flatMap((_, li) => [
-      ['pairFwd' + Q + '_' + li, () => pairFwdWGSL(attnSizes(li), Q)], ['pairBwd' + Q + '_' + li, () => pairBwdWGSL(attnSizes(li), Q, li === L - 1)],
+    // the pairs' kernels, by pairs in a workgroup, threads that share a sum, and layer
+    ...Object.fromEntries([[4, 4], [4, 1], [8, 1]].flatMap(([Q, T]) => spherical.flatMap((_, li) => [
+      ['pairFwd' + Q + 'x' + T + '_' + li, () => pairFwdWGSL(attnSizes(li), Q, T)], ['pairBwd' + Q + 'x' + T + '_' + li, () => pairBwdWGSL(attnSizes(li), Q, T, li === L - 1)],
     ]))),
     rowBwd: () => rowBwdWGSL(x), pairForce: () => pairForceWGSL(x), pairForce0: () => pairForceWGSL(x, true),
     pairTables: () => pairTablesWGSL(d), pairStarts: () => pairStartsWGSL(),
@@ -365,7 +365,7 @@ async function buildModel(key) {
     stageFrameMd: () => stageFrameWGSL(true), stageFrameOpt: () => stageFrameWGSL(false),
     ewaldStruct: () => ewaldStructWGSL(KE), ewaldForce: () => ewaldForceWGSL(KE),
     ...cellKernels(gc, lc),
-  }, { optional: ['pairTables', 'rowFwd0', 'pairForce0'] });   // else the other layers' kernels
+  }, { optional: ['pairTables', 'pairForce0'] });   // else the other layers' kernels
   // Compile only the two radial-table shaders synchronously; start universal core shaders
   // in the background right after so tablesGPU() never contends with unused size regimes.
   const tablesReady = Promise.all([
@@ -808,13 +808,14 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, 0.77 * field.eta, minCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
-  // the per-atom kernels' threads that share a sum, by atoms in a tile (measured in whole steps)
-  const [, share, A] = [[6200, 1024 / F, 1], [16000, 4, 1], [36000, 4, 2], [90000, 2, 2], [Infinity, 2, 4]].find(([most]) => n * F < most), tile = share + 'x' + A, rowsApart = share <= A;
-  const Q = n < 64 ? 4 : 8;   // pairs per workgroup
+  // by atoms times features (measured in whole steps): the per-atom kernels' threads that share a sum and
+  // atoms in a tile; the pairs in a workgroup of theirs and threads that share a sum
+  const [, share, A, Q, T] = [[8000, 1024 / F, 1, 4, 4], [16000, 4, 1, 4, 1], [36000, 4, 2, 4, 1], [90000, 2, 2, 4, 1], [Infinity, 2, 4, 8, 1]].find(([most]) => n * F < most);
+  const tile = share + 'x' + A, team = Q + 'x' + T, rowsApart = share <= A;
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
   const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : []), ...(task ? [useCellRows ? 'pruneVerlet' : 'rowsVerlet'] : [])];
-  const pairKernels = (from) => layers.flatMap((_, li) => (li < from ? [] : ['pairFwd' + Q + '_' + li, 'pairBwd' + Q + '_' + li]));
+  const pairKernels = (from) => layers.flatMap((_, li) => (li < from ? [] : ['pairFwd' + team + '_' + li, 'pairBwd' + team + '_' + li]));
   const needModel = [
     ...(L > 2 || !wantPairs ? ['postFwd' + tile] : []), ...(wantPairs ? ['postFwdTables' + tile] : []), 'postFwdEnd' + tile, 'postBwd' + tile, ...(useLrSym ? ['lrPrep', 'lrFinish', 'postBwdEnd' + tile] : ['postBwdLr' + tile]),
     'pairStarts', ...(rowsApart ? ['rowBwd'] : []), ...pairKernels(wantPairs ? 1 : 0),
@@ -975,7 +976,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     // and ends with the next layer's projections or the heads
     const f = layers.flatMap((_, li) => {
       const y = per[li], next = per[li + 1], of = byTables(li) ? 'Tables' : next ? '' : 'End';
-      return [...(byTables(li) ? [] : [run('pairFwd' + Q + '_' + li, [null, layers[li].attn, PL, GP, y.X, null, TAB[li], S[li]], pairwise(Q))]),
+      return [...(byTables(li) ? [] : [run('pairFwd' + team + '_' + li, [null, layers[li].attn, PL, GP, y.X, null, TAB[li], S[li]], pairwise(Q))]),
         run('postFwd' + of + tile, [(next ?? y).U, li ? per[li - 1].SAVE : buf.XA, IDX, byTables(li) ? GP : null, layers[li].post, Y, byTables(li) ? buf.PT0 : S[li], y.SAVE,
           byTables(li) ? buf.XE : next ? buf.XA : model.heads.hw, next ? next.X : buf.HO, byTables(li) ? buf.EL : y.X], tiles)];
     });
@@ -986,7 +987,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         : run('postBwdLr' + tile, [end.U, buf.LRO, null, end.SAVE, weights, end.G1, model.heads.ht, buf.HO, buf.PA], tiles)];
     for (let li = L - 1; li >= (pairs ? 1 : 0); li--) {
       const y = per[li], prev = per[li - 1];
-      b.push(run('pairBwd' + Q + '_' + li, [null, layers[li].attn, PL, GP, Y, y.X, null, y.G1, S[li], SG], pairwise(Q)));
+      b.push(run('pairBwd' + team + '_' + li, [null, layers[li].attn, PL, GP, Y, y.X, null, y.G1, S[li], SG], pairwise(Q)));
       if (prev && rowsApart) b.push(run('rowBwd', [y.U, IDX, y.X, prev.SAVE, buf.GXA, buf.GEVA, y.G1, S[li], TAB[li]]));
       if (prev) b.push(run('postBwd' + tile, [y.U, rowsApart ? buf.GXA : IDX, rowsApart ? buf.GEVA : y.X, prev.SAVE, layers[li - 1].postT, prev.G1, y.G1,
         ...(rowsApart ? [] : [S[li], TAB[li]])], tiles));
