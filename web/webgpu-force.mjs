@@ -326,6 +326,26 @@ async function buildModel(key) {
     HE: hs[0], HQ: hs[1], HA: hs[2], HC: hs[3], HP: hs[0] + hs[1] + hs[2] + hs[3],
   };
   const x = { ...d, f16: useF16 };
+  // A matrix as f16, each output's rounding errors made to cancel by a few of its weights, those nearest
+  // to a tie first, rounded the other way: inputs share signs, so that errors left to chance add up to a
+  // shift of every atom. An output's weights stand `apart` from one another.
+  const evened = (A, outs, apart = outs) => {
+    if (!useF16) return A;
+    const half = new Float16Array(A), bits = new Uint16Array(half.buffer), h = new Float64Array(half), ins = A.length / outs;
+    for (let o = 0; o < outs; o++) {
+      const first = apart === outs ? o : o * ins, end = first + ins * apart;
+      let left = 0, sum = 0;
+      for (let k = first; k < end; k += apart) { const d = A[k] - h[k]; left += d; sum += Math.abs(d); }
+      const way = Math.sign(left), least = sum / ins;
+      for (let near = 0.4; near > -0.05 && left * way > least; near -= 0.1) for (let k = first; k < end && left * way > least; k += apart) {
+        const step = 2 ** (Math.max((bits[k] >>> 10) & 31, 1) - 25);
+        if ((A[k] - h[k]) * way > near * step && left * way > step / 2) { h[k] += way * step; left -= way * step; }
+      }
+    }
+    return h;
+  };
+  // numbers in two parts to add up, for the f16 buffers
+  const inParts = (to, at, a) => a.forEach((v, k) => { to[at + k] = useF16 ? Math.f16round(v) : v; to[at + a.length + k] = v - to[at + k]; });
   // The spherical filters' hidden units that depend on their inputs. Training has left the others' weights
   // at nothing (products of 2e-5 at most, the least of these 2e-3 and most 10 to 200): their constants go
   // with the bias to the radial filter's last bias. So does all of layer 0's, where the inputs are zero.
@@ -335,9 +355,9 @@ async function buildModel(key) {
     for (let u = 0; u < SH; u++) {
       const out = wb.subarray(u * F, (u + 1) * F), most = (a) => a.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
       if (li && most(wa.filter((_, k) => k % SH === u)) * most(out) > 1e-4) live.push(u);
-      else out.forEach((v, f) => { bias[f] += silu(ba[u]) * v; });
+      else out.forEach((v, f) => { bias[f] += silu(ba[u]) * v; out[f] = 0; });
     }
-    return { wa, ba, wb, bias, live };
+    return { wa: evened(wa, SH), ba, wb: evened(wb, F), bias, live };
   }));
   const attnSizes = (li) => ({ ...x, live: spherical[li].map((f) => f.live.length || 1) });
   const sa = W.shape('nlh/a');
@@ -391,34 +411,33 @@ async function buildModel(key) {
   };
   const layers = [];
   for (let li = 0; li < L; li++) {
-    const o = attnOffsets(attnSizes(li)), aw = new Float32Array(o.total - o.wa);
+    const o = attnOffsets(attnSizes(li)), aw = new Float32Array(o.total - o.wa), biases = new Float64Array(o.S);
     spherical[li].forEach(({ wa, ba, wb, live }, c) => live.forEach((u, k) => {
       const s = c * o.second + k;
-      aw[o.ba - o.wa + s] = ba[u];
+      biases[s] = ba[u];
       for (let e = 0; e < NH; e++) aw[e * o.S + s] = wa[e * SH + u];
       for (let f = 0; f < F; f++) aw[o.wb - o.wa + s * F + f] = aw[o.wbt - o.wa + f * o.S + s] = wb[u * F + f];
     }));
-    aw.set(cdeg, o.cdeg - o.wa);
+    inParts(aw, o.ba - o.wa, biases);
     const attn = zeros(device, o.total);
     device.queue.writeBuffer(attn, o.wa * (useF16 ? 2 : 4), asHalf(aw, useF16));
     const pf = new Float32Array(po.total + 5 * F * G), pt = new Float32Array(po.total + 5 * F * G);
     const getOr0 = (n, size) => (W.has(n) ? W.get(n) : new Float64Array(size));
-    const w1 = W.get(lay(li) + 'res_mlp_1_layer_1/kernel'), w2 = W.get(lay(li) + 'res_mlp_1_layer_2/kernel');
-    const we = W.get(lay(li) + 'exchange_block/mlp_layer_2/kernel');
+    const w1 = evened(W.get(lay(li) + 'res_mlp_1_layer_1/kernel'), F), w2 = evened(W.get(lay(li) + 'res_mlp_1_layer_2/kernel'), F);
+    const we = evened(W.get(lay(li) + 'exchange_block/mlp_layer_2/kernel'), FE);
     for (const [arr, tr] of [[pf, false], [pt, true]]) {
       arr.set(tr ? transpose(w1, F, F) : w1, po.w1);
-      arr.set(getOr0(lay(li) + 'res_mlp_1_layer_1/bias', F), po.b1);
+      inParts(arr, po.b1, getOr0(lay(li) + 'res_mlp_1_layer_1/bias', F));
       arr.set(tr ? transpose(w2, F, F) : w2, po.w2);
-      arr.set(getOr0(lay(li) + 'res_mlp_1_layer_2/bias', F), po.b2);
+      inParts(arr, po.b2, getOr0(lay(li) + 'res_mlp_1_layer_2/bias', F));
       const weM = tr ? transpose(we, FE, FE) : we;
       arr.set(weM, po.we);
-      arr.set(getOr0(lay(li) + 'exchange_block/mlp_layer_2/bias', FE), po.be);
-      arr.set(cdeg, po.cdeg);
+      inParts(arr, po.be, getOr0(lay(li) + 'exchange_block/mlp_layer_2/bias', FE));
       for (let e = 0; e < NH; e++) for (let k = 0; k < FE; k++) arr[po.wet + e * FE + k] = weM[k * FE + F + e];
     }
     // the next layer's projections: [5 NH G(in) G(out)] forward, transposed backward
     const projections = (li) => ['Wq1', 'Wk1', 'Wv1', 'Wq2', 'Wk2'].map((n) => W.get(lay(li) + 'attention_block/' + n));
-    if (li + 1 < L) projections(li + 1).forEach((Wc, c) => {
+    if (li + 1 < L) projections(li + 1).map((Wc) => evened(Wc, F, 1)).forEach((Wc, c) => {
       for (let h = 0; h < NH; h++)
         for (let i = 0; i < G; i++)
           for (let j = 0; j < G; j++) {
@@ -566,25 +585,27 @@ async function buildModel(key) {
 
   // the heads: their hidden layers side by side, the final kernels after them
   const HP = d.HP;
-  const hw = new Float32Array(F * HP + 2 * HP), ht = new Float32Array(HP * F + HP);
+  const hw = new Float32Array(F * HP + 4 * HP), ht = new Float32Array(HP * F + 2 * HP), hb1 = new Float64Array(HP), hw2 = new Float64Array(HP);
   const hbias = [0, 0, 0, 0];
   {
     let off = 0;
     hid.forEach((h, k) => {
-      const K1 = W.get(h + '/kernel'), b1 = W.get(h + '/bias'), w2 = W.get(fin[k] + '/kernel');
+      const K1 = evened(W.get(h + '/kernel'), hs[k]), b1 = W.get(h + '/bias'), w2 = W.get(fin[k] + '/kernel');
       for (let r = 0; r < F; r++)
         for (let c = 0; c < hs[k]; c++) {
           hw[r * HP + off + c] = K1[r * hs[k] + c];
           ht[(off + c) * F + r] = K1[r * hs[k] + c];
         }
       for (let c = 0; c < hs[k]; c++) {
-        hw[F * HP + off + c] = b1[c];
-        hw[F * HP + HP + off + c] = w2[c];
-        ht[HP * F + off + c] = w2[c];
+        hb1[off + c] = b1[c];
+        hw2[off + c] = w2[c];
       }
       if (W.has(fin[k] + '/bias')) hbias[k] = W.get(fin[k] + '/bias')[0];
       off += hs[k];
     });
+    inParts(hw, F * HP, hb1);
+    inParts(hw, (F + 2) * HP, hw2);
+    inParts(ht, HP * F, hw2);
   }
 
   const pt = new Float32Array(zm * zm * ps);
