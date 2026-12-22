@@ -593,8 +593,42 @@ const PROJ = (d, S, A, H4) => {
 };
 const normOf = (c) => c - (c > 2);   // the kept norms: of q1 k1 q2 k2
 
+// The heads, at the end of the last post block: their hidden layer (inputs in SAVE for the backward, after
+// the atoms' parts [N HP]) and final dense layers without bias. HO [N 4]: the energy's, charge's,
+// Hirshfeld ratio's and C6 ratio's sums; webgpu-force.mjs adds the biases and per-element terms in
+// float64. HW: W1 [F][HP] | b1 [HP] | w2 [HP].
+const HEADS = (d, S, A) => {
+  const { each, vec } = atoms(A), R = d.F / 4, H4 = d.HP / 4, SG = (R * S) / 32;
+  // in rounds of R groups; when half a round is left, by twice the threads to a sum
+  const rounds = [...Array(Math.ceil(H4 / R)).keys()].map((r) => ({ from: r * R, ...denseTile(H4 - r * R < R ? 2 * S : S, A, '', 'w_x') }));
+  const ends = [d.HE, d.HE + d.HQ, d.HE + d.HQ + d.HA].map((v) => v / 4 + 'u');
+  return { vars: /* wgsl */ `
+@group(0) @binding(8) var<storage, read> HW: array<V4>;
+@group(0) @binding(9) var<storage, read_write> HO: array<vec4f>;
+var<workgroup> w_x: array<vec4f, F>;
+var<workgroup> w_ho: array<mat4x4f, ${SG}>;`, main: /* wgsl */ `
+  if (kp == 0u) { ${q4((c) => `w_x[fg * 4u + ${c}u] = ${vec((a) => `x2_${a}.${'xyzw'[c]}`)};`, ' ')} }
+  workgroupBarrier();
+  var sums = mat4x4f();
+  ${rounds.map(({ from, place, times }) => /* wgsl */ `{
+    ${place} let g = ${from}u + fg; let b1 = vec4f(HW[F * ${H4}u + g]); let w2 = vec4f(HW[(F + 1u) * ${H4}u + g]);
+    ${each((a) => `var z_${a} = b1;`, ' ')}
+    ${times('z', 'HW', 'g', d.F, H4)}
+    ${each((a) => `if (kp == 0u && i0 + ${a}u < N) { let at = kept(N) + i${a} * ${d.HP}u + 4u * g; ${q4((c) => `SAVE[at + ${c}u] = z_${a}.${'xyzw'[c]};`, ' ')} }`, '\n    ')}
+    let v = select(vec4f(0.0), ${vec((a) => `dot(z_${a} * sig(z_${a}), w2)`)}, kp == 0u);
+    sums[select(select(select(3u, 2u, g < ${ends[2]}), 1u, g < ${ends[1]}), 0u, g < ${ends[0]})] += v;
+  }`).join('\n  ')}
+  sums = mat4x4f(${q4((c) => `subgroupAdd(sums[${c}])`, ', ')});
+  if ((t & 31u) == 0u) { w_ho[t >> 5u] = sums; }
+  workgroupBarrier();
+  if (t < ${A}u && i0 + t < N) {
+    let all = ${[...Array(SG).keys()].map((s) => `w_ho[${s}]`).join(' + ')};
+    HO[i0 + t] = vec4f(all[0][t], all[1][t], all[2][t], all[3][t]);
+  }` };
+};
+
 export function postFwdWGSL(d, S, A, { last = false, tables = false } = {}) {
-  const rows = rowTasks(S, A), { o, sv, WG, place, head, put, times, total, perHead, each, vec } = postTile(d, S, A), proj = PROJ(d, S, A, 'vec4f');
+  const rows = rowTasks(S, A), { o, sv, WG, place, head, put, times, total, perHead, each, vec } = postTile(d, S, A), proj = PROJ(d, S, A, 'vec4f'), heads = HEADS(d, S, A);
   const keep = d.f16 ? 'let b = bitcast<vec2f>(V4(v)); SAVE[at + 2u * fg] = b.x; SAVE[at + 2u * fg + 1u] = b.y;'
     : q4((c) => `SAVE[at + 4u * fg + ${c}u] = v.${'xyzw'[c]};`, ' ');
   return head + /* wgsl */ `
@@ -609,7 +643,7 @@ ${tables ? /* wgsl */ `@group(0) @binding(6) var<storage, read> PT: array<vec4f>
 ${ROW_FWD0(d, rows)}` : /* wgsl */ `@group(0) @binding(6) var<storage, read> S: array<V2>;
 @group(0) @binding(10) var<storage, read> X: array<V4>;
 ${ROW_FWD(d, rows)}`}
-${last ? '' : `${tables ? '' : '@group(0) @binding(8) var<storage, read> X0: array<vec4f>;\n'}@group(0) @binding(9) var<storage, read_write> XN: array<V4>;
+${last ? heads.vars : `${tables ? '' : '@group(0) @binding(8) var<storage, read> X0: array<vec4f>;\n'}@group(0) @binding(9) var<storage, read_write> XN: array<V4>;
 var<workgroup> w_eu: array<f32, ${A} * NH>;
 var<workgroup> w_x: array<vec4f, F>;`}
 fn keep(at: u32, fg: u32, v: vec4f) { ${keep} }
@@ -660,7 +694,7 @@ ${TILE_MAIN(WG, A)}
     let w = vec4f(WT[${o.we / 4}u + (F + e) * ${(d.F + d.NH) / 4}u + fg]); let l = w_l0[e];
     ${each((a) => `x2_${a} = fma(vec4f(l[${a}]), w, x2_${a});`, ' ')}
   }
-  ${last ? `if (kp == 0u) { ${each((a) => `if (i0 + ${a}u < N) { ${q4((c) => `SAVE[i${a} * F + 4u * fg + ${c}u] = x2_${a}.${'xyzw'[c]};`, ' ')} }`, ' ')} }` : /* wgsl */ `
+  ${last ? heads.main : /* wgsl */ `
   ${perHead('F', 'if (lane < NH) { u = fma(w_l0[lane], vec4f(WTf(col + F + lane)), u); }', `u = subgroupAdd(u) + WTf(${o.be}u + F + eh);
     if (lane == 0u && eh < NH) {
       for (var a = 0u; a < ${A}u; a++) { w_eu[a * NH + eh] = u[a]; if (i0 + a < N) { SAVE[kept(i0 + a) + ${sv.eu}u + eh] = u[a]; } }
@@ -706,7 +740,6 @@ ${lr ? /* wgsl */ `@group(0) @binding(1) var<storage, read> LRO: array<f32>;
 @group(0) @binding(7) var<storage, read> HO: array<f32>;
 @group(0) @binding(8) var<storage, read> PA: array<f32>;
 var<workgroup> w_s: array<f32, ${WG / 32}>;${HEADS_BACK}` : '@group(0) @binding(1) var<storage, read> GH: array<vec4f>;'}
-@group(0) @binding(2) var<storage, read> HZ: array<f32>;
 @group(0) @binding(6) var<storage, read> HT: array<V4>;
 var<workgroup> w_x: array<V4, HP>;
 fn gevo(a: u32, b: u32, m: u32) -> f32 { return 0.0; }` : `
@@ -725,7 +758,7 @@ ${TILE_MAIN(WG, A)}
   for (var c = t; c < HP; c += WG) {
     let ch = select(select(select(3u, 2u, c < ${d.HE + d.HQ + d.HA}u), 1u, c < ${d.HE + d.HQ}u), 0u, c < ${d.HE}u);
     let gc = ${vec((a) => `gh_${a}[ch]`)};
-    let z = ${vec((a) => `HZ[i${a} * HP + c]`)};
+    let z = ${vec((a) => `SAVE[kept(N) + i${a} * HP + c]`)};
     let k = HP * F + c;
     w_x[c] = V4(gc * f32(HT[k >> 2u][k & 3u]) * dsilu(z));
   }
@@ -782,42 +815,6 @@ ${TILE_MAIN(WG, A)}
     var ge = ${vec((a) => `dot(v_${a}, ve)`)}; ge += subgroupShuffleXor(ge, 1u); ge += subgroupShuffleXor(ge, 2u);
     if (kp == 0u && (fg & 3u) == 0u) { ${each((a) => `if (i0 + ${a}u < N) { SAVE[end + types * F + (i${a} * types + z) * 2u * NH + (fg >> 2u)] = ge[${a}]; }`, ' ')} }
   }`}
-}
-`;
-}
-
-// The heads' hidden layer and their final dense layers without bias: per atom the energy's,
-// charge's, Hirshfeld ratio's and C6 ratio's sums (HO [N 4]); webgpu-force.mjs adds the biases
-// and per-element terms in float64. HW: W1 [F][HP] | b1 [HP] | w2 [HP] (w2: the final kernels).
-export function headsFwdWGSL(d, S, A) {
-  const R = d.HP / 4, WG = R * S, SG = WG / 32, { each, vec } = atoms(A), { place, times } = denseTile(S, A);
-  const ends = [d.HE, d.HE + d.HQ, d.HE + d.HQ + d.HA].map((v) => v / 4 + 'u');
-  return common(d) + /* wgsl */ `
-const HP = ${d.HP}u; const R = ${R}u;
-@group(0) @binding(1) var<storage, read> XT: array<f32>;
-@group(0) @binding(2) var<storage, read> HW: array<V4>;
-@group(0) @binding(3) var<storage, read_write> HO: array<vec4f>;
-@group(0) @binding(4) var<storage, read_write> HZ: array<vec4f>;
-fn sig(z: vec4f) -> vec4f { return 1.0 / (1.0 + exp(-z)); }
-var<workgroup> w_q: array<vec4f, F>;
-var<workgroup> w_ho: array<mat4x4f, ${SG}>;
-${TILE_MAIN(WG, A)}
-  for (var k = t; k < F; k += ${WG}u) { w_q[k] = ${vec((a) => `XT[i${a} * F + k]`)}; }
-  workgroupBarrier();
-  ${place}
-  let b1 = vec4f(HW[F * R + fg]); let w2 = vec4f(HW[(F + 1u) * R + fg]);
-  ${each((a) => `var z_${a} = b1;`, ' ')}
-  ${times('z', 'HW', 'fg', d.F, d.HP / 4)}
-  ${each((a) => `if (kp == 0u && i0 + ${a}u < N) { HZ[i${a} * R + fg] = z_${a}; }`)}
-  let v = select(vec4f(0.0), ${vec((a) => `dot(z_${a} * sig(z_${a}), w2)`)}, kp == 0u);
-  let part = select(select(select(3u, 2u, fg < ${ends[2]}), 1u, fg < ${ends[1]}), 0u, fg < ${ends[0]});
-  let sums = mat4x4f(${q4((c) => `subgroupAdd(select(vec4f(0.0), v, part == ${c}u))`, ', ')});
-  if ((t & 31u) == 0u) { w_ho[t >> 5u] = sums; }
-  workgroupBarrier();
-  if (t < ${A}u && i0 + t < N) {
-    let all = ${[...Array(SG).keys()].map((s) => `w_ho[${s}]`).join(' + ')};
-    HO[i0 + t] = vec4f(all[0][t], all[1][t], all[2][t], all[3][t]);
-  }
 }
 `;
 }
