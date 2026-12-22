@@ -175,42 +175,13 @@ async function compile(device, code, label) {
 
 const STORAGE = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
 
-const _f32 = new Float32Array(1), _u32 = new Uint32Array(_f32.buffer);
-function f32ToF16(src) {
-  const out = new Uint16Array(src.length);
-  for (let i = 0; i < src.length; i++) {
-    _f32[0] = src[i];
-    const x = _u32[0], sign = (x >>> 16) & 0x8000, exp = (x >>> 23) & 0xff;
-    let mant = x & 0x7fffff;
-    if (exp === 0xff) out[i] = sign | 0x7c00 | (mant ? 0x0200 | (mant >>> 13) : 0);
-    else if (exp > 142) out[i] = sign | 0x7c00;
-    else if (exp < 113) {
-      if (exp < 102) out[i] = sign;
-      else {
-        mant |= 0x800000;
-        const shift = 126 - exp, half = 1 << (shift - 1);
-        let h = mant >>> shift;
-        const rem = mant & ((1 << shift) - 1);
-        if (rem > half || (rem === half && (h & 1))) h++;
-        out[i] = sign | h;
-      }
-    } else {
-      const e = exp - 112;
-      let m = mant >>> 13;
-      const rem = mant & 0x1fff;
-      if (rem > 0x1000 || (rem === 0x1000 && (m & 1))) {
-        if (++m === 0x400) { out[i] = sign | ((e + 1) << 10); continue; }
-      }
-      out[i] = sign | (e << 10) | m;
-    }
-  }
-  return out;
-}
+// weights and features in memory: half precision, or as they are
+const asHalf = (a, f16) => (f16 ? new Float16Array(a) : a);
 
-function upload(device, data, usage = STORAGE()) {
-  const f = data instanceof Float32Array || data instanceof Int32Array || data instanceof Uint32Array || data instanceof Uint16Array
-    ? data : Float32Array.from(data);
-  const b = device.createBuffer({ size: Math.max(16, Math.ceil(f.byteLength / 16) * 16), usage, mappedAtCreation: true });
+// data in a buffer with room for `count` of its numbers
+function upload(device, data, usage = STORAGE(), count = data.length) {
+  const f = ArrayBuffer.isView(data) && !(data instanceof Float64Array) ? data : Float32Array.from(data);
+  const b = device.createBuffer({ size: Math.max(16, Math.ceil((count * f.BYTES_PER_ELEMENT) / 16) * 16), usage, mappedAtCreation: true });
   new Uint8Array(b.getMappedRange()).set(new Uint8Array(f.buffer, f.byteOffset, f.byteLength));
   b.unmap();
   return b;
@@ -235,7 +206,7 @@ export function webgpuDevice() {
     const lim = adapter.limits;
     if (lim.maxStorageBuffersPerShaderStage < 10) throw Error('Too few storage buffers per shader stage.');
     if (lim.maxComputeWorkgroupStorageSize < 24576) throw Error('Too little workgroup memory.');
-    const wantF16 = adapter.features.has('shader-f16');
+    const wantF16 = adapter.features.has('shader-f16') && 'Float16Array' in globalThis;
     const device = await adapter.requestDevice({
       requiredFeatures: wantF16 ? ['subgroups', 'shader-f16'] : ['subgroups'],
       requiredLimits: {
@@ -387,7 +358,7 @@ async function buildModel(key) {
     needPipes(core).catch(() => {});
   }, () => {});
 
-  const uploadHalf = (a) => upload(device, useF16 ? f32ToF16(a) : a);
+  const uploadHalf = (a, count) => upload(device, asHalf(a, useF16), STORAGE(), count);
   const lay = (li) => 'layers_' + li + '/';
   const ao = attnOffsets(d), po = postOffsets(d);
   const FE = F + NH;
@@ -400,7 +371,7 @@ async function buildModel(key) {
   for (let li = 0; li < L; li++) {
     const p = lay(li) + 'attention_block/';
     // layer 0's spherical filters are in its radial table: no weights
-    const aw = new Float32Array(tableOffset(ao) + tableIntervals * 6 * F);
+    const aw = new Float32Array(tableOffset(ao));
     if (li > 0) for (const c of [1, 2]) {
       const s = p + 'spherical_filter' + c;
       aw.set(W.get(s + '_layer_1/kernel'), ao['wa' + c]);
@@ -436,7 +407,7 @@ async function buildModel(key) {
             pf[po.total + ((c * NH + h) * G + j) * G + i] = Wc[(h * G + i) * G + j];
           }
     });
-    layers.push({ attn: uploadHalf(aw), post: uploadHalf(pf), postT: uploadHalf(pt), Wproj: projections(li) });
+    layers.push({ attn: uploadHalf(aw, aw.length + tableIntervals * 6 * F), post: uploadHalf(pf), postT: uploadHalf(pt), Wproj: projections(li) });
   }
 
   // the radial filters' tables, on the GPU from the float64 basis (or here in float64): layer 0's
@@ -507,7 +478,7 @@ async function buildModel(key) {
         }
       }
       if (li === 0) device.queue.writeBuffer(tab0, 0, tab);
-      device.queue.writeBuffer(layers[li].attn, tableOffset(ao) * (useF16 ? 2 : 4), useF16 ? f32ToF16(quad) : quad);
+      device.queue.writeBuffer(layers[li].attn, tableOffset(ao) * (useF16 ? 2 : 4), asHalf(quad, useF16));
     }
     console.log('SO3LR WebGPU: float64 tables in ' + (performance.now() - t0).toFixed(0) + ' ms');
   };
@@ -933,7 +904,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     pass.end();
     device.queue.submit([enc.finish()]);
   } else buf.X0 = keep(zeros(device, half * n * 5 * F));
-  const putX0 = (order) => { const X0 = perAtom(XE, order, 5 * F); write(buf.X0, useF16 ? f32ToF16(X0) : X0); };
+  const putX0 = (order) => write(buf.X0, asHalf(perAtom(XE, order, 5 * F), useF16));
   if (!pairs) putX0();
   // FE [n 4] | ST [8] (| VIR [n] under PBC): one read per evaluation
   const feRead = keep(device.createBuffer({ size: 16 * n + 32 + (pbc ? 4 * n : 0), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
