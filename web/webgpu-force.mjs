@@ -976,7 +976,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const f = layers.flatMap((_, li) => {
       const y = per[li], next = per[li + 1], of = byTables(li) ? 'Tables' : next ? '' : 'End';
       return [...(byTables(li) ? [] : [run('pairFwd' + Q + '_' + li, [null, layers[li].attn, PL, GP, y.X, null, TAB[li], S[li]], pairwise(Q))]),
-        run('postFwd' + of + tile, [(next ?? y).U, li ? per[li - 1].SAVE : buf.XA, IDX, GP, layers[li].post, Y, byTables(li) ? buf.PT0 : S[li], y.SAVE,
+        run('postFwd' + of + tile, [(next ?? y).U, li ? per[li - 1].SAVE : buf.XA, IDX, byTables(li) ? GP : null, layers[li].post, Y, byTables(li) ? buf.PT0 : S[li], y.SAVE,
           byTables(li) ? buf.XE : next ? buf.XA : model.heads.hw, next ? next.X : buf.HO, byTables(li) ? buf.EL : y.X], tiles)];
     });
     // backward: the last post block from the heads, then each layer's pairs with the post block before,
@@ -987,9 +987,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     for (let li = L - 1; li >= (pairs ? 1 : 0); li--) {
       const y = per[li], prev = per[li - 1];
       b.push(run('pairBwd' + Q + '_' + li, [null, layers[li].attn, PL, GP, Y, y.X, null, y.G1, S[li], SG], pairwise(Q)));
-      if (prev && rowsApart) b.push(run('rowBwd', [y.U, IDX, y.X, prev.SAVE, buf.GXA, buf.GEVA, y.G1, S[li], TAB[li], GP]));
+      if (prev && rowsApart) b.push(run('rowBwd', [y.U, IDX, y.X, prev.SAVE, buf.GXA, buf.GEVA, y.G1, S[li], TAB[li]]));
       if (prev) b.push(run('postBwd' + tile, [y.U, rowsApart ? buf.GXA : IDX, rowsApart ? buf.GEVA : y.X, prev.SAVE, layers[li - 1].postT, prev.G1, y.G1,
-        ...(rowsApart ? [] : [S[li], TAB[li], GP])], tiles));
+        ...(rowsApart ? [] : [S[li], TAB[li]])], tiles));
     }
     b.push(pairs ? run('pairForce0', [null, PL, GP, GD, SG, FP, Y, buf.PT0, buf.EL, per[0].SAVE, per[0].G1], pairwise(64))
       : run('pairForce', [null, PL, GP, GD, SG, FP], pairwise(64)));
