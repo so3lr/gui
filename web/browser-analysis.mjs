@@ -283,6 +283,19 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
   };
 }
 
+// A frame's pairs of sites of different molecules, by distance. (Within analyzeWater this loop is several
+// times slower in Safari.)
+function countPairs(sites, cell, rMax2, invDr, { rawOO, rawOH, rawHH }) {
+  const [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = cell;
+  for (let p = 0; p < sites.length; p += 3) for (let q = 9 * (Math.floor(p / 9) + 1); q < sites.length; q += 3) {
+    let u = sites[q] - sites[p], v = sites[q + 1] - sites[p + 1], w = sites[q + 2] - sites[p + 2];
+    u -= Math.round(u); v -= Math.round(v); w -= Math.round(w);
+    const dx = u * ax + v * bx + w * cx, dy = u * ay + v * by + w * cy, dz = u * az + v * bz + w * cz;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < rMax2) (p % 9 ? (q % 9 ? rawHH : rawOH) : (q % 9 ? rawOH : rawOO))[(Math.sqrt(d2) * invDr) | 0]++;
+  }
+}
+
 export function analyzeWater(structure, frames, { times_fs, cells, temperature_K = 300 } = {}) {
   const F = frames?.length ?? 0;
   if (!F) return null;
@@ -339,14 +352,7 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
     if (!sampled.has(f)) continue;
 
     volSumRdf += pbc.volume;
-    const [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = pbc.cell;
-    for (let p = 0; p < 9 * M; p += 3) for (let q = 9 * (Math.floor(p / 9) + 1); q < 9 * M; q += 3) {
-      let u = sites[q] - sites[p], v = sites[q + 1] - sites[p + 1], w = sites[q + 2] - sites[p + 2];
-      u -= Math.round(u); v -= Math.round(v); w -= Math.round(w);
-      const dx = u * ax + v * bx + w * cx, dy = u * ay + v * by + w * cy, dz = u * az + v * bz + w * cz;
-      const d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < rMax2) (p % 9 ? (q % 9 ? rawHH : rawOH) : (q % 9 ? rawOH : rawOO))[(Math.sqrt(d2) * invDr) | 0]++;
-    }
+    countPairs(sites, pbc.cell, rMax2, invDr, { rawOO, rawOH, rawHH });
   }
   const nRdf = sampled.size;
 
