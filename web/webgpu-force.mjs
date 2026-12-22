@@ -353,7 +353,7 @@ async function buildModel(key) {
     rowBwd: () => rowBwdWGSL(x), pairForce: () => pairForceWGSL(x), pairForce0: () => pairForceWGSL(x, true),
     pairTables: () => pairTablesWGSL(d), pairStarts: () => pairStartsWGSL(),
     // the dense layers' kernels, by threads that share a sum and atoms in a tile
-    ...Object.fromEntries([[8, 1], [4, 1], [8, 2], [4, 2], [2, 2], [2, 4]].flatMap(([S, A]) => Object.entries({
+    ...Object.fromEntries([[8, 1], [4, 1], [4, 2], [2, 2], [2, 4]].flatMap(([S, A]) => Object.entries({
       postFwd: () => postFwdWGSL(x, S, A), postFwdTables: () => postFwdWGSL(x, S, A, { tables: true }), postFwdEnd: () => postFwdWGSL(x, S, A, { last: true }), postBwd: () => postBwdWGSL(x, S, A),
       postBwdEnd: () => postBwdWGSL(x, S, A, true), postBwdLr: () => postBwdWGSL(x, S, A, true, true),
     }).map(([k, make]) => [k + S + 'x' + A, make]))),
@@ -809,7 +809,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
   // the per-atom kernels' threads that share a sum, by atoms in a tile (measured in whole steps)
-  const [share, A] = n <= 144 ? [1024 / F, n < 48 ? 1 : 2] : n <= 300 ? [512 / F, 2] : [2, n * F < 90000 ? 2 : 4], tile = share + 'x' + A, rowsApart = share <= A;
+  const [, share, A] = [[6200, 1024 / F, 1], [16000, 4, 1], [36000, 4, 2], [90000, 2, 2], [Infinity, 2, 4]].find(([most]) => n * F < most), tile = share + 'x' + A, rowsApart = share <= A;
   const Q = n < 64 ? 4 : 8;   // pairs per workgroup
   const task = evalOptions?.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
