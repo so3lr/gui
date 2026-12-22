@@ -40,16 +40,16 @@ try {
       dE: +(r.energy - c.energy).toExponential(2), F: cmp(r.forces, c.forces) };
     if (c.layers && qs.get('stages') !== '0') {
       const { buf, per } = r.buffers;
-      const n = c.n, F = 128, M = 24, L = c.layers.length;
+      const n = c.n, F = c.x0.length / n, M = c.layers[0].gev1.length / n, L = c.layers.length;
       row.parts = { e_loc: +(r.parts.e_loc - (c.parts?.e_loc ?? 0)).toExponential(2), e_rep: +(r.parts.e_rep - c.parts.e_rep).toExponential(2), e_lr: +(r.parts.e_lr - c.parts.e_lr).toExponential(2) };
-      row.x0 = cmp(await r.read(buf.X0A, n * F), c.x0);
+      row.x0 = cmp((await r.read(buf.XA, 2 * n * F)).subarray(n * F), c.x0);
       row.layers = [];
       for (let li = 0; li < L; li++) {
         const R = c.layers[li];
         const g1 = await r.read(per[li].G1, n * (F + M));
-        // (XO holds the next layer's input, but the last layer's output)
+        // (the next layer's equivariant input; the last layer hands nothing on)
         row.layers.push({ gx1: cmp(g1.subarray(0, n * F), R.gx1), gev1: cmp(g1.subarray(n * F), R.gev1),
-          ...(li < L - 1 ? { ev: cmp(await r.read(per[li].EVO, n * M), R.ev) } : { x: cmp(await r.read(per[li].XO, n * F), R.x) }) });
+          ...(li < L - 1 ? { ev: cmp((await r.read(per[li + 1].X, n * (5 * F + M))).subarray(5 * n * F), R.ev) } : {}) });
       }
       const h = c.heads;
       row.heads = { raw_q: cmp(r.raw, h.raw_q), q: cmp(r.q, h.q), a0: cmp(r.a0, h.a0), c6: cmp(r.c6, h.c6),
