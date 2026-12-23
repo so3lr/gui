@@ -130,6 +130,8 @@ function slimResult(r, task, keepForces = false) {
   return out;
 }
 
+// The structure's fields a shared document holds; one that arrives keeps no others (received), such as
+// the examples' files, which the page links to and fetches.
 function compactStructure(s, omitCoords = false) {
   const keep = {
     id: s.id,
@@ -250,8 +252,9 @@ export async function encodeShareUrl({ entry, view, note = '', dsspCodes = null,
 export async function decodeShareHash(hash = location.hash) {
   const m = /^#share=([A-Za-z0-9_-]+)$/.exec(hash || '');
   if (!m) return null;
-  return unpackTrajectoryPayload(await gunzipBytes(fromBase64Url(m[1])));
+  return received(unpackTrajectoryPayload(await gunzipBytes(fromBase64Url(m[1]))));
 }
+const received = (doc) => (doc?.structure ? { ...doc, structure: compactStructure(doc.structure) } : doc);
 
 // Strip ES module import/export wrappers so fetched live modules can execute inside isolated IIFE closures
 // in a single offline HTML file (without literal .mjs/.css strings inside regexes so pages.yml asset stamping stays clean).
@@ -672,8 +675,7 @@ export async function loadRemoteShared(url) {
   if (!res.ok) throw Error('Could not fetch shared trajectory (' + res.status + ').');
   const bytes = new Uint8Array(await res.arrayBuffer());
   const raw = await gunzipBytes(bytes);
-  if (raw[0] === 0x7b) return JSON.parse(new TextDecoder().decode(raw));
-  return unpackTrajectoryPayload(raw);
+  return received(raw[0] === 0x7b ? JSON.parse(new TextDecoder().decode(raw)) : unpackTrajectoryPayload(raw));
 }
 
 export function makeNotebookSnippet({ reportFilename, shareUrl }) {

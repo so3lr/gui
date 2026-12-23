@@ -1,8 +1,21 @@
 """Check HTTP request validation without starting a listener."""
+import base64
+import hashlib
 from io import BytesIO
+from pathlib import Path
+import re
 import unittest
 
 from serve import Handler
+
+
+class PageTest(unittest.TestCase):
+    def test_content_policy_names_the_inline_script(self):
+        page = (Path(__file__).parent / "web/index.html").read_text(encoding="utf-8")
+        scripts = re.findall(r"<script>(.*?)</script>", page, re.S)
+        policy = re.search(r'http-equiv="Content-Security-Policy" content="([^"]*)"', page)[1]
+        self.assertEqual([f"'sha256-{base64.b64encode(hashlib.sha256(s.encode()).digest()).decode()}'" for s in scripts],
+                         re.findall(r"'sha256-[^']*'", policy))
 
 
 class LocalRequestTest(unittest.TestCase):
