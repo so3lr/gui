@@ -37,13 +37,16 @@ export function attnOffsets({ F, NH, nodes, live: [n1, n2] }) {
   return { n1, n2, second: 4 * first, parts, S, wa, ba, wb, wbt, total: wbt + F * S };
 }
 
-// The post blocks' weights: forward ([in][out]) and backward ([out][in]) layouts
+// The post blocks' weights: forward ([in][out]) and backward ([out][in]) layouts. Its second matrix w2 [F]
+// and the exchange block's we [FE] are one step, from (sz, xn, l0) to (x', u): w2 stands there times
+// 1 + we. wet: their columns for u, or backward their rows for l0. In the last layer w2 is itself, and
+// we part of the heads' first.
 export function postOffsets(d) {
   const FE = d.F + d.NH;
   const o = {};
   let p = 0;
-  for (const [k, size] of [['w1', d.F * d.F], ['b1', 2 * d.F], ['w2', d.F * d.F], ['b2', 2 * d.F], ['we', FE * FE],
-    ['be', 2 * FE], ['wet', d.NH * FE]]) { o[k] = p; p += size; }
+  for (const [k, size] of [['w1', d.F * d.F], ['b1', 2 * d.F], ['w2', d.F * FE], ['we', FE * FE], ['be', 2 * FE],
+    ['wet', d.NH * (d.F + FE)]]) { o[k] = p; p += size; }
   o.total = p;
   return o;
 }
@@ -443,18 +446,17 @@ const atoms = (A) => ({ each: perPair(A), vec: (fn) => `vec4f(${q4((a) => (a < A
 const denseTile = (S, A, H4, w_q = 'w_q', { each, vec } = atoms(A), input = (k) => `vec4f(${w_q}[${k}])`) => ({
   place: `let fg = t / ${S}u; let kp = t % ${S}u;`,
   // y_a += the inputs w_q[from + k], k below count, times the rows of weights at `at` + k stride, for each
-  // [at, from]. A loop of a fixed number of turns, which shader compilers unroll, its loads ahead of its sums
-  times: (y, weights, parts, count, stride) => {
-    const turns = Math.floor(count / S), left = count % S;
-    return /* wgsl */ `{ ${each((a) => `var s_${a} = vec4f(0.0);`, ' ')}
-  ${parts.map(([at, from = '']) => {
-    const row = /* wgsl */ `let w = vec4f(${weights}[${at} + k * ${stride}u]); let q = ${input(`${from}k`)};
-    ${each((a) => `s_${a} = fma(vec4f(q.${'xyzw'[a]}), w, s_${a});`, ' ')}`;
-    return `for (var turn = 0u; turn < ${turns}u; turn++) { let k = turn * ${S}u + kp; ${row} }${left ? `
-  if (kp < ${left}u) { let k = ${turns * S}u + kp; ${row} }` : ''}`;
-  }).join('\n  ')}
-  ${[1, 2, 4, 8, 16].filter((b) => b < S).map((b) => each((a) => `s_${a} += subgroupShuffleXor(s_${a}, ${b}u);`, ' ')).join('\n  ')}
-  ${each((a) => `${y}_${a} += s_${a};`, ' ')} }`;
+  // [y, at, from, stride]. A loop of a fixed number of turns, which shader compilers unroll, its loads ahead of its sums
+  times: (weights, parts, count, stride) => {
+    const turns = Math.floor(count / S), left = count % S, ys = [...new Set(parts.map(([y]) => y))], froms = [...new Set(parts.map(([, , from = '']) => from))];
+    const row = `${froms.map((from, c) => `let q${c} = ${input(`${from}k`)};`).join(' ')} ${parts.map(([, at, , apart = stride], c) => `let w${c} = vec4f(${weights}[${at} + k * ${apart}u]);`).join(' ')}
+    ${parts.map(([y, , from = ''], c) => each((a) => `s${y}_${a} = fma(vec4f(q${froms.indexOf(from)}.${'xyzw'[a]}), w${c}, s${y}_${a});`, ' ')).join('\n    ')}`;
+    const over = (fn) => ys.map((y) => each((a) => fn(y, a), ' ')).join(' ');
+    return /* wgsl */ `{ ${over((y, a) => `var s${y}_${a} = vec4f(0.0);`)}
+  for (var turn = 0u; turn < ${turns}u; turn++) { let k = turn * ${S}u + kp; ${row} }${left ? `
+  if (kp < ${left}u) { let k = ${turns * S}u + kp; ${row} }` : ''}
+  ${[1, 2, 4, 8, 16].filter((b) => b < S).map((b) => over((y, a) => `s${y}_${a} += subgroupShuffleXor(s${y}_${a}, ${b}u);`)).join('\n  ')}
+  ${over((y, a) => `${y}_${a} += s${y}_${a};`)} }`;
   },
   // y_a into w_q, a feature's four atoms together
   put: (y, from = '', when = 'kp == 0u') => `if (${when}) { ${q4((c) => `${w_q}[${from}fg * 4u + ${c}u] = ${H4}(${vec((a) => `${y}_${a}.${'xyzw'[c]}`)});`, ' ')} }`,
@@ -572,11 +574,11 @@ function postTile(d, S, A) {
     // over the features, per atom
     total: (sum, of) => `var ${sum} = ${atoms(A).vec(of)};
   ${overThreads(WG, [sum, 'Add', 'w_sum'])} ${sum} /= ${S * d.F}.0;`,
-    // l0's part of [x, l0] times one column per head, a subgroup each
-    perHead: (count, l0, then) => /* wgsl */ `for (var step = 0u; step < ${d.NH / heads}u; step++) {
-    let eh = step * ${heads}u + (t >> 5u); let lane = t & 31u; let col = ${o.wet}u + eh * FE;
+    // count of the inputs q times a column of the weights from `at` per head, a subgroup each
+    perHead: (count, stride, l0, then, [at, w, q] = [o.wet, 'WT', 'w_q']) => /* wgsl */ `for (var step = 0u; step < ${d.NH / heads}u; step++) {
+    let eh = step * ${heads}u + (t >> 5u); let lane = t & 31u; let col = ${at}u + eh * ${stride}u;
     var u = vec4f(0.0);
-    for (var k = lane; k < ${count}; k += 32u) { u = fma(vec4f(w_q[k]), vec4f(WTf(col + k)), u); }
+    for (var k = lane; k < ${count}u; k += 32u) { let at = col + k; u = fma(vec4f(${q}[k]), vec4f(f32(${w}[at >> 2u][at & 3u])), u); }
     ${l0}
     ${then}
   }`,
@@ -585,7 +587,7 @@ const FE = ${d.F + d.NH}u; const WG = ${WG}u; const R = ${R}u;
 ${keptWGSL(d)}@group(0) @binding(4) var<storage, read> WT: array<V4>;
 fn WTf(k: u32) -> f32 { return f32(WT[k >> 2u][k & 3u]); }
 fn sig(z: vec4f) -> vec4f { return 1.0 / (1.0 + exp(-z)); }
-var<workgroup> w_q: array<V4, FE>;
+var<workgroup> w_q: array<V4, ${2 * d.F + d.NH}>;   // sx, then sz | xn; backward the cotangents of (x', u), then of sz
 var<workgroup> w_ev: array<f32, ${A} * M>;
 var<workgroup> w_l0: array<vec4f, NH>;
 var<workgroup> w_sum: array<vec4f, ${SG}>;
@@ -607,7 +609,7 @@ const normOf = (c) => c - (c > 2);   // the kept norms: of q1 k1 q2 k2
 // The heads, at the end of the last post block: their hidden layer (inputs in SAVE for the backward, after
 // the atoms' parts [N HP]) and final dense layers without bias. HO [N 4]: the energy's, charge's,
 // Hirshfeld ratio's and C6 ratio's sums; webgpu-force.mjs adds the biases and per-element terms in
-// float64. HW: W1 [F][HP] | b1 [HP] | w2 [HP].
+// float64. HW: W1 [FE][HP], from x2 and l0 (the last exchange block is in it) | b1 [2 HP] | w2 [2 HP].
 const HEADS = (d, S, A) => {
   const { each, vec } = atoms(A), R = d.F / 4, H4 = d.HP / 4, SG = (R * S) / 32;
   // in rounds of R groups; when half a round is left, by twice the threads to a sum
@@ -622,9 +624,10 @@ var<workgroup> w_ho: array<mat4x4f, ${SG}>;`, main: /* wgsl */ `
   workgroupBarrier();
   var sums = mat4x4f();
   ${rounds.map(({ from, place, times }) => /* wgsl */ `{
-    ${place} let g = ${from}u + fg; let b1 = ${twoParts((k) => `vec4f(HW[${k}])`, d.F * d.HP, d.HP, 'g')}; let w2 = ${twoParts((k) => `vec4f(HW[${k}])`, (d.F + 2) * d.HP, d.HP, 'g')};
+    ${place} let g = ${from}u + fg; let b1 = ${twoParts((k) => `vec4f(HW[${k}])`, (d.F + d.NH) * d.HP, d.HP, 'g')}; let w2 = ${twoParts((k) => `vec4f(HW[${k}])`, (d.F + d.NH + 2) * d.HP, d.HP, 'g')};
     ${each((a) => `var z_${a} = b1;`, ' ')}
-    ${times('z', 'HW', [['g']], d.F, H4)}
+    ${times('HW', [['z', 'g']], d.F, H4)}
+    for (var e = 0u; e < NH; e++) { let w = vec4f(HW[(F + e) * ${H4}u + g]); let l = w_l0[e]; ${each((a) => `z_${a} = fma(vec4f(l[${a}]), w, z_${a});`, ' ')} }
     ${each((a) => `if (kp == 0u && i0 + ${a}u < N) { let at = kept(N) + i${a} * ${d.HP}u + 4u * g; ${q4((c) => `SAVE[at + ${c}u] = z_${a}.${'xyzw'[c]};`, ' ')} }`, '\n    ')}
     let v = select(vec4f(0.0), ${vec((a) => `dot(z_${a} * sig(z_${a}), w2)`)}, kp == 0u);
     sums[select(select(select(3u, 2u, g < ${ends[2]}), 1u, g < ${ends[1]}), 0u, g < ${ends[0]})] += v;
@@ -665,7 +668,7 @@ ${TILE_MAIN(WG, A)}
   ${total('ms', (a) => `dot(x1_${a}, x1_${a})`)}
   let r = inverseSqrt(ms + 1e-6);
   ${each((a) => `let xn_${a} = x1_${a} * r[${a}]; let sx_${a} = xn_${a} * sig(xn_${a});`)}
-  ${put('sx')}
+  ${put('sx')}${last ? '' : ' ' + put('xn', 'F + ')}
   for (var k = t; k < ${A}u * M; k += WG) {
     let ia = min(i0 + k / M, N - 1u);
     let ev1 = ${tables ? '' : 'ev(ia, k % M, N) + '}${rows.of((task) => `w_me[${task} * M + k]`, 0)};
@@ -676,7 +679,7 @@ ${TILE_MAIN(WG, A)}
 
   let b1 = ${twoParts((k) => `vec4f(WT[${k}])`, o.b1, d.F, 'fg')};
   ${each((a) => `var z1_${a} = b1;`, ' ')}
-  ${times('z1', 'WT', [[`${o.w1 / 4}u + fg`]], d.F, d.F / 4)}
+  ${times('WT', [['z1', `${o.w1 / 4}u + fg`]], d.F, d.F / 4)}
   if (t < NH) {
     var sl = vec4f(0.0);
     for (var m = MOFF[t]; m < MOFF[t + 1u]; m++) { let ev4 = ${vec((a) => `w_ev[${a}u * M + m]`)}; sl = fma(ev4, ev4, sl); }
@@ -691,22 +694,15 @@ ${TILE_MAIN(WG, A)}
   ${put('sz')}
   workgroupBarrier();
 
-  let b2 = ${twoParts((k) => `vec4f(WT[${k}])`, o.b2, d.F, 'fg')};
-  ${each((a) => `var x2_${a} = xn_${a} + b2;`, ' ')}
-  ${times('x2', 'WT', [[`${o.w2 / 4}u + fg`]], d.F, d.F / 4)}
-  workgroupBarrier();
-  ${put('x2')}
-  workgroupBarrier();
-
-  let be = ${twoParts((k) => `vec4f(WT[${k}])`, o.be, d.F + d.NH, 'fg')};
-  ${each((a) => `x2_${a} += be;`, ' ')}
-  ${times('x2', 'WT', [[`${o.we / 4}u + fg`]], d.F, (d.F + d.NH) / 4)}
+  let be = ${twoParts((k) => `vec4f(WT[${k}])`, o.be, last ? d.F : d.F + d.NH, 'fg')};
+  ${each((a) => `var x2_${a} = xn_${a} + be;`, ' ')}
+  ${last ? times('WT', [['x2', `${o.w2 / 4}u + fg`]], d.F, d.F / 4) : `${times('WT', [['x2', `${o.w2 / 4}u + fg`], ['x2', `${o.we / 4}u + fg`, 'F + ']], d.F, (d.F + d.NH) / 4)}
   for (var e = 0u; e < NH; e++) {
     let w = vec4f(WT[${o.we / 4}u + (F + e) * ${(d.F + d.NH) / 4}u + fg]); let l = w_l0[e];
     ${each((a) => `x2_${a} = fma(vec4f(l[${a}]), w, x2_${a});`, ' ')}
-  }
+  }`}
   ${last ? heads.main : /* wgsl */ `
-  ${perHead('F', 'if (lane < NH) { u = fma(w_l0[lane], vec4f(WTf(col + F + lane)), u); }', `u = subgroupAdd(u) + WTf(${o.be}u + F + eh) + WTf(${o.be}u + FE + F + eh);
+  ${perHead(2 * d.F, 2 * d.F + d.NH, 'if (lane < NH) { u = fma(w_l0[lane], vec4f(WTf(col + 2u * F + lane)), u); }', `u = subgroupAdd(u) + WTf(${o.be}u + F + eh) + WTf(${o.be}u + FE + F + eh);
     if (lane == 0u && eh < NH) {
       for (var a = 0u; a < ${A}u; a++) { w_eu[a * NH + eh] = u[a]; if (i0 + a < N) { SAVE[kept(i0 + a) + ${sv.eu}u + eh] = u[a]; } }
     }`)}
@@ -721,7 +717,7 @@ ${TILE_MAIN(WG, A)}
   { ${proj.place}
   ${proj.rounds.map((r) => /* wgsl */ `{
     let c = ${proj.of(r)}; ${each((a) => `var p_${a} = vec4f(0.0);`, ' ')}
-    ${proj.times('p', 'WT', [[`${o.total / 4}u + (c * NH + h) * G * 8u + o`, 'h * G + ']], d.G, 8)}
+    ${proj.times('WT', [['p', `${o.total / 4}u + (c * NH + h) * G * 8u + o`, 'h * G + ']], d.G, 8)}
     ${r[0] === 2 ? '' : `var ms = ${vec((a) => `dot(p_${a}, p_${a})`)}; ${proj.sum('ms')}
     let r = inverseSqrt(ms / f32(G) + 1e-6);
     ${each((a) => `p_${a} *= r.${'xyzw'[a]};`, ' ')}`}
@@ -775,11 +771,12 @@ ${TILE_MAIN(WG, A)}
   workgroupBarrier();` : apart ? '' : rows.all}
   ${place}
   ${each((a) => `var gx_${a} = ${first ? 'vec4f(0.0)' : `vec4f(G1N[i${a} * R + fg])`};`, ' ')}
-  ${first ? inX.times('gx', 'HT', [['fg']], d.HP, d.F / 4) : `let h = fg >> 3u; let row = ${o.total / 4}u + h * G * 8u + (fg & 7u);
-  ${inX.times('gx', 'WT', [0, 1, 2, 3, 4].map((c) => [`row + ${c * d.NH * G * 8}u`, `(${c}u * NH + h) * G + `]), G, 8)}
+  ${first ? inX.times('HT', [['gx', 'fg']], d.HP, d.F / 4) : `let h = fg >> 3u; let row = ${o.total / 4}u + h * G * 8u + (fg & 7u);
+  ${inX.times('WT', [0, 1, 2, 3, 4].map((c) => ['gx', `row + ${c * d.NH * G * 8}u`, `(${c}u * NH + h) * G + `]), G, 8)}
   ${each((a) => `gx_${a} *= UD.lr;`, ' ')}`}
   ${put('gx')}
-  for (var k = t; k < ${A}u * M; k += WG) {
+  ${each((a) => `var gz_${a} = vec4f(0.0);`, ' ')}
+  ${first ? perHead(d.HP, d.HP, '', 'u = subgroupAdd(u) * CDEG[eh];\n    if (lane == 0u && eh < NH) { w_l0[eh] = u; }', [(d.F + 2) * d.HP, 'HT', 'w_x']) : /* wgsl */ `for (var k = t; k < ${A}u * M; k += WG) {
     let ia = min(i0 + k / M, N - 1u); let m = k % M;
     w_ev[k] = gevo(k / M, ia, m) * SAVE[kept(ia) + ${sv.ev1}u + m];
   }
@@ -790,10 +787,9 @@ ${TILE_MAIN(WG, A)}
     w_q[F + t] = V4(sl);
   }
   workgroupBarrier();
-
-  ${times('gx', 'WT', [[`${o.we / 4}u + fg`]], d.F + d.NH, (d.F + d.NH) / 4)}
-  ${perHead('FE', '', `u = subgroupAdd(u) * CDEG[eh];
-    if (lane == 0u && eh < NH) { w_l0[eh] = u; }`)}
+  ${times('WT', [['gz', `${o.w2 / 4}u + fg`, '', d.F / 4], ['gx', `${o.we / 4}u + fg`]], d.F + d.NH, (d.F + d.NH) / 4)}
+  ${perHead(d.F + d.NH, d.F + d.NH, '', `u = subgroupAdd(u) * CDEG[eh];
+    if (lane == 0u && eh < NH) { w_l0[eh] = u; }`)}`}
   workgroupBarrier();
   for (var k = t; k < ${A}u * M; k += WG) {
     let a = k / M; let m = k % M; let gi = i0 + a; let e = MDA[m];
@@ -801,18 +797,14 @@ ${TILE_MAIN(WG, A)}
       G1[N * F + gi * M + m] = H(gevo(a, gi, m) * (1.0 + SAVE[kept(gi) + ${sv.eu}u + e]) + 2.0 * SAVE[kept(gi) + ${sv.ev1}u + m] * w_l0[e][a]);
     }
   }
-  ${put('gx')}
-  workgroupBarrier();
-
-  ${each((a) => `var gz_${a} = vec4f(0.0);`, ' ')}
-  ${times('gz', 'WT', [[`${o.w2 / 4}u + fg`]], d.F, d.F / 4)}
+  ${first ? `${times('WT', [['gz', `${o.w2 / 4}u + fg`]], d.F, d.F / 4)}
+  workgroupBarrier();` : ''}
   ${each((a) => `gz_${a} *= dsilu(load(kept(i${a}) + ${sv.z1}u, fg));`, ' ')}
-  workgroupBarrier();
   ${put('gz')}
   workgroupBarrier();
 
   ${each((a) => `var gn_${a} = vec4f(0.0);`, ' ')}
-  ${times('gn', 'WT', [[`${o.w1 / 4}u + fg`]], d.F, d.F / 4)}
+  ${times('WT', [['gn', `${o.w1 / 4}u + fg`]], d.F, d.F / 4)}
   ${each((a) => `let xn_${a} = load(kept(i${a}) + ${sv.xn}u, fg); gn_${a} = gx_${a} + gn_${a} * dsilu(xn_${a});`)}
   ${total('mg', (a) => `dot(gn_${a}, xn_${a})`)}
   ${each((a) => `let v_${a} = SAVE[kept(i${a}) + ${sv.r1}u] * (gn_${a} - xn_${a} * mg[${a}]);

@@ -402,6 +402,17 @@ async function buildModel(key) {
     for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) T[c * rows + r] = A[r * cols + c];
     return T;
   };
+  // A [n][F] times 1 + the exchange block's we [FE][FE], to its outputs (x', u)
+  const exchanged = (A, we) => {
+    const n = A.length / F, out = new Float64Array(n * FE);
+    for (let r = 0; r < n; r++) for (let k = 0; k < F; k++) {
+      const v = A[r * F + k];
+      out[r * FE + k] += v;
+      for (let f = 0; f < FE; f++) out[r * FE + f] += v * we[k * FE + f];
+    }
+    return out;
+  };
+  let exchange;   // the last layer's
   const projections = (li) => ['Wq1', 'Wk1', 'Wv1', 'Wq2', 'Wk2'].map((n) => W.get(lay(li) + 'attention_block/' + n));
   const layers = [];
   for (let li = 0; li < L; li++) {
@@ -417,17 +428,22 @@ async function buildModel(key) {
     device.queue.writeBuffer(attn, o.wa * (useF16 ? 2 : 4), asHalf(aw, useF16));
     const pf = new Float32Array(po.total + 5 * F * G), pt = new Float32Array(po.total + 5 * F * G);
     const getOr0 = (n, size) => (W.has(n) ? W.get(n) : new Float64Array(size));
-    const w1 = evened(W.get(lay(li) + 'res_mlp_1_layer_1/kernel'), F), w2 = evened(W.get(lay(li) + 'res_mlp_1_layer_2/kernel'), F);
-    const we = evened(W.get(lay(li) + 'exchange_block/mlp_layer_2/kernel'), FE);
+    // the block's second matrix and the exchange block's in one step; the last layer's exchange with the heads
+    const last = li === L - 1, mat = (n) => W.get(lay(li) + n + '/kernel'), raw2 = mat('res_mlp_1_layer_2'), rawE = mat('exchange_block/mlp_layer_2');
+    const b2 = getOr0(lay(li) + 'res_mlp_1_layer_2/bias', F), be = getOr0(lay(li) + 'exchange_block/mlp_layer_2/bias', FE);
+    const w1 = evened(mat('res_mlp_1_layer_1'), F), w2 = last ? evened(raw2, F) : evened(exchanged(raw2, rawE), FE), we = evened(rawE, FE);
+    if (last) exchange = { we: rawE, be };
     for (const [arr, tr] of [[pf, false], [pt, true]]) {
       arr.set(tr ? transpose(w1, F, F) : w1, po.w1);
       inParts(arr, po.b1, getOr0(lay(li) + 'res_mlp_1_layer_1/bias', F));
-      arr.set(tr ? transpose(w2, F, F) : w2, po.w2);
-      inParts(arr, po.b2, getOr0(lay(li) + 'res_mlp_1_layer_2/bias', F));
-      const weM = tr ? transpose(we, FE, FE) : we;
+      const wide = last ? F : FE, w2M = tr ? transpose(w2, F, wide) : w2, weM = tr ? transpose(we, FE, FE) : we;
+      arr.set(w2M, po.w2);
       arr.set(weM, po.we);
-      inParts(arr, po.be, getOr0(lay(li) + 'exchange_block/mlp_layer_2/bias', FE));
-      for (let e = 0; e < NH; e++) for (let k = 0; k < FE; k++) arr[po.wet + e * FE + k] = weM[k * FE + F + e];
+      inParts(arr, po.be, last ? b2 : exchanged(b2, rawE).map((v, f) => v + be[f]));
+      for (let e = 0; e < NH && !last; e++) {
+        const col = [w2M, weM].flatMap((A, k) => (tr && !k ? [] : [...A].filter((_, i) => i % FE === F + e)));
+        arr.set(col, po.wet + e * col.length);
+      }
     }
     // the next layer's projections: [5 NH G(in) G(out)] forward, transposed backward
     if (li + 1 < L) projections(li + 1).map((Wc) => evened(Wc, F, 1)).forEach((Wc, c) => {
@@ -555,17 +571,23 @@ async function buildModel(key) {
 
   // the heads: their hidden layers side by side, the final kernels after them
   const HP = d.HP;
-  const hw = new Float32Array(F * HP + 4 * HP), ht = new Float32Array(HP * F + 2 * HP), hb1 = new Float64Array(HP), hw2 = new Float64Array(HP);
+  const hw = new Float32Array((FE + 4) * HP), ht = new Float32Array((FE + 2) * HP), hb1 = new Float64Array(HP), hw2 = new Float64Array(HP);
   const hbias = [0, 0, 0, 0];
   {
     let off = 0;
     hid.forEach((h, k) => {
-      const K1 = evened(W.get(h + '/kernel'), hs[k]), b1 = W.get(h + '/bias'), w2 = W.get(fin[k] + '/kernel');
-      for (let r = 0; r < F; r++)
-        for (let c = 0; c < hs[k]; c++) {
-          hw[r * HP + off + c] = K1[r * hs[k] + c];
-          ht[(off + c) * F + r] = K1[r * hs[k] + c];
-        }
+      // (1 + we) times the head's first matrix, and be with its bias
+      const raw = W.get(h + '/kernel'), n = hs[k], K1 = new Float64Array(FE * n), b1 = W.get(h + '/bias'), w2 = W.get(fin[k] + '/kernel');
+      for (let i = 0; i < F; i++) for (let c = 0; c < n; c++) {
+        const v = raw[i * n + c];
+        b1[c] += exchange.be[i] * v;
+        for (let r = 0; r < FE; r++) K1[r * n + c] += (exchange.we[r * FE + i] + (r === i)) * v;
+      }
+      evened(K1, n).forEach((v, i) => {
+        const r = Math.floor(i / n), c = off + (i % n);
+        hw[r * HP + c] = v;
+        ht[r < F ? c * F + r : (r + 2) * HP + c] = v;
+      });
       for (let c = 0; c < hs[k]; c++) {
         hb1[off + c] = b1[c];
         hw2[off + c] = w2[c];
@@ -573,8 +595,8 @@ async function buildModel(key) {
       if (W.has(fin[k] + '/bias')) hbias[k] = W.get(fin[k] + '/bias')[0];
       off += hs[k];
     });
-    inParts(hw, F * HP, hb1);
-    inParts(hw, (F + 2) * HP, hw2);
+    inParts(hw, FE * HP, hb1);
+    inParts(hw, (FE + 2) * HP, hw2);
     inParts(ht, HP * F, hw2);
   }
 
