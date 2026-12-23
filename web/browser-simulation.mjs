@@ -158,13 +158,9 @@ export async function simulate(structure, config, onFrame, control) {
     if (control?.isCancelled?.()) throw Object.assign(Error('Run cancelled.'), { cancelled: true });
   };
   let step = 0,
-    state;
-  try {
-  checkCancelled();
-  state = await evaluate(x);
-  checkCancelled();
-  result.force_backend = backends[state.engine];
-  const firstEngine = state.engine;
+    state,
+    velocity = null,
+    kept = null;   // the last recorded frame's energy, forces and velocities
   let stepStart = null,
     basePausedMs = 0,
     lastProgress = 0,
@@ -173,11 +169,18 @@ export async function simulate(structure, config, onFrame, control) {
     stepStart !== null
       ? Math.max(0, (performance.now() - stepStart - ((control ? control.pausedMs() : 0) - basePausedMs)) / 1000)
       : 0;
+  try {
+  checkCancelled();
+  state = await evaluate(x);
+  checkCancelled();
+  result.force_backend = backends[state.engine];
+  const firstEngine = state.engine;
   function record(ke, frameCell = currentCell, pressureBar = undefined) {
     const frame = triples(x);
     result.frames.push(frame);
     result.frame_steps.push(step);
     result.energies.push(state.energy);
+    kept = { energy: state.energy, forces: Float64Array.from(state.forces), velocity: velocity && Float64Array.from(velocity) };
     if (isNpt && frameCell) result.cells.push(frameCell);
     if (Number.isFinite(pressureBar)) (result.pressures_bar ??= []).push(Math.round(pressureBar * 10) / 10);
     if (ke !== undefined) {
@@ -226,7 +229,7 @@ export async function simulate(structure, config, onFrame, control) {
     }
   };
   if (config.task === 'md') {
-    const velocity = new Float64Array(x.length);
+    velocity = new Float64Array(x.length);
     const dt = config.timestep * fsInAseUnits,
       decay = Math.exp(-0.01 * config.timestep);
     const noiseScale = Math.sqrt(-Math.expm1(-0.02 * config.timestep));
@@ -332,19 +335,13 @@ export async function simulate(structure, config, onFrame, control) {
         x[i] += 0.5 * dt * velocity[i];
       }
       state = await evaluate(x);
+      // (before the second half kick, where BAOAB samples it at the temperature)
+      const ke = step % stride === 0 || step === config.steps ? kinetic() : null;
       kick();
-      if (step % stride === 0 || step === config.steps) record(kinetic());
+      if (ke !== null) record(ke);
       else reportProgress(step, x);
       if (step < config.steps) await checkpoint(step);
     }
-    const elapsed_s = activeElapsedS();
-    result.timing = {
-      elapsed_s,
-      steps: config.steps,
-      atoms: z.length,
-      s_per_atom_step: config.steps > 0 ? elapsed_s / (z.length * config.steps) : null,
-    };
-    result.velocities = triples(velocity);
   } else {
     const advance = lbfgsStep();
     const stride = Math.ceil(config.steps / maxFrames);
@@ -385,14 +382,7 @@ export async function simulate(structure, config, onFrame, control) {
         if (step < config.steps && maxNorm(state.forces) > config.fmax) await checkpoint(step);
       }
     }
-    const elapsed_s = activeElapsedS();
     if (result.frame_steps.at(-1) !== step) record();
-    result.timing = {
-      elapsed_s,
-      steps: step,
-      atoms: z.length,
-      s_per_atom_step: step > 0 ? elapsed_s / (z.length * step) : null,
-    };
     result.converged = maxNorm(state.forces) <= config.fmax;
     result.optimizer = 'LBFGS';
   }
@@ -401,13 +391,21 @@ export async function simulate(structure, config, onFrame, control) {
     result.force_backend += ', then ' + backends[state.engine];
     if (result.md) result.md.force_backend = result.force_backend;
   }
+  } catch (error) {
+    // a run that is cancelled or fails keeps its frames, and can go on from the last
+    if (result.frames.length < 2) throw error;
+    result.stopped = { steps: config.steps, ...(error?.cancelled || control?.isCancelled?.() ? {} : { error: error.message }) };
   } finally {
     await evaluate.free();
   }
-  result.coordinates = triples(x);
-  if (isNpt && currentCell) result.cell = currentCell;
-  result.energy = state.energy;
-  result.forces = triples(state.forces);
+  const steps = result.frame_steps.at(-1), elapsed_s = activeElapsedS();
+  result.timing = { elapsed_s, steps, atoms: z.length, s_per_atom_step: steps > 0 ? elapsed_s / (z.length * steps) : null };
+  result.coordinates = result.frames.at(-1);
+  if (kept.velocity) result.velocities = triples(kept.velocity);
+  if (result.cells?.length) result.cell = result.cells.at(-1);
+  result.energy = kept.energy;
+  result.forces = triples(kept.forces);
+  onFrame(result.frame_steps.at(-1), null, elapsed_s, { ended: true });
   result.analysis = config.analysis === false
     ? {}
     : await analyzeFrames(structure, result.frames, {

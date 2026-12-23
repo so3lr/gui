@@ -376,9 +376,11 @@ async function continueRun() {
     const result=await runInBrowser(runStruct,config,r.coordinates);
     if(!result){openResult(previous);flash('Run cancelled; the trajectory is as it was.');return;}
     const joined=await joinRuns(r,result,molecule);
-    const i=journal.indexOf(previous);if(i>=0)journal.splice(i,1);
-    addResult({result:joined,structure:molecule,config:{...c,steps,seed,seeds:[...used,seed]},provenance:'Browser calculation · continued'});
+    // (stopped early, it may have thinned the earlier frames for nothing: those stay in the history)
+    const i=journal.indexOf(previous);if(i>=0 && !result.stopped)journal.splice(i,1);
+    addResult({result:joined,structure:molecule,config:{...c,steps,seed,seeds:[...used,seed]},provenance:(result.stopped?'Stopped calculation':'Browser calculation')+' · continued'});
     revealResult();
+    tellStopped(result);
   }catch(e){openResult(previous);showError(e);}
   finally{lock(false);}
 }
@@ -819,7 +821,7 @@ function runButtons(pausable=true) {
   const cancel=byId('cancel-job'), pause=byId('pause-job');
   cancel.hidden=false;pause.hidden=!pausable;
   cancel.disabled=pause.disabled=false;
-  cancel.textContent='Cancel run';pause.textContent='Pause';
+  cancel.textContent='Stop run';pause.textContent='Pause';
   return {cancel,pause};
 }
 async function monitor(job) {
@@ -889,7 +891,7 @@ byId('cancel-job').onclick=async()=>{
   const button=byId('cancel-job'), pause=byId('pause-job');
   button.disabled=true;pause.disabled=true;button.textContent='Stopping…';
   try{await post(jobRoute(activeJob.id,'cancel'),{});}
-  catch(error){flash(error.message);button.disabled=false;pause.disabled=false;button.textContent='Cancel run';}
+  catch(error){flash(error.message);button.disabled=false;pause.disabled=false;button.textContent='Stop run';}
 };
 function runInBrowser(structure,config,start) {
   const worker=getBrowserWorker();
@@ -967,6 +969,8 @@ function runInBrowser(structure,config,start) {
         if(data.cancelled){finish(resolve,null);return;}
         if(data.error){finish(reject,Error(data.error));return;}
         if(data.result){finish(resolve,data.result);return;}
+        // its frames follow, once analyzed
+        if(data.ended){cancelling=true;clearTimeout(cancelTimer);cancel.disabled=pause.disabled=true;byId('engine-note').textContent='Analyzing…';return;}
         if(cancelling)return;
         if(data.positions){
           latest=data.positions;
@@ -991,6 +995,15 @@ function runInBrowser(structure,config,start) {
       cancelBrowserRun=null;toggleBrowserPause=null;
     });
 }
+// a run that ended early: how much of it there is, and why
+function tellStopped({stopped,frame_steps}) {
+  if(!stopped)return;
+  const kept='kept the first '+frame_steps.at(-1).toLocaleString()+' of '+stopped.steps.toLocaleString()+' steps.';
+  if(stopped.error)showError(Error(stopped.error+' The run ended early; '+kept));
+  else flash('Run stopped; '+kept);
+}
+// a reload or a closed tab ends a run on this device
+addEventListener('beforeunload',event=>{if(cancelBrowserRun)event.preventDefault();});
 async function calculate(event) {
   event.preventDefault();if(working||!molecule||!canCalculate(molecule)||runParts(molecule))return;
   const config=settings();
@@ -1005,9 +1018,10 @@ async function calculate(event) {
       config.precision='float32';config.engine=browserForces;
       const result=await runInBrowser(molecule,config);
       if(!result){clearOutput();displayStructure(molecule);showSnapshotPreview(molecule);flash('Run cancelled.');return;}
-      addResult({result,structure:molecule,config,provenance:'Browser calculation'});
+      addResult({result,structure:molecule,config,provenance:result.stopped?'Stopped calculation':'Browser calculation'});
       if(config.task==='md')offerContinue(config);
       revealResult();
+      tellStopped(result);
     }
   }catch(e){clearOutput();displayStructure(molecule);showSnapshotPreview(molecule);showError(e);}
   finally{lock(false);}
@@ -1172,6 +1186,17 @@ document.querySelectorAll('[data-dismiss]').forEach(btn=>btn.onclick=()=>btn.clo
 byId('input-file').onchange=e=>handleFile(e.target.files[0]);
 byId('read-paste').onclick=async()=>{try{await loadText(byId('coordinates').value,'Imported molecule');}catch(e){byId('file-error').textContent=e.message;}};
 const zone=byId('filezone');zone.ondragover=e=>{e.preventDefault();zone.classList.add('dragging');};zone.ondragleave=()=>zone.classList.remove('dragging');zone.ondrop=e=>{e.preventDefault();zone.classList.remove('dragging');handleFile(e.dataTransfer.files[0]);};
+// a file dropped elsewhere on the page opens too, instead of replacing the page
+addEventListener('dragover',e=>{if(!e.target.closest?.('input,textarea'))e.preventDefault();});
+addEventListener('drop',e=>{
+  if(e.defaultPrevented||e.target.closest?.('input,textarea'))return;
+  e.preventDefault();
+  const file=e.dataTransfer?.files[0];
+  if(!file)return;
+  if(working){flash('Stop the run to open a file.');return;}
+  if(!document.querySelector('dialog[open]'))openStructureInput(false);
+  handleFile(file);
+});
 byId('scrub').oninput=e=>{haltPlayback();changeFrame(Number(e.target.value));};
 byId('animate').onclick=()=>{
   if(scene.isDrawing())scene.stopDraw(false);

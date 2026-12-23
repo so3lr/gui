@@ -97,8 +97,7 @@ self.onmessage = async ({ data }) => {
         (step, positions, elapsedS, extra) => postMessage({ ...tag, step, positions, elapsedS, ...extra }),
         control,
       );
-      if (control.isCancelled()) postMessage({ ...tag, cancelled: true });
-      else postMessage({ ...tag, result });
+      postMessage({ ...tag, result });
     } catch (error) {
       if (error?.cancelled || control.isCancelled()) postMessage({ ...tag, cancelled: true });
       else postMessage({ ...tag, error: error.message });
