@@ -35,8 +35,8 @@ def _thermostat(numbers, precision, device):
         return r + (dt / 2) * v, v, key
 
     def kick(v, force, dt):
-        v = _remove_com(v + (dt / 2) * force / masses, masses)
-        return v, kinetic_temperature(v)
+        # T before this half kick, where BAOAB samples it at the target; after it, T reads 2-3 % low at 1 fs
+        return _remove_com(v + (dt / 2) * force / masses, masses), kinetic_temperature(v)
 
     return velocities, kinetic_temperature, drift, kick
 

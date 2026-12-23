@@ -1099,10 +1099,28 @@ const B0: f32 = ${fl(c.gamma[0])}; const B1: f32 = ${fl(c.gamma[1])}; const B2: 
 fn dqac(g: vec4f, q: vec4f) -> vec3f { return vec3f(g.x, g.w + q.w * (g.y * q.z - g.z * q.w), -g.y * q.z * q.z * q.w); }
 `;
 
-// Every pair twice, for small systems: four atoms per workgroup, a subgroup each, that share 64 atoms
-// at a time in workgroup memory; with the charges, which QA keeps
+// The images of a pair in a cell less than two cutoffs wide: near is the nearest, and IMAGES goes on
+// along each vector to the next, on its other side, and across less than one cutoff to the one after
+// (images: 1, 2 or 3 of them along each).
+const PAIR_IMAGES = ({ pbc, images: [a, b, c] }) => /* wgsl */ `
+const NIMG = ${a * b * c}u;
+const IMAGES = array<vec3f, NIMG>(${Array.from({ length: a * b * c }, (_, k) =>
+    `vec3f(${[k % a, Math.floor(k / a) % b, Math.floor(k / (a * b))].map((v) => [0, -1, 1][v]).join(', ')})`).join(', ')});
+var<private> near: vec3f; var<private> side: vec3f;
+fn first_image(d: vec3f) {
+  near = mic(d);
+  side = select(vec3f(-1.0), vec3f(1.0), ${pbc === 'box' ? 'near' : 'vec3f(dot(near, PBC.invA.xyz), dot(near, PBC.invB.xyz), dot(near, PBC.invC.xyz))'} >= vec3f(0.0));
+}
+fn image(k: u32) -> vec3f {
+  let f = side * IMAGES[k];
+  return near + ${pbc === 'box' ? 'f * vec3f(PBC.aHi.x, PBC.bHi.y, PBC.cHi.z)' : 'f.x * PBC.aHi.xyz + f.y * PBC.bHi.xyz + f.z * PBC.cHi.xyz'};
+}
+`;
+
+// Every pair twice, for small systems and cells: four atoms per workgroup, a subgroup each, that share 64
+// atoms at a time in workgroup memory; with the charges, which QA keeps
 export function lrSg4WGSL(c) {
-  return LR_COMMON(c, 'read_write') + /* wgsl */ `
+  return LR_COMMON(c, 'read_write') + (c.images ? PAIR_IMAGES(c) : '') + /* wgsl */ `
 ${c.pbc ? '@group(0) @binding(6) var<storage, read_write> VIR: array<f32>;' : ''}
 @group(0) @binding(7) var<storage, read> HO: array<f32>;
 @group(0) @binding(8) var<storage, read> PA: array<f32>;
@@ -1127,13 +1145,24 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     workgroupBarrier();
     if (live) {
       let m = min(64u, n - base);
-      for (var q = lane; q < m; q += 32u) {
+${c.images ? /* wgsl */ `      var q = lane; var k = 0u;
+      loop {   // each thread goes on to its next image within reach, then all take one
+        var d: vec3f; var r2 = RCL2; var at = 0u;
+        while (r2 >= RCL2 && q < m) {
+          if (k == 0u) { first_image(w_pos[q].xyz - pi); }
+          d = image(k); at = q;
+          if (k > 0u || base + q != i) { r2 = dot(d, d); }
+          k++;
+          if (k == NIMG) { k = 0u; q += 32u; }
+        }
+        if (r2 >= RCL2) { break; }
+        let qj = w_qa[at];` : /* wgsl */ `      for (var q = lane; q < m; q += 32u) {
         let j = base + q;
         if (j == i) { continue; }
         let d = ${c.pbc ? 'mic(w_pos[q].xyz - pi)' : 'w_pos[q].xyz - pi'};
         let r2 = dot(d, d);
         if (!(r2 < RCL2)) { continue; }
-        let qj = w_qa[q];
+        let qj = w_qa[q];`}
 ${lrPair({ vir: c.pbc })}
       }
     }
@@ -1653,7 +1682,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // F(x_s); the centre-of-mass velocity out; half drift; friction and noise, its centre-of-mass part out;
 // half drift; plus C-rescale isotropic barostat step when NPT is active; ST[4] for the wide rows.
 // 'B' looks at step s, for a kept frame and the barostat: the velocities after its second half kick
-// (VF), the kinetic energy, plus instantaneous pressure & cell scale when pbc=true.
+// (VF), the kinetic energy, plus instantaneous pressure & cell scale when pbc=true. The kinetic energy is
+// that before the second half kick, where BAOAB samples it at the temperature; after it, it reads 2-3 %
+// low at 1 fs (and an NPT run's pressure over 100 bar).
 export function mdWGSL(phase, skin = 0.8, pbc = false) {
   const skinHalf = 0.48 * skin;
   const skinHalf2 = skinHalf ** 2;
@@ -1711,7 +1742,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   for (var i = t; i < n; i += 256u) {
     let v = VF[i].xyz - vcm;
     VF[i] = vec4f(v, 0.0);
-    p += vec4f(0.5 * AM[i].z * dot(v, v), ${pbc ? 'VIR[i]' : '0.0'}, 0.0, 0.0);
+    p += vec4f(0.5 * AM[i].z * dot(V[i].xyz, V[i].xyz), ${pbc ? 'VIR[i]' : '0.0'}, 0.0, 0.0);
   }
   ${overThreads(256, ['p', 'Add', 'w_p'])}
   if (t == 0u) {
@@ -1737,7 +1768,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   ${pbc ? `if (t == 0u) {
     var mu = 1.0;
     var newSc = vec2f(PBC.cur.x, PBC.cur.y);
-    let vsc = PBC.cur.w;
+    let vsc = select(PBC.cur.w, PBC.cur.x + PBC.cur.y, PBC.cur.w == 0.0);   // 0: the rows were just widened, at this scale
     if (PBC.lim.w > 0.5) {
       let vol = max(1e-6, PBC.cur.z);
       let pInt = bitcast<f32>(atomicLoad(&ST[7])) * 6.24150907e-7;

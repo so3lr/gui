@@ -121,7 +121,7 @@ function phiTable(rc, sigma, n, end, smearing = 0) {
 
 // The long range with cutoff rcLr: its constants, and the electrostatics' pair function and the
 // dispersion's switch (from 1 at dstart to 0 at dcut) as cubics. eta: the Ewald smearing.
-function farField(device, W, rcLr, { dstart, dcut = rcLr, eta = 0, pbc = false }) {
+function farField(device, W, rcLr, { dstart, dcut = rcLr, eta = 0, pbc = false, images = null }) {
   const sigma = W.num('electrostatic_energy_scale'), gsc = W.num('dispersion_energy_scale'), count = GPU_PHI_INTERVALS;
   const { phi, dphi, spacing } = phiTable(rcLr, sigma || 1, count, rcLr, eta), table = new Float32Array(8 * count);
   const cubic = (f0, f1, d0, d1) => [f0, spacing * d0, 3 * (f1 - f0) - spacing * (2 * d0 + d1), 2 * (f0 - f1) + spacing * (d0 + d1)];
@@ -133,7 +133,7 @@ function farField(device, W, rcLr, { dstart, dcut = rcLr, eta = 0, pbc = false }
   return {
     rcLr, eta, elec: sigma !== 0, table: upload(device, table),
     constants: { ke: KE, hartree: HARTREE, bohr: BOHR, rcLr, phs: spacing, intervals: count, dcut: gsc ? dcut : 0,
-      fs: W.num('fine_structure') ** (-4 / 21), gsc, gamma: GAMMA_FIT, pbc },
+      fs: W.num('fine_structure') ** (-4 / 21), gsc, gamma: GAMMA_FIT, pbc, images },
   };
 }
 
@@ -668,10 +668,10 @@ function parsePeriodicCell(rows, minHalfRequired) {
     throw Error('Supply three finite lattice vectors in ångströms.');
   const cell = rows.map((r) => [...r]), { reciprocal: inv, volume: vol, cart, fractions } = lattice(cell);
   if (!(vol > 1e-6)) throw Error('The periodic cell must be three-dimensional and right-handed.');
-  const minHalfSpan = 0.5 / Math.max(...inv.map((v) => Math.hypot(...v)));
+  const spans = inv.map((v) => 1 / Math.hypot(...v)), minHalfSpan = 0.5 * Math.min(...spans);
   if (!(minHalfSpan > minHalfRequired)) throw Error('The periodic cell is narrower than twice the ' + minHalfRequired.toFixed(1) + ' Å cutoff.');
   const mic = (d) => { const image = cart(fractions(d).map(Math.round)); return d.map((v, k) => v - image[k]); };
-  return { cell, inv, vol, minHalfSpan, mic, kind: cell.flat().every((v, k) => k % 4 === 0 || v === 0) ? 'box' : 'cell' };
+  return { cell, inv, vol, spans, minHalfSpan, mic, kind: cell.flat().every((v, k) => k % 4 === 0 || v === 0) ? 'box' : 'cell' };
 }
 
 // webgpu-kernels.mjs PbcState: the vectors (each hi, lo) and their reciprocals as they are now and as the
@@ -710,16 +710,20 @@ function buildEwaldKvecs(pbc, eta, spacing, minCellScale) {
   return new Float32Array(out);
 }
 
-// what the kernels need of a periodic system: the long range cut at half the cell's narrowest span
-// (as small as a barostat may make it), smeared for the Ewald sum
+// What the kernels need of a periodic system: dispersion cut at 12 Å, as so3lr's calculator does, and the
+// Ewald sum's pairs there too or, in a cell of more than two cutoffs, at half its narrowest span (as small
+// as a barostat may make it). Across less than two cutoffs a pair has several images within reach, and
+// the pairs' smearing is sharper: an atom's own images just past the cutoff leave out errors that add up.
+const PERIODIC_CUTOFF = 12;
 function periodicField(model, pbc, minCellScale) {
   const { device, W, free, gc, pbcCache } = model;
-  const cap = pbc.minHalfSpan * minCellScale * 0.985;
-  const rcLr = Math.min(free.rcLr, minCellScale < 1 ? Math.floor(cap * 20) / 20 : cap);
-  const cacheKey = rcLr.toFixed(6) + pbc.kind;
+  const cap = pbc.minHalfSpan * minCellScale * 0.985, dcut = PERIODIC_CUTOFF;
+  const rcLr = Math.max(dcut, Math.min(free.rcLr, minCellScale < 1 ? Math.floor(cap * 20) / 20 : cap));
+  const across = pbc.spans.map((h) => { const s = (h * minCellScale) / rcLr; return s >= 2 ? 1 : s >= 1 ? 2 : 3; });
+  const images = Math.max(...across) > 1 ? across : null;
+  const cacheKey = rcLr.toFixed(6) + pbc.kind + images;
   if (!pbcCache.has(cacheKey)) {
-    const dstart = Math.max(0.45 * rcLr, rcLr - W.num('dispersion_damping') * (rcLr / free.rcLr));
-    const field = farField(device, W, rcLr, { dstart, eta: free.elec ? rcLr / 3.85 : 0, pbc: pbc.kind });
+    const field = farField(device, W, rcLr, { dstart: dcut - W.num('dispersion_damping'), dcut, eta: free.elec ? rcLr / (images ? 4.5 : 3.85) : 0, pbc: pbc.kind, images });
     pbcCache.set(cacheKey, { ...field, ...pipelineSet(device, cellKernels({ ...gc, pbc: pbc.kind }, field.constants), { tag: ' (pbc)' }) });
   }
   return pbcCache.get(cacheKey);
@@ -745,7 +749,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const counts = zu.map((_, t) => elem.reduce((s, e) => s + (e === t), 0));
   const NT = zu.length;
   const lrBlock = n < 2500 ? 64 : 128, lrBlocks = Math.ceil(n / lrBlock);
-  const lrParts = lrBlocks * n * (pbc ? 9 : 8), useLrSym = n >= 768 && 4 * lrParts <= device.limits.maxStorageBufferBindingSize;
+  const lrParts = lrBlocks * n * (pbc ? 9 : 8), useLrSym = n >= 768 && !field.constants.images && 4 * lrParts <= device.limits.maxStorageBufferBindingSize;
   const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, 0.77 * field.eta, minCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
@@ -1196,6 +1200,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           if ((fault.bits & 6) === 4) throw Error(FAULT_NAN);   // with a row cut short (2), of no meaning
           if (++widened > 16) throw Error('The neighbour rows keep outgrowing their width.');
           sizeRows(fault.most, 64 * (fault.bits >>> 8), MD_HEADROOM);
+          if (pbc) write(buf.PBCS, new Float32Array(1), 4 * 39);   // PbcState cur.w (mdWGSL)
           write(buf.ST, new Uint32Array([0, 0]));
           write(buf.ST, new Uint32Array([1]), 16);
           next = fault.step;
