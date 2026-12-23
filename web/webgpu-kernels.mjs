@@ -1093,21 +1093,24 @@ fn dqac(g: vec4f, q: vec4f) -> vec3f { return vec3f(g.x, g.w + q.w * (g.y * q.z 
 
 // The images of a pair in a cell less than two cutoffs wide: near is the nearest, and IMAGES goes on
 // along each vector to the next, on its other side, and across less than one cutoff to the one after
-// (images: 1, 2 or 3 of them along each).
-const PAIR_IMAGES = ({ pbc, images: [a, b, c] }) => /* wgsl */ `
-const NIMG = ${a * b * c}u;
-const IMAGES = array<vec3f, NIMG>(${Array.from({ length: a * b * c }, (_, k) =>
-    `vec3f(${[k % a, Math.floor(k / a) % b, Math.floor(k / (a * b))].map((v) => [0, -1, 1][v]).join(', ')})`).join(', ')});
+// (images: 1, 2 or 3 of them along each). images_of: those within reach, a bit each.
+const PAIR_IMAGES = ({ pbc, images: [a, b, c] }) => {
+  const box = pbc === 'box', to = [0, -1, 1], all = Array.from({ length: a * b * c }, (_, k) => [k % a, Math.floor(k / a) % b, Math.floor(k / (a * b))]);
+  return /* wgsl */ `
+const IMAGES = array<vec3f, ${all.length}>(${all.map((v) => `vec3f(${v.map((k) => to[k]).join(', ')})`).join(', ')});
 var<private> near: vec3f; var<private> side: vec3f;
-fn first_image(d: vec3f) {
-  near = mic(d);
-  side = select(vec3f(-1.0), vec3f(1.0), ${pbc === 'box' ? 'near' : 'vec3f(dot(near, PBC.invA.xyz), dot(near, PBC.invB.xyz), dot(near, PBC.invC.xyz))'} >= vec3f(0.0));
-}
 fn image(k: u32) -> vec3f {
   let f = side * IMAGES[k];
-  return near + ${pbc === 'box' ? 'f * vec3f(PBC.aHi.x, PBC.bHi.y, PBC.cHi.z)' : 'f.x * PBC.aHi.xyz + f.y * PBC.bHi.xyz + f.z * PBC.cHi.xyz'};
+  return near + ${box ? 'f * vec3f(PBC.aHi.x, PBC.bHi.y, PBC.cHi.z)' : 'f.x * PBC.aHi.xyz + f.y * PBC.bHi.xyz + f.z * PBC.cHi.xyz'};
+}
+fn images_of(d: vec3f) -> u32 {
+  near = mic(d);
+  side = select(vec3f(-1.0), vec3f(1.0), ${box ? 'near' : 'vec3f(dot(near, PBC.invA.xyz), dot(near, PBC.invB.xyz), dot(near, PBC.invC.xyz))'} >= vec3f(0.0));
+  ${box ? `let x = side * vec3f(PBC.aHi.x, PBC.bHi.y, PBC.cHi.z); ${to.map((k, i) => `let s${i} = (near + ${k}.0 * x) * (near + ${k}.0 * x);`).join(' ')}` : ''}
+  return ${all.map((v, k) => `select(0u, ${2 ** k}u, ${box ? v.map((i, c) => `s${i}.${'xyz'[c]}`).join(' + ') : `dot(image(${k}u), image(${k}u))`} < RCL2)`).join(' | ')};
 }
 `;
+};
 
 // Every pair twice, for small systems and cells: four atoms per workgroup, a subgroup each, that share 64
 // atoms at a time in workgroup memory; with the charges, which QA keeps
@@ -1137,17 +1140,14 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     workgroupBarrier();
     if (live) {
       let m = min(64u, n - base);
-${c.images ? /* wgsl */ `      var q = lane; var k = 0u;
-      loop {   // each thread goes on to its next image within reach, then all take one
-        var d: vec3f; var r2 = RCL2; var at = 0u;
-        while (r2 >= RCL2 && q < m) {
-          if (k == 0u) { first_image(w_pos[q].xyz - pi); }
-          d = image(k); at = q;
-          if (k > 0u || base + q != i) { r2 = dot(d, d); }
-          k++;
-          if (k == NIMG) { k = 0u; q += 32u; }
+${c.images ? /* wgsl */ `      var q = lane; var at = 0u; var left = 0u;
+      loop {   // each thread goes on to its next atom with images within reach, then all take one image
+        while (left == 0u && q < m) {
+          left = images_of(w_pos[q].xyz - pi) & select(0xffffffffu, 0xfffffffeu, base + q == i);
+          at = q; q += 32u;
         }
-        if (r2 >= RCL2) { break; }
+        if (left == 0u) { break; }
+        let d = image(firstTrailingBit(left)); left &= left - 1u; let r2 = dot(d, d);
         let qj = w_qa[at];` : /* wgsl */ `      for (var q = lane; q < m; q += 32u) {
         let j = base + q;
         if (j == i) { continue; }
