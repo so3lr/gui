@@ -945,13 +945,17 @@ function runInBrowser(structure,config,start) {
       fn(val);
     };
     cancelBrowserRun=()=>{
-      if(ended||cancelling)return;
+      if(ended)return;
+      const discard=()=>{hardStop();finish(resolve,null);};
+      if(cancelling){discard();return;}
       cancelling=true;
       cancel.disabled=true;pause.disabled=true;cancel.textContent='Stopping…';
       renderStatus();
       worker.postMessage({control:'cancel',runId});
-      // Fallback hard terminate only if the worker cannot respond promptly (e.g. long synchronous WASM step).
-      cancelTimer=setTimeout(()=>{hardStop();finish(resolve,null);},2500);
+      // The worker answers between steps. If one takes long, a second press gives its frames up
+      cancelTimer=setTimeout(()=>{
+        if(lastStatus?.step>0){cancel.disabled=false;cancel.textContent='Discard run';}else discard();
+      },2500);
     };
     toggleBrowserPause=()=>{
       if(ended||cancelling)return;
@@ -1194,7 +1198,8 @@ addEventListener('drop',e=>{
   const file=e.dataTransfer?.files[0];
   if(!file)return;
   if(working){flash('Stop the run to open a file.');return;}
-  if(!document.querySelector('dialog[open]'))openStructureInput(false);
+  const dialog=document.querySelector('dialog[open]');
+  if(dialog?.id!=='importer'||byId('xyz-pane').hidden){dialog?.close();openStructureInput(false);}
   handleFile(file);
 });
 byId('scrub').oninput=e=>{haltPlayback();changeFrame(Number(e.target.value));};

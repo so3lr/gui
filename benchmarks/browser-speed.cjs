@@ -26,7 +26,9 @@ async function main() {
                 let start, last, step;
                 worker.onerror = e => reject(Error(e.message));
                 worker.onmessage = ({data}) => {
-                  if (data.error) return reject(Error(data.error));
+                  const error = data.error ?? data.result?.stopped?.error;
+                  if (error) return reject(Error(error));
+                  if (data.ended) return;
                   if (data.result) {
                     if (step <= 2) return reject(Error('Run ended during warm-up: ' + id));
                     return resolve((last - start) / (step - 2));

@@ -431,19 +431,22 @@ async function buildModel(key) {
     // the block's second matrix and the exchange block's in one step; the last layer's exchange with the heads
     const last = li === L - 1, mat = (n) => W.get(lay(li) + n + '/kernel'), raw2 = mat('res_mlp_1_layer_2'), rawE = mat('exchange_block/mlp_layer_2');
     const b2 = getOr0(lay(li) + 'res_mlp_1_layer_2/bias', F), be = getOr0(lay(li) + 'exchange_block/mlp_layer_2/bias', FE);
-    const w1 = evened(mat('res_mlp_1_layer_1'), F), w2 = last ? evened(raw2, F) : evened(exchanged(raw2, rawE), FE), we = evened(rawE, FE);
-    if (last) exchange = { we: rawE, be };
+    const wide = last ? F : FE;
+    const w1 = evened(mat('res_mlp_1_layer_1'), F), w2 = evened(last ? raw2 : exchanged(raw2, rawE), wide), we = last ? null : evened(rawE, FE);
+    const b2e = last ? b2 : exchanged(b2, rawE).map((v, f) => v + be[f]);
+    if (last) exchange = { weT: transpose(rawE, FE, FE), be };
     for (const [arr, tr] of [[pf, false], [pt, true]]) {
       arr.set(tr ? transpose(w1, F, F) : w1, po.w1);
       inParts(arr, po.b1, getOr0(lay(li) + 'res_mlp_1_layer_1/bias', F));
-      const wide = last ? F : FE, w2M = tr ? transpose(w2, F, wide) : w2, weM = tr ? transpose(we, FE, FE) : we;
+      const w2M = tr ? transpose(w2, F, wide) : w2;
       arr.set(w2M, po.w2);
+      inParts(arr, po.be, b2e);
+      if (last) continue;
+      const weM = tr ? transpose(we, FE, FE) : we;
       arr.set(weM, po.we);
-      inParts(arr, po.be, last ? b2 : exchanged(b2, rawE).map((v, f) => v + be[f]));
-      for (let e = 0; e < NH && !last; e++) {
-        const col = [w2M, weM].flatMap((A, k) => (tr && !k ? [] : [...A].filter((_, i) => i % FE === F + e)));
-        arr.set(col, po.wet + e * col.length);
-      }
+      // the columns F + e, one after another
+      let to = po.wet;
+      for (let e = F; e < FE; e++) for (const A of tr ? [weM] : [w2M, weM]) for (let i = e; i < A.length; i += FE) arr[to++] = A[i];
     }
     // the next layer's projections: [5 NH G(in) G(out)] forward, transposed backward
     if (li + 1 < L) projections(li + 1).map((Wc) => evened(Wc, F, 1)).forEach((Wc, c) => {
@@ -576,15 +579,11 @@ async function buildModel(key) {
   {
     let off = 0;
     hid.forEach((h, k) => {
-      // (1 + we) times the head's first matrix, and be with its bias
-      const raw = W.get(h + '/kernel'), n = hs[k], K1 = new Float64Array(FE * n), b1 = W.get(h + '/bias'), w2 = W.get(fin[k] + '/kernel');
-      for (let i = 0; i < F; i++) for (let c = 0; c < n; c++) {
-        const v = raw[i * n + c];
-        b1[c] += exchange.be[i] * v;
-        for (let r = 0; r < FE; r++) K1[r * n + c] += (exchange.we[r * FE + i] + (r === i)) * v;
-      }
-      evened(K1, n).forEach((v, i) => {
-        const r = Math.floor(i / n), c = off + (i % n);
+      // the head's first matrix with 1 + we ahead of it, as [n][FE], and be with its bias
+      const raw = W.get(h + '/kernel'), n = hs[k], b1 = W.get(h + '/bias'), w2 = W.get(fin[k] + '/kernel');
+      raw.forEach((v, i) => { b1[i % n] += exchange.be[Math.floor(i / n)] * v; });
+      evened(exchanged(transpose(raw, F, n), exchange.weT), n, 1).forEach((v, i) => {
+        const r = i % FE, c = off + Math.floor(i / FE);
         hw[r * HP + c] = v;
         ht[r < F ? c * F + r : (r + 2) * HP + c] = v;
       });
@@ -1222,7 +1221,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           if ((fault.bits & 6) === 4) throw Error(FAULT_NAN);   // with a row cut short (2), of no meaning
           if (++widened > 16) throw Error('The neighbour rows keep outgrowing their width.');
           sizeRows(fault.most, 64 * (fault.bits >>> 8), MD_HEADROOM);
-          if (pbc) write(buf.PBCS, new Float32Array(1), 4 * 39);   // PbcState cur.w (mdWGSL)
           write(buf.ST, new Uint32Array([0, 0]));
           write(buf.ST, new Uint32Array([1]), 16);
           next = fault.step;
