@@ -13,7 +13,6 @@
 import { createWebGPUEvaluator, options } from './webgpu-force.mjs';
 
 const qs = new URLSearchParams(location.search);
-if (qs.get('tables')) options.tables = qs.get('tables');
 if (qs.get('f16')) options.f16 = qs.get('f16') !== '0';
 if (qs.get('pairs')) options.pairTables = qs.get('pairs') !== '0';
 const stages = qs.get('stages') === '1';

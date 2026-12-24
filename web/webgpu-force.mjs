@@ -8,13 +8,13 @@
 // submission, reading back only the frames kept.
 //
 // The weights file is the CPU kernels' (browser-engine/export_weights.py); the tables the model
-// needs are made from it when it loads: the radial filters' (on the GPU) and the long range's
-// electrostatic pair function (here, float64).
+// needs are made from it here, in float64: the radial filters', layer 0's scores and the long range's
+// electrostatic pair function.
 import {
-  attnOffsets, pairFwdWGSL, pairBwdWGSL, rowBwdWGSL, pairTablesWGSL, pairForceWGSL,
+  attnOffsets, pairFwdWGSL, pairBwdWGSL, rowBwdWGSL, pairForceWGSL,
   postBwdWGSL, postFwdWGSL,
   lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
-  packPolyWGSL, postOffsets, saveOffsets, subgroupCheckWGSL, tablesWGSL, rowsWGSL,
+  postOffsets, saveOffsets, subgroupCheckWGSL, rowsWGSL,
   pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
 import { fetchWeights } from './download.mjs';
@@ -78,25 +78,27 @@ function switchFn(x, on, off) {
   return [sa / den, (da * sb - sa * db) / (den * den)];
 }
 
-// engine._bernstein64 on np.linspace(0, end, n + 1): basis and d/dr, [n + 1, nb] each
+// the Bernstein basis on np.linspace(0, end, n + 1): [n + 1, nb]
 function bernstein(end, n, nb) {
   const lsum = (hi) => { let s = 0; for (let i = 1; i <= hi; i++) s += Math.log(i); return s; };
-  const logFact = lsum(nb - 1);
-  const b = Array.from({ length: nb }, (_, k) => logFact - lsum(k) - lsum(nb - 1 - k));
-  const basis = new Float64Array((n + 1) * nb), dbasis = new Float64Array((n + 1) * nb);
-  for (let i = 0; i <= n; i++) {
-    const r = i === n ? end : i * (end / n);
-    const x = Math.exp(-GAMMA * r);
-    if (x === 0 || x === 1) continue;
-    for (let k = 0; k < nb; k++) {
-      const kr = nb - 1 - k;
-      const v = Math.exp(b[k] + (k ? k * Math.log(x) : 0) + (kr ? kr * Math.log1p(-x) : 0));
-      const dlog = (k ? k / x : 0) - (kr ? kr / (1 - x) : 0);
-      basis[i * nb + k] = v;
-      dbasis[i * nb + k] = v * dlog * (-GAMMA * x);
+  const choose = Array.from({ length: nb }, (_, k) => lsum(nb - 1) - lsum(k) - lsum(nb - 1 - k));
+  return Float64Array.from({ length: (n + 1) * nb }, (_, i) => {
+    const k = i % nb, left = nb - 1 - k, x = Math.exp((-GAMMA * end * Math.floor(i / nb)) / n);
+    return x === 1 ? +!left : Math.exp(choose[k] + k * Math.log(x) + left * Math.log1p(-x));
+  });
+}
+// A [n][m] times B [m][k], m a multiple of 4: two rows of A by four of B at a time
+function product(A, B, m) {
+  const n = A.length / m, k = B.length / m, out = new Float64Array((n + 1) * k);
+  for (let i = 0; i < n; i += 2) for (let j = 0; j < m; j += 4) {
+    const r = i * m + j, s = Math.min(r + m, A.length - m + j);
+    const a = A[r], b = A[r + 1], c = A[r + 2], d = A[r + 3], e = A[s], f = A[s + 1], g = A[s + 2], h = A[s + 3];
+    for (let q = i * k, o = j * k; o < (j + 1) * k; q++, o++) {
+      const w = B[o], x = B[o + k], y = B[o + 2 * k], z = B[o + 3 * k];
+      out[q] += a * w + b * x + c * y + d * z; out[q + k] += e * w + f * x + g * y + h * z;
     }
   }
-  return { basis, dbasis };
+  return out.subarray(0, n * k);
 }
 
 // engine._phi_table: phi(r) = V(r) - V(rc) - (1 - f) V'(rc) (r - rc), V = erf(r / sigma) / r
@@ -271,13 +273,11 @@ export function webgpuDevice() {
 
 // ---- the model --------------------------------------------------------------------------------
 const models = new Map();
-// tables: 'gpu' (double-float on the GPU, checked against float64 here at a few nodes; float64 here
-// if they differ) or 'f64' (float64 here). mdRows: the rows' width an MD run starts with (0: from the
-// most neighbours seen; else a check of the widening when they outgrow it). pairTables: layer 0 by
-// element pairs (up to 16 elements, 15 with Tauri L in float32, 64 MB of tables; false: by the
-// other layers' kernels, a check). f16: weights and features in memory as f16, and the pairs'
-// filters computed in it, when shader-f16 is available (false: pure f32).
-export const options = { tables: 'gpu', mdRows: 0, pairTables: true, f16: true };
+// mdRows: the rows' width an MD run starts with (0: from the most neighbours seen; else a check of the
+// widening when they outgrow it). pairTables: layer 0 by element pairs (up to 16 elements, 15 with Tauri L
+// in float32, 64 MB of tables; false: by the other layers' kernels, a check). f16: weights and features in
+// memory as f16, and the pairs' filters computed in it, when shader-f16 is available (false: pure f32).
+export const options = { mdRows: 0, pairTables: true, f16: true };
 
 export function loadWebGPUModel(key) {
   const ck = key + (options.f16 ? ':16' : ':32');
@@ -301,7 +301,7 @@ async function buildModel(key) {
   const SH = W.shape('layers_1/attention_block/spherical_filter1_layer_1/kernel')[1];
   const NB = W.num('num_radial_basis_fn');
   const HR = W.shape('layers_0/attention_block/radial_filter1_layer_1/kernel')[1];
-  if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH || M > F / 4 || M % 4 ||
+  if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH || M > F / 4 || M % 4 || NB % 4 || HR % 4 ||
       Math.max(...degrees) > 4 || L < 2)
     throw Error('The WebGPU kernels take the SO3LR Tauri widths only (128 or 256 features, heads of 32).');
   const useF16 = Boolean(options.f16 && device.so3lrF16);
@@ -319,7 +319,7 @@ async function buildModel(key) {
   const hs = hid.map((h) => W.shape(h + '/kernel')[1]);
   const cdeg = degrees.map((dg) => (2 * dg + 1) ** -0.5);
   const d = {
-    F, NH, G, M, SH, nodes, spacing, spacing64: rMax / tableIntervals, rc, md, yc, NB, HR, cdeg,
+    F, NH, G, M, SH, nodes, spacing, rc, md, yc, cdeg, degrees,
     HE: hs[0], HQ: hs[1], HA: hs[2], HC: hs[3], HP: hs[0] + hs[1] + hs[2] + hs[3],
   };
   const x = { ...d, f16: useF16 };
@@ -370,7 +370,7 @@ async function buildModel(key) {
       ['pairFwd' + Q + 'x' + T + '_' + li, () => pairFwdWGSL(attnSizes(li), Q, T)], ['pairBwd' + Q + 'x' + T + '_' + li, () => pairBwdWGSL(attnSizes(li), Q, T, li === L - 1)],
     ]))),
     rowBwd: () => rowBwdWGSL(x), pairForce: () => pairForceWGSL(x), pairForce0: () => pairForceWGSL(x, true),
-    pairTables: () => pairTablesWGSL(d), pairStarts: () => pairStartsWGSL(),
+    pairStarts: () => pairStartsWGSL(),
     // the dense layers' kernels, by threads that share a sum and atoms in a tile
     ...Object.fromEntries([[8, 1], [4, 1], [4, 2], [2, 2], [2, 4]].flatMap(([S, A]) => Object.entries({
       postFwd: () => postFwdWGSL(x, S, A), postFwdTables: () => postFwdWGSL(x, S, A, { tables: true }), postFwdEnd: () => postFwdWGSL(x, S, A, { last: true }), postBwd: () => postBwdWGSL(x, S, A),
@@ -381,17 +381,8 @@ async function buildModel(key) {
     stageFrameMd: () => stageFrameWGSL(true), stageFrameOpt: () => stageFrameWGSL(false),
     ewaldStruct: () => ewaldStructWGSL(KE), ewaldForce: () => ewaldForceWGSL(KE),
     ...cellKernels(gc, lc),
-  }, { optional: /^(pairTables|pairForce0|postFwdTables)/ });   // else the other layers' kernels
-  // the radial tables' two kernels first, then those that most systems need
-  const tablesReady = Promise.all([
-    compile(device, tablesWGSL(d), 'tables').then((p) => { pipes.tables = p; }),
-    compile(device, packPolyWGSL(x), 'packPoly').then((p) => { pipes.packPoly = p; }),
-  ]);
-  tablesReady.then(() => {
-    const core = ['pairStarts', 'rowBwd'];
-    core.push(...(options.pairTables ? ['pairTables', 'pairForce0'] : ['pairForce']));
-    needPipes(core).catch(() => {});
-  }, () => {});
+  }, { optional: /^(pairForce0|postFwdTables)/ });   // else the other layers' kernels
+  needPipes(['pairStarts', 'rowBwd', options.pairTables ? 'pairForce0' : 'pairForce']).catch(() => {});   // most systems'
 
   const uploadHalf = (a) => upload(device, asHalf(a, useF16));
   const lay = (li) => 'layers_' + li + '/';
@@ -460,117 +451,27 @@ async function buildModel(key) {
     layers.push({ attn, post: uploadHalf(pf), postT: uploadHalf(pt) });
   }
 
-  // the radial filters' tables, on the GPU from the float64 basis (or here in float64): layer 0's
-  // nodes [NODES 4 F] for its pair tables, and every layer's parabolas before its weights
-  const tab0 = zeros(device, nodes * 4 * F);
-  const { basis, dbasis } = bernstein(rMax, tableIntervals, NB);
-  const filterCache = new Map();
-  const filter = (li, c) => {
-    const fk = (li << 1) | c;
-    if (filterCache.has(fk)) return filterCache.get(fk);
-    const p = lay(li) + 'attention_block/radial_filter' + (c + 1);
-    const c2 = W.get(p + '_layer_2/bias');
-    c2.forEach((v, f) => { c2[f] = Math.fround(v + spherical[li][c].bias[f]); });
-    const entry = { w1: W.get(p + '_layer_1/kernel'), c1: W.get(p + '_layer_1/bias'), w2: W.get(p + '_layer_2/kernel'), c2 };
-    filterCache.set(fk, entry);
-    return entry;
-  };
-  // node s of filter c of layer li in float64: values and d/dr, [F] each
-  const nodeF64 = ({ w1, c1, w2, c2 }, s) => {
-    const h = new Float64Array(HR), dh = new Float64Array(HR), v = new Float64Array(F), dv = new Float64Array(F);
-    for (let o = 0; o < HR; o++) h[o] = c1[o];
-    for (let k = 0; k < NB; k++) {
-      const b = basis[s * NB + k], db = dbasis[s * NB + k];
-      for (let o = 0; o < HR; o++) { h[o] += b * w1[k * HR + o]; dh[o] += db * w1[k * HR + o]; }
-    }
-    for (let o = 0; o < HR; o++) {
-      const sg = 1 / (1 + Math.exp(-h[o]));
-      dh[o] *= sg * (1 + h[o] * (1 - sg));
-      h[o] *= sg;
-    }
-    for (let f = 0; f < F; f++) v[f] = c2[f];
-    for (let o = 0; o < HR; o++)
-      for (let f = 0; f < F; f++) { v[f] += h[o] * w2[o * F + f]; dv[f] += dh[o] * w2[o * F + f]; }
-    return [v, dv];
-  };
-  const tablesF64 = () => {
-    const t0 = performance.now();
-    const h = rMax / tableIntervals;
-    for (let li = 0; li < L; li++) {
-      const tab = new Float32Array(nodes * 4 * F), quad = new Float32Array(tableIntervals * 6 * F);
-      for (let c = 0; c < 2; c++) {
-        const fw = filter(li, c);
-        let prev = null;
-        for (let s = 0; s < nodes; s++) {
-          const next = nodeF64(fw, s);
-          tab.set(next[0], (s * 4 + 2 * c) * F);
-          tab.set(next[1], (s * 4 + 2 * c + 1) * F);
-          if (prev) for (let f = 0; f < F; f++) {
-            const c2 = 0.5 * h * (next[1][f] - prev[1][f]), o = ((s - 1) * 6 + 3 * c) * F + f;
-            quad[o] = prev[0][f];
-            quad[o + F] = next[0][f] - prev[0][f] - c2;
-            quad[o + 2 * F] = 256 * c2;
-          }
-          prev = next;
-        }
+  // The radial filters, silu(basis w1 + c1) w2 + c2, as tables: per interval and filter the parabola in
+  // u = 0 to 1 through its nodes' values with the mean of their second differences (no distance reaches
+  // the first and last interval, where that is only rough), [intervals][filter]
+  // [1, u, 256 u^2][F] ahead of the layer's other weights. (In float32 the nodes' rounding would show in the forces.)
+  const basis = bernstein(rMax, tableIntervals, NB);
+  const filters = layers.map(({ attn }, li) => {
+    const table = new Float32Array(tableIntervals * 6 * F);
+    const values = spherical[li].map(({ bias }, c) => {
+      const [w1, c1, w2, c2] = ['1/kernel', '1/bias', '2/kernel', '2/bias'].map((k) => W.get(lay(li) + 'attention_block/radial_filter' + (c + 1) + '_layer_' + k));
+      const v = product(product(basis, w1, NB).map((h, i) => silu(h + c1[i % HR])), w2, HR).map((h, i) => h + c2[i % F] + bias[i % F]), last = v.length - F;
+      for (let s = 0, a = 0; s < tableIntervals; s++) for (let f = 0; f < F; f++, a++) {
+        const b = a + F, curve = 0.25 * (v[a < F ? a : a - F] - v[a] - v[b] + v[b < last ? b + F : b]), o = (s * 6 + 3 * c) * F + f;
+        table[o] = v[a];
+        table[o + F] = v[b] - v[a] - curve;
+        table[o + 2 * F] = 256 * curve;
       }
-      if (li === 0) device.queue.writeBuffer(tab0, 0, tab);
-      device.queue.writeBuffer(layers[li].attn, 0, asHalf(quad, useF16));
-    }
-    console.log('SO3LR WebGPU: float64 tables in ' + (performance.now() - t0).toFixed(0) + ' ms');
-  };
-  const tablesGPU = async () => {
-    await tablesReady;
-    const B = new Float32Array(4 * nodes * NB);          // (hi, lo) pairs: basis, then d/dr
-    [basis, dbasis].forEach((a, h) => a.forEach((v, i) => {
-      const hi = Math.fround(v);
-      B[2 * (h * nodes * NB + i)] = hi;
-      B[2 * (h * nodes * NB + i) + 1] = Math.fround(v - hi);
-    }));
-    const bBuf = upload(device, B);
-    const hTabs = layers.map((_, li) => (li === 0 ? tab0 : zeros(device, nodes * 4 * F)));
-    const ddBuf = zeros(device, nodes * 4 * F * 2);
-    const us = [0, 1].map((c) => upload(device, new Uint32Array([c, 0, 0, 0]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST));
-    const temp = [bBuf, ddBuf, ...us, ...hTabs.slice(1)];
-    const steps = [];
-    for (let li = 0; li < L; li++) {
-      for (let c = 0; c < 2; c++) {
-        const { w1, c1, w2, c2 } = filter(li, c), weights = new Float32Array(NB * HR + HR + HR * F + F);
-        [w1, c1, w2, c2].reduce((at, a) => (weights.set(a, at), at + a.length), 0);   // (spreads would take 0.1 s)
-        const rw = upload(device, weights);
-        temp.push(rw);
-        steps.push(step(device, pipes.tables, [us[c], bBuf, rw, hTabs[li], ddBuf], [nodes]));
-      }
-      steps.push(step(device, pipes.packPoly, [us[0], ddBuf, layers[li].attn], [nodes - 1]));
-    }
-    submitSteps(device, steps);
-    // a few nodes back, against float64: the double-float arithmetic needs each rounding kept as
-    // written, which a shader compiler may not do (then the tables are worse than float32 ones)
-    const sample = Array.from({ length: 16 }, (_, k) => Math.round((k * (nodes - 1)) / 15)), row = 4 * F;
-    const got = new Float32Array(await readParts(device, hTabs.flatMap((b) => sample.map((s) => [b, 4 * row * s, 4 * row]))));
-    temp.forEach((b) => b.destroy());
-    let beyond = 0, total = 0, worst = 0;
-    for (let li = 0; li < L; li++)
-      for (let c = 0; c < 2; c++) {
-        const fw = filter(li, c);
-        sample.forEach((s, k) => {
-          nodeF64(fw, s).forEach((want, w) => {
-            for (let f = 0; f < F; f++) {
-              const g = got[(li * sample.length + k) * row + (2 * c + w) * F + f], v = Math.fround(want[f]);
-              const ulps = Math.abs(g - v) / Math.max(Math.abs(v) * 2 ** -23, 1e-30);
-              total++;
-              if (ulps > 1.01) beyond++;
-              worst = Math.max(worst, ulps);
-            }
-          });
-        });
-      }
-    return beyond <= 0.002 * total && worst <= 8;
-  };
-  if (options.tables === 'f64' || !(await tablesGPU())) {
-    if (options.tables !== 'f64') console.warn('SO3LR WebGPU: the GPU tables differ from float64; making them here.');
-    tablesF64();
-  }
+      return v;
+    });
+    device.queue.writeBuffer(attn, 0, asHalf(table, useF16));
+    return values;
+  });
 
   // the heads: their hidden layers side by side, the final kernels after them
   const HP = d.HP;
@@ -609,7 +510,7 @@ async function buildModel(key) {
   }
   return {
     pairTable: upload(device, pt),
-    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, Wproj0: projections(0), tab0, useF16, gc, free: { ...free, pipes, needPipes },
+    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, Wproj0: projections(0), filters0: filters[0], useF16, gc, free: { ...free, pipes, needPipes },
     pbcCache: new Map(),
     heads: { hw: uploadHalf(hw), ht: uploadHalf(ht), bias: hbias },
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
@@ -681,6 +582,28 @@ function layer0Projections(model, x0, NT) {
   return { xe, out };
 }
 
+// layer 0's scores by elements, sums over a head's features of q k times the radial filters: [zi zj]
+// [interval][head][s1, s2] the cubics (1, u, u^2, u^3) in u = 0 to 1 through the four nodes around
+function pairTables({ F, NH, G, filters0 }, [q1, k1, , q2, k2], NT) {
+  const sets = filters0[0].length / F - 1, out = new Float32Array(NT * NT * sets * NH * 8);
+  const qk = new Float64Array(F), v = new Float64Array(sets + 1);
+  for (let zi = 0; zi < NT; zi++) for (let zj = 0; zj < NT; zj++) for (let c = 0; c < 2; c++) {
+    for (let f = 0; f < F; f++) qk[f] = c ? q2[zi * F + f] * k2[zj * F + f] : q1[zi * F + f] * k1[zj * F + f];
+    for (let h = 0; h < NH; h++) {
+      for (let s = 0; s <= sets; s++) {
+        let sum = 0;
+        for (let f = h * G; f < (h + 1) * G; f++) sum += qk[f] * filters0[c][s * F + f];
+        v[s] = sum;
+      }
+      for (let s = 0, o = 8 * ((zi * NT + zj) * sets * NH + h) + 4 * c; s < sets; s++, o += 8 * NH) {
+        const p = v[Math.max(s - 1, 0)], a = v[s], b = v[s + 1], n = v[Math.min(s + 2, sets)];
+        out[o] = a; out[o + 1] = b - p / 3 - a / 2 - n / 6; out[o + 2] = (p + b) / 2 - a; out[o + 3] = (n - p) / 6 + (a - b) / 2;
+      }
+    }
+  }
+  return out;
+}
+
 // a periodic system's cell: its vectors, their reciprocals, the volume, how near the closest faces are
 // and the nearest image of a displacement
 function parsePeriodicCell(rows, minHalfRequired) {
@@ -695,13 +618,12 @@ function parsePeriodicCell(rows, minHalfRequired) {
   return { cell, inv, vol, spans, minHalfSpan, mic, kind: cell.flat().every((v, k) => k % 4 === 0 || v === 0) ? 'box' : 'cell' };
 }
 
-// webgpu-kernels.mjs PbcState: the vectors (each hi, lo) and their reciprocals as they are now and as the
-// run starts, the scale between the two, the barostat's constants and limits
+// webgpu-kernels.mjs PbcState
 function packPbcState({ cell, inv, vol }, scaleMin, barostat = null) {
   const f = new Float32Array(84);
   for (const at of [0, 40]) cell.forEach((v, k) => {
-    f.set(v, at + 8 * k);
-    f.set(v.map((x) => x - Math.fround(x)), at + 8 * k + 4);
+    f.set(v, at + 4 * k);
+    f.set(v.map((x) => x - Math.fround(x)), at + 12 + 4 * k);
     f.set(inv[k], at + 24 + 4 * k);
   });
   f.set([1.0, 0.0, vol, 1.0], 36);
@@ -786,7 +708,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const needModel = [
     ...(L > 2 || !wantPairs ? ['postFwd' + tile] : []), ...(wantPairs ? ['postFwdTables' + tile] : []), 'postFwdEnd' + tile, 'postBwd' + tile, ...(useLrSym ? ['lrPrep', 'lrFinish', 'postBwdEnd' + tile] : ['postBwdLr' + tile]),
     'pairStarts', ...(rowsApart ? ['rowBwd'] : []), ...pairKernels(wantPairs ? 1 : 0),
-    ...(wantPairs ? ['pairTables', 'pairForce0'] : ['pairForce']),
+    wantPairs ? 'pairForce0' : 'pairForce',
     ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
     ...(ewaldNk > 0 ? ['ewaldStruct', 'ewaldForce'] : []),
   ];
@@ -800,8 +722,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     order.forEach((from, i) => a.set(table.subarray(elem[from] * width, (elem[from] + 1) * width), i * width));
     return a;
   };
-  // layer 0 by element pairs (pairTablesWGSL): the per-element projections XE [NT 5F], per atom its row
-  // of element pairs and its element (EL), and the pairs' tables (PT0, made here once)
+  // layer 0 by element pairs: the per-element projections XE [NT 5F], per atom its row of element pairs
+  // and its element (EL), and the pairs' tables (PT0)
   const XE = new Float32Array(NT * 5 * F);
   for (let t = 0; t < NT; t++) for (let c = 0; c < 5; c++) XE.set(p0[c].subarray(t * F, t * F + F), (t * 5 + c) * F);
   const sv = saveOffsets(d);
@@ -838,19 +760,20 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     PT0: null,
     ...(pbc ? { PBCS: keep(upload(device, packPbcState(pbc, minCellScale))), VIR: keep(zeros(device, n)) } : {}),
     ...(ewaldNk > 0 ? {
-      EU: constants([n, ewaldNk, 0, 0], [field.eta, charge, 0, 0]), KVEC: keep(upload(device, kvecs)), KSF: keep(zeros(device, 4 * ewaldNk)),
+      EU: constants([n, ewaldNk, 0, 0], [field.eta, charge]), KVEC: keep(upload(device, kvecs)), KSF: keep(zeros(device, 4 * ewaldNk)),
     } : {}),
   };
+  let pairs;
   try {
     await pipesReady;
+    pairs = wantPairs && Boolean(pipes['postFwdTables' + tile] && pipes.pairForce0);
+    if (wantPairs && !pairs) await model.needPipes([...pairKernels(0), 'postFwd' + tile, 'pairForce']);
+    buf.PT0 = keep(upload(device, pairs ? pairTables(model, p0, NT) : [0]));
   } catch (err) {
     for (const b of B) b.destroy();
     B.length = 0;
     throw err;
   }
-  const pairs = wantPairs && Boolean(pipes.pairTables && pipes['postFwdTables' + tile] && pipes.pairForce0);
-  if (wantPairs && !pairs) await model.needPipes([...pairKernels(0), 'postFwd' + tile, 'pairForce']);
-  buf.PT0 = keep(zeros(device, pairs ? NT * NT * (d.nodes - 1) * NH * 8 : 4));
   // per layer: what its attention takes (X: [N 5F] | [N M]), its block's output and what the backward needs
   // of it (SAVE: [N F] | [N sv]; layer 0's, by element pairs, ends with the elements' values [NT F] and
   // [N NT 2NH] of the backward, the last one's with the heads' hidden inputs [N HP]) and its inputs'
@@ -867,7 +790,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   };
   embed();
   if (pairs) {
-    submitSteps(device, [run('pairTables', [null, model.tab0, buf.XE, buf.PT0], [d.nodes - 1, NT * NT])]);
     for (let t = 0; t < NT; t++) write(per[0].SAVE, XE.subarray((t * 5 + 2) * F, (t * 5 + 3) * F), 4 * (n * (F + sv.total) + t * F));
   }
   // FE [n 4] | ST [8] (| VIR [n] under PBC): one read per evaluation
@@ -939,7 +861,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       : run('pairForce', [null, PL, GP, null, SG, FP], pairwise(64)));
     const ewald = ewaldNk > 0 ? [
       run('ewaldStruct', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF], grid(4, ewaldNk)),
-      run('ewaldForce', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.KSF, buf.PBCS, buf.LRO, buf.VIR], grid(4)),
+      run('ewaldForce', [buf.EU, buf.POS, buf.QA, buf.KVEC, buf.PBCS, buf.KSF, buf.LRO, buf.VIR], grid(4)),
     ] : [];
     const l = useLrSym ? [
       run('lrPrep', [buf.LU, buf.HO, buf.PA, buf.QA], one),
@@ -1129,7 +1051,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       checkCancel();
       const { after, move, each = true } = start(mine);
       const frameBytes = (velocities ? 64 : 48) * n + 32;
-      const frameU = mine(upload(device, new Uint32Array([n, frameBytes >> 4, 0, 0]), UNIFORM)), frameMeta = mine(zeros(device, 4));
+      const frameU = mine(upload(device, new Uint32Array([n, frameBytes >> 4]), UNIFORM)), frameMeta = mine(zeros(device, 4));
       let gpuStage = null, keepFrame = null;
       const unpack = (data, o) => {
         const part = (k) => new Float32Array(data, o + 16 * n * k, 4 * n), st = new Float32Array(data, o + frameBytes - 32, 8);
@@ -1270,10 +1192,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     velocities: false, first: 1, to: settings.steps, moveFirst: true, target: onProgress ? 24 : 40, maxPer: n < 64 ? 16 : 32, guess: 5, kernels: ['lbfgsCheck', 'lbfgsStep'], onFrame, onProgress,
     start(mine) {
       write(buf.FE, Float32Array.from({ length: 4 * n }, (_, k) => ((k & 3) < 3 ? settings.forces[3 * at(k >> 2) + (k & 3)] : 0)));
-      const U = mine(upload(device, uniform([n, 20, 0, 0], [settings.fmax * settings.fmax, 0.15, 1 / 70, 0]), UNIFORM));
+      const U = mine(upload(device, uniform([n, 0], [settings.fmax * settings.fmax, 0]), UNIFORM)), state = [U, buf.FE, buf.ST];
       return {
-        after: run('lbfgsCheck', [U, buf.FE, buf.ST], one),
-        move: run('lbfgsStep', [U, buf.POS, buf.XL, buf.FE, buf.ST, buf.POS_REF, mine(zeros(device, 40 * n * 4)), mine(zeros(device, 800)), mine(zeros(device, 4))], one),
+        after: run('lbfgsCheck', state, one),
+        move: run('lbfgsStep', [...state, buf.POS, buf.XL, buf.POS_REF, mine(zeros(device, 40 * n * 4)), mine(zeros(device, 800)), mine(zeros(device, 4))], one),
       };
     },
   });
