@@ -162,7 +162,7 @@ export async function simulate(structure, config, onFrame, control) {
     state,
     firstEngine,
     velocity = null,
-    kept = null;   // the last recorded frame's forces and velocities
+    kept = null;   // the last recorded frame's forces, velocities and time
   let stepStart = null,
     basePausedMs = 0,
     lastProgress = 0,
@@ -182,7 +182,7 @@ export async function simulate(structure, config, onFrame, control) {
     result.frames.push(frame);
     result.frame_steps.push(step);
     result.energies.push(state.energy);
-    kept = { forces: state.forces, velocity: velocity?.slice() };
+    kept = { forces: state.forces, velocity: velocity?.slice(), elapsed_s: activeElapsedS() };
     if (isNpt && frameCell) result.cells.push(frameCell);
     if (Number.isFinite(pressureBar)) (result.pressures_bar ??= []).push(Math.round(pressureBar * 10) / 10);
     if (ke !== undefined) {
@@ -230,6 +230,11 @@ export async function simulate(structure, config, onFrame, control) {
       checkCancelled();
     }
   };
+  // a run stopped between two saved frames keeps the step it has reached
+  const pauseOrStop = (ke) => checkpoint(step).catch((error) => {
+    if (result.frame_steps.at(-1) !== step) record(ke);
+    throw error;
+  });
   if (config.task === 'md') {
     velocity = new Float64Array(x.length);
     const dt = config.timestep * fsInAseUnits,
@@ -338,11 +343,11 @@ export async function simulate(structure, config, onFrame, control) {
       }
       state = await evaluate(x);
       // (before the second half kick, where BAOAB samples it at the temperature)
-      const ke = step % stride === 0 || step === config.steps ? kinetic() : null;
+      const ke = kinetic();
       kick();
-      if (ke !== null) record(ke);
+      if (step % stride === 0 || step === config.steps) record(ke);
       else reportProgress(step, x);
-      if (step < config.steps) await checkpoint(step);
+      if (step < config.steps) await pauseOrStop(ke);
     }
   } else {
     result.optimizer = 'LBFGS';
@@ -378,11 +383,10 @@ export async function simulate(structure, config, onFrame, control) {
       while (step < config.steps && maxNorm(state.forces) > config.fmax) {
         advance(x, state.forces);
         state = await evaluate(x);
-        checkCancelled();
         step++;
         if (step % stride === 0) record();
         else reportProgress(step, x);
-        if (step < config.steps && maxNorm(state.forces) > config.fmax) await checkpoint(step);
+        if (step < config.steps && maxNorm(state.forces) > config.fmax) await pauseOrStop();
       }
     }
     if (result.frame_steps.at(-1) !== step) record();
@@ -400,7 +404,7 @@ export async function simulate(structure, config, onFrame, control) {
     result.force_backend += ', then ' + backends[state.engine];
     if (result.md) result.md.force_backend = result.force_backend;
   }
-  const steps = result.frame_steps.at(-1), elapsed_s = activeElapsedS();
+  const steps = result.frame_steps.at(-1), { elapsed_s } = kept;
   result.timing = { elapsed_s, steps, atoms: z.length, s_per_atom_step: steps > 0 ? elapsed_s / (z.length * steps) : null };
   result.coordinates = result.frames.at(-1);
   if (kept.velocity) result.velocities = triples(kept.velocity);
@@ -414,6 +418,6 @@ export async function simulate(structure, config, onFrame, control) {
         times_fs: result.times_fs,
         cells: result.cells,
         temperature_K: config.temperature,
-      });
+      }).catch((error) => (console.warn('SO3LR: no analysis (' + error.message + ').'), {}));   // (the frames stay)
   return result;
 }

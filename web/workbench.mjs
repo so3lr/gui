@@ -384,13 +384,14 @@ async function continueRun() {
   }catch(e){openResult(previous);showError(e);}
   finally{lock(false);}
 }
-// The earlier frames on the new run's frame grid, then the new frames (its first is the earlier last);
+// The earlier frames at the new run's frame interval, then the new frames (its first is the earlier last);
 // past the frames one run of all the steps keeps (101 to 2,000 steps, 1,001 beyond, within the frame
 // budget), every other frame goes.
 async function joinRuns(a,b,structure) {
   const step0=a.frame_steps.at(-1), t0=a.times_fs.at(-1), last=a.frames.length-1;
   let grid=b.md.frame_stride;
-  const keep=a.frame_steps.map((s,i)=>i===0||i===last||s%grid===0);
+  let at=-Infinity;   // (a stopped run's last frame is off its grid)
+  const keep=a.frame_steps.map((s,i)=>{const k=i===last||s-at>=grid;if(k)at=s;return k;});
   const series=['frames','frame_steps','energies','times_fs','temperatures','kinetic_energies'];
   if(a.cells?.length===a.frames.length && b.cells?.length===b.frames.length)series.push('cells');
   else delete b.cells;
@@ -410,7 +411,7 @@ async function joinRuns(a,b,structure) {
   const elapsed_s=(a.timing?.elapsed_s??0)+(b.timing?.elapsed_s??0), steps=(a.timing?.steps??0)+(b.timing?.steps??0);
   const atoms=structure.elements.length;
   if(elapsed_s>0)r.timing={elapsed_s,steps,atoms,s_per_atom_step:steps>0?elapsed_s/(atoms*steps):null};
-  r.analysis=await (await loadBrowserAnalysis()).analyzeFrames(structure,r.frames,{times_fs:r.times_fs,cells:r.cells,temperature_K:r.md?.temperature});
+  r.analysis=await loadBrowserAnalysis().then(m=>m.analyzeFrames(structure,r.frames,{times_fs:r.times_fs,cells:r.cells,temperature_K:r.md?.temperature})).catch(()=>({}));
   return r;
 }
 function runParts(structure) {
@@ -944,18 +945,23 @@ function runInBrowser(structure,config,start) {
       ended=true;
       fn(val);
     };
+    const discard=()=>{hardStop();finish(resolve,null);};
+    // The worker answers between steps, and at the end when the frames are analyzed. If that takes long, a
+    // second press gives the frames up
+    const offerDiscard=()=>{
+      clearTimeout(cancelTimer);
+      cancelTimer=setTimeout(()=>{
+        if(lastStatus?.step>0){cancel.disabled=false;cancel.textContent='Discard run';}else discard();
+      },2500);
+    };
     cancelBrowserRun=()=>{
       if(ended)return;
-      const discard=()=>{hardStop();finish(resolve,null);};
       if(cancelling){discard();return;}
       cancelling=true;
       cancel.disabled=true;pause.disabled=true;cancel.textContent='Stopping…';
       renderStatus();
       worker.postMessage({control:'cancel',runId});
-      // The worker answers between steps. If one takes long, a second press gives its frames up
-      cancelTimer=setTimeout(()=>{
-        if(lastStatus?.step>0){cancel.disabled=false;cancel.textContent='Discard run';}else discard();
-      },2500);
+      offerDiscard();
     };
     toggleBrowserPause=()=>{
       if(ended||cancelling)return;
@@ -974,7 +980,10 @@ function runInBrowser(structure,config,start) {
         if(data.error){finish(reject,Error(data.error));return;}
         if(data.result){finish(resolve,data.result);return;}
         // its frames follow, once analyzed
-        if(data.ended){cancelling=true;clearTimeout(cancelTimer);cancel.disabled=pause.disabled=true;byId('engine-note').textContent='Analyzing…';return;}
+        if(data.ended){
+          cancelling=true;cancel.disabled=pause.disabled=true;byId('engine-note').textContent='Analyzing…';
+          lastStatus={step:data.step};offerDiscard();return;
+        }
         if(cancelling)return;
         if(data.positions){
           latest=data.positions;
@@ -1191,13 +1200,14 @@ byId('input-file').onchange=e=>handleFile(e.target.files[0]);
 byId('read-paste').onclick=async()=>{try{await loadText(byId('coordinates').value,'Imported molecule');}catch(e){byId('file-error').textContent=e.message;}};
 const zone=byId('filezone');zone.ondragover=e=>{e.preventDefault();zone.classList.add('dragging');};zone.ondragleave=()=>zone.classList.remove('dragging');zone.ondrop=e=>{e.preventDefault();zone.classList.remove('dragging');handleFile(e.dataTransfer.files[0]);};
 // a file dropped elsewhere on the page opens too, instead of replacing the page
-addEventListener('dragover',e=>{if(!e.target.closest?.('input,textarea'))e.preventDefault();});
+const leaveDrop=e=>e.target.closest?.(e.dataTransfer?.types.includes('Files')?'input[type=file]':'input,textarea');
+addEventListener('dragover',e=>{if(!leaveDrop(e))e.preventDefault();});
 addEventListener('drop',e=>{
-  if(e.defaultPrevented||e.target.closest?.('input,textarea'))return;
+  if(e.defaultPrevented||leaveDrop(e))return;
   e.preventDefault();
   const file=e.dataTransfer?.files[0];
   if(!file)return;
-  if(working){flash('Stop the run to open a file.');return;}
+  if(working){flash(cancelBrowserRun||activeJob?'Stop the run to open a file.':'Wait until the structure has loaded.');return;}
   const dialog=document.querySelector('dialog[open]');
   if(dialog?.id!=='importer'||byId('xyz-pane').hidden){dialog?.close();openStructureInput(false);}
   handleFile(file);

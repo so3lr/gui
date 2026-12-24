@@ -1226,6 +1226,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           next = fault.step;
         }
       }
+      // stopped between two frames kept: the step last read back is one more
+      if (cancelled() && shown.step > (last?.step ?? settings.from ?? 0)) onFrame(shown);
       checkCancel();
       return last && { ...last, msPerStep: rate, widened };
     } finally {
