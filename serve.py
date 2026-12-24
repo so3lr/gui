@@ -118,8 +118,8 @@ def validate(payload):
             raise ValueError("Use 1–1,000,000 molecular dynamics steps.")
         if not real(temperature) or not 1 <= temperature <= 2000:
             raise ValueError("Choose a target temperature from 1 to 2000 K.")
-        if not real(timestep) or not 0.05 <= timestep <= 2:
-            raise ValueError("Choose a time step from 0.05 to 2 fs.")
+        if not real(timestep) or not 0.05 <= timestep <= 1.5:
+            raise ValueError("Choose a time step from 0.05 to 1.5 fs.")
         if type(seed) is not int or not 0 <= seed < 2**32:
             raise ValueError("Use an integer random seed from 0 to 4294967295.")
         md = dict(temperature=temperature, timestep=timestep, seed=seed)

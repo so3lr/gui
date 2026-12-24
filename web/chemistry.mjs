@@ -128,7 +128,7 @@ print(f"Optimization converged: {converged} (steps: {optimizer.nsteps})")
   if (task === 'md') {
     const steps = parameter(params.steps, 1000, 1, 1000000, 'MD steps', true);
     const temperature = parameter(params.temperature, 300, 1, 2000, 'temperature (K)');
-    const timestep = parameter(params.timestep, 1.0, 0.05, 2, 'time step (fs)');
+    const timestep = parameter(params.timestep, 1.0, 0.05, 1.5, 'time step (fs)');
     if (params.seed == null) imports = 'from random import randint';
     const seed = params.seed == null ? 'randint(0, 100)' : parameter(params.seed, 0, 0, 2**32 - 1, 'seed', true);
     if (!nativeSource.includes('def run_dynamics(')) throw new Error('The JAX dynamics source could not be loaded.');
