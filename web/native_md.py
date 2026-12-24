@@ -130,9 +130,9 @@ def run_dynamics(numbers, positions, *, model, charge, precision, temperature, t
     r = jnp.asarray(positions, dtype=jnp.float32 if precision == "float32" else jnp.float64)
     kT = jnp.asarray(units.kB * temperature, r.dtype)
     dt = jnp.asarray(timestep * units.fs, r.dtype)
-    # expm1 preserves accuracy at small timesteps
-    decay = jnp.asarray(math.exp(-friction(timestep) * timestep), r.dtype)
-    noise_factor = jnp.asarray(math.sqrt(-math.expm1(-2 * friction(timestep) * timestep)), r.dtype)
+    damping = friction(timestep) * timestep
+    decay = jnp.asarray(math.exp(-damping), r.dtype)
+    noise_factor = jnp.asarray(math.sqrt(-math.expm1(-2 * damping)), r.dtype)  # accurate at small timesteps
     neighbors, long_neighbors, initialize, advance = _dynamics_kernel(numbers, model, charge, precision, r.device)
     small, large = neighbors.allocate(r), long_neighbors.allocate(r)
     state, initial = initialize(r, jax.random.PRNGKey(seed), kT, small, large)

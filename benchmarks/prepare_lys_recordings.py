@@ -7,13 +7,15 @@ ala15lys_ss.npz (MDTraj DSSP per frame and residue); START_DIR the relaxed start
 web/ala15-lys-last.recording.gz (Ac-(Ala)15-LysH+, whose helix holds) and
 web/ala15-lys-first.recording.gz (Ac-LysH+-(Ala)15, which unfolds), packed as recording_pack.py
 describes, and the entries `ala15_lys_last` and `ala15_lys_first` in web/molecules.json. Each
-peptide's helix axis points along y with the acetyl cap up and its Lys side chain toward +z; the
+recorded helix's axis points along y with the acetyl cap up and its Lys side chain toward +z; the
 helix that holds is fitted onto its start in every frame, the one that unfolds onto the frame
 before (heavy atoms, unweighted), so playback shows its motion without jumps from a poorly
-defined fit. A new run of Ac-LysH+-(Ala)15 starts from the same helix with the lysine side chain turned
-until its ammonium is hydrogen-bonded to two backbone oxygens, relaxed. In the start of the recorded run
-it touches none, and Tauri M then often lets NH3 leave within 10 ps (a second minimum at a C-N distance
-of 1.93 Å, behind about 0.2 eV). benchmarks/prepare_polyala_trio.py puts both beside Ala15 for the opening recording.
+defined fit. A new run of Ac-LysH+-(Ala)15 starts from ac_lys_ala15_bonded_relaxed.xyz in START_DIR: the
+same helix with the lysine side chain turned until its ammonium is hydrogen-bonded to two backbone
+oxygens, then relaxed, which turns the carbonyl of residue 4 out of the helix (no script here builds it). In the start
+of the recorded run the ammonium touches no oxygen, and Tauri M then sometimes lets NH3 leave within
+10 ps (2 of 8 runs; a second minimum at a C-N distance of 1.93 Å, behind about 0.2 eV).
+benchmarks/prepare_polyala_trio.py puts both beside Ala15 for the opening recording.
 """
 import json
 from pathlib import Path

@@ -13,7 +13,8 @@ const kB = 8.617330337217213e-5;
 // recorded atom positions per run at most (frames × atoms): large structures keep fewer frames
 const frameBudget = 1000000;
 // Langevin friction (per fs), as native_md.py's: 1 per ps holds the temperature, while ten times more
-// slows a peptide's folding and unfolding. Steps over 1 fs need it: with less, bonds to H heat up near 2 fs.
+// slows a peptide's folding and unfolding. Steps over 1 fs keep the stronger 0.01: with 0.001, bonds to H
+// heat up near 2 fs.
 const frictionAt = (timestep) => (timestep > 1 ? 0.01 : 0.001);
 function triples(v) {
   const n = v.length / 3,
