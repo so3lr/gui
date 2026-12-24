@@ -55,9 +55,9 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 |---|---|---|---|
 | Float32: largest force error (meV/Å) | 0.32 | 0.25 | 0.41 |
 | Float32: largest energy error (meV) | 0.04 | 0.09 | 0.04 |
-| Half precision: rms force error (meV/Å) | 2.0 | 1.7 | 1.2 |
-| Half precision: largest force error (meV/Å) | 15 | 14 | 10 |
-| Half precision: mean energy error (meV/atom) | 0.30 | 0.16 | 0.19 |
+| Half precision: rms force error (meV/Å) | 2.2 | 1.7 | 1.2 |
+| Half precision: largest force error (meV/Å) | 12 | 18 | 11 |
+| Half precision: mean energy error (meV/atom) | 0.20 | 0.13 | 0.10 |
 
 Without friction or noise at 0.5 fs, Ala15 (162 atoms, M, half precision) drifts by less than 0.02 meV per atom and ps. At 300 K and 1 fs it averages 299 K over 25 ps with a spread of 19.8 K (19.3 K expected).
 

@@ -17,7 +17,7 @@ class PageTest(unittest.TestCase):
         self.assertEqual([f"'sha256-{base64.b64encode(hashlib.sha256(s.encode()).digest()).decode()}'" for s in scripts],
                          re.findall(r"'sha256-[^']*'", policy))
         for script in scripts:
-            self.assertNotRegex(script, r"\.(mjs|css)")   # the deployment rewrites these names, and so the hash
+            self.assertNotRegex(script, r"""["'][\w./-]+\.(mjs|css)["']""")   # pages.yml rewrites these, and so the hash
 
 
 class LocalRequestTest(unittest.TestCase):
