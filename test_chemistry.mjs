@@ -20,6 +20,15 @@ test('the browser, the local service and the scripts share one friction', () => 
   assert.match(makePython(molecule, 'so3lr-tauri-m', 'md', {}, dynamics), /friction_per_fs=friction\(timestep_fs\)/);
 });
 
+test('the page, the scripts and the local service take steps up to 1.5 fs', () => {
+  const script = timestep => makePython(molecule, 'so3lr-tauri-m', 'md', {timestep}, dynamics);
+  assert.match(script(1.5), /timestep_fs, steps, seed = 300, 1\.5,/);
+  assert.throws(() => script(1.6), /0\.05 to 1\.5 for time step/);
+  const read = name => readFileSync(new URL(name, import.meta.url), 'utf8');
+  assert.match(read('./web/index.html'), /id="md-dt"[^>]* max="1\.5"/);
+  assert.match(read('./serve.py'), /0\.05 <= timestep <= 1\.5:/);
+});
+
 test('MD scripts identify saved frames and include CUDA for automatic or GPU selection', () => {
   for (const device of ['auto', 'gpu', 'cpu']) {
     const script = makePython(molecule, 'so3lr-tauri-m', 'md', {device}, dynamics);
