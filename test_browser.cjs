@@ -170,6 +170,7 @@ async function main() {
       .locator('#coordinates')
       .fill('3\nStretched water\nO 0 0 0\nH 1.18 0 0\nH -0.24 0.927 0');
     await page.click('#read-paste');
+    await page.locator('#importer').waitFor({ state: 'hidden' });
     assert.equal(await selectedModel.inputValue(), 'so3lr-tauri-s');
     await page.selectOption('#method', 'relax');
     assert.equal(await page.locator('#action').textContent(), 'Optimize geometry');

@@ -7,10 +7,15 @@ ala15lys_ss.npz (MDTraj DSSP per frame and residue); START_DIR the relaxed start
 web/ala15-lys-last.recording.gz (Ac-(Ala)15-LysH+, whose helix holds) and
 web/ala15-lys-first.recording.gz (Ac-LysH+-(Ala)15, which unfolds), packed as recording_pack.py
 describes, and the entries `ala15_lys_last` and `ala15_lys_first` in web/molecules.json. Each
-peptide's helix axis points along y with the acetyl cap up and its Lys side chain toward +z; the
+recorded helix's axis points along y with the acetyl cap up and its Lys side chain toward +z; the
 helix that holds is fitted onto its start in every frame, the one that unfolds onto the frame
 before (heavy atoms, unweighted), so playback shows its motion without jumps from a poorly
-defined fit. benchmarks/prepare_polyala_trio.py puts both beside Ala15 for the opening recording.
+defined fit. A new run of Ac-LysH+-(Ala)15 starts from ac_lys_ala15_bonded_relaxed.xyz in START_DIR: the
+same helix with the lysine side chain turned until its ammonium is hydrogen-bonded to two backbone
+oxygens, then relaxed, which turns the carbonyl of residue 4 out of the helix (no script here builds it). In the start
+of the recorded run the ammonium touches no oxygen, and Tauri M then sometimes lets NH3 leave within
+10 ps (2 of 8 runs; a second minimum at a C-N distance of 1.93 Å, behind about 0.2 eV).
+benchmarks/prepare_polyala_trio.py puts both beside Ala15 for the opening recording.
 """
 import json
 from pathlib import Path
@@ -27,7 +32,8 @@ RUNS = [
      "start": "ac_ala15_lys_relaxed.xyz", "name": "Ac-(Ala)₁₅-LysH⁺", "plain": "Ac-(Ala)15-LysH+",
      "where": "C-terminus", "fit": "start"},
     {"id": "ala15_lys_first", "file": "ala15-lys-first.recording.gz", "traj": "ac_lys_ala15_2606_T300_r1_1ns.xyz",
-     "start": "ac_lys_ala15_relaxed.xyz", "name": "Ac-LysH⁺-(Ala)₁₅", "plain": "Ac-LysH+-(Ala)15",
+     "start": "ac_lys_ala15_relaxed.xyz", "example": "ac_lys_ala15_bonded_relaxed.xyz",
+     "held": ", its ammonium hydrogen-bonded to two backbone oxygens", "name": "Ac-LysH⁺-(Ala)₁₅", "plain": "Ac-LysH+-(Ala)15",
      "where": "N-terminus", "fit": "previous"},
 ]
 MASS = {"H": 1.008, "C": 12.011, "N": 14.007, "O": 15.999}
@@ -150,14 +156,20 @@ def build(run, md, starts):
     out = ROOT / "web" / run["file"]
     recording_pack.write(out, config)
     assert recording_pack.read(out)["result"]["frames"] == result["frames"]
+    example = placed
+    if "example" in run:
+        el1, x1, _ = read(f"{starts}/{run['example']}", False)
+        assert el1 == el
+        r, pc, qc = kabsch(x1[0][heavy], placed[heavy])
+        example = (x1[0] - pc) @ r.T + qc
     formula = {e: el.count(e) for e in "CHNO"}
     holds = "keeps its helix" if run["fit"] == "start" else "loses its helix"
     molecule = {
         "id": run["id"], "name": run["name"],
         "formula": "".join(f"{e}{c}" for e, c in formula.items()),
-        "charge": 1, "elements": el, "coordinates": r3(placed),
+        "charge": 1, "elements": el, "coordinates": r3(example),
         "source": "Capped Ala15 helix with a protonated lysine at the " + run["where"] + ", " + run["plain"]
-                  + ", relaxed with SO3LR Tauri M; charge +1.",
+                  + run.get("held", "") + ", relaxed with SO3LR Tauri M; charge +1.",
         "description": "Lysine at the " + run["where"] + ", " + run["name"] + ". A 500 ps gas-phase run at 300 K with Tauri M: the "
                        "peptide " + holds + ".",
         "conformer_count": 1, "category": "SO3LR Tauri",

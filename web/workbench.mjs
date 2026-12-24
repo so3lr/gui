@@ -657,7 +657,7 @@ async function saveScript() {
   try{
     let kernel='';
     if(structure.cell || config.task==='md'){
-      const response=await fetch(structure.cell?'periodic_job.py':'native_md.py');
+      const response=await fetch(structure.cell?'periodic_job.py':'native_md.py',{cache:'no-cache'});
       if(!response.ok)throw Error('Could not load the calculation source.');
       kernel=await response.text();
     }

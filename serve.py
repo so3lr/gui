@@ -33,7 +33,7 @@ from ase.optimize import LBFGS
 with jax.default_device(jax.local_devices(backend="cpu")[0]):
     from so3lr import So3lrCalculator
 
-from web.native_md import run_dynamics
+from web.native_md import friction, run_dynamics
 from web.periodic_job import run_periodic, validate_periodic_geometry
 from compute_runtime import choose_device, device_name, device_status, precision_context
 from peptide_analysis import analyze_trajectory
@@ -204,7 +204,7 @@ def dynamics_result(elements, coords, charge, model, precision, steps, md, progr
                 times_fs=[step * md["timestep"] for step in frame_steps],
                 partial_charges=[frame["partial_charges"].tolist() for frame in rows],
                 dipoles_debye=None if charge else [frame["dipole_debye"].tolist() for frame in rows],
-                md={**md, "steps": final["step"], "requested_steps": steps, "friction_per_fs": 0.01,
+                md={**md, "steps": final["step"], "requested_steps": steps, "friction_per_fs": friction(md["timestep"]),
                     "engine": "jax", "integrator": "JAX BAOAB Langevin", "center_of_mass_fixed": True,
                     "force_backend": final["force_backend"]},
                 units=dict(coordinates="Å", energy="eV", forces="eV/Å", charge="e", dipole="D",

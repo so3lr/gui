@@ -13,6 +13,13 @@ test('single-structure import rejects explicit coordinate-unit metadata', () => 
   }
 });
 
+test('the browser, the local service and the scripts share one friction', () => {
+  const browser = readFileSync(new URL('./web/browser-simulation.mjs', import.meta.url), 'utf8');
+  const [, step, large, small] = browser.match(/timestep > (\S+) \? (\S+) : ([\d.]+)/);
+  assert.ok(dynamics.includes(`return ${large} if timestep > ${step} else ${small}`));
+  assert.match(makePython(molecule, 'so3lr-tauri-m', 'md', {}, dynamics), /friction_per_fs=friction\(timestep_fs\)/);
+});
+
 test('MD scripts identify saved frames and include CUDA for automatic or GPU selection', () => {
   for (const device of ['auto', 'gpu', 'cpu']) {
     const script = makePython(molecule, 'so3lr-tauri-m', 'md', {device}, dynamics);
