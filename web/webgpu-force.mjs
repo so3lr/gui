@@ -121,7 +121,7 @@ function phiTable(rc, sigma, n, end, smearing = 0) {
 
 // The long range with cutoff rcLr: its constants, and the electrostatics' pair function and the
 // dispersion's switch (from 1 at dstart to 0 at dcut) as cubics. eta: the Ewald smearing.
-function farField(device, W, rcLr, { dstart, dcut = rcLr, eta = 0, pbc = false }) {
+function farField(device, W, rcLr, { dstart, dcut = rcLr, eta = 0, pbc = false, images = null }) {
   const sigma = W.num('electrostatic_energy_scale'), gsc = W.num('dispersion_energy_scale'), count = GPU_PHI_INTERVALS;
   const { phi, dphi, spacing } = phiTable(rcLr, sigma || 1, count, rcLr, eta), table = new Float32Array(8 * count);
   const cubic = (f0, f1, d0, d1) => [f0, spacing * d0, 3 * (f1 - f0) - spacing * (2 * d0 + d1), 2 * (f0 - f1) + spacing * (d0 + d1)];
@@ -133,7 +133,7 @@ function farField(device, W, rcLr, { dstart, dcut = rcLr, eta = 0, pbc = false }
   return {
     rcLr, eta, elec: sigma !== 0, table: upload(device, table),
     constants: { ke: KE, hartree: HARTREE, bohr: BOHR, rcLr, phs: spacing, intervals: count, dcut: gsc ? dcut : 0,
-      fs: W.num('fine_structure') ** (-4 / 21), gsc, gamma: GAMMA_FIT, pbc },
+      fs: W.num('fine_structure') ** (-4 / 21), gsc, gamma: GAMMA_FIT, pbc, images },
   };
 }
 
@@ -402,6 +402,17 @@ async function buildModel(key) {
     for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) T[c * rows + r] = A[r * cols + c];
     return T;
   };
+  // A [n][F] times 1 + the exchange block's we [FE][FE], to its outputs (x', u)
+  const exchanged = (A, we) => {
+    const n = A.length / F, out = new Float64Array(n * FE);
+    for (let r = 0; r < n; r++) for (let k = 0; k < F; k++) {
+      const v = A[r * F + k];
+      out[r * FE + k] += v;
+      for (let f = 0; f < FE; f++) out[r * FE + f] += v * we[k * FE + f];
+    }
+    return out;
+  };
+  let exchange;   // the last layer's
   const projections = (li) => ['Wq1', 'Wk1', 'Wv1', 'Wq2', 'Wk2'].map((n) => W.get(lay(li) + 'attention_block/' + n));
   const layers = [];
   for (let li = 0; li < L; li++) {
@@ -417,17 +428,25 @@ async function buildModel(key) {
     device.queue.writeBuffer(attn, o.wa * (useF16 ? 2 : 4), asHalf(aw, useF16));
     const pf = new Float32Array(po.total + 5 * F * G), pt = new Float32Array(po.total + 5 * F * G);
     const getOr0 = (n, size) => (W.has(n) ? W.get(n) : new Float64Array(size));
-    const w1 = evened(W.get(lay(li) + 'res_mlp_1_layer_1/kernel'), F), w2 = evened(W.get(lay(li) + 'res_mlp_1_layer_2/kernel'), F);
-    const we = evened(W.get(lay(li) + 'exchange_block/mlp_layer_2/kernel'), FE);
+    // the block's second matrix and the exchange block's in one step; the last layer's exchange with the heads
+    const last = li === L - 1, mat = (n) => W.get(lay(li) + n + '/kernel'), raw2 = mat('res_mlp_1_layer_2'), rawE = mat('exchange_block/mlp_layer_2');
+    const b2 = getOr0(lay(li) + 'res_mlp_1_layer_2/bias', F), be = getOr0(lay(li) + 'exchange_block/mlp_layer_2/bias', FE);
+    const wide = last ? F : FE;
+    const w1 = evened(mat('res_mlp_1_layer_1'), F), w2 = evened(last ? raw2 : exchanged(raw2, rawE), wide), we = last ? null : evened(rawE, FE);
+    const b2e = last ? b2 : exchanged(b2, rawE).map((v, f) => v + be[f]);
+    if (last) exchange = { weT: transpose(rawE, FE, FE), be };
     for (const [arr, tr] of [[pf, false], [pt, true]]) {
       arr.set(tr ? transpose(w1, F, F) : w1, po.w1);
       inParts(arr, po.b1, getOr0(lay(li) + 'res_mlp_1_layer_1/bias', F));
-      arr.set(tr ? transpose(w2, F, F) : w2, po.w2);
-      inParts(arr, po.b2, getOr0(lay(li) + 'res_mlp_1_layer_2/bias', F));
+      const w2M = tr ? transpose(w2, F, wide) : w2;
+      arr.set(w2M, po.w2);
+      inParts(arr, po.be, b2e);
+      if (last) continue;
       const weM = tr ? transpose(we, FE, FE) : we;
       arr.set(weM, po.we);
-      inParts(arr, po.be, getOr0(lay(li) + 'exchange_block/mlp_layer_2/bias', FE));
-      for (let e = 0; e < NH; e++) for (let k = 0; k < FE; k++) arr[po.wet + e * FE + k] = weM[k * FE + F + e];
+      // the columns F + e, one after another
+      let to = po.wet;
+      for (let e = F; e < FE; e++) for (const A of tr ? [weM] : [w2M, weM]) for (let i = e; i < A.length; i += FE) arr[to++] = A[i];
     }
     // the next layer's projections: [5 NH G(in) G(out)] forward, transposed backward
     if (li + 1 < L) projections(li + 1).map((Wc) => evened(Wc, F, 1)).forEach((Wc, c) => {
@@ -555,17 +574,19 @@ async function buildModel(key) {
 
   // the heads: their hidden layers side by side, the final kernels after them
   const HP = d.HP;
-  const hw = new Float32Array(F * HP + 4 * HP), ht = new Float32Array(HP * F + 2 * HP), hb1 = new Float64Array(HP), hw2 = new Float64Array(HP);
+  const hw = new Float32Array((FE + 4) * HP), ht = new Float32Array((FE + 2) * HP), hb1 = new Float64Array(HP), hw2 = new Float64Array(HP);
   const hbias = [0, 0, 0, 0];
   {
     let off = 0;
     hid.forEach((h, k) => {
-      const K1 = evened(W.get(h + '/kernel'), hs[k]), b1 = W.get(h + '/bias'), w2 = W.get(fin[k] + '/kernel');
-      for (let r = 0; r < F; r++)
-        for (let c = 0; c < hs[k]; c++) {
-          hw[r * HP + off + c] = K1[r * hs[k] + c];
-          ht[(off + c) * F + r] = K1[r * hs[k] + c];
-        }
+      // the head's first matrix with 1 + we ahead of it, as [n][FE], and be with its bias
+      const raw = W.get(h + '/kernel'), n = hs[k], b1 = W.get(h + '/bias'), w2 = W.get(fin[k] + '/kernel');
+      raw.forEach((v, i) => { b1[i % n] += exchange.be[Math.floor(i / n)] * v; });
+      evened(exchanged(transpose(raw, F, n), exchange.weT), n, 1).forEach((v, i) => {
+        const r = i % FE, c = off + Math.floor(i / FE);
+        hw[r * HP + c] = v;
+        ht[r < F ? c * F + r : (r + 2) * HP + c] = v;
+      });
       for (let c = 0; c < hs[k]; c++) {
         hb1[off + c] = b1[c];
         hw2[off + c] = w2[c];
@@ -573,8 +594,8 @@ async function buildModel(key) {
       if (W.has(fin[k] + '/bias')) hbias[k] = W.get(fin[k] + '/bias')[0];
       off += hs[k];
     });
-    inParts(hw, F * HP, hb1);
-    inParts(hw, (F + 2) * HP, hw2);
+    inParts(hw, FE * HP, hb1);
+    inParts(hw, (FE + 2) * HP, hw2);
     inParts(ht, HP * F, hw2);
   }
 
@@ -668,10 +689,10 @@ function parsePeriodicCell(rows, minHalfRequired) {
     throw Error('Supply three finite lattice vectors in ångströms.');
   const cell = rows.map((r) => [...r]), { reciprocal: inv, volume: vol, cart, fractions } = lattice(cell);
   if (!(vol > 1e-6)) throw Error('The periodic cell must be three-dimensional and right-handed.');
-  const minHalfSpan = 0.5 / Math.max(...inv.map((v) => Math.hypot(...v)));
+  const spans = inv.map((v) => 1 / Math.hypot(...v)), minHalfSpan = 0.5 * Math.min(...spans);
   if (!(minHalfSpan > minHalfRequired)) throw Error('The periodic cell is narrower than twice the ' + minHalfRequired.toFixed(1) + ' Å cutoff.');
   const mic = (d) => { const image = cart(fractions(d).map(Math.round)); return d.map((v, k) => v - image[k]); };
-  return { cell, inv, vol, minHalfSpan, mic, kind: cell.flat().every((v, k) => k % 4 === 0 || v === 0) ? 'box' : 'cell' };
+  return { cell, inv, vol, spans, minHalfSpan, mic, kind: cell.flat().every((v, k) => k % 4 === 0 || v === 0) ? 'box' : 'cell' };
 }
 
 // webgpu-kernels.mjs PbcState: the vectors (each hi, lo) and their reciprocals as they are now and as the
@@ -710,16 +731,20 @@ function buildEwaldKvecs(pbc, eta, spacing, minCellScale) {
   return new Float32Array(out);
 }
 
-// what the kernels need of a periodic system: the long range cut at half the cell's narrowest span
-// (as small as a barostat may make it), smeared for the Ewald sum
+// What the kernels need of a periodic system: dispersion cut at 12 Å, as so3lr's calculator does, and the
+// Ewald sum's pairs there too or, in a cell of more than two cutoffs, at half its narrowest span (as small
+// as a barostat may make it). Across less than two cutoffs a pair has several images within reach, and
+// the pairs' smearing is sharper: an atom's own images just past the cutoff leave out errors that add up.
+const PERIODIC_CUTOFF = 12;
 function periodicField(model, pbc, minCellScale) {
   const { device, W, free, gc, pbcCache } = model;
-  const cap = pbc.minHalfSpan * minCellScale * 0.985;
-  const rcLr = Math.min(free.rcLr, minCellScale < 1 ? Math.floor(cap * 20) / 20 : cap);
-  const cacheKey = rcLr.toFixed(6) + pbc.kind;
+  const cap = pbc.minHalfSpan * minCellScale * 0.985, dcut = PERIODIC_CUTOFF;
+  const rcLr = Math.max(dcut, Math.min(free.rcLr, minCellScale < 1 ? Math.floor(cap * 20) / 20 : cap));
+  const across = pbc.spans.map((h) => { const s = (h * minCellScale) / rcLr; return s >= 2 ? 1 : s >= 1 ? 2 : 3; });
+  const images = Math.max(...across) > 1 ? across : null;
+  const cacheKey = rcLr.toFixed(6) + pbc.kind + images;
   if (!pbcCache.has(cacheKey)) {
-    const dstart = Math.max(0.45 * rcLr, rcLr - W.num('dispersion_damping') * (rcLr / free.rcLr));
-    const field = farField(device, W, rcLr, { dstart, eta: free.elec ? rcLr / 3.85 : 0, pbc: pbc.kind });
+    const field = farField(device, W, rcLr, { dstart: dcut - W.num('dispersion_damping'), dcut, eta: free.elec ? rcLr / (images ? 4.5 : 3.85) : 0, pbc: pbc.kind, images });
     pbcCache.set(cacheKey, { ...field, ...pipelineSet(device, cellKernels({ ...gc, pbc: pbc.kind }, field.constants), { tag: ' (pbc)' }) });
   }
   return pbcCache.get(cacheKey);
@@ -745,7 +770,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const counts = zu.map((_, t) => elem.reduce((s, e) => s + (e === t), 0));
   const NT = zu.length;
   const lrBlock = n < 2500 ? 64 : 128, lrBlocks = Math.ceil(n / lrBlock);
-  const lrParts = lrBlocks * n * (pbc ? 9 : 8), useLrSym = n >= 768 && 4 * lrParts <= device.limits.maxStorageBufferBindingSize;
+  const lrParts = lrBlocks * n * (pbc ? 9 : 8), useLrSym = n >= 768 && !field.constants.images && 4 * lrParts <= device.limits.maxStorageBufferBindingSize;
   const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, 0.77 * field.eta, minCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
@@ -1201,6 +1226,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           next = fault.step;
         }
       }
+      // stopped between two frames kept: the step last read back is one more
+      if (cancelled() && shown.step > (last?.step ?? settings.from ?? 0)) onFrame(shown);
       checkCancel();
       return last && { ...last, msPerStep: rate, widened };
     } finally {

@@ -35,7 +35,7 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 - *Attention.* `pairFwd` makes a pair's two filters and the scores of both directions, and `pairBwd` their cotangents. The filters stay in memory between the two (512 bytes per pair and layer with M). The spherical filters' hidden units that training has left without effect are taken out when the model loads.
 - *Post blocks.* `postFwd` sums the messages over an atom's row, then runs the post block and the next layer's projections, or the heads. `postBwd` takes the same way back. In large systems the sums over the rows backward are a kernel of their own (`rowBwd`).
 - *Layer 0.* Its equivariant features are zero, so its scores depend on a pair only through the two elements and the distance. A kernel tabulates them once per system, for up to 16 elements; with more, layer 0 runs as the other layers do.
-- *Long range.* Electrostatics over every pair within 100 Å and dispersion (in free space with half precision, faded out between 17 and 20 Å) are taken by blocks of atoms, each pair once from 768 atoms. A periodic cell uses real-space sums within the cell and a sum over k-vectors for the charges.
+- *Long range.* Electrostatics over every pair within 100 Å and dispersion (in free space with half precision, faded out between 17 and 20 Å) are taken by blocks of atoms, each pair once from 768 atoms. In a periodic cell the real-space sums run to 12 Å or, where longer, half the cell's narrowest width (dispersion to 12 Å), over every image within reach, and a sum over k-vectors completes the charges.
 
 `createWebGPUEvaluator` picks the tile sizes by atoms times features. In a small system a dispatch lasts as long as one workgroup, so an atom or pair is spread over more threads there; in a large one a workgroup takes four atoms or eight pairs, which share one read of the weights.
 
@@ -55,11 +55,11 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 |---|---|---|---|
 | Float32: largest force error (meV/Å) | 0.32 | 0.25 | 0.41 |
 | Float32: largest energy error (meV) | 0.04 | 0.09 | 0.04 |
-| Half precision: rms force error (meV/Å) | 2.0 | 1.7 | 1.2 |
-| Half precision: largest force error (meV/Å) | 15 | 14 | 10 |
-| Half precision: mean energy error (meV/atom) | 0.30 | 0.16 | 0.19 |
+| Half precision: rms force error (meV/Å) | 2.2 | 1.7 | 1.2 |
+| Half precision: largest force error (meV/Å) | 12 | 18 | 11 |
+| Half precision: mean energy error (meV/atom) | 0.20 | 0.13 | 0.10 |
 
-Without friction or noise at 0.5 fs, Ala15 (162 atoms, M, half precision) drifts by less than 0.02 meV per atom and ps. At 300 K and 0.5 fs it averages 297 K over 60 ps with a spread of 17.8 K (19.2 K expected); at 1 fs the kinetic temperature reads about 2% lower, as it does with this integrator at longer steps.
+Without friction or noise at 0.5 fs, Ala15 (162 atoms, M, half precision) drifts by less than 0.02 meV per atom and ps. At 300 K and 1 fs it averages 299 K over 25 ps with a spread of 19.8 K (19.3 K expected).
 
 `FORCE_ENGINES=webgpu node test_browser.cjs` compares S, M and L with `test_data/browser_forces.json` in a browser with a GPU.
 

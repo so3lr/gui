@@ -157,14 +157,12 @@ export async function simulate(structure, config, onFrame, control) {
   const checkCancelled = () => {
     if (control?.isCancelled?.()) throw Object.assign(Error('Run cancelled.'), { cancelled: true });
   };
+  const wasCancelled = (error) => error?.cancelled || control?.isCancelled?.();
   let step = 0,
-    state;
-  try {
-  checkCancelled();
-  state = await evaluate(x);
-  checkCancelled();
-  result.force_backend = backends[state.engine];
-  const firstEngine = state.engine;
+    state,
+    firstEngine,
+    velocity = null,
+    kept = null;   // the last recorded frame's forces, velocities and time
   let stepStart = null,
     basePausedMs = 0,
     lastProgress = 0,
@@ -173,11 +171,18 @@ export async function simulate(structure, config, onFrame, control) {
     stepStart !== null
       ? Math.max(0, (performance.now() - stepStart - ((control ? control.pausedMs() : 0) - basePausedMs)) / 1000)
       : 0;
+  try {
+  checkCancelled();
+  state = await evaluate(x);
+  checkCancelled();
+  result.force_backend = backends[state.engine];
+  firstEngine = state.engine;
   function record(ke, frameCell = currentCell, pressureBar = undefined) {
     const frame = triples(x);
     result.frames.push(frame);
     result.frame_steps.push(step);
     result.energies.push(state.energy);
+    kept = { forces: state.forces, velocity: velocity?.slice(), elapsed_s: activeElapsedS() };
     if (isNpt && frameCell) result.cells.push(frameCell);
     if (Number.isFinite(pressureBar)) (result.pressures_bar ??= []).push(Math.round(pressureBar * 10) / 10);
     if (ke !== undefined) {
@@ -225,8 +230,13 @@ export async function simulate(structure, config, onFrame, control) {
       checkCancelled();
     }
   };
+  // a run stopped between two saved frames keeps the step it has reached
+  const pauseOrStop = (ke) => checkpoint(step).catch((error) => {
+    if (result.frame_steps.at(-1) !== step) record(ke);
+    throw error;
+  });
   if (config.task === 'md') {
-    const velocity = new Float64Array(x.length);
+    velocity = new Float64Array(x.length);
     const dt = config.timestep * fsInAseUnits,
       decay = Math.exp(-0.01 * config.timestep);
     const noiseScale = Math.sqrt(-Math.expm1(-0.02 * config.timestep));
@@ -294,6 +304,7 @@ export async function simulate(structure, config, onFrame, control) {
     stepStart = performance.now();
     if (gpu) {
       try {
+        result.md.engine = 'webgpu';
         await gpu.md({
           x, v: velocity, mass, thermal, dt, decay, noiseScale, seed: config.seed, from: 0, to: config.steps,
           barostat: isNpt ? {
@@ -313,10 +324,9 @@ export async function simulate(structure, config, onFrame, control) {
           state = { energy: frame.energy, forces: frame.forces, engine: 'webgpu' };
           record(frame.kinetic, currentCell, frame.pressure_bar);
         }, reportProgress);
-        result.md.engine = 'webgpu';
       } catch (error) {
         // (the steps here hold the cell: a run at constant pressure ends)
-        if (isNpt || error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;
+        if (isNpt || wasCancelled(error) || /same position|Non-finite/.test(error.message)) throw error;
         console.warn('SO3LR: the MD run left the GPU (' + error.message + '); going on step by step.');
         result.md.engine = 'webgpu-then-wasm';
         step = from;
@@ -332,20 +342,15 @@ export async function simulate(structure, config, onFrame, control) {
         x[i] += 0.5 * dt * velocity[i];
       }
       state = await evaluate(x);
+      // (before the second half kick, where BAOAB samples it at the temperature)
+      const ke = kinetic();
       kick();
-      if (step % stride === 0 || step === config.steps) record(kinetic());
+      if (step % stride === 0 || step === config.steps) record(ke);
       else reportProgress(step, x);
-      if (step < config.steps) await checkpoint(step);
+      if (step < config.steps) await pauseOrStop(ke);
     }
-    const elapsed_s = activeElapsedS();
-    result.timing = {
-      elapsed_s,
-      steps: config.steps,
-      atoms: z.length,
-      s_per_atom_step: config.steps > 0 ? elapsed_s / (z.length * config.steps) : null,
-    };
-    result.velocities = triples(velocity);
   } else {
+    result.optimizer = 'LBFGS';
     const advance = lbfgsStep();
     const stride = Math.ceil(config.steps / maxFrames);
     record();
@@ -369,7 +374,7 @@ export async function simulate(structure, config, onFrame, control) {
         }, reportProgress);
         doneOnGpu = true;
       } catch (error) {
-        if (error?.cancelled || control?.isCancelled?.() || /same position|Non-finite/.test(error.message)) throw error;
+        if (wasCancelled(error) || /same position|Non-finite/.test(error.message)) throw error;
         console.warn('SO3LR: the optimization left the GPU (' + error.message + '); going on step by step.');
         state = await evaluate(x);
       }
@@ -378,42 +383,41 @@ export async function simulate(structure, config, onFrame, control) {
       while (step < config.steps && maxNorm(state.forces) > config.fmax) {
         advance(x, state.forces);
         state = await evaluate(x);
-        checkCancelled();
         step++;
         if (step % stride === 0) record();
         else reportProgress(step, x);
-        if (step < config.steps && maxNorm(state.forces) > config.fmax) await checkpoint(step);
+        if (step < config.steps && maxNorm(state.forces) > config.fmax) await pauseOrStop();
       }
     }
-    const elapsed_s = activeElapsedS();
     if (result.frame_steps.at(-1) !== step) record();
-    result.timing = {
-      elapsed_s,
-      steps: step,
-      atoms: z.length,
-      s_per_atom_step: step > 0 ? elapsed_s / (z.length * step) : null,
-    };
     result.converged = maxNorm(state.forces) <= config.fmax;
-    result.optimizer = 'LBFGS';
+  }
+  } catch (error) {
+    // a run that is cancelled or fails keeps its frames, and can go on from the last
+    if (result.frames.length < 2) throw error;
+    result.stopped = { steps: config.steps, ...(wasCancelled(error) ? {} : { error: error.message }) };
+  } finally {
+    await evaluate.free();
   }
   // an engine that fails mid-run hands over to the next one: name both
   if (state.engine !== firstEngine) {
     result.force_backend += ', then ' + backends[state.engine];
     if (result.md) result.md.force_backend = result.force_backend;
   }
-  } finally {
-    await evaluate.free();
-  }
-  result.coordinates = triples(x);
-  if (isNpt && currentCell) result.cell = currentCell;
-  result.energy = state.energy;
-  result.forces = triples(state.forces);
+  const steps = result.frame_steps.at(-1), { elapsed_s } = kept;
+  result.timing = { elapsed_s, steps, atoms: z.length, s_per_atom_step: steps > 0 ? elapsed_s / (z.length * steps) : null };
+  result.coordinates = result.frames.at(-1);
+  if (kept.velocity) result.velocities = triples(kept.velocity);
+  if (result.cells?.length) result.cell = result.cells.at(-1);
+  result.energy = result.energies.at(-1);
+  result.forces = triples(kept.forces);
+  onFrame(steps, null, elapsed_s, { ended: true });
   result.analysis = config.analysis === false
     ? {}
     : await analyzeFrames(structure, result.frames, {
         times_fs: result.times_fs,
         cells: result.cells,
         temperature_K: config.temperature,
-      });
+      }).catch((error) => (console.warn('SO3LR: no analysis (' + error.message + ').'), {}));   // (the frames stay)
   return result;
 }
