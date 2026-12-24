@@ -34,7 +34,7 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 - *Rows and pairs.* An atom's neighbours are sought only in the sets of 32 atoms whose bounding box is within reach. Each pair within the cutoff is then taken once, for both its directions: its geometry, harmonics and short-range repulsion.
 - *Attention.* `pairFwd` makes a pair's two filters and the scores of both directions, and `pairBwd` their cotangents. The filters stay in memory between the two (512 bytes per pair and layer with M). The spherical filters' hidden units that training has left without effect are taken out when the model loads.
 - *Post blocks.* `postFwd` sums the messages over an atom's row, then runs the post block and the next layer's projections, or the heads. `postBwd` takes the same way back. In large systems the sums over the rows backward are a kernel of their own (`rowBwd`).
-- *Layer 0.* Its equivariant features are zero, so its scores depend on a pair only through the two elements and the distance. A kernel tabulates them once per system, for up to 16 elements; with more, layer 0 runs as the other layers do.
+- *Layer 0.* Its equivariant features are zero, so its scores depend on a pair only through the two elements and the distance. JavaScript tabulates them once per system, for up to 16 elements; with more, layer 0 runs as the other layers do.
 - *Long range.* Electrostatics over every pair within 100 Å and dispersion (in free space with half precision, faded out between 17 and 20 Å) are taken by blocks of atoms, each pair once from 768 atoms. In a periodic cell the real-space sums run to 12 Å or, where longer, half the cell's narrowest width (dispersion to 12 Å), over every image within reach, and a sum over k-vectors completes the charges.
 
 `createWebGPUEvaluator` picks the tile sizes by atoms times features. In a small system a dispatch lasts as long as one workgroup, so an atom or pair is spread over more threads there; in a large one a workgroup takes four atoms or eight pairs, which share one read of the weights.
@@ -43,7 +43,7 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 
 **MD and relaxation.** `evaluate.md` runs whole BAOAB Langevin runs on the GPU, with a barostat if asked for, and `evaluate.optimize` whole L-BFGS relaxations (20 corrections, both loops on the pairs' coefficients). A submission holds many steps, about 28 ms of them with a live preview and 50 ms without (24 and 40 ms in a relaxation), and two are in flight; only the frames kept come back. The rows are 0.8 Å wider than the cutoff and are made again when an atom has moved too far. When a row outgrows its width, nothing moves from that step on; the run widens the rows and takes the same steps again. The noise is a hash of seed, step, atom and axis, so a run does not depend on how its steps are submitted.
 
-**The radial filters' tables** (512 intervals with half precision, 1,024 without) are made in JavaScript in float64 when the model loads, since rounding from node to node in float32 would show in the forces. An interval holds the parabola through its two nodes with the mean of their second differences. Layer 0's scores by element pair are parabolas over the same intervals.
+**The radial filters' tables** (512 intervals with half precision, 1,024 without) are made in JavaScript in float64 when the model loads, since rounding from node to node in float32 would show in the forces. An interval holds the parabola through its two nodes with the mean of their second differences. Layer 0's scores by element pair are cubics over the same intervals, each through the four nodes around it.
 
 **Requirements.** The engine needs subgroups of 32 laid out as consecutive invocations (in workgroups of 128 and of 256 threads), ten storage buffers per shader stage and 24 KB of workgroup memory (26 KB for L without `shader-f16`). It checks these when the device opens. If they are missing, if the device is lost, or if the GPU refuses any work (out of memory, for instance), it throws, and `browser-force.mjs` goes on with the CPU kernels.
 
@@ -53,11 +53,11 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 
 | | S | M | L |
 |---|---|---|---|
-| Float32: largest force error (meV/Å) | 0.32 | 0.25 | 0.41 |
-| Float32: largest energy error (meV) | 0.04 | 0.09 | 0.04 |
-| Half precision: rms force error (meV/Å) | 2.2 | 1.7 | 1.2 |
-| Half precision: largest force error (meV/Å) | 12 | 18 | 11 |
-| Half precision: mean energy error (meV/atom) | 0.20 | 0.13 | 0.10 |
+| Float32: largest force error (meV/Å) | 0.33 | 0.26 | 0.37 |
+| Float32: largest energy error (meV) | 0.03 | 0.11 | 0.07 |
+| Half precision: rms force error (meV/Å) | 2.1 | 1.7 | 1.2 |
+| Half precision: largest force error (meV/Å) | 12 | 18 | 10 |
+| Half precision: mean energy error (meV/atom) | 0.20 | 0.14 | 0.11 |
 
 Without friction or noise at 0.5 fs, Ala15 (162 atoms, M, half precision) drifts by less than 0.02 meV per atom and ps. At 300 K and 1 fs, two 500 ps runs average 299.6 and 300.0 K with spreads of 18.8 and 20.2 K (19.3 K expected).
 

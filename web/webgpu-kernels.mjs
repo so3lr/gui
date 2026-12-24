@@ -296,12 +296,13 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // Layer 0's equivariant features are zero, so its spherical filters see zero and are a constant per
 // feature, which webgpu-force.mjs folds into the radial table, and its projections are the elements'.
 // So a pair's score is a function of distance for each head and pair of elements: PT [zi zj][interval]
-// [head] holds the parabolas of s1 and of s2 (1 to 16 elements; with more, layer 0 takes the kernels
+// [head] holds the cubics of s1 and of s2 (1 to 16 elements; with more, layer 0 takes the kernels
 // above). pairT: s1, s2 and their slopes.
 const PAIR_COMMON = /* wgsl */ `${RADIAL}
 fn pairT(pz: u32, rt: f32, h: u32) -> vec4f {
   let r = radial(rt); let u = r.y; let o = 2u * ((pz * (NODES - 1u) + u32(r.x)) * NH + h); let a = PT[o]; let b = PT[o + 1u];
-  return vec4f(a.x + u * (a.y + u * a.z), b.x + u * (b.y + u * b.z), vec2f(a.y + 2.0 * u * a.z, b.y + 2.0 * u * b.z) * INV_SP);
+  let at = vec4f(1.0, u, u * u, u * u * u); let slope = INV_SP * vec4f(0.0, 1.0, 2.0 * u, 3.0 * u * u);
+  return vec4f(dot(a, at), dot(b, at), dot(a, slope), dot(b, slope));
 }
 `;
 

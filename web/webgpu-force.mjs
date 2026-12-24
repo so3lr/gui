@@ -301,7 +301,7 @@ async function buildModel(key) {
   const SH = W.shape('layers_1/attention_block/spherical_filter1_layer_1/kernel')[1];
   const NB = W.num('num_radial_basis_fn');
   const HR = W.shape('layers_0/attention_block/radial_filter1_layer_1/kernel')[1];
-  if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH || M > F / 4 || M % 4 ||
+  if (G !== 32 || F !== NH * G || F > 256 || F !== 4 * SH || degrees.length !== NH || M > F / 4 || M % 4 || NB % 4 || HR % 4 ||
       Math.max(...degrees) > 4 || L < 2)
     throw Error('The WebGPU kernels take the SO3LR Tauri widths only (128 or 256 features, heads of 32).');
   const useF16 = Boolean(options.f16 && device.so3lrF16);
@@ -452,23 +452,25 @@ async function buildModel(key) {
   }
 
   // The radial filters, silu(basis w1 + c1) w2 + c2, as tables: per interval and filter the parabola in
-  // u = 0 to 1 through its nodes' values with the mean of their second differences, [intervals][filter]
+  // u = 0 to 1 through its nodes' values with the mean of their second differences (no distance reaches
+  // the first and last interval, where that is only rough), [intervals][filter]
   // [1, u, 256 u^2][F] ahead of the layer's other weights. (In float32 the nodes' rounding would show in the forces.)
   const basis = bernstein(rMax, tableIntervals, NB);
-  const tables = layers.map(({ attn }, li) => {
+  const filters = layers.map(({ attn }, li) => {
     const table = new Float32Array(tableIntervals * 6 * F);
-    spherical[li].forEach(({ bias }, c) => {
+    const values = spherical[li].map(({ bias }, c) => {
       const [w1, c1, w2, c2] = ['1/kernel', '1/bias', '2/kernel', '2/bias'].map((k) => W.get(lay(li) + 'attention_block/radial_filter' + (c + 1) + '_layer_' + k));
-      const v = product(product(basis, w1, NB).map((h, i) => silu(h + c1[i % HR])), w2, HR), last = v.length - F;
+      const v = product(product(basis, w1, NB).map((h, i) => silu(h + c1[i % HR])), w2, HR).map((h, i) => h + c2[i % F] + bias[i % F]), last = v.length - F;
       for (let s = 0, a = 0; s < tableIntervals; s++) for (let f = 0; f < F; f++, a++) {
         const b = a + F, curve = 0.25 * (v[a < F ? a : a - F] - v[a] - v[b] + v[b < last ? b + F : b]), o = (s * 6 + 3 * c) * F + f;
-        table[o] = v[a] + c2[f] + bias[f];
+        table[o] = v[a];
         table[o + F] = v[b] - v[a] - curve;
         table[o + 2 * F] = 256 * curve;
       }
+      return v;
     });
     device.queue.writeBuffer(attn, 0, asHalf(table, useF16));
-    return table;
+    return values;
   });
 
   // the heads: their hidden layers side by side, the final kernels after them
@@ -508,7 +510,7 @@ async function buildModel(key) {
   }
   return {
     pairTable: upload(device, pt),
-    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, Wproj0: projections(0), table0: tables[0], useF16, gc, free: { ...free, pipes, needPipes },
+    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, Wproj0: projections(0), filters0: filters[0], useF16, gc, free: { ...free, pipes, needPipes },
     pbcCache: new Map(),
     heads: { hw: uploadHalf(hw), ht: uploadHalf(ht), bias: hbias },
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
@@ -581,15 +583,22 @@ function layer0Projections(model, x0, NT) {
 }
 
 // layer 0's scores by elements, sums over a head's features of q k times the radial filters: [zi zj]
-// [interval][head][s1, s2] the filters' parabolas (1, u, u^2, 0)
-function pairTables({ F, NH, G, table0 }, [q1, k1, , q2, k2], NT) {
-  const sets = table0.length / (3 * F), out = new Float32Array(NT * NT * sets * NH * 4), qk = new Float64Array(F);
+// [interval][head][s1, s2] the cubics (1, u, u^2, u^3) in u = 0 to 1 through the four nodes around
+function pairTables({ F, NH, G, filters0 }, [q1, k1, , q2, k2], NT) {
+  const sets = filters0[0].length / F - 1, out = new Float32Array(NT * NT * sets * NH * 8);
+  const qk = new Float64Array(F), v = new Float64Array(sets + 1);
   for (let zi = 0; zi < NT; zi++) for (let zj = 0; zj < NT; zj++) for (let c = 0; c < 2; c++) {
     for (let f = 0; f < F; f++) qk[f] = c ? q2[zi * F + f] * k2[zj * F + f] : q1[zi * F + f] * k1[zj * F + f];
-    for (let s = c; s < sets; s += 2) for (let k = 0; k < 3; k++) for (let h = 0; h < NH; h++) {
-      let sum = 0;
-      for (let f = h * G, at = (3 * s + k) * F; f < (h + 1) * G; f++) sum += qk[f] * table0[at + f];
-      out[4 * (((zi * NT + zj) * sets + s - c) * NH + 2 * h + c) + k] = k < 2 ? sum : sum / 256;
+    for (let h = 0; h < NH; h++) {
+      for (let s = 0; s <= sets; s++) {
+        let sum = 0;
+        for (let f = h * G; f < (h + 1) * G; f++) sum += qk[f] * filters0[c][s * F + f];
+        v[s] = sum;
+      }
+      for (let s = 0, o = 8 * ((zi * NT + zj) * sets * NH + h) + 4 * c; s < sets; s++, o += 8 * NH) {
+        const p = v[Math.max(s - 1, 0)], a = v[s], b = v[s + 1], n = v[Math.min(s + 2, sets)];
+        out[o] = a; out[o + 1] = b - p / 3 - a / 2 - n / 6; out[o + 2] = (p + b) / 2 - a; out[o + 3] = (n - p) / 6 + (a - b) / 2;
+      }
     }
   }
   return out;
@@ -754,16 +763,17 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       EU: constants([n, ewaldNk, 0, 0], [field.eta, charge]), KVEC: keep(upload(device, kvecs)), KSF: keep(zeros(device, 4 * ewaldNk)),
     } : {}),
   };
+  let pairs;
   try {
     await pipesReady;
+    pairs = wantPairs && Boolean(pipes['postFwdTables' + tile] && pipes.pairForce0);
+    if (wantPairs && !pairs) await model.needPipes([...pairKernels(0), 'postFwd' + tile, 'pairForce']);
+    buf.PT0 = keep(upload(device, pairs ? pairTables(model, p0, NT) : [0]));
   } catch (err) {
     for (const b of B) b.destroy();
     B.length = 0;
     throw err;
   }
-  const pairs = wantPairs && Boolean(pipes['postFwdTables' + tile] && pipes.pairForce0);
-  if (wantPairs && !pairs) await model.needPipes([...pairKernels(0), 'postFwd' + tile, 'pairForce']);
-  buf.PT0 = keep(upload(device, pairs ? pairTables(model, p0, NT) : [0]));
   // per layer: what its attention takes (X: [N 5F] | [N M]), its block's output and what the backward needs
   // of it (SAVE: [N F] | [N sv]; layer 0's, by element pairs, ends with the elements' values [NT F] and
   // [N NT 2NH] of the backward, the last one's with the heads' hidden inputs [N HP]) and its inputs'
