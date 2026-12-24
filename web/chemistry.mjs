@@ -144,7 +144,7 @@ for frame_number, sample in enumerate(samples):
                       temperature_K=sample["temperature"], target_temperature_K=temperature_K,
                       kinetic_energy_eV=sample["kinetic_energy"], force_backend=sample["force_backend"],
                       seed=seed, ensemble="NVT", thermostat="Langevin", integrator="JAX BAOAB Langevin", md_engine="jax",
-                      friction_per_fs=0.01, center_of_mass_fixed=True)
+                      friction_per_fs=friction(timestep_fs), center_of_mass_fixed=True)
     attach_observables(frame, sample["energy"], sample["forces"], sample["partial_charges"], sample["dipole_debye"])
     write("solar_md.extxyz", frame, format="extxyz", append=frame_number > 0)
 print(f"Wrote {frame_number + 1} frames to solar_md.extxyz")

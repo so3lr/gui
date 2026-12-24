@@ -12,6 +12,9 @@ const backends = {
 const kB = 8.617330337217213e-5;
 // recorded atom positions per run at most (frames × atoms): large structures keep fewer frames
 const frameBudget = 1000000;
+// Langevin friction (per fs), as native_md.py's: 1 per ps holds the temperature, while ten times more
+// slows a peptide's folding and unfolding. Steps over 1 fs need it: with less, bonds to H heat up near 2 fs.
+const frictionAt = (timestep) => (timestep > 1 ? 0.01 : 0.001);
 function triples(v) {
   const n = v.length / 3,
     out = new Array(n);
@@ -238,8 +241,9 @@ export async function simulate(structure, config, onFrame, control) {
   if (config.task === 'md') {
     velocity = new Float64Array(x.length);
     const dt = config.timestep * fsInAseUnits,
-      decay = Math.exp(-0.01 * config.timestep);
-    const noiseScale = Math.sqrt(-Math.expm1(-0.02 * config.timestep));
+      friction = frictionAt(config.timestep),
+      decay = Math.exp(-friction * config.timestep);
+    const noiseScale = Math.sqrt(-Math.expm1(-2 * friction * config.timestep));
     const gaussian = normals(config.seed),
       thermal = mass.map((m) => Math.sqrt((kB * config.temperature) / m));
     const noise = new Float64Array(x.length);
@@ -271,7 +275,7 @@ export async function simulate(structure, config, onFrame, control) {
         engine: 'wasm',
         ensemble: isNpt ? 'NPT' : 'NVT',
         thermostat: 'Langevin',
-        friction_per_fs: 0.01,
+        friction_per_fs: friction,
         temperature: config.temperature,
         temperature_dof: x.length - 3,
         force_backend: result.force_backend,

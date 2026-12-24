@@ -59,7 +59,7 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 | Half precision: largest force error (meV/Å) | 12 | 18 | 11 |
 | Half precision: mean energy error (meV/atom) | 0.20 | 0.13 | 0.10 |
 
-Without friction or noise at 0.5 fs, Ala15 (162 atoms, M, half precision) drifts by less than 0.02 meV per atom and ps. At 300 K and 1 fs it averages 299 K over 25 ps with a spread of 19.8 K (19.3 K expected).
+Without friction or noise at 0.5 fs, Ala15 (162 atoms, M, half precision) drifts by less than 0.02 meV per atom and ps. At 300 K and 1 fs, two 500 ps runs average 299.6 and 300.0 K with spreads of 18.8 and 20.2 K (19.3 K expected).
 
 `FORCE_ENGINES=webgpu node test_browser.cjs` compares S, M and L with `test_data/browser_forces.json` in a browser with a GPU.
 
