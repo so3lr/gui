@@ -347,9 +347,9 @@ function micDist(a, b, Lx, Ly, Lz) {
 
 // ---- Core Pure-JS Solvate + Electrostatic-Guided Ion Placement ----
 export function solvateAndNeutralize(structure, waterTemplate, {
-  paddingA = 6.5,
-  minEdgeA = 20.0,
-  minPaddingA = 4.5,
+  paddingA = 5.5,
+  minEdgeA = 22.0,
+  minPaddingA = 4.2,
   maxAtoms = 9800,
   saltMolarity = 0,
   partialCharges = null,
@@ -479,30 +479,37 @@ export function solvateAndNeutralize(structure, waterTemplate, {
       }
     }
 
-    // Pass 2: Gentle half-tile offset backfill to heal periodic boundary seam voids cleanly (~0.95-0.98 g/cm^3)
-    const fillO2 = Math.max(watOCut2, 2.75 * 2.75);
-    const fillOH2 = Math.max(watOHCut2, 1.75 * 1.75);
-    const fillHH2 = Math.max(watHHCut2, 1.45 * 1.45);
-    for (let tx = 0; tx <= nxTiles; tx++) {
-      const oxOff = (tx - 0.5) * bx;
-      for (let ty = 0; ty <= nyTiles; ty++) {
-        const oyOff = (ty - 0.5) * by;
-        for (let tz = 0; tz <= nzTiles; tz++) {
-          const ozOff = (tz - 0.5) * bz;
-          for (let m = 0; m < tpl.molecules.length; m++) {
-            const w = tpl.molecules[m];
-            const ox = w.O[0] + oxOff;
-            if (ox < 0 || ox >= Lx) continue;
-            const oy = w.O[1] + oyOff;
-            if (oy < 0 || oy >= Ly) continue;
-            const oz = w.O[2] + ozOff;
-            if (oz < 0 || oz >= Lz) continue;
-            tryAddWater(
-              [ox, oy, oz],
-              [w.H1[0] + oxOff, w.H1[1] + oyOff, w.H1[2] + ozOff],
-              [w.H2[0] + oxOff, w.H2[1] + oyOff, w.H2[2] + ozOff],
-              fillO2, fillOH2, fillHH2,
-            );
+    // Pass 2 & Pass 3: Offset seam backfill passes to heal periodic boundary voids (~0.97-1.00 g/cm^3 like Chignolin)
+    const backfillPasses = [
+      { shiftFrac: 0.5, oo: 2.62, oh: 1.65, hh: 1.35 },
+      { shiftFrac: 0.25, oo: 2.68, oh: 1.70, hh: 1.40 },
+      { shiftFrac: 0.75, oo: 2.68, oh: 1.70, hh: 1.40 },
+    ];
+    for (const bp of backfillPasses) {
+      const fillO2 = Math.max(watOCut2, bp.oo * bp.oo);
+      const fillOH2 = Math.max(watOHCut2, bp.oh * bp.oh);
+      const fillHH2 = Math.max(watHHCut2, bp.hh * bp.hh);
+      for (let tx = 0; tx <= nxTiles; tx++) {
+        const oxOff = (tx - bp.shiftFrac) * bx;
+        for (let ty = 0; ty <= nyTiles; ty++) {
+          const oyOff = (ty - bp.shiftFrac) * by;
+          for (let tz = 0; tz <= nzTiles; tz++) {
+            const ozOff = (tz - bp.shiftFrac) * bz;
+            for (let m = 0; m < tpl.molecules.length; m++) {
+              const w = tpl.molecules[m];
+              const ox = w.O[0] + oxOff;
+              if (ox < 0 || ox >= Lx) continue;
+              const oy = w.O[1] + oyOff;
+              if (oy < 0 || oy >= Ly) continue;
+              const oz = w.O[2] + ozOff;
+              if (oz < 0 || oz >= Lz) continue;
+              tryAddWater(
+                [ox, oy, oz],
+                [w.H1[0] + oxOff, w.H1[1] + oyOff, w.H1[2] + ozOff],
+                [w.H2[0] + oxOff, w.H2[1] + oyOff, w.H2[2] + ozOff],
+                fillO2, fillOH2, fillHH2,
+              );
+            }
           }
         }
       }
@@ -720,9 +727,12 @@ export function solvateAndNeutralize(structure, waterTemplate, {
     nCl > 0 ? `+${nCl} Cl⁻` : null,
   ].filter(Boolean).join(', ');
 
+  const ionPhrase = ionDesc ? `neutralized with ${ionDesc} ` : '';
+  const chignolinStyleDesc = `${structure.name} ${ionPhrase}in ${keptWaters.toLocaleString()} explicit periodic waters (${elements.length.toLocaleString()} atoms, ${Lx.toFixed(1)}×${Ly.toFixed(1)}×${Lz.toFixed(1)} Å box, ${densityGcm3.toFixed(2)} g/cm³, Q = ${totalCharge} e). Toggle Show water to hide solvent.`;
+
   return {
     id: `${structure.id || 'biomol'}-solvated`,
-    name: `${structure.name} (solvated)`,
+    name: `${structure.name} in water`,
     formula,
     charge: totalCharge,
     multiplicity,
@@ -734,9 +744,11 @@ export function solvateAndNeutralize(structure, waterTemplate, {
     focus_label: shortLabel,
     default_scope: 'cell',
     default_task: 'md',
+    default_model: 'so3lr-tauri-m',
     default_ensemble: 'npt',
     default_dt: 1.0,
     default_steps: 5000,
+    description: chignolinStyleDesc,
     source: `${structure.name} solvated in browser (+${keptWaters} H₂O${ionDesc ? ', ' + ionDesc : ''}, ${Lx.toFixed(1)}×${Ly.toFixed(1)}×${Lz.toFixed(1)} Å, ρ = ${densityGcm3.toFixed(2)} g/cm³, Q = ${totalCharge} e).`,
     ...(structure.biomol ? {
       biomol: {

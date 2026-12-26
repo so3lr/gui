@@ -62,7 +62,7 @@ function micDist2(p, q, pbc) {
 // Identify water-class oxygens: every 'O' with NO covalent non-'H' neighbor within
 // 1.22 * (r_cov(O) + r_cov(X)) under PBC MIC. Excludes carbonyl/ester/peptide/carbonate/CO2 O's
 // while keeping all H2O / H3O+ / H5O2+ / OH- oxygens (including waters hydrating Na+/Li+).
-export function classifyWaterTopology(elements, coords, cell = null) {
+export function classifyWaterTopology(elements, coords, cell = null, { solventRange = null } = {}) {
   const n = elements?.length ?? 0;
   const heavyIdx = [];
   const hIdx = [];
@@ -81,7 +81,11 @@ export function classifyWaterTopology(elements, coords, cell = null) {
   }
 
   const isWaterO = new Uint8Array(n);
+  const isWaterH = new Uint8Array(n);
   const waterO = [];
+  const solvStart = Array.isArray(solventRange) && solventRange.length === 2 ? Math.max(0, solventRange[0] | 0) : -1;
+  const solvEnd = Array.isArray(solventRange) && solventRange.length === 2 ? Math.min(n, solventRange[1] | 0) : -1;
+  const inSolventRange = (idx) => solvStart >= 0 && idx >= solvStart && idx < solvEnd;
 
   if (oIdx.length && coords?.length === n) {
     const pbc = makePbc(cell);
@@ -134,10 +138,16 @@ export function classifyWaterTopology(elements, coords, cell = null) {
           if (dx * dx + dy * dy + dz * dz <= covCut2[k]) { bonded = true; break; }
         }
       }
-      if (!bonded) {
+      if (!bonded || inSolventRange(o)) {
         isWaterO[o] = 1;
         waterO.push(o);
       }
+    }
+  }
+
+  if (solvStart >= 0) {
+    for (let i = solvStart; i < solvEnd; i++) {
+      if (elements[i] === 'H') isWaterH[i] = 1;
     }
   }
 
@@ -159,11 +169,12 @@ export function classifyWaterTopology(elements, coords, cell = null) {
     heavyIsWaterO[k] = isWaterO[idx];
   }
 
-  return {
+  const topo = {
     waterO,
     hIdx,
     heavyIdx,
     isWaterO,
+    isWaterH,
     hasWater: nW >= 1 && nH >= 2,
     _n: n,
     _maxCut: maxCut,
@@ -185,6 +196,17 @@ export function classifyWaterTopology(elements, coords, cell = null) {
     _next: new Int32Array(nHeavy),
     _head: null,
   };
+
+  // Geometrically classify every water-owned H under PBC MIC (works even without covalent links/topology).
+  if (topo.hasWater && coords?.length === n) {
+    const res = detectProtonDefects(elements, coords, cell, topo);
+    const roles = res.atomRole;
+    for (let hi = 0; hi < nH; hi++) {
+      const idx = hIdx[hi];
+      if (roles[idx] >= 1) isWaterH[idx] = 1;
+    }
+  }
+  return topo;
 }
 
 // Fast single-frame proton defect classifier (< 0.5 ms on 500 atoms).

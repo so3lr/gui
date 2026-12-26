@@ -2108,7 +2108,7 @@ function displayStructure(entry,fresh=false){
   const cell=focusIndices?null:entry.cell;
   byId('cell-info').hidden=!entry.cell;
   byId('cell-info').textContent=focusIndices?(entry.focus_label??'Solute')+' · '+elements.length.toLocaleString()+' of '+entry.elements.length.toLocaleString()+' atoms':'Unit cell · periodic in 3D';
-  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil}),residues=loaded.residues;
+  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil,solventRange:!focusIndices?(entry.solvation?.solventRange??null):null}),residues=loaded.residues;
   currentResidues=residues;currentChains=loaded.chains;lastSecondaryCodes=null;
   otherElements=loaded.otherElements;
   // above LARGE_ATOM_LIMIT atoms only points and the backbone cartoons/tube draw quickly enough; cartoons need >= 10 residues
@@ -2183,12 +2183,13 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
   byId('structure-title').textContent=entry.name;
   byId('structure-title').title=entry.source?.replace('Frame 1 of','Frame '+(entry.source_frame??1)+' of')||'';
   const bar=byId('source-bar'),framePicker=byId('frame-picker'),picker=byId('starting-frame'),sourceLink=byId('source-xyz');
-  bar.hidden=!(entry.xyz_file||entry.structure_file||entry.source_url||entry.recording);
-  sourceLink.hidden=!(entry.xyz_file||entry.structure_file);
+  const canSaveFull=Boolean(entry.structure_file||entry.solvation);
+  bar.hidden=!(entry.xyz_file||canSaveFull||entry.source_url||entry.recording);
+  sourceLink.hidden=!(entry.xyz_file||canSaveFull);
   sourceLink.onclick=null;
   const description=byId('example-description');
   description.hidden=!entry.description;description.textContent=entry.description||'';
-  if(entry.structure_file){
+  if(canSaveFull){
     sourceLink.href='#';sourceLink.removeAttribute('download');
     sourceLink.textContent='Save full structure';
     sourceLink.onclick=e=>{
@@ -3636,7 +3637,7 @@ async function runAuditSolvateAndIons() {
   if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
   const audit = activeDesignAudit;
   const unsolv = audit.unsolvatedStructure;
-  const paddingA = Number(byId('audit-solvate-pad')?.value) || 6.5;
+  const paddingA = Number(byId('audit-solvate-pad')?.value) || 5.5;
   const saltMolarity = Number(byId('audit-solvate-salt')?.value) || 0;
   const needsIons = (unsolv.charge ?? 0) !== 0 || saltMolarity > 0;
 
@@ -3679,6 +3680,7 @@ async function runAuditSolvateAndIons() {
 
     loadMolecule(solvated, {
       task: 'md',
+      model: 'so3lr-tauri-m',
       ensemble: 'npt',
       pressure: 1.0,
       temperature: 300,
@@ -3687,6 +3689,10 @@ async function runAuditSolvateAndIons() {
       charge: 0,
       multiplicity: 1,
     }, { preselect: false, keepDesignBanner: true });
+    if (byId('color-mode').value !== 'auto' && !PHYSICS_COLOR_MODES.has(byId('color-mode').value)) {
+      byId('color-mode').value = 'auto';
+      showStyle();
+    }
 
     const sInfo = solvated.solvation;
     const boxSummary = formatSolvationMeta(sInfo);
@@ -3731,8 +3737,8 @@ async function runAuditSolvateAndIons() {
         finalMsg = `Solvated: ${boxSummary}${elecTag} (GPU solvent relax skipped: ${relErr.message}).`;
       }
     }
-    byId('view-status').hidden = false;
-    byId('view-status').textContent = finalMsg;
+    byId('view-status').hidden = true;
+    byId('view-status').textContent = '';
     renderDesignAuditReport(audit, finalMsg);
     flash(finalMsg);
     announce(finalMsg);

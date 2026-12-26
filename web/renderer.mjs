@@ -1746,7 +1746,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
           const p = coords[i], dst = shiftedBuf[i];
           dst[0] = p[0] + tx; dst[1] = p[1] + ty; dst[2] = p[2] + tz;
         }
-        const view = cellGeometry(cell, shiftedBuf, elements, bondRadius, elements.length <= LARGE_ATOM_LIMIT, isCovalentBond);
+        const view = cellGeometry(cell, shiftedBuf, elements, bondRadius, elements.length <= (isBackboneDrawn() ? 10000 : LARGE_ATOM_LIMIT), isCovalentBond);
         sketch = view.points.map(convert);
         corners = view.corners.map(convert);
         links = view.links;
@@ -1834,10 +1834,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     const role = solventRoleBuf && solventRoleBuf.length === n ? solventRoleBuf : (solventRoleBuf = new Uint8Array(n));
     role.fill(0);
     const isWO = protonTopo.isWaterO;
+    const isWH = protonTopo.isWaterH;
     const protRole = protein?.role;
     const inProt = proteinTree?.inProtein;
     for (let i = 0; i < n; i++) {
-      if (isWO[i] && !(protRole?.[i] > 0) && !inProt?.[i]) role[i] = 1;
+      if ((isWO[i] || isWH?.[i]) && !(protRole?.[i] > 0) && !inProt?.[i]) role[i] = 1;
     }
     for (let k = 0; k < links.length; k++) {
       const a = links[k][0], b = links[k][1];
@@ -2646,7 +2647,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     if (showProtons) ensureProtons(false);
     const protonRole = showProtons && protonState?.waterCount > 0 && protonState.atomRole?.length === elements.length
       ? protonState.atomRole : null;
-    const dimRole = protonRole ?? (hasCartoon() && isBackboneMode(mode) && protonTopo?.hasWater ? ensureSolventRole() : null);
+    const dimRole = protonRole ?? (hasSolvatedWater() ? ensureSolventRole() : null);
     lastDimRole = dimRole;
     const dimAlpha = protonRole ? 0.22 : 0.24;
     const isSpectatorAtom = i => Boolean(dimRole && dimRole[i] === 1);
@@ -4173,7 +4174,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     drawAnim = { sketch: clamp01(sketchT), wash: clamp01(washT) };
     draw();
   }
-  function load(nextElements, coords, nextCell = null, {given:isGiven = false, coil:coilRadius = null} = {}) {
+  function load(nextElements, coords, nextCell = null, {given:isGiven = false, coil:coilRadius = null, solventRange = null} = {}) {
     if (nextElements.length !== coords.length) throw new Error('Expected one position per atom.');
     stopDraw(false);
     cancelTug(false);
@@ -4232,13 +4233,19 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     }
     mobilityValues = null; mobilityRange = [0, 1]; atomMobility = null;
     highlightedHBond = null; hbondsCache = []; hbondsDirty = true;
-    protonTopo = classifyWaterTopology(elements, coords, cell);
+    protonTopo = classifyWaterTopology(elements, coords, cell, { solventRange });
     initialWaterH = null;
-    if (protonTopo?.hasWater && topology.length) {
+    if (protonTopo?.hasWater) {
       const isWO = protonTopo.isWaterO;
+      const isWH = protonTopo.isWaterH;
       const protRole = protein?.role;
       const inProt = proteinTree?.inProtein;
       const wH = new Uint8Array(elements.length);
+      if (isWH) {
+        for (let i = 0; i < elements.length; i++) {
+          if (isWH[i] && !(protRole?.[i] > 0) && !inProt?.[i]) wH[i] = 1;
+        }
+      }
       for (let k = 0; k < topology.length; k++) {
         const a = topology[k][0], b = topology[k][1];
         if (isWO[a] && elements[b] === 'H' && !(protRole?.[b] > 0) && !inProt?.[b]) wH[b] = 1;
