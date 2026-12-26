@@ -112,7 +112,7 @@ const MIN_CARTOON_RESIDUES = 10;
 const backboneModes = new Set(['tube','richardson','ribbon','3d','cartoon']);
 const ribbonOnlyModes = new Set(['richardson','ribbon','3d','cartoon']);
 const drawModes = new Set(['tube','richardson','ribbon','3d','illustrative']);
-const normalizeColorParam = c => ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto'}[c] ?? c);
+const normalizeColorParam = c => ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto',mobility:'rmsf'}[c] ?? c);
 const initParams = new URLSearchParams(location.search);
 let paperOverride = initParams.has('paper') ? !['0','false','dark'].includes(initParams.get('paper')) : null;
 const initStyle = initParams.get('style');

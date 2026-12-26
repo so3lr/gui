@@ -84,7 +84,6 @@ nav button:hover,.references a:hover,footer a:hover,.execution-note button:hover
 .elements{gap:14px;flex-wrap:wrap}.elements span{display:inline-flex;align-items:center;gap:6px;color:#4a525e;font:.76rem var(--mono)}
 .elements i{width:8px;height:8px;border-radius:100%;box-shadow:0 0 0 1px #151b2524}
 .elements i.rainbow-bar{width:18px;height:7px;border-radius:99px;background:linear-gradient(90deg,#4040ff,#40ffff,#40ff40,#ffff40,#ff4040)}
-.elements i.rmsf-bar{width:22px;height:7px;border-radius:99px;background:linear-gradient(90deg,#2563ab,#5298ce,#ced4da,#eb8658,#cc2e24)}
 .secondary{margin-right:auto}.secondary i{width:13px;height:6px;border-radius:2px}.secondary b{font-weight:400;color:#5c6470}
 #cell-info{font:.73rem var(--mono);color:#535b68}
 .scope-picker{display:flex;gap:5px;align-items:center;font-size:.78rem;color:#4d5562}

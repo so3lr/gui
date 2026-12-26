@@ -1,4 +1,4 @@
-import {secondaryClasses as classes, chainColor} from './secondary.mjs';
+import {secondaryClasses as classes} from './secondary.mjs';
 const svgNS = 'http://www.w3.org/2000/svg';
 
 // Ambient liquid water X-ray diffraction g_OO(r) at 295 K (APS sector 11-ID-C, Q_max = 20.8 Å^-1),
@@ -815,9 +815,18 @@ function ramachandranPlot(host, { rama, dsspPeptides, onHover }) {
     onHover?.(null);
   };
 
-  const dispose = observeWidth(host, render);
+  const stopObserve = observeWidth(host, render);
   render();
-  return { move, render, setChain, dispose };
+  return {
+    move,
+    render,
+    setChain,
+    dispose() {
+      stopObserve();
+      if (bgCv) { bgCv.width = bgCv.height = 0; bgCv = null; }
+      cv.width = cv.height = 0;
+    },
+  };
 }
 
 // Vertically aligned marginal horizontal histogram SVG paired alongside a CV trace chart.
@@ -1129,8 +1138,10 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
       cards.push(group);
     }
 
-    if (cards.length) {
-      const grid = element('div', cards.length > 1 ? 'pa-plots' : 'pa-atlas-single');
+    if (cards.length === 1) {
+      host.append(cards[0]);
+    } else if (cards.length > 1) {
+      const grid = element('div', 'pa-plots');
       grid.append(...cards);
       host.append(grid);
     }
@@ -1993,8 +2004,10 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
       cards.push(group);
     }
 
-    if (cards.length) {
-      const grid = element('div', cards.length > 1 ? 'pa-plots pa-water-top' : 'pa-atlas-single');
+    if (cards.length === 1) {
+      host.append(cards[0]);
+    } else if (cards.length > 1) {
+      const grid = element('div', 'pa-plots pa-water-top');
       grid.append(...cards);
       host.append(grid);
     }
@@ -2026,7 +2039,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
             ? [x, hbonds.count[i], bk.i4[i], bk.i3[i], bk.other[i]].join(',')
             : [x, hbonds.count[i]].join(','))].join('\n') + '\n';
         }
-        return 'pair,kind,occupancy,mean_r_DA_A\n' + hbonds.persistent.map((p) => `"${p.label}",${p.kind},${p.occupancy},${p.mean_r_DA}`).join('\n') + '\n';
+        return 'pair,kind,occupancy,mean_r_DA_A\n' + hbonds.persistent.map((p) => `"${String(p.label).replace(/"/g, '""')}",${p.kind},${p.occupancy},${p.mean_r_DA}`).join('\n') + '\n';
       }, hasTrace ? () => hbGraph?.svg : null));
       head.append(element('h3', '', hasTrace ? 'H-bond network · N_HB(t)' : 'H-bond network'), headRight);
       group.append(
@@ -2143,8 +2156,10 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
       cards.push(group);
     }
 
-    if (cards.length) {
-      const wrap = element('div', cards.length > 1 ? 'pa-plots' : 'pa-atlas-single');
+    if (cards.length === 1) {
+      host.append(cards[0]);
+    } else if (cards.length > 1) {
+      const wrap = element('div', 'pa-plots');
       wrap.append(...cards);
       host.append(wrap);
     }
@@ -2159,7 +2174,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     const headRight = element('div', 'pa-head-right');
     headRight.append(element('output', 'pa-current', summary), exportButtons('bond-events', () => (
       'frame,time_fs,event,pair,atom_i,atom_j,distance_A\n'
-      + be.events.map((ev) => `${ev.frame + 1},${ev.time_fs ?? ''},${ev.type},${ev.label},${ev.atoms[0] + 1},${ev.atoms[1] + 1},${ev.distance_A}`).join('\n') + '\n'
+      + be.events.map((ev) => `${ev.frame + 1},${ev.time_fs ?? ''},${ev.type},"${String(ev.label).replace(/"/g, '""')}",${ev.atoms[0] + 1},${ev.atoms[1] + 1},${ev.distance_A}`).join('\n') + '\n'
     ), null));
     head.append(element('h3', '', 'Bond events'), headRight);
     group.append(
@@ -2210,14 +2225,16 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
   }
 
   function mountCvCard(cv) {
+    const finite = cv.values.filter(Number.isFinite);
+    if (!finite.length) return null;
     if (!cvHost) {
       cvHost = element('div', 'pa-cv-section');
       host.append(cvHost);
     }
-    const existing = cvHost.querySelector(`[data-cv-id="${CSS.escape(cv.id)}"]`);
+    const existing = [...cvHost.children].find((el) => el.dataset.cvId === cv.id);
     if (existing) {
       existing.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-      return;
+      return existing;
     }
     const group = element('section', 'pa-group pa-cv-card');
     group.dataset.cvId = cv.id;
@@ -2242,23 +2259,20 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     head.append(element('h3', '', title), headRight);
 
     // Summary stats (circular mean/std for dihedrals)
+    const minV = Math.min(...finite), maxV = Math.max(...finite);
     let statsText = '';
-    const finite = cv.values.filter(Number.isFinite);
-    if (finite.length) {
-      const minV = Math.min(...finite), maxV = Math.max(...finite);
-      if (cv.kind === 'dihedral') {
-        let sSin = 0, sCos = 0;
-        for (const d of finite) { const r = (d * Math.PI) / 180; sSin += Math.sin(r); sCos += Math.cos(r); }
-        const meanDeg = (Math.atan2(sSin / finite.length, sCos / finite.length) * 180) / Math.PI;
-        const R = Math.hypot(sSin, sCos) / finite.length;
-        const circStd = (Math.sqrt(Math.max(0, -2 * Math.log(Math.max(1e-6, R)))) * 180) / Math.PI;
-        statsText = `Circular mean ${meanDeg.toFixed(1)}° ± ${circStd.toFixed(1)}° · Range [${minV.toFixed(1)}°, ${maxV.toFixed(1)}°]`;
-      } else {
-        const mean = finite.reduce((a, b) => a + b, 0) / finite.length;
-        const sd = Math.sqrt(finite.reduce((a, b) => a + (b - mean) ** 2, 0) / finite.length);
-        const dig = cv.kind === 'distance' ? 2 : 1;
-        statsText = `Mean ${mean.toFixed(dig)} ± ${sd.toFixed(dig)} ${cv.unit} · Range [${minV.toFixed(dig)}, ${maxV.toFixed(dig)} ${cv.unit}]`;
-      }
+    if (cv.kind === 'dihedral') {
+      let sSin = 0, sCos = 0;
+      for (const d of finite) { const r = (d * Math.PI) / 180; sSin += Math.sin(r); sCos += Math.cos(r); }
+      const meanDeg = (Math.atan2(sSin / finite.length, sCos / finite.length) * 180) / Math.PI;
+      const R = Math.hypot(sSin, sCos) / finite.length;
+      const circStd = (Math.sqrt(Math.max(0, -2 * Math.log(Math.max(1e-6, R)))) * 180) / Math.PI;
+      statsText = `Circular mean ${meanDeg.toFixed(1)}° ± ${circStd.toFixed(1)}° · Range [${minV.toFixed(1)}°, ${maxV.toFixed(1)}°]`;
+    } else {
+      const mean = finite.reduce((a, b) => a + b, 0) / finite.length;
+      const sd = Math.sqrt(finite.reduce((a, b) => a + (b - mean) ** 2, 0) / finite.length);
+      const dig = cv.kind === 'distance' ? 2 : 1;
+      statsText = `Mean ${mean.toFixed(dig)} ± ${sd.toFixed(dig)} ${cv.unit} · Range [${minV.toFixed(dig)}, ${maxV.toFixed(dig)} ${cv.unit}]`;
     }
     group.append(head, element('p', 'pa-sub', statsText + ' · Shift-click tracked CV'));
 
@@ -2270,7 +2284,6 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     cvHost.append(group);
 
     const color = cv.kind === 'distance' ? '#b45309' : cv.kind === 'angle' ? '#2879b3' : '#795d98';
-    const minV = Math.min(...finite), maxV = Math.max(...finite);
     const { range, ticks } = cv.kind === 'dihedral'
       ? { range: [-180, 180], ticks: [-180, -90, 0, 90, 180] }
       : niceScale(minV, maxV, { zero: false, divs: 4, minSpan: cv.kind === 'distance' ? 0.05 : 2 });

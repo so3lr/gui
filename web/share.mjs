@@ -450,10 +450,10 @@ function loadViewerBundleSources() {
     js: [
       `const __atomic = (() => {\n${stripModuleSyntax(atomSrc)}\nreturn { symbols, masses, elementNames, elementName, elementHex, covalentRadii, vdwRadii, isCovalentBond };\n})();`,
       `const __cell = (() => {\n${stripModuleSyntax(cellSrc)}\nreturn { lattice, cellGeometry };\n})();`,
-      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, mobilityColor, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
+      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, mobilityColor, MOBILITY_STOPS, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
       `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, mobilityColor, chainColor }, { elementHex, covalentRadii, vdwRadii, isCovalentBond }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors, LARGE_ATOM_LIMIT };\n})(__cell, __secondary, __atomic);`,
       `const __alignment = (() => {\n${stripModuleSyntax(alignSrc)}\nreturn { alignedView };\n})();`,
-      `const __analysis = (({ secondaryClasses: classes, chainColor }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary);`,
+      `const __analysis = (({ secondaryClasses: classes }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary);`,
       `const __glyphs = (() => {\n${stripModuleSyntax(glyphSrc)}\nreturn { glyph, mountGlyphs };\n})();`,
     ].join('\n\n'),
     anaCss,
@@ -692,6 +692,10 @@ const scene = createScene(byId('structure'), {
     p.hidden = false;
     p.textContent = m.atoms.map(i => s.elements[i] + (i + 1)).join('–') + ' · ' + m.text;
   },
+  onHBonds: count => {
+    const lbl = byId('hbond-label');
+    if (lbl) lbl.textContent = byId('hbond-toggle')?.checked && count > 0 ? 'H-bonds · ' + count : 'H-bonds';
+  },
   onDrawDone: () => byId('draw-sketch').setAttribute('aria-pressed', 'false'),
   insets: () => {
     const c = byId('structure').getBoundingClientRect(), box = el => el ? el.getBoundingClientRect() : { bottom: c.top, top: c.bottom, left: c.right };
@@ -703,12 +707,13 @@ const scene = createScene(byId('structure'), {
 
 const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given', coil: s.cartoon_coil });
 const rmsfInfo = r.analysis?.rmsf;
-if (rmsfInfo?.per_residue_flat?.length) scene.setResidueMobility(rmsfInfo.per_residue_flat, [rmsfInfo.min_A, rmsfInfo.max_A]);
+const hasRmsf = Boolean(rmsfInfo?.per_residue_flat?.length && loaded.residues === rmsfInfo.per_residue_flat.length);
+if (hasRmsf) scene.setResidueMobility(rmsfInfo.per_residue_flat, [rmsfInfo.min_A, rmsfInfo.max_A]);
 const mode = byId('mode'), colorMode = byId('color-mode'), large = s.elements.length > LARGE_ATOM_LIMIT;
 for (const opt of mode.options) opt.disabled = ribbonOnlyModes.has(opt.value) ? loaded.residues < MIN_CARTOON_RESIDUES : (opt.value === 'tube' ? (large && loaded.residues < MIN_CARTOON_RESIDUES) : (large && opt.value !== 'points'));
 for (const opt of colorMode.options) {
   if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < MIN_CARTOON_RESIDUES;
-  else if (opt.value === 'rmsf') opt.disabled = !rmsfInfo?.per_residue_flat?.length;
+  else if (opt.value === 'rmsf') opt.disabled = !hasRmsf;
 }
 if (scene.hasHBondPotential()) {
   byId('hbond-control').hidden = false;
@@ -720,7 +725,7 @@ byId('draw-sketch').disabled = large && loaded.residues < MIN_CARTOON_RESIDUES;
 const vStyle = view.style;
 if (vStyle && [...mode.options].some(o => o.value === vStyle && !o.disabled)) mode.value = vStyle;
 else mode.value = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : (large ? 'points' : 'illustrative');
-const vColor = ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto'}[view.color] ?? view.color);
+const vColor = ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto',mobility:'rmsf'}[view.color] ?? view.color);
 if (vColor && [...colorMode.options].some(o => o.value === vColor && !o.disabled)) colorMode.value = vColor;
 
 // a legend entry: a swatch (a colour, or a class for the rainbow), its text and a count
@@ -758,6 +763,10 @@ function renderSecondaryLegend(codes) {
     if (cVal === 'chain' && loaded.chains > 1) {
       for (let i = 0; i < Math.min(loaded.chains, 6); i++) items.push(legendItem('Chain ' + String.fromCharCode(65 + i), {color: chainColor(i)}));
     } else if (cVal === 'rainbow') items.push(legendItem('N → C', {className: 'rainbow-bar'}));
+    else if (cVal === 'rmsf' && hasRmsf) {
+      const [rLo, rHi] = rmsfInfo.max_A > rmsfInfo.min_A ? [rmsfInfo.min_A, rmsfInfo.max_A] : [0, Math.max(0.5, rmsfInfo.max_A)];
+      items.push(legendItem('RMSF ' + rLo.toFixed(2) + '–' + rHi.toFixed(2) + ' Å', {className: 'rmsf-bar'}));
+    }
     for (const k of listed) items.push(legendItem(secondaryClasses[k].name, {count: counts[k] ?? 0}));
   }
   host.replaceChildren(...items);
@@ -772,9 +781,20 @@ function applyStyle() {
   scene.style(mode.value);
   const isBackbone = (ribbonOnlyModes.has(mode.value) || (mode.value === 'tube' && loaded.residues >= MIN_CARTOON_RESIDUES)) && loaded.residues >= MIN_CARTOON_RESIDUES;
   const elHost = byId('elements');
-  const shownSyms = [...new Set(s.elements)].sort().filter(sym => !isBackbone || loaded.otherElements?.has(sym));
-  elHost.replaceChildren(...shownSyms.map(sym => legendItem(sym, {color: tint(sym)})));
-  elHost.hidden = !shownSyms.length;
+  if (colorMode.value === 'rmsf' && hasRmsf) {
+    if (!isBackbone) {
+      const [rLo, rHi] = rmsfInfo.max_A > rmsfInfo.min_A ? [rmsfInfo.min_A, rmsfInfo.max_A] : [0, Math.max(0.5, rmsfInfo.max_A)];
+      elHost.replaceChildren(legendItem('RMSF ' + rLo.toFixed(2) + '–' + rHi.toFixed(2) + ' Å', {className: 'rmsf-bar'}));
+      elHost.hidden = false;
+    } else {
+      elHost.replaceChildren();
+      elHost.hidden = true;
+    }
+  } else {
+    const shownSyms = [...new Set(s.elements)].sort().filter(sym => !isBackbone || loaded.otherElements?.has(sym));
+    elHost.replaceChildren(...shownSyms.map(sym => legendItem(sym, {color: tint(sym)})));
+    elHost.hidden = !shownSyms.length;
+  }
   renderSecondaryLegend(lastCodes);
 }
 mode.onchange = applyStyle;

@@ -1612,8 +1612,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     if (!hbondsDirty) return hbondsCache;
     hbondsDirty = false;
     hbondsCache = [];
-    if ((!showHBonds && !highlightedHBond) || !sketch.length) return hbondsCache;
-    if (!showHBonds) return hbondsCache;
+    if (!showHBonds || !sketch.length) return hbondsCache;
     const n = elements.length;
     const da = [], hs = [];
     for (let i = 0; i < n; i++) {
@@ -1623,26 +1622,48 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     if (da.length < 2 || !hs.length) { onHBonds?.(0); return hbondsCache; }
     let lat = null;
     if (cell) { try { lat = lattice(cell); } catch {} }
-    const vec = (p, q) => {
-      const dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
-      if (!lat) return [dx, dy, dz];
-      const f = lat.fractions([dx, dy, dz]);
-      return lat.cart([f[0] - Math.round(f[0]), f[1] - Math.round(f[1]), f[2] - Math.round(f[2])]);
-    };
+
+    // Precompute fractional coordinates once under PBC so inner loops do zero matrix solves or array allocations.
+    let daFx, daFy, daFz, hFx, hFy, hFz, ax, ay, az, bx, by, bz, cx, cy, cz;
+    if (lat) {
+      [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = cell;
+      daFx = new Float64Array(da.length); daFy = new Float64Array(da.length); daFz = new Float64Array(da.length);
+      for (let i = 0; i < da.length; i++) {
+        const f = lat.fractions(sketch[da[i]]);
+        daFx[i] = f[0]; daFy[i] = f[1]; daFz[i] = f[2];
+      }
+      hFx = new Float64Array(hs.length); hFy = new Float64Array(hs.length); hFz = new Float64Array(hs.length);
+      for (let i = 0; i < hs.length; i++) {
+        const f = lat.fractions(sketch[hs[i]]);
+        hFx[i] = f[0]; hFy[i] = f[1]; hFz[i] = f[2];
+      }
+    }
 
     // Map bonded H atoms to each donor in da
     const donorHs = Array.from({length: da.length}, () => []);
-    if (da.length * hs.length <= 24000 || lat) {
+    if (lat) {
+      for (let a = 0; a < da.length; a++) {
+        const fx0 = daFx[a], fy0 = daFy[a], fz0 = daFz[a];
+        for (let hi = 0; hi < hs.length; hi++) {
+          let u = hFx[hi] - fx0, v = hFy[hi] - fy0, w = hFz[hi] - fz0;
+          u -= Math.round(u); v -= Math.round(v); w -= Math.round(w);
+          const dx = u * ax + v * bx + w * cx, dy = u * ay + v * by + w * cy, dz = u * az + v * bz + w * cz;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 <= HB_R_DH2 && d2 > 0.25) donorHs[a].push([hs[hi], [dx, dy, dz], 1 / Math.sqrt(d2)]);
+        }
+      }
+    } else if (da.length * hs.length <= 24000) {
       for (let a = 0; a < da.length; a++) {
         const p = sketch[da[a]];
         for (let hi = 0; hi < hs.length; hi++) {
-          const h = hs[hi], v = vec(p, sketch[h]);
-          const d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-          if (d2 <= HB_R_DH2 && d2 > 0.25) donorHs[a].push([h, v, 1 / Math.sqrt(d2)]);
+          const h = hs[hi], q = sketch[h];
+          const dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 <= HB_R_DH2 && d2 > 0.25) donorHs[a].push([h, [dx, dy, dz], 1 / Math.sqrt(d2)]);
         }
       }
     } else {
-      const cellS = 1.35, invS = 1 / cellS, hGrid = new Map();
+      const invS = 1 / 1.35, hGrid = new Map();
       for (const h of hs) {
         const q = sketch[h], k = `${Math.floor(q[0] * invS)},${Math.floor(q[1] * invS)},${Math.floor(q[2] * invS)}`;
         let b = hGrid.get(k); if (!b) { b = []; hGrid.set(k, b); } b.push(h);
@@ -1691,15 +1712,25 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
       testDir(bi, ai, -dx, -dy, -dz);
     };
 
-    if (da.length <= 260) {
+    if (lat) {
+      for (let i = 0; i < da.length - 1; i++) {
+        const fx0 = daFx[i], fy0 = daFy[i], fz0 = daFz[i];
+        for (let j = i + 1; j < da.length; j++) {
+          let u = daFx[j] - fx0, v = daFy[j] - fy0, w = daFz[j] - fz0;
+          u -= Math.round(u); v -= Math.round(v); w -= Math.round(w);
+          const dx = u * ax + v * bx + w * cx, dy = u * ay + v * by + w * cy, dz = u * az + v * bz + w * cz;
+          checkPair(i, j, dx, dy, dz, dx * dx + dy * dy + dz * dz);
+        }
+      }
+    } else if (da.length <= 260) {
       for (let i = 0; i < da.length - 1; i++) {
         const p = sketch[da[i]];
         for (let j = i + 1; j < da.length; j++) {
-          const v = vec(p, sketch[da[j]]);
-          checkPair(i, j, v[0], v[1], v[2], v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+          const q = sketch[da[j]], dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
+          checkPair(i, j, dx, dy, dz, dx * dx + dy * dy + dz * dz);
         }
       }
-    } else if (!lat) {
+    } else {
       const invC = 1 / 3.55, grid = new Map();
       for (let i = 0; i < da.length; i++) {
         const p = sketch[da[i]], k = `${Math.floor(p[0] * invC)},${Math.floor(p[1] * invC)},${Math.floor(p[2] * invC)}`;
@@ -1714,14 +1745,6 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
             const q = sketch[da[j]], dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
             checkPair(i, j, dx, dy, dz, dx * dx + dy * dy + dz * dz);
           }
-        }
-      }
-    } else {
-      for (let i = 0; i < da.length - 1; i++) {
-        const p = sketch[da[i]];
-        for (let j = i + 1; j < da.length; j++) {
-          const v = vec(p, sketch[da[j]]);
-          checkPair(i, j, v[0], v[1], v[2], v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         }
       }
     }

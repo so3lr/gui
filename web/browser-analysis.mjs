@@ -12,7 +12,7 @@ const KB_J_PER_K = 1.380649e-23;
 const YEH_HUMMER_XI = 2.837297;
 
 const HBOND_EL = new Set(['N', 'O', 'F', 'S']);
-const IONIC_METALS = new Set(['Na', 'K', 'Rb', 'Cs', 'Mg', 'Ca', 'Sr', 'Ba']);
+const IONIC_METALS = new Set(['Li', 'Na', 'K', 'Rb', 'Cs', 'Mg', 'Ca', 'Sr', 'Ba']);
 const HBOND_R_DA = 3.5;
 const HBOND_R_DA2 = HBOND_R_DA * HBOND_R_DA;
 const HBOND_R_DA_MIN2 = 1.85 * 1.85;
@@ -142,7 +142,7 @@ function forEachPair(coords, indices, cutoff, pbc, callback) {
     const nx = Math.max(1, Math.floor(hx / cutoff));
     const ny = Math.max(1, Math.floor(hy / cutoff));
     const nz = Math.max(1, Math.floor(hz / cutoff));
-    const useGrid = m > 48 && (nx >= 3 || ny >= 3 || nz >= 3) && nx * ny * nz <= 262144;
+    const useGrid = m > 48 && (nx >= 4 || ny >= 4 || nz >= 4) && nx * ny * nz <= 262144;
     const test = (a, b) => {
       let u = fx[b] - fx[a], v = fy[b] - fy[a], w = fz[b] - fz[a];
       u -= Math.round(u); v -= Math.round(v); w -= Math.round(w);
@@ -951,7 +951,7 @@ export function analyzePeriodicLiquid(structure, frames, { times_fs, cells, temp
   const nBins = hasRdf ? Math.round(rMax / dr) : 0;
   const invDr = 1 / dr;
   const production = F - prodStart;
-  const picked = Math.min(150, production);
+  const picked = Math.min(N > 800 ? 60 : 150, production);
   const sampled = new Set(Array.from({ length: picked }, (_, k) =>
     prodStart + (picked < production ? Math.round((k * (production - 1)) / (picked - 1)) : k)));
 
@@ -1555,7 +1555,7 @@ async function analyzePeptides(structure, frames, { boxes = null, existing = nul
 // Geometric H-bond network analyzer:
 // D, A in {N, O, F, S}, r_DH <= 1.25 Å, r_DA <= 3.5 Å, angle(H-D...A) <= 30 deg, MIC-aware under PBC.
 // Computes N_HB(t), peptide i->i+4 / i->i+3 breakdown, top persistent pairs, and water intermittent C_HB(tau)/tau_HB.
-function analyzeHBonds(structure, frames, { times_fs, boxes = null, protein = null, chainLabels = null, triplets = null, prodStart = 0 } = {}) {
+function analyzeHBonds(structure, frames, { times_fs, boxes = null, protein = null, chainLabels = null, triplets = null, prodStart = 0, reactiveHFrames = null } = {}) {
   const F = frames.length;
   const elements = structure.elements;
   const N = elements.length;
@@ -1743,9 +1743,21 @@ function analyzeHBonds(structure, frames, { times_fs, boxes = null, protein = nu
   if (daIndices.length < 2 || !hIndices.length) return null;
   const nDA = daIndices.length;
 
-  // Cache covalent H neighbors per donor from frame 0; fallback to full H search on any frame with H detachment
+  const daAndH = Int32Array.from([...daIndices, ...hIndices]);
+  // Fast donor-H covalent attachment finder (uses spatial grid via forEachPair on larger systems)
   const findDonorHs = (frame, pbc) => {
     const out = Array.from({ length: nDA }, () => []);
+    if (nDA * hIndices.length > 4096) {
+      forEachPair(frame, daAndH, 1.25, pbc, (a, b, _dx, _dy, _dz, d2) => {
+        if (d2 <= 0.25 || d2 > HBOND_R_DH2) return;
+        const aIsDA = a < nDA, bIsDA = b < nDA;
+        if (aIsDA === bIsDA) return;
+        const daPos = aIsDA ? a : b;
+        const hAtom = daAndH[aIsDA ? b : a];
+        out[daPos].push(hAtom);
+      });
+      return out;
+    }
     for (let a = 0; a < nDA; a++) {
       const p = frame[daIndices[a]];
       for (let hi = 0; hi < hIndices.length; hi++) {
@@ -1759,7 +1771,7 @@ function analyzeHBonds(structure, frames, { times_fs, boxes = null, protein = nu
     }
     return out;
   };
-  const baseDonorHs = findDonorHs(frames[0], boxes?.[0] ?? null);
+  let curDonorHs = findDonorHs(frames[0], boxes?.[0] ?? null);
 
   const count = new Array(F).fill(0);
   const byKind = protein ? { i4: new Array(F).fill(0), i3: new Array(F).fill(0), other: new Array(F).fill(0) } : null;
@@ -1768,20 +1780,22 @@ function analyzeHBonds(structure, frames, { times_fs, boxes = null, protein = nu
 
   for (let f = 0; f < F; f++) {
     const frame = frames[f], pbc = boxes?.[f] ?? null;
-    // Verify frame-0 donor-H bonds are still intact; if any H detached, re-detect H attachments for this frame
-    let donorHs = baseDonorHs;
-    let detached = false;
-    outerCheck: for (let a = 0; a < nDA; a++) {
-      const hs = baseDonorHs[a];
-      if (!hs.length) continue;
-      const p = frame[daIndices[a]];
-      for (let k = 0; k < hs.length; k++) {
-        const q = frame[hs[k]];
-        const v = pbc ? pbc.image(p, q) : [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-        if (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > HBOND_R_DH2) { detached = true; break outerCheck; }
+    // Verify current donor-H bonds are still intact; refresh and cache on proton hops or reactive H events
+    let needRefresh = Boolean(reactiveHFrames?.has(f));
+    if (!needRefresh) {
+      outerCheck: for (let a = 0; a < nDA; a++) {
+        const hs = curDonorHs[a];
+        if (!hs.length) continue;
+        const p = frame[daIndices[a]];
+        for (let k = 0; k < hs.length; k++) {
+          const q = frame[hs[k]];
+          const v = pbc ? pbc.image(p, q) : [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+          if (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > HBOND_R_DH2) { needRefresh = true; break outerCheck; }
+        }
       }
     }
-    if (detached) donorHs = findDonorHs(frame, pbc);
+    if (needRefresh) curDonorHs = findDonorHs(frame, pbc);
+    const donorHs = curDonorHs;
 
     // Precompute D->H unit vectors for this frame
     const dhVecs = donorHs.map((hs, a) => {
@@ -1904,7 +1918,6 @@ function detectBondEvents(structure, frames, { times_fs, boxes = null } = {}) {
   const maxInitCut = Math.max(2.38 * maxR, 1.55);
   const maxFormCut = Math.max(2.30 * maxR, 1.50);
   const activeTyped = Int32Array.from(activeIndices);
-  const pairKey = (i, j) => (i < j ? i * N + j : j * N + i);
 
   // Frame 0 initial covalent bond graph
   const bonded = new Map(); // key -> { i, j, breakCut2, formCut2, breakStreak, breakStartD }
@@ -2040,16 +2053,19 @@ export async function analyzeFrames(structure, frames, options = {}) {
     if (hasFocus && lo > 0 && atlas.rmsf?.chains?.length) {
       for (const ch of atlas.rmsf.chains) ch.ca_indices = ch.ca_indices.map((i) => i + lo);
     }
+    const bond_events = detectBondEvents(structure, frames, { times_fs: options.times_fs, boxes });
+    const reactiveHFrames = bond_events?.events?.length
+      ? new Set(bond_events.events.filter((ev) => ev.elements.includes('H')).map((ev) => ev.frame))
+      : null;
     let hbonds;
     if (hasFocus && protein) {
-      hbonds = analyzeHBonds(pepStruct, pepFramesIn, { times_fs: options.times_fs, boxes, protein, chainLabels });
+      hbonds = analyzeHBonds(pepStruct, pepFramesIn, { times_fs: options.times_fs, boxes, protein, chainLabels, reactiveHFrames });
       if (lo > 0 && hbonds?.persistent?.length) {
         for (const p of hbonds.persistent) { p.donor += lo; p.acceptor += lo; }
       }
     } else {
-      hbonds = analyzeHBonds(structure, frames, { times_fs: options.times_fs, boxes, protein, chainLabels });
+      hbonds = analyzeHBonds(structure, frames, { times_fs: options.times_fs, boxes, protein, chainLabels, reactiveHFrames });
     }
-    const bond_events = detectBondEvents(structure, frames, { times_fs: options.times_fs, boxes });
 
     // Retain heavy-atom unwrapped displacement series as well
     const unwrapped = heavy.map((i) => [...reference[i]]);
@@ -2112,8 +2128,11 @@ export async function analyzeFrames(structure, frames, options = {}) {
       });
 
   const { protein, atlas, chainLabels } = await analyzePeptides(structure, frames, { existing }).catch(() => ({ protein: null, atlas: {}, chainLabels: null }));
-  const hbonds = analyzeHBonds(structure, frames, { times_fs: options.times_fs, protein, chainLabels });
   const bond_events = detectBondEvents(structure, frames, { times_fs: options.times_fs });
+  const reactiveHFrames = bond_events?.events?.length
+    ? new Set(bond_events.events.filter((ev) => ev.elements.includes('H')).map((ev) => ev.frame))
+    : null;
+  const hbonds = analyzeHBonds(structure, frames, { times_fs: options.times_fs, protein, chainLabels, reactiveHFrames });
 
   return {
     ...(existing ?? {}),
