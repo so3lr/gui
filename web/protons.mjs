@@ -283,24 +283,24 @@ export function detectProtonDefects(elements, coords, cell = null, topo = null) 
       head.fill(-1, 0, nCells);
       const next = t._next;
       for (let k = 0; k < nHeavy; k++) {
-        let fx = vX[k]; fx -= Math.floor(fx);
-        let fy = vY[k]; fy -= Math.floor(fy);
-        let fz = vZ[k]; fz -= Math.floor(fz);
+        let fx = vX[k]; fx -= Math.floor(fx); if (fx >= 1) fx = 0;
+        let fy = vY[k]; fy -= Math.floor(fy); if (fy >= 1) fy = 0;
+        let fz = vZ[k]; fz -= Math.floor(fz); if (fz >= 1) fz = 0;
         vX[k] = fx; vY[k] = fy; vZ[k] = fz;
-        const bx = Math.min(nx - 1, (fx * nx) | 0);
-        const by = Math.min(ny - 1, (fy * ny) | 0);
-        const bz = Math.min(nz - 1, (fz * nz) | 0);
+        const bx = (fx * nx) | 0;
+        const by = (fy * ny) | 0;
+        const bz = (fz * nz) | 0;
         const cid = (bx * ny + by) * nz + bz;
         next[k] = head[cid];
         head[cid] = k;
       }
       for (let hi = 0; hi < nH; hi++) {
-        let fx = hX[hi]; fx -= Math.floor(fx);
-        let fy = hY[hi]; fy -= Math.floor(fy);
-        let fz = hZ[hi]; fz -= Math.floor(fz);
-        const bx = Math.min(nx - 1, (fx * nx) | 0);
-        const by = Math.min(ny - 1, (fy * ny) | 0);
-        const bz = Math.min(nz - 1, (fz * nz) | 0);
+        let fx = hX[hi]; fx -= Math.floor(fx); if (fx >= 1) fx = 0;
+        let fy = hY[hi]; fy -= Math.floor(fy); if (fy >= 1) fy = 0;
+        let fz = hZ[hi]; fz -= Math.floor(fz); if (fz >= 1) fz = 0;
+        const bx = (fx * nx) | 0;
+        const by = (fy * ny) | 0;
+        const bz = (fz * nz) | 0;
         let bestHeavy = -1, bestD2 = Infinity;
         let nearO1 = -1, nearO1D2 = Infinity;
         let nearO2 = -1, nearO2D2 = Infinity;
@@ -424,6 +424,8 @@ export function detectProtonDefects(elements, coords, cell = null, topo = null) 
         hydrogens.push(hAtom);
         const pO = hOtherO[hi];
         if (pO < 0 || pO === o) return;
+        const ps = slotOf[pO];
+        if (ps < 0 || ownedCount[ps] !== 2 || overflow?.has(ps)) return;
         const dOO2 = micDist2(coords[o], coords[pO], pbc);
         if (dOO2 >= ZUNDEL_OO_CUT2) return;
         const delta = Math.sqrt(hOtherD2[hi]) - Math.sqrt(dOwn2);
@@ -440,9 +442,7 @@ export function detectProtonDefects(elements, coords, cell = null, topo = null) 
       let partnerH = [];
       if (isZundel) {
         const ps = slotOf[bestPartner];
-        if (ps >= 0 && ownedCount[ps] === 2 && !overflow?.has(ps)) {
-          partnerH = [ownedH[ps * 4], ownedH[ps * 4 + 1]];
-        }
+        partnerH = [ownedH[ps * 4], ownedH[ps * 4 + 1]];
       }
       nH3O++;
       if (isZundel) nZundel++;
@@ -489,7 +489,7 @@ export function detectProtonDefects(elements, coords, cell = null, topo = null) 
 // Stateful lightweight tracker for live streaming MD and full-trajectory building.
 // Assigns persistent trackId & colorIdx across Grotthuss hops using exact-oxygen,
 // Zundel-partner handoff, and greedy nearest-image (< 4.5 Å) matching.
-export function createLiveProtonTracker(elements, initCoords, initCell = null, { maxHops = 250 } = {}) {
+export function createLiveProtonTracker(elements, initCoords, initCell = null, { maxHops = 250, keepHistory = false } = {}) {
   let topo = classifyWaterTopology(elements, initCoords, initCell);
   let nextTrackId = 0;
   let stepCounter = 0;
@@ -542,7 +542,8 @@ export function createLiveProtonTracker(elements, initCoords, initCell = null, {
       for (let j = 0; j < candidates.length; j++) {
         const tr = candidates[j];
         if (usedTrack.has(tr.trackId) || tr.kind !== d.kind) continue;
-        const pTr = coords[tr.oxygen] ?? tr.pos;
+        const pTr = coords[tr.oxygen];
+        if (!pTr) continue;
         const d2 = micDist2(pD, pTr, pbc);
         if (d2 >= TRACK_MATCH_CUT2) continue;
         const isHandoff = tr.partner === d.oxygen || (d.partner >= 0 && d.partner === tr.oxygen);
@@ -560,7 +561,6 @@ export function createLiveProtonTracker(elements, initCoords, initCell = null, {
     const activeTracks = [];
     for (let i = 0; i < nD; i++) {
       const d = det.defects[i];
-      const pO = coords[d.oxygen];
       let tr = matchedTrack[i];
       if (!tr) {
         const trackId = nextTrackId++;
@@ -572,20 +572,19 @@ export function createLiveProtonTracker(elements, initCoords, initCell = null, {
           oxygen: d.oxygen,
           partner: d.partner,
           isZundel: d.isZundel,
-          pos: [pO[0], pO[1], pO[2]],
+          startFrame: frameIndex,
           lastFrame: frameIndex,
-          hops: [{ frame: frameIndex, oxygen: d.oxygen, pos: [pO[0], pO[1], pO[2]], isZundel: d.isZundel }],
+          hops: [{ frame: frameIndex, oxygen: d.oxygen }],
         };
-        allTracks.push(tr);
+        if (keepHistory) allTracks.push(tr);
       } else {
         const hopped = tr.oxygen !== d.oxygen;
         tr.oxygen = d.oxygen;
         tr.partner = d.partner;
         tr.isZundel = d.isZundel;
-        tr.pos = [pO[0], pO[1], pO[2]];
         tr.lastFrame = frameIndex;
         if (hopped) {
-          tr.hops.push({ frame: frameIndex, oxygen: d.oxygen, pos: [pO[0], pO[1], pO[2]], isZundel: d.isZundel });
+          tr.hops.push({ frame: frameIndex, oxygen: d.oxygen });
           if (Number.isFinite(maxHops) && tr.hops.length > maxHops) {
             tr.hops.splice(0, tr.hops.length - maxHops);
           }
@@ -627,15 +626,13 @@ export function analyzeProtons(elements, frames, { times_fs, cells, cell } = {})
   if (!elements?.length || F === 0) return null;
 
   const cell0 = cells?.[0] ?? cell ?? null;
-  const tracker = createLiveProtonTracker(elements, frames[0], cell0, { maxHops: Infinity });
+  const tracker = createLiveProtonTracker(elements, frames[0], cell0, { maxHops: Infinity, keepHistory: true });
   if (!tracker.hasWater) return null;
 
   const n_h3o = new Array(F);
   const n_zundel = new Array(F);
   const n_oh = new Array(F);
-  const frame_tracks = new Array(F);
   const trackVisits = new Map(); // trackId -> [{ frame, oxygen }]
-  const trackMeta = new Map();   // trackId -> { trackId, colorIdx, kind }
 
   let max_h3o = 0, max_oh = 0;
   let sumH3O = 0, sumZundel = 0;
@@ -651,28 +648,15 @@ export function analyzeProtons(elements, frames, { times_fs, cells, cell } = {})
     sumH3O += st.nH3O;
     sumZundel += st.nZundel;
 
-    const compact = new Array(st.defects.length);
     for (let i = 0; i < st.defects.length; i++) {
       const d = st.defects[i];
-      compact[i] = {
-        trackId: d.trackId,
-        colorIdx: d.colorIdx,
-        kind: d.kind,
-        oxygen: d.oxygen,
-        partner: d.partner,
-        sharedH: d.sharedH,
-        isZundel: d.isZundel,
-        delta: Number.isFinite(d.delta) ? round(d.delta, 3) : null,
-      };
       let visits = trackVisits.get(d.trackId);
       if (!visits) {
         visits = [];
         trackVisits.set(d.trackId, visits);
-        trackMeta.set(d.trackId, { trackId: d.trackId, colorIdx: d.colorIdx, kind: d.kind });
       }
       visits.push({ frame: f, oxygen: d.oxygen });
     }
-    frame_tracks[f] = compact;
   }
 
   if (max_h3o === 0 && max_oh === 0) return null;
@@ -684,6 +668,7 @@ export function analyzeProtons(elements, frames, { times_fs, cells, cell } = {})
   const zundel_fraction = sumH3O > 0 ? round(sumZundel / sumH3O, 4) : 0;
 
   const allTracks = tracker.getAllTracks();
+  const tracks = new Array(allTracks.length);
   const track_hops = new Array(allTracks.length);
   const uniqueOSet = new Set();
   let total_hops = 0;
@@ -692,7 +677,14 @@ export function analyzeProtons(elements, frames, { times_fs, cells, cell } = {})
 
   for (let ti = 0; ti < allTracks.length; ti++) {
     const tr = allTracks[ti];
-    track_hops[tr.trackId] = tr.hops.map((h) => ({ frame: h.frame, oxygen: h.oxygen }));
+    tracks[tr.trackId] = {
+      id: tr.trackId,
+      colorIdx: tr.colorIdx,
+      kind: tr.kind,
+      start: tr.startFrame,
+      end: tr.lastFrame,
+    };
+    track_hops[tr.trackId] = tr.hops.map((h) => [h.frame, h.oxygen]);
 
     const visits = trackVisits.get(tr.trackId) ?? [];
     if (!visits.length) continue;
@@ -740,6 +732,7 @@ export function analyzeProtons(elements, frames, { times_fs, cells, cell } = {})
           time_fs: Number.isFinite(times_fs?.[cur.startFrame]) ? round(times_fs[cur.startFrame], 3) : null,
           trackId: tr.trackId,
           colorIdx: tr.colorIdx,
+          kind: tr.kind,
           fromO: committedO,
           toO: cur.oxygen,
           label: `O${committedO + 1} → O${cur.oxygen + 1}`,
@@ -771,7 +764,7 @@ export function analyzeProtons(elements, frames, { times_fs, cells, cell } = {})
     net_hops,
     unique_oxygens: uniqueOSet.size,
     hop_events,
-    frame_tracks,
+    tracks,
     track_hops,
   };
 }

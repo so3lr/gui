@@ -125,7 +125,7 @@ const initStyle = initParams.get('style');
 let preferredBackboneStyle = backboneModes.has(initStyle) ? initStyle : 'richardson';
 let preferredAtomStyle = initStyle && !ribbonOnlyModes.has(initStyle) ? initStyle : 'illustrative';
 let startupExplicitStyle = initStyle;
-let startupProtons = ['1', 'true'].includes(initParams.get('protons'));
+let startupProtons = initParams.has('protons') ? ['1', 'true'].includes(initParams.get('protons')) : null;
 const initColor = normalizeColorParam(initParams.get('color'));
 if (initColor && [...byId('color-mode').options].some(o => o.value === initColor)) {
   byId('color-mode').value = initColor;
@@ -898,7 +898,6 @@ const analysis=createAnalysis(byId('trajectory-analysis'),{
     if(focusIndices && byId('structure-scope').value!=='cell'){
       byId('structure-scope').value='cell';
       displayStructure(molecule);
-      scene.setProtonTrajectory(shown.result.analysis?.protons ?? null, frameIdx);
     }
     if(!byId('proton-control').hidden && !byId('proton-toggle').checked){
       byId('proton-toggle').checked=true;
@@ -1840,9 +1839,9 @@ function displayStructure(entry,fresh=false){
     byId('proton-label').textContent='H⁺';
     scene.setShowProtons(false);
   }else if(fresh){
-    const autoOn=Boolean(entry.default_protons || startupProtons);
+    const autoOn=startupProtons ?? Boolean(entry.default_protons);
     byId('proton-toggle').checked=autoOn;
-    byId('proton-label').textContent='H⁺';
+    if(!autoOn)byId('proton-label').textContent='H⁺';
     scene.setShowProtons(autoOn);
   }else{
     scene.setShowProtons(byId('proton-toggle').checked);
@@ -1978,7 +1977,7 @@ async function enrichShown(entry){
     }
   }
   const cur=+byId('scrub').value;
-  scene.setProtonTrajectory(enriched.protons ?? null, cur);
+  scene.setProtonTrajectory(!focusIndices ? (enriched.protons ?? null) : null, cur);
   analysis.load(r,{preserveCvs:true});
   analysis.frame(cur);
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
@@ -2224,7 +2223,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   const fragCoords=r.frames?.[initialFrame]??entry.structure.coordinates;
   r.fragments=detectFragments(entry.structure,fragCoords,c.charge??entry.structure.charge??0,r.partial_charges?.[initialFrame]);
   syncMobility(r.analysis);
-  scene.setProtonTrajectory(r.analysis?.protons ?? null, initialFrame);
+  scene.setProtonTrajectory(!focusIndices ? (r.analysis?.protons ?? null) : null, initialFrame);
   analysis.load(r);
   // one zoom for the whole trajectory: the view fits every frame as it will be drawn
   if(multi)scene.cover(r.frames.map((_,i)=>frameView(r,i).positions));
@@ -3174,7 +3173,7 @@ async function restoreSharedDoc(doc) {
     && !Number.isFinite(entry.result?.energy);
   loadMolecule(entry.structure, structureOnly ? undefined : liveConfig(entry), { preselect: structureOnly });
   startupExplicitStyle = null;
-  startupProtons = false;
+  startupProtons = null;
   const colorPicker = byId('color-mode');
   colorPicker.value = [...colorPicker.options].some(o => o.value === vColor && !o.disabled) ? vColor : 'auto';
   showStyle();
@@ -3199,29 +3198,18 @@ async function restoreSharedDoc(doc) {
       byId('dipole-toggle').checked = true;
       changeFrame(initialFrame, true, 'none');
     }
-    if (v.hbonds && byId('hbond-control') && !byId('hbond-control').hidden) {
-      byId('hbond-toggle').checked = true;
-      scene.setShowHBonds(true);
-    }
-    if (typeof v.protons === 'boolean' && byId('proton-control') && !byId('proton-control').hidden) {
-      byId('proton-toggle').checked = v.protons;
-      if (!v.protons) byId('proton-label').textContent = 'H⁺';
-      scene.setShowProtons(v.protons);
-    }
-  } else {
-    if (PHYSICS_COLOR_MODES.has(colorPicker.value)) {
-      applyResolvedPhysics({ redraw: true });
-      scheduleSnapshotProbe({ immediate: true });
-    }
-    if (v.hbonds && byId('hbond-control') && !byId('hbond-control').hidden) {
-      byId('hbond-toggle').checked = true;
-      scene.setShowHBonds(true);
-    }
-    if (typeof v.protons === 'boolean' && byId('proton-control') && !byId('proton-control').hidden) {
-      byId('proton-toggle').checked = v.protons;
-      if (!v.protons) byId('proton-label').textContent = 'H⁺';
-      scene.setShowProtons(v.protons);
-    }
+  } else if (PHYSICS_COLOR_MODES.has(colorPicker.value)) {
+    applyResolvedPhysics({ redraw: true });
+    scheduleSnapshotProbe({ immediate: true });
+  }
+  if (v.hbonds && byId('hbond-control') && !byId('hbond-control').hidden) {
+    byId('hbond-toggle').checked = true;
+    scene.setShowHBonds(true);
+  }
+  if (typeof v.protons === 'boolean' && byId('proton-control') && !byId('proton-control').hidden) {
+    byId('proton-toggle').checked = v.protons;
+    if (!v.protons) byId('proton-label').textContent = 'H⁺';
+    scene.setShowProtons(v.protons);
   }
   showCollaboratorNote(doc.note);
   if (doc.note) byId('share-note').value = doc.note;
@@ -3360,7 +3348,7 @@ async function initialize(){
       await selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example && !query.get('draw') && !query.has('frame')});
     }
     startupExplicitStyle=null;
-    startupProtons=false;
+    startupProtons=null;
     if(sharedDoc){
       await restoreSharedDoc(sharedDoc);
     }else if(!shouldReconnect){

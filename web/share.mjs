@@ -182,6 +182,10 @@ function slimResult(r, task, keepForces = false) {
     const a = { ...out.analysis };
     if (a.rmsd) a.rmsd = roundArr(a.rmsd, 4);
     if (a.displacement) a.displacement = roundArr(a.displacement, 4);
+    if (a.protons?.frame_tracks) {
+      const { frame_tracks: _drop, ...compactProtons } = a.protons;
+      a.protons = compactProtons;
+    }
     out.analysis = a;
   }
   return out;
@@ -290,32 +294,49 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
         } : {}),
       };
     }
+    const nearestFrame = orig => {
+      let best = 0, bestD = Infinity;
+      for (let p = 0; p < idx.length; p++) { const d = Math.abs(idx[p] - orig); if (d < bestD) { bestD = d; best = p; } }
+      return best;
+    };
+    const ceilFrame = orig => {
+      for (let p = 0; p < idx.length; p++) if (idx[p] >= orig) return p;
+      return idx.length - 1;
+    };
+    const floorFrame = orig => {
+      for (let p = idx.length - 1; p >= 0; p--) if (idx[p] <= orig) return p;
+      return -1;
+    };
     if (a.bond_events?.events?.length) {
-      const mapFrame = orig => {
-        let best = 0, bestD = Infinity;
-        for (let p = 0; p < idx.length; p++) { const d = Math.abs(idx[p] - orig); if (d < bestD) { bestD = d; best = p; } }
-        return best;
-      };
-      a.bond_events = { ...a.bond_events, events: a.bond_events.events.map(ev => ({ ...ev, frame: mapFrame(ev.frame) })) };
+      a.bond_events = { ...a.bond_events, events: a.bond_events.events.map(ev => ({ ...ev, frame: nearestFrame(ev.frame) })) };
     }
     if (a.protons?.n_h3o?.length === F) {
-      const mapFrame = orig => {
-        let best = 0, bestD = Infinity;
-        for (let p = 0; p < idx.length; p++) { const d = Math.abs(idx[p] - orig); if (d < bestD) { bestD = d; best = p; } }
-        return best;
+      const { frame_tracks: _drop, ...pr } = a.protons;
+      const remapHops = list => {
+        if (!Array.isArray(list)) return list;
+        const out = [];
+        for (let k = 0; k < list.length; k++) {
+          const h = list[k];
+          const mf = ceilFrame(Array.isArray(h) ? h[0] : h.frame);
+          const o = Array.isArray(h) ? h[1] : h.oxygen;
+          const nOut = out.length;
+          if (nOut && out[nOut - 1][1] === o) continue;
+          if (nOut >= 2 && out[nOut - 1][0] === mf && out[nOut - 2][1] === o) { out.pop(); continue; }
+          out.push([mf, o]);
+        }
+        return out;
       };
-      const pr = a.protons;
       a.protons = {
         ...pr,
         n_h3o: pick(pr.n_h3o),
         ...(pr.n_zundel ? { n_zundel: pick(pr.n_zundel) } : {}),
         ...(pr.n_oh ? { n_oh: pick(pr.n_oh) } : {}),
-        ...(Array.isArray(pr.frame_tracks) && pr.frame_tracks.length === F ? { frame_tracks: pick(pr.frame_tracks) } : {}),
-        ...(Array.isArray(pr.track_hops) ? {
-          track_hops: pr.track_hops.map(list => Array.isArray(list) ? list.map(h => ({ ...h, frame: mapFrame(h.frame) })) : list),
+        ...(Array.isArray(pr.tracks) ? {
+          tracks: pr.tracks.map(tr => tr ? { ...tr, start: ceilFrame(tr.start), end: floorFrame(tr.end) } : tr),
         } : {}),
+        ...(Array.isArray(pr.track_hops) ? { track_hops: pr.track_hops.map(remapHops) } : {}),
         ...(Array.isArray(pr.hop_events) ? {
-          hop_events: pr.hop_events.map(ev => ({ ...ev, frame: mapFrame(ev.frame) })),
+          hop_events: pr.hop_events.map(ev => ({ ...ev, frame: ceilFrame(ev.frame) })),
         } : {}),
       };
     }

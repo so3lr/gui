@@ -2467,8 +2467,10 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
       pill.append(element('span', '', label), element('strong', '', String(value)));
       stats.append(pill);
     };
-    addStat('Mean H₃O⁺', numeric(pr.mean_h3o_2nd_half, 2), 'Mean excess protons over second half of trajectory');
-    addStat('Zundel H₅O₂⁺ %', `${Math.round((pr.zundel_fraction ?? 0) * 100)}%`, 'Fraction of excess-proton frames in Zundel H₅O₂⁺ shared-proton geometry (δ < 0.22 Å)');
+    if (pr.max_h3o > 0) {
+      addStat('Mean H₃O⁺', numeric(pr.mean_h3o_2nd_half, 2), 'Mean excess protons over second half of trajectory');
+      addStat('Zundel H₅O₂⁺ %', `${Math.round((pr.zundel_fraction ?? 0) * 100)}%`, 'Fraction of excess-proton frames in Zundel H₅O₂⁺ shared-proton geometry (δ < 0.22 Å)');
+    }
     addStat('Net hops', pr.net_hops ?? 0, `${pr.total_hops ?? 0} total raw transitions; non-rattling hops with ≥ 2-frame dwell`);
     addStat("Unique O's", pr.unique_oxygens ?? 0, 'Distinct water oxygens visited by proton defects');
     if (pr.max_oh > 0) addStat('Max OH⁻', pr.max_oh, 'Maximum hydroxide proton-hole count');
@@ -2480,10 +2482,13 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     );
 
     if (hasTrace) {
-      const series = [
-        { name: 'Excess protons (H₃O⁺)', values: pr.n_h3o, color: '#e11d48', visible: true },
-        { name: 'Zundel (H₅O₂⁺)', values: pr.n_zundel ?? pr.n_h3o.map(() => 0), color: '#7c3aed', visible: true },
-      ];
+      const series = [];
+      if (pr.max_h3o > 0) {
+        series.push(
+          { name: 'Excess protons (H₃O⁺)', values: pr.n_h3o, color: '#e11d48', visible: true },
+          { name: 'Zundel (H₅O₂⁺)', values: pr.n_zundel ?? pr.n_h3o.map(() => 0), color: '#7c3aed', visible: true },
+        );
+      }
       if (pr.max_oh > 0 && pr.n_oh?.length === n) {
         series.push({ name: 'Hydroxide (OH⁻)', values: pr.n_oh, color: OH_COLOR, visible: true });
       }
@@ -2521,7 +2526,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
       for (const ev of pr.hop_events) {
         const btn = element('button', 'pa-hop-chip');
         btn.type = 'button';
-        const col = PROTON_COLORS[(ev.colorIdx ?? 0) % PROTON_COLORS.length];
+        const col = ev.kind === 'oh' ? OH_COLOR : PROTON_COLORS[(ev.colorIdx ?? 0) % PROTON_COLORS.length];
         const dot = element('span', 'pa-hop-dot');
         dot.style.background = col;
         const tStr = Number.isFinite(ev.time_fs) ? formatTime(ev.time_fs) : `Frame ${ev.frame + 1}`;
@@ -2531,8 +2536,8 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
           element('span', 'pa-hop-time', `· ${tStr}`),
         );
         btn.onclick = () => {
-          go(ev.frame);
-          onSelectProtonHop?.(ev.frame, ev.fromO, ev.toO);
+          if (onSelectProtonHop) onSelectProtonHop(ev.frame, ev.fromO, ev.toO);
+          else go(ev.frame);
         };
         protonHopRows.push({ row: btn, frame: ev.frame });
         chips.append(btn);
