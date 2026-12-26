@@ -57,6 +57,9 @@ export function createForceEvaluator(model, species, charge, options = {}) {
         return {
           energy: out.energy,
           forces: out.forces,
+          ...(out.partial_charges ? { partial_charges: out.partial_charges } : {}),
+          ...(out.hirshfeld_ratios ? { hirshfeld_ratios: out.hirshfeld_ratios } : {}),
+          ...(out.energy_components ? { energy_components: out.energy_components } : {}),
           ...(out.virial !== undefined ? { virial: out.virial, virial_pressure_bar: out.virial_pressure_bar } : {}),
           engine,
         };

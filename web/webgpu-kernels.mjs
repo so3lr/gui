@@ -904,7 +904,9 @@ const lrPair = ({ vir = false, sym = false } = {}) => /* wgsl */ `
           let T = e6 + t8 + t10; let h = 6.0 * e6 * e6 + 8.0 * t8 * e8 + 10.0 * t10 * e10;
           let cw = PHI[2u * i0 + 1u];   // the switch to 0 at the cutoff
           let c = (2.0 * HARTREE) * invD * iR2 * iR2 * iR2; let k = c * fma(u, fma(u, fma(u, cw.w, cw.z), cw.y), cw.x);
-          epair -= k * T;
+          let edisp = -k * T;
+          epair += edisp;
+          ed += ${sym ? 'edisp' : '0.5 * edisp'};
           dEdr += k * h * invR - c * T * (fma(u, fma(3.0 * u, cw.w, 2.0 * cw.z), cw.y) * INV_PHS);
           let kd = k * T * invD;
           let ks = k * (6.0 * e6 + 8.0 * t8 + 10.0 * t10 - h - 4.0 * gm * dgm * rv * iR2 * (w8 + 2.0 * w10)) * (invDs * D * (1.0 / 14.0));
@@ -993,6 +995,7 @@ export function lrSg4WGSL(c) {
 ${c.pbc ? '@group(0) @binding(6) var<storage, read_write> VIR: array<f32>;' : ''}
 @group(0) @binding(7) var<storage, read> HO: array<f32>;
 @group(0) @binding(8) var<storage, read> PA: array<f32>;
+@group(0) @binding(9) var<storage, read_write> EC: array<vec4f>;
 var<workgroup> w_s: array<f32, 4>;${CHARGES}
 var<workgroup> w_pos: array<vec4f, 64>;
 var<workgroup> w_qa: array<vec4f, 64>;
@@ -1005,7 +1008,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let ic = min(i, n - 1u);
   ${overAtoms('sum', 'raw_charge(i)', 'n', 128)}
   let shift = (LU.charge - sum) / f32(n); let pi = POS[ic].xyz; let qi = charges(ic, shift);
-  var g = vec4f(0.0); var gr = vec3f(0.0); var ec = 0.0;${c.pbc ? ' var vr = 0.0;' : ''}
+  var g = vec4f(0.0); var gr = vec3f(0.0); var ec = 0.0; var ed = 0.0;${c.pbc ? ' var vr = 0.0;' : ''}
   for (var base = 0u; base < n; base += 64u) {
     if (t < 64u) {
       let idx = min(base + t, n - 1u);
@@ -1036,10 +1039,11 @@ ${lrPair({ vir: c.pbc })}
   }
   var e = vec2f(ec, 0.0);
   for (var o = 1u; o < 32u; o = o << 1u) { e = dd_add(e, LANE(e: vec2f, lane ^ o)); }
-  SUM1x32(g: vec4f, gr: vec3f${c.pbc ? ', vr: f32' : ''}); let gs = dqac(g, qi);
+  SUM1x32(g: vec4f, gr: vec3f, ed: f32${c.pbc ? ', vr: f32' : ''}); let gs = dqac(g, qi);
   if (live && lane == 0u) {
     QA[i] = qi;
     ${lrOut('i', 'e', 'gs', 'gr')}
+    EC[i] = vec4f(0.0, 0.0, 0.0, ed);
     ${c.pbc ? 'VIR[i] = vr;' : ''}
   }
 }
@@ -1047,11 +1051,15 @@ ${lrPair({ vir: c.pbc })}
 }
 
 // an atom's long range at place `at` of LRO: energy (double-float), cotangents, force (and, in lrSym's
-// parts under PBC, the virial)
-const lrStride = (pbc) => (pbc ? 9 : 8);
-const lrOut = (at, e, g, f, vir) => /* wgsl */ `let o = (${at}) * ${lrStride(vir)}u;
+// parts, the dispersion energy and under PBC the virial)
+const lrPartStride = (pbc) => (pbc ? 10 : 9);
+const lrOut = (at, e, g, f, vir, disp) => {
+  const stride = disp ? lrPartStride(vir) : (vir ? 9 : 8);
+  const dOff = vir ? 9 : 8;
+  return /* wgsl */ `let o = (${at}) * ${stride}u;
       LRO[o] = ${e}.x; LRO[o + 1u] = ${e}.y; LRO[o + 2u] = ${g}.x; LRO[o + 3u] = ${g}.y; LRO[o + 4u] = ${g}.z;
-      LRO[o + 5u] = ${f}.x; LRO[o + 6u] = ${f}.y; LRO[o + 7u] = ${f}.z;${vir ? ` LRO[o + 8u] = ${vir};` : ''}`;
+      LRO[o + 5u] = ${f}.x; LRO[o + 6u] = ${f}.y; LRO[o + 7u] = ${f}.z;${vir ? ` LRO[o + 8u] = ${vir};` : ''}${disp ? ` LRO[o + ${dOff}u] = ${disp};` : ''}`;
+};
 
 // Every pair once, by pairs of B-atom blocks bi <= bj, a subgroup's 32 atoms against 32 of the other
 // block at a time (inside a block, two sets of 32 take half of their pairs each). LRO [blocks][N] here
@@ -1126,7 +1134,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   let boxI = box_of(pi); let boxJ = box_of(pj0);
   if (lane == 0u) { w_box[sg] = boxJ; }
   workgroupBarrier();
-  var e = vec2f(0.0); var g = vec4f(0.0); var gr = vec3f(0.0);${vir ? ' var vr = 0.0;' : ''}
+  var e = vec2f(0.0); var g = vec4f(0.0); var gr = vec3f(0.0); var ed = 0.0;${vir ? ' var vr = 0.0;' : ''}
 
   let own = bi == bj; let iters = select(32u, 16u, own);${vir ? '' : ' let full = !own && bj * B + B <= n;'}
   for (var step = 0u; step < ${SG}u; step++) {
@@ -1151,36 +1159,39 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   if (own) { g += gj; gr += grj; }
   if (liveI) {
     let ga = dqac(g, qi);
-    ${lrOut('bj * n + i', 'e', 'ga', 'gr', vir && 'vr')}
+    ${lrOut('bj * n + i', 'e', 'ga', 'gr', vir && 'vr', 'ed')}
   }
   if (liveJ0 && !own) {
     let zero = vec2f(0.0); let ga = dqac(gj, qj0);
-    ${lrOut('bi * n + j0', 'zero', 'ga', 'grj', vir && '0.0')}
+    ${lrOut('bi * n + j0', 'zero', 'ga', 'grj', vir && '0.0', '0.0')}
   }
 }
 `;
 }
 
 export function lrSumWGSL({ pbc }, B) {
+  const dOff = pbc ? 9 : 8;
   return LR_HEAD + DD('LU.zero') + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> PART: array<f32>;
 @group(0) @binding(2) var<storage, read_write> LRO: array<f32>;
 ${pbc ? '@group(0) @binding(3) var<storage, read_write> VIR: array<f32>;' : ''}
+@group(0) @binding(4) var<storage, read_write> EC: array<vec4f>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
   let n = LU.n;
   let i = (wg.x + wg.y * 65535u) * 64u + t;
   if (i >= n) { return; }
   let nb = (n + ${B - 1}u) / ${B}u;
-  var e = vec2f(0.0); var g = vec3f(0.0); var gr = vec3f(0.0);${pbc ? ' var vr = 0.0;' : ''}
+  var e = vec2f(0.0); var g = vec3f(0.0); var gr = vec3f(0.0); var ed = 0.0;${pbc ? ' var vr = 0.0;' : ''}
   for (var b = 0u; b < nb; b++) {
-    let o = (b * n + i) * ${lrStride(pbc)}u;
+    let o = (b * n + i) * ${lrPartStride(pbc)}u;
     let e0 = PART[o]; let e1 = PART[o + 1u];
     if (e0 != 0.0 || e1 != 0.0) { e = dd_add(e, vec2f(e0, e1)); }
     g += vec3f(PART[o + 2u], PART[o + 3u], PART[o + 4u]);
-    gr += vec3f(PART[o + 5u], PART[o + 6u], PART[o + 7u]);${pbc ? ' vr += PART[o + 8u];' : ''}
+    gr += vec3f(PART[o + 5u], PART[o + 6u], PART[o + 7u]);${pbc ? ' vr += PART[o + 8u];' : ''} ed += PART[o + ${dOff}u];
   }
   ${lrOut('i', 'e', 'g', 'gr')}${pbc ? '\n  VIR[i] = vr;' : ''}
+  EC[i] = vec4f(0.0, 0.0, 0.0, ed);
 }
 `;
 }
@@ -1457,6 +1468,7 @@ ${withVir ? '@group(0) @binding(3) var<storage, read> GP: array<vec4f>;' : ''}
 @group(0) @binding(7) var<storage, read_write> FE: array<vec4f>;
 @group(0) @binding(8) var<storage, read_write> ST: array<atomic<u32>, 8>;
 ${withVir ? '@group(0) @binding(9) var<storage, read_write> VIR: array<f32>;' : ''}
+@group(0) @binding(10) var<storage, read_write> EC: array<vec4f>;
 // through its bits: Metal's fast math may drop x != x
 fn nonfinite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u; }
 @compute @workgroup_size(64)
@@ -1470,8 +1482,12 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
   ${overRow(`g += select(-f.xyz, f.xyz, back); e += f.w;${withVir ? ' vr += 0.5 * dot(f.xyz, GP[2u * p + 1u].xyz);' : ''}`,
     { load: 'let f = select(vec4f(0.0), FP[p], on);' })}
   ${withVir ? 'VIR[i] = vr;' : ''}
-  let et = PA[i * 8u + 5u] * HO[i * 4u] + PA[i * 8u + 6u] + e + LRO[i * 8u] + LRO[i * 8u + 1u];
+  let e_short = PA[i * 8u + 5u] * HO[i * 4u] + PA[i * 8u + 6u];
+  let e_disp = EC[i].w;
+  let e_elec = (LRO[i * 8u] - e_disp) + LRO[i * 8u + 1u];
+  let et = e_short + e + LRO[i * 8u] + LRO[i * 8u + 1u];
   FE[i] = vec4f(-g, et);
+  EC[i] = vec4f(e_short, e, e_elec, e_disp);
   if (nonfinite(g.x) || nonfinite(g.y) || nonfinite(g.z) || nonfinite(et)) { atomicOr(&ST[1], 4u); }
 }
 `;
@@ -1698,7 +1714,7 @@ export const lbfgsWGSL = (phase, skin) => (phase === 'check' ? lbfgsCheck : lbfg
 
 // A frame kept, within the steps' own pass: `parts` [N 4] and the status words, in OUT after those there
 export function stageFrameWGSL(withVel = true) {
-  const parts = ['POS', 'XL', ...(withVel ? ['V'] : []), 'FE'], at = { POS: 1, XL: 2, FE: 3, V: 7 };
+  const parts = ['POS', 'XL', ...(withVel ? ['V'] : []), 'FE', 'QA', 'EC'], at = { POS: 1, XL: 2, FE: 3, V: 7, QA: 8, EC: 9 };
   return /* wgsl */ `
 struct FrameU { n: u32, size: u32 }
 @group(0) @binding(0) var<uniform> FU: FrameU;
