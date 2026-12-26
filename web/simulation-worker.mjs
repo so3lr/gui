@@ -58,6 +58,14 @@ self.onmessage = async ({ data }) => {
     else if (data.control === 'cancel') target?.cancel();
     return;
   }
+  if (data?.analyze) {
+    const { reqId, structure: s, frames, options } = data.analyze;
+    import('./browser-analysis.mjs')
+      .then((m) => m.analyzeFrames(s, frames, options))
+      .then((analysis) => postMessage({ analyzeResult: true, reqId, analysis }))
+      .catch((error) => postMessage({ analyzeResult: true, reqId, error: error.message }));
+    return;
+  }
   const { structure, config, probe, warmup, runId } = data;
   // whether this worker can run the WebGPU engine (structures over 256 atoms need it)
   if (probe === 'gpu') {

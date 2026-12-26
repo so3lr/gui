@@ -371,16 +371,17 @@ function stripModuleSyntax(source, neutralizeDssp = false) {
 let moduleBundlePromise = null;
 function loadViewerBundleSources() {
   return (moduleBundlePromise ??= Promise.all([
-    './cell.mjs', './secondary.mjs', './renderer.mjs', './alignment.mjs',
+    './atomic-data.mjs', './cell.mjs', './secondary.mjs', './renderer.mjs', './alignment.mjs',
     './analysis.mjs', './glyphs.mjs', './analysis.css',
   ].map(path => fetch(new URL(path, import.meta.url)).then(r => {
     if (!r.ok) throw Error(`Could not load report viewer asset (${r.status}).`);
     return r.text();
-  }))).then(([cellSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
+  }))).then(([atomSrc, cellSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
     js: [
+      `const __atomic = (() => {\n${stripModuleSyntax(atomSrc)}\nreturn { symbols, masses, elementNames, elementName, elementHex, covalentRadii, vdwRadii, isCovalentBond };\n})();`,
       `const __cell = (() => {\n${stripModuleSyntax(cellSrc)}\nreturn { lattice, cellGeometry };\n})();`,
       `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
-      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, chainColor }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors };\n})(__cell, __secondary);`,
+      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, chainColor }, { elementHex, covalentRadii, vdwRadii, isCovalentBond }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors, LARGE_ATOM_LIMIT };\n})(__cell, __secondary, __atomic);`,
       `const __alignment = (() => {\n${stripModuleSyntax(alignSrc)}\nreturn { alignedView };\n})();`,
       `const __analysis = (({ secondaryClasses: classes }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary);`,
       `const __glyphs = (() => {\n${stripModuleSyntax(glyphSrc)}\nreturn { glyph, mountGlyphs };\n})();`,
@@ -562,6 +563,7 @@ ${safeCss}
 <script type="module">
 ${safeJs}
 
+const { elementName } = __atomic;
 const { lattice } = __cell;
 const { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, cartoonColor, chainColor } = __secondary;
 const { createScene, tint } = __renderer;
@@ -572,7 +574,6 @@ const { glyph, mountGlyphs } = __glyphs;
 mountGlyphs();
 const byId = id => document.getElementById(id);
 const prettyFormula = t => String(t || '').replace(/\\d/g, n => '₀₁₂₃₄₅₆₇₈₉'[n]);
-const atomNames = {C:'Carbon',H:'Hydrogen',O:'Oxygen',N:'Nitrogen',F:'Fluorine',S:'Sulfur',P:'Phosphorus',Cl:'Chlorine',Na:'Sodium'};
 
 // the decoder of share.mjs
 const MAX_DECOMPRESSED_BYTES = ${MAX_DECOMPRESSED_BYTES};
@@ -606,9 +607,16 @@ let lastCodes = null, playback = 0;
 
 const scene = createScene(byId('structure'), {
   onSelect: idx => {
+    if (scene.getMeasure?.()?.atoms?.length >= 2) return;
     const p = byId('atom-pick');
     p.hidden = idx == null;
-    if (idx != null) p.textContent = (atomNames[s.elements[idx]] || s.elements[idx]) + ' ' + (idx + 1);
+    if (idx != null) p.textContent = elementName(s.elements[idx]) + ' ' + (idx + 1);
+  },
+  onMeasure: m => {
+    const p = byId('atom-pick');
+    if (!m || m.atoms.length < 2) { if (!m) p.hidden = true; return; }
+    p.hidden = false;
+    p.textContent = m.atoms.map(i => s.elements[i] + (i + 1)).join('–') + ' · ' + m.text;
   },
   onDrawDone: () => byId('draw-sketch').setAttribute('aria-pressed', 'false'),
   insets: () => {

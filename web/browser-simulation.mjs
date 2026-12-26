@@ -366,6 +366,13 @@ export async function simulate(structure, config, onFrame, control) {
       else reportProgress(step, x);
       if (step < config.steps) await pauseOrStop(ke);
     }
+  } else if (config.task === 'energy') {
+    stepStart = performance.now();
+    basePausedMs = control ? control.pausedMs() : 0;
+    const p0Bar = currentCell && state.virial !== undefined
+      ? (-state.virial / (3 * Math.abs(lattice(currentCell).volume))) * 1602176.634
+      : undefined;
+    record(undefined, currentCell, p0Bar);
   } else {
     result.optimizer = 'LBFGS';
     const advance = lbfgsStep();

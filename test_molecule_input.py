@@ -12,12 +12,18 @@ class MoleculeInputTest(unittest.TestCase):
         ethanol = from_smiles("CCO")
         self.assertEqual(ethanol, from_smiles("CCO"))
         self.assertEqual(ethanol["charge"], 0)
+        self.assertEqual(ethanol["multiplicity"], 1)
         self.assertEqual(len(ethanol["elements"]), 9)
         self.assertEqual(ethanol["formula"], "C2H6O")
         np.testing.assert_allclose(np.mean(ethanol["coordinates"], axis=0), [0.0, 0.0, 0.0], atol=1e-6)
         ion = from_smiles("C[NH3+]")
         self.assertEqual(ion["charge"], 1)
+        self.assertEqual(ion["multiplicity"], 1)
         self.assertEqual(len(ion["elements"]), 8)
+        radical = from_smiles("[CH3]")
+        self.assertEqual(radical["charge"], 0)
+        self.assertEqual(radical["multiplicity"], 2)
+        self.assertEqual(len(radical["elements"]), 4)
 
     def test_disconnected_fragments_separated_cleanly(self):
         dimer = from_smiles("O.O")

@@ -2,7 +2,7 @@
 // page can accept SMILES too. OpenChemLib stands in for RDKit: it parses the
 // SMILES, adds hydrogens, generates one conformer and minimises it with MMFF94.
 // The checks and the returned structure follow molecule_input.from_smiles.
-import { validate } from './chemistry.mjs';
+import { defaultMultiplicity, validate } from './chemistry.mjs';
 
 const SEED = 20261119;
 const VENDOR = new URL('./vendor/openchemlib/', import.meta.url);
@@ -122,10 +122,11 @@ export async function buildInBrowser(smiles) {
   const centre = [0, 1, 2].map(k => coordinates.reduce((sum, p) => sum + p[k], 0) / coordinates.length);
   for (const p of coordinates) for (let k = 0; k < 3; k++) p[k] = Math.round((p[k] - centre[k]) * 1e8) / 1e8;
   const formula = validate({ elements, coordinates, charge });
+  const multiplicity = defaultMultiplicity(elements, charge);
   return {
     id: 'smiles-' + await digest(canonical),
     name: canonical.length <= 32 ? canonical : 'SMILES molecule',
-    formula, charge, elements, coordinates,
+    formula, charge, multiplicity, elements, coordinates,
     smiles: canonical,
     source,
   };

@@ -106,6 +106,11 @@ def validate(payload):
     charge = payload.get("charge", 0)
     if type(charge) is not int or abs(charge) > 10:
         raise ValueError("Total charge must be an integer between −10 and +10, in units of e.")
+    multiplicity = payload.get("multiplicity", 1)
+    if type(multiplicity) is not int or not 1 <= multiplicity <= 11:
+        raise ValueError("Spin multiplicity must be an integer between 1 and 11.")
+    if periodic and multiplicity != 1:
+        raise ValueError("Periodic calculations require spin multiplicity 1.")
     task, model = payload.get("task"), payload.get("model")
     if model not in MODELS or task not in ("energy", "relax", "md"):
         raise ValueError("Choose a supported SO3LR model and calculation type.")
@@ -137,7 +142,7 @@ def validate(payload):
         if type(seed) is not int or not 0 <= seed < 2**32:
             raise ValueError("Use an integer random seed from 0 to 4294967295.")
         md = dict(temperature=temperature, timestep=timestep, seed=seed)
-    return dict(elements=elements, coordinates=coords, charge=charge, model=model,
+    return dict(elements=elements, coordinates=coords, charge=charge, multiplicity=multiplicity, model=model,
                 cell=box.tolist() if periodic else None,
                 task=task, steps=steps, fmax=fmax, device=device, md=md, precision=precision)
 
@@ -149,7 +154,7 @@ def calculator(model, atom_count, device, precision):
                            has_aux=True, observables=["partial_charges", "dipole_vec"])
 
 
-def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, progress, precision="mixed", cell=None, on_frame=None, paused_time=None):
+def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, progress, precision="mixed", cell=None, on_frame=None, paused_time=None, multiplicity=1):
     platform, target = choose_device(device, precision)
     step_t0 = None
 
@@ -165,10 +170,11 @@ def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, p
             result = run_periodic(elements, coordinates, cell, model=model, precision=precision,
                                   task=task, steps=steps, fmax=fmax, progress=timed_progress, on_frame=on_frame)
         elif task == "md":
-            result = dynamics_result(elements, coordinates, charge, model, precision, steps, md, timed_progress, on_frame)
+            result = dynamics_result(elements, coordinates, charge, model, precision, steps, md, timed_progress, on_frame, multiplicity=multiplicity)
         else:
             atoms = Atoms(elements, positions=coordinates, pbc=False)
             atoms.info["charge"] = charge
+            atoms.info["multiplicity"] = multiplicity
             atoms.calc = calculator(model, len(atoms), target, precision)
             # ASE does not compare atoms.info when deciding whether a result is reusable.
             atoms.calc.reset()
@@ -209,10 +215,10 @@ class StopAtStep(Exception):
     """End an ASE driver from its sampled step callback."""
 
 
-def dynamics_result(elements, coords, charge, model, precision, steps, md, progress, on_frame):
+def dynamics_result(elements, coords, charge, model, precision, steps, md, progress, on_frame, multiplicity=1):
     rows, frames = [], []
     for row in run_dynamics([atomic_numbers[el] for el in elements], coords, model=model, charge=charge,
-                            precision=precision, steps=steps, progress=progress, **md):
+                            multiplicity=multiplicity, precision=precision, steps=steps, progress=progress, **md):
         rows.append(row)
         frames.append(row["positions"].tolist())
         if on_frame:

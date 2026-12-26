@@ -1,25 +1,15 @@
 import {cellGeometry,lattice} from './cell.mjs';
 import {findBackbone,assignSecondary,assignSecondarySeries,loadDssp,cartoonClass,cartoonColor,ssePalettes,rainbowColor,chainColor} from './secondary.mjs';
+import {elementHex,covalentRadii,vdwRadii,isCovalentBond} from './atomic-data.mjs';
 
-// Exact py2Dmol element colours (Pseudo3DRenderer.ELEMENT_COLORS + DEFAULT_GREY = 160,160,160 for carbon).
-const ELEMENT_HEX = {
-  H: '#e6e6e6', C: '#a0a0a0', N: '#3333ff', O: '#ff4c4c', F: '#b3ffff',
-  S: '#e5c640', Se: '#f0a136', P: '#ff8000', Cl: '#1ff01f', Br: '#a62929', I: '#940094',
-  Na: '#ab5cf2', K: '#8f40d4', Mg: '#8aff00', Ca: '#3dff00',
-  Mn: '#9c7ac7', Fe: '#e06633', Co: '#f090a0', Ni: '#50d050', Cu: '#c88033',
-  Zn: '#7d80b0', Mo: '#54b5b5', Cd: '#ffd98f', Pt: '#d0d0e0', Au: '#ffd123', Hg: '#b8b8d0',
-  Si: '#d3b496', B: '#ddacaa',
-};
+export const LARGE_ATOM_LIMIT = 3000;
+
 export function tint(symbol) {
-  return ELEMENT_HEX[symbol] ?? '#a0a0a0';
+  return elementHex[symbol] ?? '#a0a0a0';
 }
 
-const symbols = 'H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At'.split(' ');
-const radii = [0.31,0.28,1.28,0.96,0.84,0.76,0.71,0.66,0.57,0.58,1.66,1.41,1.21,1.11,1.07,1.05,1.02,1.06,2.03,1.76,1.70,1.60,1.53,1.39,1.39,1.32,1.26,1.24,1.32,1.22,1.22,1.20,1.19,1.20,1.20,1.16,2.20,1.95,1.90,1.75,1.64,1.54,1.47,1.46,1.42,1.39,1.45,1.44,1.42,1.39,1.39,1.38,1.39,1.40,2.44,2.15,2.07,2.04,2.03,2.01,1.99,1.98,1.98,1.96,1.94,1.92,1.92,1.89,1.90,1.87,1.87,1.75,1.70,1.62,1.51,1.44,1.41,1.36,1.36,1.32,1.45,1.46,1.48,1.40,1.50];
-const covalent = new Map(symbols.map((s,i) => [s,radii[i]]));
-const vdw = {H:1.20,Li:1.82,C:1.70,N:1.55,O:1.52,F:1.47,Na:2.27,Mg:1.73,Al:2.00,Si:2.10,P:1.80,S:1.80,Cl:1.75,K:2.75,Ca:1.80,Fe:1.80,Cu:1.40,Zn:1.39,Se:1.90,Br:1.85,I:1.98};
-const bondRadius = s => covalent.get(s) ?? 0.88;
-const radius = (s, mode) => mode === 'space' ? (vdw[s] ?? 1.80)
+const bondRadius = s => covalentRadii[s] ?? 0.88;
+const radius = (s, mode) => mode === 'space' ? (vdwRadii[s] ?? 1.80)
   : mode === 'wire' ? 0.17 : mode === 'sticks' ? 0.2
   : mode === 'tube' ? 0.24
   : mode === 'illustrative' || PY2D_STYLES.has(mode) ? (s === 'H' ? 0.26 : 0.36 + 0.10 * bondRadius(s))
@@ -255,23 +245,26 @@ export function neighbors(elements, coords) {
     const p = coords[i];
     const a = Math.floor((p[0] - x0) * inv), b = Math.floor((p[1] - y0) * inv), c = Math.floor((p[2] - z0) * inv);
     cx[i] = a; cy[i] = b; cz[i] = c;
-    const id = (a * ny + b) * nz + c;
-    if (sparse) { next[i] = first.get(id) ?? -1; first.set(id, i); }
-    else { next[i] = first[id]; first[id] = i; }
+    if (sparse) {
+      const id = `${a},${b},${c}`;
+      next[i] = first.get(id) ?? -1; first.set(id, i);
+    } else {
+      const id = (a * ny + b) * nz + c;
+      next[i] = first[id]; first[id] = i;
+    }
   }
   for (let i = 0; i < n; i++) {
-    const a = cx[i], b = cy[i], c = cz[i], p = coords[i], ri = rad[i];
+    const a = cx[i], b = cy[i], c = cz[i], p = coords[i], ri = rad[i], eli = elements[i];
     const xl = a > 0 ? a - 1 : 0, xh = a + 1 < nx ? a + 1 : nx - 1;
     const yl = b > 0 ? b - 1 : 0, yh = b + 1 < ny ? b + 1 : ny - 1;
     const zl = c > 0 ? c - 1 : 0, zh = c + 1 < nz ? c + 1 : nz - 1;
     for (let x = xl; x <= xh; x++) for (let y = yl; y <= yh; y++) for (let z = zl; z <= zh; z++) {
-      const id = (x * ny + y) * nz + z;
-      for (let j = sparse ? (first.get(id) ?? -1) : first[id]; j >= 0; j = next[j]) {
+      let j = sparse ? (first.get(`${x},${y},${z}`) ?? -1) : first[(x * ny + y) * nz + z];
+      for (; j >= 0; j = next[j]) {
         if (j >= i) continue;
-        const cutoff = 1.19 * (ri + rad[j]);
         const q = coords[j], dx = p[0] - q[0], dy = p[1] - q[1], dz = p[2] - q[2];
         const d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 > 0.0625 && d2 <= cutoff * cutoff) links.push([i, j]);
+        if (isCovalentBond(eli, elements[j], d2, ri, rad[j])) links.push([i, j]);
       }
     }
   }
@@ -374,6 +367,14 @@ const keyLight = unit([diffuse[0],-diffuse[1],diffuse[2]]);
 const highlight = unit([keyLight[0],keyLight[1],keyLight[2]+1]);
 const sphereCache = new Map();
 const SPHERE_CACHE_MAX = 512;
+function touchSphere(id) {
+  const tile = sphereCache.get(id);
+  if (tile !== undefined) {
+    sphereCache.delete(id);
+    sphereCache.set(id, tile);
+  }
+  return tile;
+}
 function cacheSphere(id, tile) {
   if (sphereCache.size >= SPHERE_CACHE_MAX) {
     const oldest = sphereCache.keys().next().value;
@@ -423,8 +424,11 @@ function py2dShade(c, dim = 1, extra = 1, lum = 1, paperRGB = [255, 255, 255], n
 function py2dInkColor(c, tintAmt, dark = false) {
   const t = c && tintAmt ? clamp01(tintAmt) : 0;
   if (t === 0) return dark ? 'rgb(255,255,255)' : 'rgb(0,0,0)';
-  const inkBase = dark ? 255 : 0;
-  const ch = v => Math.round(t === 0 ? inkBase : v * RIBBON_INK_MUL * t);
+  if (dark) {
+    const ch = v => Math.round(255 * (1 - t) + Math.min(255, v * 1.18 + 40) * t);
+    return `rgb(${ch(c[0])},${ch(c[1])},${ch(c[2])})`;
+  }
+  const ch = v => Math.round(v * RIBBON_INK_MUL * t);
   return `rgb(${ch(c[0])},${ch(c[1])},${ch(c[2])})`;
 }
 
@@ -481,7 +485,8 @@ function getPaperTile(owner) {
 // Lit 3D sphere sprite for classic all-atom styles (ball, sticks, space, wire, points).
 function sphere(owner, key, size = 160) {
   const id = key + '|' + size;
-  if (sphereCache.has(id)) return sphereCache.get(id);
+  const cached = touchSphere(id);
+  if (cached) return cached;
   const half = size / 2 - 1;
   const tile = owner.createElement('canvas');
   tile.width = tile.height = size;
@@ -511,7 +516,8 @@ function fogged(owner, key, amount, fog, size) {
   const step = Math.round(amount * fogSteps);
   if (!step) return sphere(owner, key, size);
   const id = key + '|' + size + '|' + step + '|' + fog;
-  if (sphereCache.has(id)) return sphereCache.get(id);
+  const cached = touchSphere(id);
+  if (cached) return cached;
   const tile = owner.createElement('canvas');
   tile.width = tile.height = size;
   const ctx = tile.getContext('2d');
@@ -543,7 +549,8 @@ function rod(ctx, a, b, width, color, fade = 0, fog = null) {
 const INK_RING_FRAC = 0.105;
 function py2dAtomSprite(owner, key, lookKey, withInk, dark, size = 128) {
   const id = `py2a|${key}|${lookKey}|${withInk ? 1 : 0}|${dark ? 1 : 0}|${size}`;
-  if (sphereCache.has(id)) return sphereCache.get(id);
+  const cached = touchSphere(id);
+  if (cached) return cached;
   const look = LOOK_DEFAULTS[lookKey] ?? LOOK_DEFAULTS.illustrative;
   const half = size / 2 - 1.25;
   const tile = owner.createElement('canvas');
@@ -551,7 +558,9 @@ function py2dAtomSprite(owner, key, lookKey, withInk, dark, size = 128) {
   const ctx = tile.getContext('2d'), pixels = ctx.createImageData(size, size);
   const base = rgb(key);
   const inkRGB = look.outlineTint > 0
-    ? base.map(v => Math.round(v * RIBBON_INK_MUL * look.outlineTint))
+    ? (dark
+      ? base.map(v => Math.round(255 * (1 - look.outlineTint) + Math.min(255, v * 1.18 + 40) * look.outlineTint))
+      : base.map(v => Math.round(v * RIBBON_INK_MUL * look.outlineTint)))
     : (dark ? [255, 255, 255] : [0, 0, 0]);
   const hasRing = withInk && look.outlineWidth > 0;
   const ringFrac = INK_RING_FRAC * Math.min(1.35, Math.max(0.65, look.outlineWidth * 0.72));
@@ -755,7 +764,9 @@ function buildClassicCartoon(protein, P, codes, S, K, coilRadius, residueColorAt
       let T = minus(next, prev);
       if (Math.hypot(...T) < 1e-9) T = minus(samples[Math.min(samples.length - 1, s + 2)].X, samples[Math.max(0, s - 2)].X);
       T = unit(T);
-      const D = unit(minus(q.D, scale(T, inner(q.D, T)))), N = cross(T, D);
+      const rawD = minus(q.D, scale(T, inner(q.D, T)));
+      const D = len3(...rawD) > 1e-9 ? unit(rawD) : unit(cross(T, Math.abs(T[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]));
+      const N = cross(T, D);
       const points = [], normals = [];
       for (let j = 0; j < K; j++) {
         const c = cosT[j], s2 = sinT[j];
@@ -909,7 +920,7 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
       const s1 = sides[i];
       let s2 = sides[iN];
       if (inner(s1, s2) < 0) s2 = [-s2[0], -s2[1], -s2[2]];
-      const nTanA = sideTanAt(i, t0), nTanB = sideTanAt(iN, t0);
+      const nTanA = sideTanAt(i, t0), nTanB = sideTanAt(iN, t1);
 
       let dupSeam = arrowHead && nsub0 >= 3;
       let dupRim = (startStep && nsub0 >= (dupSeam ? 4 : 2)) || tipStep;
@@ -986,7 +997,8 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
         const nVec = unit(hermite(s1, s2, nTanA, nTanB, u));
         const t2 = u * u, d00 = 6 * t2 - 6 * u, d10 = 3 * t2 - 4 * u + 1, d01 = -6 * t2 + 6 * u, d11 = 3 * t2 - 2 * u;
         const tVec = unit([0, 1, 2].map(i => d00 * pa[i] + d10 * mA[i] + d01 * pb[i] + d11 * mB[i]));
-        const bVec = unit(cross(tVec, nVec));
+        const rawB = cross(tVec, nVec);
+        const bVec = len3(...rawB) > 1e-9 ? unit(rawB) : unit(cross(tVec, Math.abs(tVec[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]));
         const uu = u * u * (3 - 2 * u);
         let hwU = hwA + (hwB - hwA) * uu;
         let htU = htA + (htB - htA) * uu;
@@ -1142,12 +1154,24 @@ function emitSlabInk(inkCurves, Lp, Lm, Rp, Rm, oN, oB, oK, col, colFar, midStat
   }
 }
 
-// Exact py2Dmol Tube 3D ambient-occlusion shadows & depth-separation tints (src/parts/shadow.js).
+// Exact py2Dmol Tube 3D ambient-occlusion shadows & depth-separation tints (src/parts/shadow.js),
+// accelerated with a 2D spatial cell grid over (mx, my) so large structures run in O(n) instead of O(n^2).
 function computeTubeShadows(segs, order) {
   const n = order.length;
   const shadows = new Float32Array(segs.length).fill(1.0);
   const tints = new Float32Array(segs.length).fill(1.0);
   if (!n) return {shadows, tints};
+
+  let maxEff = REF_LENGTHS.P;
+  for (let k = 0; k < n; k++) {
+    const s = segs[order[k]];
+    const eff = s.isPos ? (REF_LENGTHS[s.type] ?? REF_LENGTHS.P) : s.len;
+    if (eff > maxEff) maxEff = eff;
+  }
+  const useGrid = n > 64;
+  const cellSize = Math.max(1.0, maxEff * SHADOW_CUTOFF_MULTIPLIER + Math.max(REF_LENGTHS.P, REF_LENGTHS.L) * SHADOW_OFFSET_MULTIPLIER);
+  const invCell = 1 / cellSize;
+  const grid = useGrid ? new Map() : null;
 
   for (let ii = n - 1; ii >= 0; ii--) {
     const i = order[ii], s1 = segs[i];
@@ -1157,10 +1181,9 @@ function computeTubeShadows(segs, order) {
     const shadowOffset = refLen1 * SHADOW_OFFSET_MULTIPLIER;
     const tintOffset = refLen1 * TINT_OFFSET_MULTIPLIER;
 
-    for (let jj = ii + 1; jj < n; jj++) {
-      if (shadowSum >= MAX_SHADOW_SUM) break;
-      const j = order[jj], s2 = segs[j];
-      if (s1.group !== s2.group) continue;
+    const visit = (j) => {
+      const s2 = segs[j];
+      if (s1.group !== s2.group) return;
       const dx = s1.mx - s2.mx, dy = s1.my - s2.my;
       const dist2D_sq = dx * dx + dy * dy;
       const effLen2 = s2.isPos ? (REF_LENGTHS[s2.type] ?? REF_LENGTHS.P) : s2.len;
@@ -1168,7 +1191,7 @@ function computeTubeShadows(segs, order) {
       const shadowCutoff = avgLen * SHADOW_CUTOFF_MULTIPLIER;
       const maxCutoff = shadowCutoff + shadowOffset;
       const maxCutoffSq = maxCutoff * maxCutoff;
-      if (dist2D_sq > maxCutoffSq) continue;
+      if (dist2D_sq > maxCutoffSq) return;
 
       const dz = s1.mz - s2.mz;
       const dist3D_sq = dist2D_sq + dz * dz;
@@ -1189,6 +1212,29 @@ function computeTubeShadows(segs, order) {
       shadowSum = Math.min(shadowSum + shadow * mult, MAX_SHADOW_SUM);
       const tv = tintVal * mult;
       if (tv > maxTint) maxTint = tv;
+    };
+
+    if (useGrid) {
+      const gx = Math.floor(s1.mx * invCell), gy = Math.floor(s1.my * invCell);
+      outer: for (let ux = gx - 1; ux <= gx + 1; ux++) {
+        for (let uy = gy - 1; uy <= gy + 1; uy++) {
+          const bucket = grid.get(`${ux},${uy}`);
+          if (!bucket) continue;
+          for (let bi = 0; bi < bucket.length; bi++) {
+            visit(bucket[bi]);
+            if (shadowSum >= MAX_SHADOW_SUM) break outer;
+          }
+        }
+      }
+      const key = `${gx},${gy}`;
+      let bucket = grid.get(key);
+      if (!bucket) { bucket = []; grid.set(key, bucket); }
+      bucket.push(i);
+    } else {
+      for (let jj = ii + 1; jj < n; jj++) {
+        if (shadowSum >= MAX_SHADOW_SUM) break;
+        visit(order[jj]);
+      }
     }
     shadows[i] = Math.pow(TUBE_SHADOW_INTENSITY, shadowSum);
     tints[i] = 1 - maxTint;
@@ -1196,10 +1242,10 @@ function computeTubeShadows(segs, order) {
   return {shadows, tints};
 }
 
-export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive=true,insets=null}={}) {
+export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,interactive=true,insets=null}={}) {
   const ctx = canvas.getContext('2d', {alpha: true});
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
-  let picked=null, hover=null, mode='richardson', colorMode='auto', paper=true, factor=1, disposed=false, dots=[];
+  let picked=null, hover=null, measured=[], mode='richardson', colorMode='auto', paper=true, showHydrogens=true, factor=1, panX=0, panY=0, disposed=false, dots=[];
   const initialCamera = compose(quaternion([0,0,1],0.25), compose(quaternion([0,1,0],0.3), quaternion([1,0,0],-0.9)));
   let home = initialCamera;
   let span=null, edges=null, depthCache=null, padCache=null;
@@ -1224,7 +1270,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
   const hasCartoon = () => Boolean(protein) && protein.residues >= 10;
   const drawn = () => mode === 'cartoon' ? (hasCartoon() ? 'cartoon' : 'ball') : mode;
   const isBackboneDrawn = () => hasCartoon() && isBackboneMode(mode);
-  const shown = i => !isBackboneDrawn() || protein.role[i] === 0;
+  const shown = i => (showHydrogens || elements[i] !== 'H') && (!isBackboneDrawn() || protein.role[i] === 0);
   const radiusAt = i => radius(elements[i], drawn() === 'cartoon' ? 'ball' : (isBackboneDrawn() ? 'illustrative' : drawn()));
   const boundPoints = pts => isBackboneDrawn() && cartoonGuides?.length ? cartoonGuides.map(i => pts[i]) : pts;
   const boundPad = () => drawn() === 'cartoon' && protein
@@ -1247,7 +1293,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     const eff = effectivePolymerColorMode();
     if (eff === 'rainbow') return rainbowColor(resCount > 1 ? resIdx / (resCount - 1) : 0.5);
     if (eff === 'chain') return chainColor(chainIdx);
-    if (eff === 'element') return ELEMENT_HEX.C;
+    if (eff === 'element') return elementHex.C;
     return cartoonColor(ssCode, ssePaletteName() ?? 'so3lr');
   }
   function atomColor(i) {
@@ -1274,9 +1320,37 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
   }
 
   const convert = p => basis.map(axis => inner(minus(p, origin), axis));
+  function micVec(a, b) {
+    const d = minus(b, a);
+    if (!cell) return d;
+    try {
+      const lat = lattice(cell);
+      return lat.cart(lat.fractions(d).map(u => u - Math.round(u)));
+    } catch { return d; }
+  }
+  function computeMeasurement() {
+    if (measured.length < 2 || !sketch.length) return null;
+    if (measured.some(i => i < 0 || i >= sketch.length)) return null;
+    if (measured.length === 2) {
+      const [i, j] = measured;
+      const d = len3(...micVec(sketch[i], sketch[j]));
+      return { atoms: [...measured], kind: 'distance', value: d, unit: 'Å', text: d.toFixed(2) + ' Å' };
+    }
+    if (measured.length === 3) {
+      const [i, j, k] = measured;
+      const u = unit(micVec(sketch[j], sketch[i])), v = unit(micVec(sketch[j], sketch[k]));
+      const deg = (Math.acos(Math.max(-1, Math.min(1, inner(u, v)))) * 180) / Math.PI;
+      return { atoms: [...measured], kind: 'angle', value: deg, unit: '°', text: deg.toFixed(1) + '°' };
+    }
+    const [i, j, k, l] = measured;
+    const b0 = micVec(sketch[j], sketch[i]), b1 = unit(micVec(sketch[j], sketch[k])), b2 = micVec(sketch[k], sketch[l]);
+    const v = minus(b0, scale(b1, inner(b0, b1))), w = minus(b2, scale(b1, inner(b2, b1)));
+    const deg = (Math.atan2(inner(cross(b1, v), w), inner(v, w)) * 180) / Math.PI;
+    return { atoms: [...measured], kind: 'dihedral', value: deg, unit: '°', text: deg.toFixed(1) + '°' };
+  }
   function current(coords, keepLinks = false, initialLinks = null) {
     if (cell) {
-      const view = cellGeometry(cell, coords, elements, bondRadius, elements.length <= 2500);
+      const view = cellGeometry(cell, coords, elements, bondRadius, elements.length <= LARGE_ATOM_LIMIT, isCovalentBond);
       sketch = view.points.map(convert); corners = view.corners.map(convert); links = view.links;
       outside = view.outside.map(([a,b,i]) => [convert(a), convert(b), i]);
       linksDirty = false;
@@ -1290,12 +1364,18 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
         links = initialLinks;
         linksDirty = false;
       } else if (!keepLinks) {
-        links = elements.length <= 2500 ? neighbors(elements, sketch) : [];
+        links = elements.length <= LARGE_ATOM_LIMIT ? neighbors(elements, sketch) : [];
         linksDirty = false;
       }
       if (reference.length) {
+        const bp = boundPoints(sketch);
+        if (depthCache) {
+          let maxR2 = 0;
+          for (const p of bp) { const r2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2]; if (r2 > maxR2) maxR2 = r2; }
+          if (Math.sqrt(maxR2) + boundPadCached() > depthCache.extent * 1.02) invalidateMetrics();
+        }
         const {focal} = depth();
-        span = extend(span ?? extend(null, boundPoints(reference), focal), boundPoints(sketch), focal);
+        span = extend(span ?? extend(null, boundPoints(reference), focal), bp, focal);
       }
     }
     fresh = true; cartoonCache = null; tubes = null;
@@ -1368,7 +1448,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
       baseSize = Math.min(65, w * fillW / boxW, Math.max(1, h - above - below) * fillH / boxH);
     }
     const size = factor * baseSize, room = h - above - below;
-    const ox = w / 2 - (box.left + box.right) * size / 2, oy = above + room / 2 + (box.bottom + box.top) * size / 2;
+    const ox = w / 2 + panX - (box.left + box.right) * size / 2, oy = above + room / 2 + panY + (box.bottom + box.top) * size / 2;
     const zoomW = Math.max(0.35, Math.min(1.5, factor));
 
     dots = [];
@@ -1397,7 +1477,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     }
 
     const owner = canvas.ownerDocument;
-    if (styleName === 'points' || (elements.length > 2500 && !isBackboneDrawn())) {
+    if (styleName === 'points' || (elements.length > LARGE_ATOM_LIMIT && !isBackboneDrawn())) {
       const ordered = dots.filter(Boolean).sort((a, b) => a.z - b.z);
       for (const d of ordered) {
         const r = Math.max(1.1, d.r);
@@ -1409,7 +1489,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     } else if (!isPy2d) {
       // Classic SO3LR 3D cartoon and all-atom modes (cartoon, ball, sticks, space, wire).
       const items = dots.filter(Boolean);
-      const bonds = styleName === 'cartoon' && elements.length > 2500 ? topology : links;
+      const bonds = styleName === 'cartoon' && elements.length > LARGE_ATOM_LIMIT ? topology : links;
       if (styleName !== 'space') for (const [i, j] of bonds) {
         const a = dots[i], b = dots[j];
         if (!a || !b) continue;
@@ -1520,6 +1600,52 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
       } else { ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.stroke(); }
       ctx.font = 'bold 15px system-ui'; ctx.fillText('μ', x + dx + 7, y + dy - 5); ctx.restore();
     }
+
+    if (measured.length) {
+      const mPts = measured.map(idx => dots[idx] ? [dots[idx].x, dots[idx].y, dots[idx].r] : (() => {
+        const p = project(sketch[idx]);
+        return p ? [p[0], p[1], 5] : null;
+      })());
+      ctx.save();
+      const accent = dark ? '#fbbf24' : '#b45309';
+      for (const mp of mPts) {
+        if (!mp) continue;
+        ctx.beginPath(); ctx.arc(mp[0], mp[1], Math.max(5.5, mp[2] + 3.5), 0, Math.PI * 2);
+        ctx.strokeStyle = accent; ctx.lineWidth = 2.2; ctx.stroke();
+      }
+      if (mPts.length >= 2 && mPts.every(Boolean)) {
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(mPts[0][0], mPts[0][1]);
+        for (let k = 1; k < mPts.length; k++) ctx.lineTo(mPts[k][0], mPts[k][1]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const info = computeMeasurement();
+        if (info) {
+          const anchor = mPts.length === 2
+            ? [(mPts[0][0] + mPts[1][0]) * 0.5, (mPts[0][1] + mPts[1][1]) * 0.5]
+            : mPts.length === 3
+              ? [mPts[1][0], mPts[1][1] - Math.max(18, mPts[1][2] + 12)]
+              : [(mPts[1][0] + mPts[2][0]) * 0.5, (mPts[1][1] + mPts[2][1]) * 0.5];
+          ctx.font = '600 12px "SFMono-Regular",Consolas,monospace';
+          const tw = ctx.measureText(info.text).width;
+          const bw = tw + 12, bh = 21, bx = anchor[0] - bw / 2, by = anchor[1] - bh / 2;
+          ctx.fillStyle = dark ? 'rgba(20,24,32,0.92)' : 'rgba(255,255,255,0.95)';
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          if (ctx.roundRect) ctx.roundRect(bx, by, bw, bh, 5);
+          else ctx.rect(bx, by, bw, bh);
+          ctx.fill(); ctx.stroke();
+          ctx.fillStyle = dark ? '#fef3c7' : '#7c2d12';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText(info.text, anchor[0], anchor[1] + 0.5);
+        }
+      }
+      ctx.restore();
+    }
   }
 
   // Exact py2Dmol Tube painter: CA-CA (and ligand half-bond) segments with 3D ambient-occlusion
@@ -1559,7 +1685,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     }
 
     // Any visible non-protein atoms / small molecules / periodic bonds in Tube mode.
-    const activeBonds = isBackboneDrawn() && elements.length > 2500 ? topology : links;
+    const activeBonds = isBackboneDrawn() && elements.length > LARGE_ATOM_LIMIT ? topology : links;
     const atomJoints = new Int32Array(elements.length);
     const deg = new Uint16Array(elements.length);
     const getJoint = i => (atomJoints[i] || (atomJoints[i] = jointSeq++));
@@ -1717,7 +1843,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
       if (!d) continue;
       prims.push({kind: 'atom', ...d, color: atomColor(d.i), z: d.depth, id: 100000 + d.i});
     }
-    const activeBonds = elements.length > 2500 ? [] : links;
+    const activeBonds = isBackboneDrawn() && elements.length > LARGE_ATOM_LIMIT ? topology : links;
     let bondSeq = 200000;
     for (const [i, j] of activeBonds) {
       const a = dots[i], b = dots[j];
@@ -2389,9 +2515,15 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
       const r = Math.sqrt(r2) + pad;
       if (r > maxExtent) maxExtent = r;
     }
+    if (!cell && sketch.length && sketch !== reference) {
+      for (const p of boundPoints(sketch)) {
+        const r = Math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) + pad;
+        if (r > maxExtent) maxExtent = r;
+      }
+    }
     if (drawn() === 'cartoon') return (depthCache = {extent: maxExtent, focal: Math.max(6, maxExtent * 5.5)});
     const stdDev = bounds.length > 0 ? Math.sqrt(sumSq / bounds.length) : 0;
-    const baseSize = stdDev > 0 ? stdDev * PERSPECTIVE_STD_DEV_MULT : (maxExtent || PERSPECTIVE_DEFAULT_SIZE);
+    const baseSize = Math.max(stdDev > 0 ? stdDev * PERSPECTIVE_STD_DEV_MULT : (maxExtent || PERSPECTIVE_DEFAULT_SIZE), maxExtent * 0.55);
     const mult = PERSPECTIVE_MIN_MULT + (PERSPECTIVE_MAX_MULT - PERSPECTIVE_MIN_MULT) * DEFAULT_ORTHO;
     return (depthCache = {extent: maxExtent, focal: Math.max(10, baseSize * mult)});
   }
@@ -2473,9 +2605,10 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
   function load(nextElements, coords, nextCell = null, {given:isGiven = false, coil:coilRadius = null} = {}) {
     if (nextElements.length !== coords.length) throw new Error('Expected one position per atom.');
     stopDraw(false);
+    occPool.length = 0; occGrid = [];
     elements = Array.from(nextElements);
     cell = nextCell;
-    basis = cell || isGiven || elements.length > 2500 ? [[1,0,0],[0,1,0],[0,0,1]] : molecularFrame(elements, coords);
+    basis = cell || isGiven || elements.length > LARGE_ATOM_LIMIT ? [[1,0,0],[0,1,0],[0,0,1]] : molecularFrame(elements, coords);
     home = isGiven ? identity : initialCamera;
     coil = coilRadius ?? classicSections.C[0];
     origin = [0,1,2].map(i => coords.reduce((s,p) => s + p[i], 0) / (coords.length || 1));
@@ -2491,10 +2624,11 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     codes = null; fog = null; given = null; covered = null; tubes = null; reference = [];
     invalidateMetrics();
     if (protein) loadDssp().then(() => { if (!disposed) { fresh = true; cartoonCache = null; tubes = null; draw(); } }).catch(() => {});
-    current(coords, false, !cell && elements.length <= 2500 ? topology : null);
+    current(coords, false, !cell && elements.length <= LARGE_ATOM_LIMIT ? topology : null);
     chainLayout = buildChainLayout(elements, sketch, topology, protein);
     reference = sketch; span = null; edges = null; invalidateMetrics();
-    picked = hover = null; dipole = null;
+    picked = hover = null; measured = []; dipole = null; panX = 0; panY = 0;
+    onMeasure?.(null);
     reset();
     return {residues: protein?.residues ?? 0, chains: protein?.chains.length ?? chainLayout.chainCount, otherElements: otherSet};
   }
@@ -2503,6 +2637,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     if (cell) origin = lattice(cell).cart([0.5, 0.5, 0.5]);
     if (coords.length !== elements.length) throw new Error('The atom count changed between frames.');
     current(coords, keepLinks);
+    if (measured.length >= 2) onMeasure?.(computeMeasurement());
     draw();
   }
   async function secondarySeries(frames) {
@@ -2518,7 +2653,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     cartoonCache = null; tubes = null; fog = null; invalidateMetrics();
     if (isBackboneDrawn() !== wasBackbone || (drawn() === 'cartoon') !== wasClassicCartoon) { span = null; fitCovered(); }
     if (linksDirty && !isBackboneDrawn() && !cell && sketch.length) {
-      links = elements.length <= 2500 ? neighbors(elements, sketch) : [];
+      links = elements.length <= LARGE_ATOM_LIMIT ? neighbors(elements, sketch) : [];
       linksDirty = false;
     }
     edges = null;
@@ -2538,12 +2673,47 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     cartoonCache = null;
     draw();
   }
+  function setShowHydrogens(next) {
+    const want = Boolean(next);
+    if (showHydrogens === want) return;
+    showHydrogens = want;
+    if (!showHydrogens) {
+      if (picked != null && elements[picked] === 'H') { picked = null; onSelect?.(null); }
+      if (measured.some(i => elements[i] === 'H')) {
+        measured = measured.filter(i => elements[i] !== 'H');
+        onMeasure?.(computeMeasurement());
+      }
+    }
+    draw();
+  }
+  function clearMeasure() {
+    if (!measured.length) return;
+    measured = [];
+    onMeasure?.(null);
+    draw();
+  }
+  function snapshotPng() {
+    const out = canvas.ownerDocument.createElement('canvas');
+    out.width = canvas.width || Math.max(1, Math.round((canvasW || canvas.clientWidth || 800) * (window.devicePixelRatio || 1)));
+    out.height = canvas.height || Math.max(1, Math.round((canvasH || canvas.clientHeight || 600) * (window.devicePixelRatio || 1)));
+    const octx = out.getContext('2d');
+    if (!paper && mode === 'cartoon') {
+      const g = octx.createRadialGradient(out.width * 0.52, out.height * 0.54, 0, out.width * 0.52, out.height * 0.54, Math.hypot(out.width, out.height) * 0.65);
+      g.addColorStop(0, '#3b4556'); g.addColorStop(0.54, '#2b3444'); g.addColorStop(1, '#232b38');
+      octx.fillStyle = g;
+    } else {
+      octx.fillStyle = backdrop(!paper);
+    }
+    octx.fillRect(0, 0, out.width, out.height);
+    octx.drawImage(canvas, 0, 0, out.width, out.height);
+    return new Promise((resolve, reject) => out.toBlob(b => b ? resolve(b) : reject(Error('Could not encode PNG.')), 'image/png'));
+  }
   function zoom(amount) {
     if (!(amount > 0) || !Number.isFinite(amount)) return;
     factor = Math.max(0.22, Math.min(6, factor * amount)); scheduleDraw();
   }
   function reset() {
-    camera = home; factor = 1; draw();
+    camera = home; factor = 1; panX = 0; panY = 0; draw();
   }
   function at(x, y) {
     let index = null, nearest = -Infinity;
@@ -2564,20 +2734,23 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
   };
   const events = new AbortController();
   if (interactive) {
-    const active = new Map(); let dragging = false, start;
+    const active = new Map(); let dragging = false, panMode = false, downButton = 0, start;
     canvas.style.touchAction = 'none';
     canvas.style.cursor = 'grab';
     if (!canvas.hasAttribute('tabindex')) canvas.tabIndex = 0;
-    if (!canvas.hasAttribute('aria-label')) canvas.setAttribute('aria-label', 'Molecule. Arrow keys rotate, plus and minus zoom, Home resets.');
+    if (!canvas.hasAttribute('aria-label')) canvas.setAttribute('aria-label', 'Molecule. Arrow keys rotate, Shift+Arrows pan, plus and minus zoom, Home resets, Shift+click measures.');
     const on = (type, fn, extra = {}) => canvas.addEventListener(type, fn, {signal: events.signal, ...extra});
     const point = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
     const spread = () => { const [a, b] = active.values(); return Math.hypot(a[0] - b[0], a[1] - b[1]); };
+    const mid2 = () => { const [a, b] = active.values(); return [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]; };
+    on('contextmenu', e => e.preventDefault());
     on('pointerdown', e => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 && e.button !== 2) return;
       canvas.focus({preventScroll: true}); canvas.setPointerCapture(e.pointerId);
       start = point(e); active.set(e.pointerId, start); dragging = active.size > 1;
+      downButton = e.button; panMode = e.button === 2 || e.shiftKey;
       const hadHover = hover !== null;
-      hover = null; canvas.style.cursor = 'grabbing'; if (hadHover) scheduleDraw();
+      hover = null; canvas.style.cursor = panMode ? 'move' : 'grabbing'; if (hadHover) scheduleDraw();
     });
     on('pointermove', e => {
       const p = point(e), prev = active.get(e.pointerId);
@@ -2587,21 +2760,45 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
         if (hover !== hit) { hover = hit; canvas.style.cursor = hover === null ? 'grab' : 'pointer'; scheduleDraw(); }
         return;
       }
-      const old = active.size === 2 ? spread() : 0;
+      const oldSpread = active.size === 2 ? spread() : 0;
+      const oldMid = active.size === 2 ? mid2() : null;
       active.set(e.pointerId, p);
-      if (active.size === 2 && old > 1) { zoom(spread() / old); return; }
+      if (active.size === 2 && oldSpread > 1) {
+        const nm = mid2();
+        panX += nm[0] - oldMid[0]; panY += nm[1] - oldMid[1];
+        zoom(spread() / oldSpread);
+        return;
+      }
       if (active.size !== 1) return;
       if (Math.hypot(p[0] - start[0], p[1] - start[1]) > 3) dragging = true;
-      if (dragging) orbit((p[0] - prev[0]) * 0.009, (p[1] - prev[1]) * 0.009);
+      if (dragging) {
+        if (panMode) { panX += p[0] - prev[0]; panY += p[1] - prev[1]; scheduleDraw(); }
+        else orbit((p[0] - prev[0]) * 0.009, (p[1] - prev[1]) * 0.009);
+      }
     });
     const finish = e => {
       if (!active.has(e.pointerId)) return;
       active.delete(e.pointerId);
       if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
-      if (e.type === 'pointerup' && !dragging) {
-        picked = at(...point(e)); onSelect?.(picked); draw();
+      if (e.type === 'pointerup' && !dragging && downButton === 0) {
+        const hit = at(...point(e));
+        if (e.shiftKey && hit != null) {
+          const pos = measured.indexOf(hit);
+          if (pos >= 0) measured.splice(pos, 1);
+          else if (measured.length >= 4) measured = [hit];
+          else measured.push(hit);
+          picked = hit;
+          onMeasure?.(computeMeasurement());
+          onSelect?.(picked);
+        } else {
+          if (measured.length) { measured = []; onMeasure?.(null); }
+          picked = hit;
+          onSelect?.(picked);
+        }
+        draw();
       }
       if (active.size) start = active.values().next().value;
+      else panMode = false;
       canvas.style.cursor = active.size ? 'grabbing' : 'grab';
     };
     on('pointerup', finish); on('pointercancel', finish); on('lostpointercapture', finish);
@@ -2613,13 +2810,21 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     }, {passive: false});
     on('keydown', e => {
       const rotations = {ArrowLeft:[-0.12,0], ArrowRight:[0.12,0], ArrowUp:[0,-0.12], ArrowDown:[0,0.12]};
-      if (rotations[e.key]) orbit(...rotations[e.key]);
+      if (rotations[e.key]) {
+        if (e.shiftKey) {
+          panX += rotations[e.key][0] * 150;
+          panY += rotations[e.key][1] * 150;
+          scheduleDraw();
+        } else orbit(...rotations[e.key]);
+      }
       else if (e.key === '+' || e.key === '=') zoom(1.18);
       else if (e.key === '-') zoom(1 / 1.18);
       else if ((e.key === '[' || e.key === ']') && elements.length) {
         const direction = e.key === ']' ? 1 : -1;
         picked = picked === null ? (direction === 1 ? 0 : elements.length - 1) : (picked + direction + elements.length) % elements.length;
         onSelect?.(picked); draw();
+      } else if (e.key === 'Escape' && measured.length) {
+        clearMeasure();
       } else if (e.key === 'Home') reset();
       else return;
       e.preventDefault();
@@ -2642,6 +2847,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     stopDraw(false);
     if (pendingDrawRaf) { cancelAnimationFrame(pendingDrawRaf); pendingDrawRaf = 0; }
     disposed = true; resize.disconnect(); events.abort(); dots = []; offCv = null; grainCv = null;
+    occPool.length = 0; occGrid = [];
   }
-  return {load,positions,cover,secondarySeries,style,setColorMode,setPaper,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
+  return {load,positions,cover,secondarySeries,style,setColorMode,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
 }

@@ -34,6 +34,28 @@ function waterViscosityMPaS(T = 300) {
   return 0.02414 * 10 ** (247.8 / (t - 140));
 }
 
+// Experimental liquid water self-diffusion coefficient [10^-5 cm^2/s] at 0.1 MPa (273-373 K),
+// Holz, Heil & Sacco, Phys. Chem. Chem. Phys. 2, 4740 (2000): D(T) = D0 * (T/Ts - 1)^gamma
+// (2.30 x 10^-5 cm^2/s at 298.15 K, matching Mills 1973; 2.41 x 10^-5 cm^2/s at 300 K).
+function holzWaterDiffusion1e5(T = 298.15) {
+  const t = Math.max(273.15, Math.min(373.15, Number.isFinite(T) ? T : 298.15));
+  return 16.35 * (t / 215.05 - 1) ** 2.063;
+}
+
+// Check if a 3x3 cell is approximately cubic (within 5% edge ratio and 5 deg of 90 deg),
+// as required for the cubic Yeh-Hummer constant xi = 2.837297.
+function isNearlyCubic(cell) {
+  if (!cell || cell.length !== 3) return false;
+  const lens = cell.map((v) => Math.hypot(v[0], v[1], v[2]));
+  const lo = Math.min(...lens), hi = Math.max(...lens);
+  if (!(lo > 0) || hi / lo > 1.05) return false;
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  for (const [i, j] of [[0, 1], [1, 2], [0, 2]]) {
+    if (Math.abs(dot(cell[i], cell[j]) / (lens[i] * lens[j])) > 0.088) return false; // cos(85 deg) ~ 0.0872
+  }
+  return true;
+}
+
 // Yeh-Hummer finite-size periodic hydrodynamic self-diffusion correction [Å^2/ns]:
 // ΔD_YH = ξ k_B T / (6 π η L), Yeh & Hummer, J. Phys. Chem. B 108, 15873 (2004).
 function yehHummerDeltaA2Ns(T = 300, boxLA = 17.114) {
@@ -135,7 +157,7 @@ function findExtrema(r, g, lo, hi, mode = 'max') {
   return { r: round(rExt, 3), g: round(gExt, 3) };
 }
 
-function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK = 300, prodStart = 0 } = {}) {
+function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK = 300, prodStart = 0, nearlyCubic = true } = {}) {
   const fStart = Math.max(0, Math.min(F - 4, prodStart));
   const Fp = F - fStart;
   if (Fp < 4 || !Array.isArray(timesFs) || timesFs.length !== F) return null;
@@ -265,19 +287,23 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
 
   const dPbcA2Ps = Math.max(0, slope / 6);
   const dPbcA2Ns = dPbcA2Ps * 1000;
-  const dYhDeltaA2Ns = yehHummerDeltaA2Ns(temperatureK, boxLA);
-  const dYhA2Ns = dPbcA2Ns + dYhDeltaA2Ns;
+  const dYhDeltaA2Ns = nearlyCubic ? yehHummerDeltaA2Ns(temperatureK, boxLA) : null;
+  const dYhA2Ns = dYhDeltaA2Ns !== null ? dPbcA2Ns + dYhDeltaA2Ns : null;
+  const expD1e5 = holzWaterDiffusion1e5(temperatureK);
 
   return {
     tau_ps: tauPs,
     msd_A2: msdA2,
     D_1e5_cm2_s: round(dPbcA2Ps * 10, 3),
     D_A2_ns: round(dPbcA2Ns, 1),
-    D_yh_1e5_cm2_s: round(dYhA2Ns / 100, 3),
-    D_yh_A2_ns: round(dYhA2Ns, 1),
-    D_yh_delta_A2_ns: round(dYhDeltaA2Ns, 1),
+    ...(dYhA2Ns !== null ? {
+      D_yh_1e5_cm2_s: round(dYhA2Ns / 100, 3),
+      D_yh_A2_ns: round(dYhA2Ns, 1),
+      D_yh_delta_A2_ns: round(dYhDeltaA2Ns, 1),
+    } : {}),
     eta_mPa_s: round(waterViscosityMPaS(temperatureK), 3),
-    exp_D_1e5_cm2_s: 2.30,
+    exp_D_1e5_cm2_s: round(expD1e5, 3),
+    exp_D_T_K: round(temperatureK, 1),
     fit_slope_A2_ps: round(slope, 5),
     fit_intercept_A2: round(intercept, 5),
     fit_start_ps: fitStartPs,
@@ -291,20 +317,199 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
   };
 }
 
-// A frame's pairs of sites of different molecules, by distance. (Within analyzeWater this loop is several
-// times slower in Safari.)
-function countPairs(sites, cell, rMax2, invDr, nBins, { rawOO, rawOH, rawHH }) {
-  const [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = cell;
-  for (let p = 0; p < sites.length; p += 3) for (let q = 9 * (Math.floor(p / 9) + 1); q < sites.length; q += 3) {
-    let u = sites[q] - sites[p], v = sites[q + 1] - sites[p + 1], w = sites[q + 2] - sites[p + 2];
+// Fast molecule-level pair counter with fractional 3D cell-linked list (when box >= 3 cutoffs),
+// O-O distance pre-filtering (using exact torus triangle inequality rOO <= rMax + 2.2 Å),
+// pure-Cartesian inner-shell fast path, plus simultaneous Luzar-Chandler H-bond counting and
+// Errington-Debenedetti tetrahedral order parameter q.
+const HBOND_R_OO2 = 3.5 * 3.5;
+const HBOND_COS_HOO = Math.cos((30 * Math.PI) / 180);
+
+function countWaterFrame(oFrac, hVecs, pbc, rMax, rMax2, invDr, nBins, { rawOO, rawOH, rawHH }) {
+  const M = oFrac.length / 3;
+  const [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = pbc.cell;
+  const [[r00, r01, r02], [r10, r11, r12], [r20, r21, r22]] = pbc.reciprocal;
+  const rOO = Math.max(rMax + 2.2, 4.5);
+  const rOO2 = rOO * rOO;
+  const safeInner = Math.max(0, pbc.half - 2.3);
+  const safeInner2 = safeInner * safeInner;
+
+  // Per-molecule 4 nearest O neighbors for tetrahedral order q (distances squared + unit vectors)
+  const nnD2 = new Float64Array(4 * M).fill(Infinity);
+  const nnVec = new Float64Array(12 * M);
+  let hbonds = 0;
+
+  // Build fractional 3D cell grid when each axis fits at least 3 cells of width rOO
+  const hx = 1 / Math.hypot(r00, r01, r02);
+  const hy = 1 / Math.hypot(r10, r11, r12);
+  const hz = 1 / Math.hypot(r20, r21, r22);
+  const nx = Math.max(1, Math.floor(hx / rOO));
+  const ny = Math.max(1, Math.floor(hy / rOO));
+  const nz = Math.max(1, Math.floor(hz / rOO));
+  const useGrid = nx >= 3 || ny >= 3 || nz >= 3;
+
+  const hLen = new Float64Array(2 * M);
+  for (let m = 0; m < M; m++) {
+    const b = 6 * m;
+    hLen[2 * m] = Math.hypot(hVecs[b], hVecs[b + 1], hVecs[b + 2]) || 1;
+    hLen[2 * m + 1] = Math.hypot(hVecs[b + 3], hVecs[b + 4], hVecs[b + 5]) || 1;
+  }
+
+  const recordNN = (m, d2, vx, vy, vz, invD) => {
+    const off = 4 * m;
+    let worst = -1, worstD2 = d2;
+    for (let k = 0; k < 4; k++) {
+      if (nnD2[off + k] > worstD2) { worstD2 = nnD2[off + k]; worst = k; }
+    }
+    if (worst >= 0) {
+      nnD2[off + worst] = d2;
+      const vo = 12 * m + 3 * worst;
+      nnVec[vo] = vx * invD; nnVec[vo + 1] = vy * invD; nnVec[vo + 2] = vz * invD;
+    }
+  };
+
+  const micAdd = (dx, dy, dz, arr) => {
+    let u = dx * r00 + dy * r01 + dz * r02;
+    let v = dx * r10 + dy * r11 + dz * r12;
+    let w = dx * r20 + dy * r21 + dz * r22;
     u -= Math.round(u); v -= Math.round(v); w -= Math.round(w);
-    const dx = u * ax + v * bx + w * cx, dy = u * ay + v * by + w * cy, dz = u * az + v * bz + w * cz;
-    const d2 = dx * dx + dy * dy + dz * dz;
+    const sx = u * ax + v * bx + w * cx;
+    const sy = u * ay + v * by + w * cy;
+    const sz = u * az + v * bz + w * cz;
+    const d2 = sx * sx + sy * sy + sz * sz;
     if (d2 < rMax2) {
       const bin = (Math.sqrt(d2) * invDr) | 0;
-      if (bin < nBins) (p % 9 ? (q % 9 ? rawHH : rawOH) : (q % 9 ? rawOH : rawOO))[bin]++;
+      if (bin < nBins) arr[bin]++;
+    }
+  };
+
+  const visitPair = (m1, m2) => {
+    const p1 = 3 * m1, p2 = 3 * m2;
+    let u = oFrac[p2] - oFrac[p1], v = oFrac[p2 + 1] - oFrac[p1 + 1], w = oFrac[p2 + 2] - oFrac[p1 + 2];
+    u -= Math.round(u); v -= Math.round(v); w -= Math.round(w);
+    const dx = u * ax + v * bx + w * cx;
+    const dy = u * ay + v * by + w * cy;
+    const dz = u * az + v * bz + w * cz;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= rOO2 || d2 <= 1e-12) return;
+
+    const d = Math.sqrt(d2), invD = 1 / d;
+    if (nBins > 0 && d2 < rMax2) {
+      const bin = (d * invDr) | 0;
+      if (bin < nBins) rawOO[bin]++;
+    }
+
+    // Track 4 nearest O neighbors for both m1 and m2
+    recordNN(m1, d2, dx, dy, dz, invD);
+    recordNN(m2, d2, -dx, -dy, -dz, invD);
+
+    const b1 = 6 * m1, b2 = 6 * m2;
+    const h10x = hVecs[b1], h10y = hVecs[b1 + 1], h10z = hVecs[b1 + 2];
+    const h11x = hVecs[b1 + 3], h11y = hVecs[b1 + 4], h11z = hVecs[b1 + 5];
+    const h20x = hVecs[b2], h20y = hVecs[b2 + 1], h20z = hVecs[b2 + 2];
+    const h21x = hVecs[b2 + 3], h21y = hVecs[b2 + 4], h21z = hVecs[b2 + 5];
+
+    // Luzar-Chandler H-bond check: r_OO <= 3.5 Å and cos(angle(H-O_d..O_a)) >= cos(30 deg)
+    if (d2 <= HBOND_R_OO2) {
+      const c10 = (h10x * dx + h10y * dy + h10z * dz) * invD / hLen[2 * m1];
+      const c11 = (h11x * dx + h11y * dy + h11z * dz) * invD / hLen[2 * m1 + 1];
+      const c20 = -(h20x * dx + h20y * dy + h20z * dz) * invD / hLen[2 * m2];
+      const c21 = -(h21x * dx + h21y * dy + h21z * dz) * invD / hLen[2 * m2 + 1];
+      if (c10 >= HBOND_COS_HOO) hbonds++;
+      if (c11 >= HBOND_COS_HOO) hbonds++;
+      if (c20 >= HBOND_COS_HOO) hbonds++;
+      if (c21 >= HBOND_COS_HOO) hbonds++;
+    }
+
+    if (nBins <= 0) return;
+
+    // 4 O-H pairs and 4 H-H pairs
+    if (d2 < safeInner2) {
+      // Strictly inside minimum-image safe sphere: direct Cartesian offsets need zero re-wrapping
+      const addCart = (ex, ey, ez, arr) => {
+        const s2 = ex * ex + ey * ey + ez * ez;
+        if (s2 < rMax2) {
+          const bin = (Math.sqrt(s2) * invDr) | 0;
+          if (bin < nBins) arr[bin]++;
+        }
+      };
+      addCart(dx + h20x, dy + h20y, dz + h20z, rawOH);
+      addCart(dx + h21x, dy + h21y, dz + h21z, rawOH);
+      addCart(dx - h10x, dy - h10y, dz - h10z, rawOH);
+      addCart(dx - h11x, dy - h11y, dz - h11z, rawOH);
+      addCart(dx + h20x - h10x, dy + h20y - h10y, dz + h20z - h10z, rawHH);
+      addCart(dx + h21x - h10x, dy + h21y - h10y, dz + h21z - h10z, rawHH);
+      addCart(dx + h20x - h11x, dy + h20y - h11y, dz + h20z - h11z, rawHH);
+      addCart(dx + h21x - h11x, dy + h21y - h11y, dz + h21z - h11z, rawHH);
+    } else {
+      micAdd(dx + h20x, dy + h20y, dz + h20z, rawOH);
+      micAdd(dx + h21x, dy + h21y, dz + h21z, rawOH);
+      micAdd(dx - h10x, dy - h10y, dz - h10z, rawOH);
+      micAdd(dx - h11x, dy - h11y, dz - h11z, rawOH);
+      micAdd(dx + h20x - h10x, dy + h20y - h10y, dz + h20z - h10z, rawHH);
+      micAdd(dx + h21x - h10x, dy + h21y - h10y, dz + h21z - h10z, rawHH);
+      micAdd(dx + h20x - h11x, dy + h20y - h11y, dz + h20z - h11z, rawHH);
+      micAdd(dx + h21x - h11x, dy + h21y - h11y, dz + h21z - h11z, rawHH);
+    }
+  };
+
+  if (useGrid) {
+    const head = new Int32Array(nx * ny * nz).fill(-1);
+    const next = new Int32Array(M);
+    const cxArr = new Int32Array(M), cyArr = new Int32Array(M), czArr = new Int32Array(M);
+    for (let m = 0; m < M; m++) {
+      let fx = oFrac[3 * m]; fx -= Math.floor(fx);
+      let fy = oFrac[3 * m + 1]; fy -= Math.floor(fy);
+      let fz = oFrac[3 * m + 2]; fz -= Math.floor(fz);
+      const ix = Math.min(nx - 1, Math.floor(fx * nx));
+      const iy = Math.min(ny - 1, Math.floor(fy * ny));
+      const iz = Math.min(nz - 1, Math.floor(fz * nz));
+      cxArr[m] = ix; cyArr[m] = iy; czArr[m] = iz;
+      const cid = (ix * ny + iy) * nz + iz;
+      next[m] = head[cid]; head[cid] = m;
+    }
+    const dxRange = nx >= 3 ? [-1, 0, 1] : Array.from({ length: nx }, (_, i) => i);
+    const dyRange = ny >= 3 ? [-1, 0, 1] : Array.from({ length: ny }, (_, i) => i);
+    const dzRange = nz >= 3 ? [-1, 0, 1] : Array.from({ length: nz }, (_, i) => i);
+    for (let m1 = 0; m1 < M; m1++) {
+      const ix = cxArr[m1], iy = cyArr[m1], iz = czArr[m1];
+      for (let a = 0; a < dxRange.length; a++) {
+        const jx = nx >= 3 ? (ix + dxRange[a] + nx) % nx : dxRange[a];
+        for (let b = 0; b < dyRange.length; b++) {
+          const jy = ny >= 3 ? (iy + dyRange[b] + ny) % ny : dyRange[b];
+          for (let c = 0; c < dzRange.length; c++) {
+            const jz = nz >= 3 ? (iz + dzRange[c] + nz) % nz : dzRange[c];
+            for (let m2 = head[(jx * ny + jy) * nz + jz]; m2 !== -1; m2 = next[m2]) {
+              if (m2 > m1) visitPair(m1, m2);
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (let m1 = 0; m1 < M - 1; m1++) {
+      for (let m2 = m1 + 1; m2 < M; m2++) visitPair(m1, m2);
     }
   }
+
+  // Compute mean Errington-Debenedetti tetrahedral order q across molecules with 4 neighbors
+  let qSum = 0, qCount = 0;
+  for (let m = 0; m < M; m++) {
+    const off = 4 * m;
+    if (!Number.isFinite(nnD2[off]) || !Number.isFinite(nnD2[off + 1]) || !Number.isFinite(nnD2[off + 2]) || !Number.isFinite(nnD2[off + 3])) continue;
+    const vo = 12 * m;
+    let s = 0;
+    for (let j = 0; j < 3; j++) {
+      const jx = nnVec[vo + 3 * j], jy = nnVec[vo + 3 * j + 1], jz = nnVec[vo + 3 * j + 2];
+      for (let k = j + 1; k < 4; k++) {
+        const cosPsi = jx * nnVec[vo + 3 * k] + jy * nnVec[vo + 3 * k + 1] + jz * nnVec[vo + 3 * k + 2];
+        const term = cosPsi + 1 / 3;
+        s += term * term;
+      }
+    }
+    qSum += 1 - (3 / 8) * s;
+    qCount++;
+  }
+  return { hbonds, qSum, qCount };
 }
 
 export function analyzeWater(structure, frames, { times_fs, cells, temperature_K = 300 } = {}) {
@@ -339,13 +544,15 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
   const densitySeries = boxes.map((b) => round((M * MASS_H2O * AMU_A3_TO_G_CM3) / b.volume, 5));
   const comUnwrapped = new Float64Array(F * M * 3);
   let beforeFrac = null, prevBox = null;
-  const sites = new Float64Array(9 * M); // O, H, H of each molecule, in fractions of the cell
-  let volSumRdf = 0, invVolSumRdf = 0;
+  const oFrac = new Float64Array(3 * M);
+  const hVecs = new Float64Array(6 * M);
+  let volSumRdf = 0, invVolSumRdf = 0, totalHbonds = 0, totalQSum = 0, totalQCount = 0;
 
   for (let f = 0; f < F; f++) {
     const frame = frames[f], pbc = boxes[f], base = f * M * 3;
     const curFrac = new Array(M), drift = [0, 0, 0];
     const midCell = prevBox ? prevBox.cell.map((row, a) => row.map((v, b) => 0.5 * (v + pbc.cell[a][b]))) : pbc.cell;
+    const isSampled = sampled.has(f);
     for (let m = 0; m < M; m++) {
       const O = frame[triplets[3 * m]];
       const d1 = pbc.image(O, frame[triplets[3 * m + 1]]), d2 = pbc.image(O, frame[triplets[3 * m + 2]]);
@@ -369,18 +576,25 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
         comUnwrapped[at] = step[k] + (f ? comUnwrapped[at - 3 * M] : 0);
         drift[k] += comUnwrapped[at] / M;
       }
-      if (hasRdf && sampled.has(f)) [O, [O[0] + d1[0], O[1] + d1[1], O[2] + d1[2]], [O[0] + d2[0], O[1] + d2[1], O[2] + d2[2]]].forEach((p, a) =>
-        pbc.reciprocal.forEach((r, k) => { sites[9 * m + 3 * a + k] = p[0] * r[0] + p[1] * r[1] + p[2] * r[2]; }));
+      if (isSampled) {
+        const of = pbc.fractions(O);
+        oFrac[3 * m] = of[0]; oFrac[3 * m + 1] = of[1]; oFrac[3 * m + 2] = of[2];
+        hVecs[6 * m] = d1[0]; hVecs[6 * m + 1] = d1[1]; hVecs[6 * m + 2] = d1[2];
+        hVecs[6 * m + 3] = d2[0]; hVecs[6 * m + 4] = d2[1]; hVecs[6 * m + 5] = d2[2];
+      }
     }
     beforeFrac = curFrac;
     prevBox = pbc;
     // displacements are about the box's centre of mass
     for (let at = 0; at < 3 * M; at++) comUnwrapped[base + at] -= drift[at % 3];
-    if (!sampled.has(f)) continue;
+    if (!isSampled) continue;
 
     volSumRdf += pbc.volume;
     invVolSumRdf += 1 / pbc.volume;
-    if (hasRdf) countPairs(sites, pbc.cell, rMax2, invDr, nBins, { rawOO, rawOH, rawHH });
+    const stats = countWaterFrame(oFrac, hVecs, pbc, rMax, rMax2, invDr, nBins, { rawOO, rawOH, rawHH });
+    totalHbonds += stats.hbonds;
+    totalQSum += stats.qSum;
+    totalQCount += stats.qCount;
   }
   const nRdf = sampled.size;
 
@@ -462,6 +676,9 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
 
   const meanBoxLA = Math.cbrt(meanVolRdf);
   const hasTimes = Array.isArray(times_fs) && times_fs.length === F;
+  const nearlyCubic = isNearlyCubic(boxes[prodStart]?.cell ?? pbc0.cell);
+  const hbondsPerWater = nRdf > 0 && M > 0 ? round((2 * totalHbonds) / (nRdf * M), 2) : null;
+  const tetrahedralQ = totalQCount > 0 ? round(totalQSum / totalQCount, 3) : null;
 
   return {
     molecules: M,
@@ -471,10 +688,15 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
     equilibration_duration_fs: prodStart > 0 && hasTimes ? Math.max(0, times_fs[prodStart] - times_fs[0]) : 0,
     production_duration_fs: hasTimes && F > prodStart ? Math.max(0, times_fs[F - 1] - times_fs[prodStart]) : 0,
     box_L_A: round(meanBoxLA, 3),
+    target_T_K: round(targetT, 1),
     density_g_cm3: round(rhoMean, 4),
     density: densityInfo,
+    structure_order: {
+      hbonds_per_water: hbondsPerWater,
+      tetrahedral_q: tetrahedralQ,
+    },
     rdf,
-    msd: computeMsd(comUnwrapped, F, M, times_fs, { boxLA: meanBoxLA, temperatureK: targetT, prodStart }),
+    msd: computeMsd(comUnwrapped, F, M, times_fs, { boxLA: meanBoxLA, temperatureK: targetT, prodStart, nearlyCubic }),
   };
 }
 
