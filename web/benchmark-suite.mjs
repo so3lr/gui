@@ -57,13 +57,44 @@ export const REFERENCE_HARDWARE = [
 
 export const LEADERBOARD_ISSUES_URL = 'https://github.com/so3lr/gui/issues/new';
 
-export function formatAdapterName(info) {
-  if (!info || typeof info !== 'object') return 'WebGPU Device';
+const GENERIC_GPU_RE = /^(apple(\s+(gpu|metal[-\s]?\d+|common[-\s]?\d+))?|webgpu(\s+(gpu|device))?|metal[-\s]?\d+|common[-\s]?\d+|gpu|unknown)$/i;
+
+export function isGenericAdapterName(name) {
+  const s = String(name || '').trim();
+  return !s || GENERIC_GPU_RE.test(s);
+}
+
+// Best-effort exact GPU lookup via WebGL debug renderer when WebGPU masks Apple Silicon to "metal-3".
+export function detectWebGLRendererName() {
+  if (typeof document === 'undefined') return null;
+  try {
+    const cv = document.createElement('canvas');
+    cv.width = 1; cv.height = 1;
+    const gl = cv.getContext('webgl2') || cv.getContext('webgl');
+    if (!gl) return null;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const raw = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '') : '';
+    gl.getExtension('WEBGL_lose_context')?.loseContext?.();
+    if (!raw || /swiftshader|llvmpipe|software/i.test(raw)) return null;
+    // Parse "ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Pro, Unspecified Version)" -> "Apple M5 Pro"
+    const mMetal = raw.match(/Metal Renderer:\s*([^,)]+)/i);
+    const cleaned = (mMetal ? mMetal[1] : raw.replace(/^ANGLE\s*\([^,]*,\s*/i, '').replace(/,?\s*Direct3D.*$|\s*OpenGL.*$|\s*Unspecified Version.*$/i, '').replace(/\)\s*$/, '')).trim();
+    return cleaned && !isGenericAdapterName(cleaned) ? cleaned : null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatAdapterName(info, fallbackRenderer = null) {
+  if (!info || typeof info !== 'object') {
+    return fallbackRenderer && !isGenericAdapterName(fallbackRenderer) ? fallbackRenderer : 'WebGPU Device';
+  }
   const desc = String(info.description || '').trim();
   const dev = String(info.device || '').trim();
   const vendor = String(info.vendor || '').trim();
   const arch = String(info.architecture || '').trim();
-  if (desc && desc.length >= 4) return desc;
+  if (desc && desc.length >= 4 && !isGenericAdapterName(desc)) return desc;
+  if (fallbackRenderer && !isGenericAdapterName(fallbackRenderer)) return fallbackRenderer;
   const parts = [vendor, dev || arch].filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1));
   return parts.length ? parts.join(' ') : 'WebGPU GPU';
 }

@@ -90,7 +90,6 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <div id="secondary" class="elements secondary" aria-label="Secondary structure (DSSP)" title="Secondary structure of this frame (DSSP)" hidden></div>
         <label class="scope-picker" id="scope-control" hidden>Show <select id="structure-scope"><option value="solute">Solute</option><option value="cell">Full cell</option></select></label>
         <span id="cell-info" hidden></span>
-        <button id="toggle-live-lab" class="live-lab-toggle" type="button" aria-expanded="false" title="Toggle Live MD controls (temperature, ghost reference, spin)"><em data-glyph="controls"></em><span>Live MD</span></button>
         <label id="h-toggle-control" class="foot-toggle" hidden><input id="h-toggle" type="checkbox" checked><span>Show H</span></label>
         <label id="water-control" class="foot-toggle" hidden><input id="water-toggle" type="checkbox" checked><span>Show water</span></label>
         <label id="hbond-control" class="foot-toggle" hidden><input id="hbond-toggle" type="checkbox"><span id="hbond-label">H-bonds</span></label>
@@ -98,33 +97,6 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <label id="forces-control" class="foot-toggle" hidden><input id="forces-toggle" type="checkbox"><span>Forces</span></label>
         <label id="dipole-control" hidden><input id="dipole-toggle" type="checkbox"><span id="dipole-label">Dipole</span></label>
       </div>
-      <section id="live-lab" class="live-lab" aria-label="Live MD controls" hidden>
-        <div class="live-lab-title">
-          <strong>Live MD</strong>
-          <span id="live-lab-state" class="live-lab-badge">Ready</span>
-        </div>
-        <div class="live-group live-temp-group">
-          <label class="live-label" for="live-temp">Temp</label>
-          <input id="live-temp" type="range" min="1" max="2000" step="1" value="300" aria-label="Live MD temperature in Kelvin">
-          <output id="live-temp-val">300 K</output>
-          <div class="live-chips">
-            <button type="button" data-temp="50" title="Cool to 50 K">Cool 50 K</button>
-            <button type="button" data-temp="300" class="active">300 K</button>
-            <button type="button" data-temp="800" title="Heat to 800 K">Heat 800 K</button>
-          </div>
-        </div>
-        <div class="live-group live-spin-group" id="live-spin-card" hidden>
-          <span class="live-label">Spin (2S+1)</span>
-          <output id="live-spin-val">1</output>
-          <div id="live-spin-buttons" class="live-chips live-spin-chips"></div>
-        </div>
-        <div class="live-lab-actions">
-          <button id="live-pin-ghost" class="live-pill" type="button" aria-pressed="false" title="Pin the current geometry as a translucent ghost reference with live ΔRMSD"><em data-glyph="ghost"></em><span>Ghost ref</span></button>
-          <span id="live-rmsd" class="live-rmsd" hidden>ΔRMSD 0.00 Å</span>
-          <button id="live-reset" class="live-pill" type="button" title="Reset temperature and spin to defaults">Reset</button>
-          <button id="live-collapse" class="live-pill" type="button" aria-label="Hide Live MD" title="Hide Live MD"><em data-glyph="x"></em></button>
-        </div>
-      </section>
       <div class="source-bar" id="source-bar" hidden>
         <label id="frame-picker" for="starting-frame" hidden>Starting geometry <select id="starting-frame"></select><span id="source-count"></span></label>
         <a id="dataset-source" target="_blank" rel="noopener" hidden>Dataset source</a><button type="button" id="replay-peptide" hidden>Open recording</button><a id="source-xyz" download><em data-glyph="save"></em>Source XYZ</a>
@@ -180,6 +152,16 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         </div>
         <div id="md-settings" data-method="md">
           <div class="md-duration"><span>Simulated time</span><output id="duration" for="md-dt md-steps">10 ps</output></div>
+          <div id="md-live-strip" class="md-live-strip" hidden>
+            <span class="md-live-badge"><i></i>Live</span>
+            <div class="live-chips">
+              <button type="button" data-temp="50" title="Cool to 50 K">50 K</button>
+              <button type="button" data-temp="300" class="active">300 K</button>
+              <button type="button" data-temp="800" title="Heat to 800 K">800 K</button>
+            </div>
+            <button id="live-pin-ghost" class="live-pill" type="button" aria-pressed="false" title="Pin the current geometry as a translucent ghost reference with live ΔRMSD"><em data-glyph="ghost"></em><span>Ghost ref</span></button>
+            <span id="live-rmsd" class="live-rmsd" hidden>ΔRMSD 0.00 Å</span>
+          </div>
         </div>
         <div id="conf-extra" class="conf-extra" data-method="conformers" hidden>
           <div id="conf-smiles-wrap" hidden>
@@ -402,6 +384,10 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   <div class="dialog-head">
     <div><h2 id="bench-title">Quantum GPU Speedometer</h2><p id="bench-gpu-info" class="bench-sub">SO3LR Tauri-M · WebGPU 4-system steady-state gauntlet</p></div>
     <button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button>
+  </div>
+  <div id="bench-gpu-edit" class="bench-gpu-edit" hidden>
+    <label for="bench-gpu-input">GPU label <input id="bench-gpu-input" type="text" placeholder="e.g. Apple M5 Pro (16-core)" spellcheck="false" autocomplete="off"></label>
+    <small>Browsers mask exact Apple Silicon chips in WebGPU (reporting the Metal-3 family) for privacy. Optionally enter your chip model for the scorecard and submission.</small>
   </div>
   <div id="bench-kpi" class="bench-kpi" hidden>
     <strong id="bench-kpi-pace"></strong>

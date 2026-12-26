@@ -2605,6 +2605,7 @@ function lock(active) {
   document.body.classList.toggle('working',active);
   document.querySelectorAll('#setup input,#setup button,#setup select,#setup textarea,#example,.input-bar button,#omnibox-input,.design-banner button,#runs,#open-bench,#starting-frame,#replay-peptide,#share-result,#share-single,#share-structure,#save-trajectory,#structure-scope,#reset-geometry').forEach(el=>el.disabled=active);
   describeAtom();
+  if(active && activeMdRunId!=null) syncLiveLabUi(true);
   if(!active){
     configureMethod();
     updateAction();
@@ -3858,10 +3859,6 @@ async function runAuditPocketBinding() {
       colorPicker.value = 'charge';
       showStyle();
     }
-    if (!byId('hbond-control').hidden) {
-      byId('hbond-toggle').checked = true;
-      scene.setShowHBonds(true);
-    }
     const rawWarn = !audit.isRelaxed && interaction.dE_kcal > 0 ? ' (raw diffusion pose — click Relax Complex first!)' : '';
     flash(`Pocket ΔE_bind = ${interaction.dE_kcal >= 0 ? '+' : '−'}${Math.abs(interaction.dE_kcal).toFixed(2)} kcal/mol${rawWarn}`);
     revealResult();
@@ -3894,10 +3891,6 @@ function loadDesignForStabilityMd() {
   }
   const s = activeDesignAudit.unsolvatedStructure;
   loadMolecule(s, { task: 'md', temperature: 300, timestep: 1.0, steps: 5000, charge: s.charge, multiplicity: s.multiplicity }, { preselect: false, keepDesignBanner: true });
-  if (!byId('hbond-control').hidden) {
-    byId('hbond-toggle').checked = true;
-    scene.setShowHBonds(true);
-  }
   byId('action').focus();
   flash(`Loaded in vacuum (${s.elements.length} atoms, Q = ${s.charge >= 0 ? '+' : ''}${s.charge} e) — tip: click Solvate + Ions first for periodic NPT MD (Q = 0 e).`);
 }
@@ -4035,7 +4028,22 @@ byId('setup').oninput=event=>{
       }
     }
   }
-  byId('job-error').hidden=true;configureMethod();updateAction();
+  byId('job-error').hidden=true;
+  if(activeMdRunId!=null){
+    if(event.target.id==='md-temp'){
+      const t=byId('md-temp').valueAsNumber;
+      if(Number.isFinite(t) && t>=1 && t<=2000) pushLiveParams({temperature:t});
+      return;
+    }
+    if(event.target.id==='multiplicity' && !molecule.cell){
+      const m=byId('multiplicity').valueAsNumber;
+      const q=Number.isInteger(byId('charge').valueAsNumber)?byId('charge').valueAsNumber:(molecule.charge??0);
+      const defM=defaultMultiplicity(molecule.elements,q);
+      if(Number.isInteger(m) && m>=1 && m<=11 && ((m-defM)&1)===0) pushLiveParams({multiplicity:m});
+      return;
+    }
+  }
+  configureMethod();updateAction();
   if(!activeMdRunId){
     if(event.target.id==='md-temp' && Number.isFinite(byId('md-temp').valueAsNumber)){
       liveLabBase.temperature=liveLabParams.temperature=byId('md-temp').valueAsNumber;
@@ -4740,57 +4748,28 @@ function setLiveGhostPinned(want) {
   if (badge) { badge.hidden = false; badge.textContent = 'ΔRMSD 0.00 Å'; }
 }
 
-function rebuildLiveSpinButtons() {
-  const card = byId('live-spin-card'), box = byId('live-spin-buttons'), out = byId('live-spin-val');
-  if (!card || !box) return;
-  const q = byId('charge').valueAsNumber;
-  const charge = Number.isInteger(q) ? q : (molecule?.charge ?? 0);
-  if (!hasOpenShellSpinStates(molecule, charge, liveLabParams.multiplicity)) {
-    card.hidden = true;
-    box.replaceChildren();
-    return;
-  }
-  const electrons = electronCount(molecule.elements, charge);
-  const base = defaultMultiplicity(molecule.elements, charge);
-  const choices = [base, base + 2, base + 4, base + 6].filter(m => m <= 11 && m - 1 <= electrons);
-  if (choices.length < 2) {
-    card.hidden = true;
-    box.replaceChildren();
-    return;
-  }
-  card.hidden = false;
-  if (out) out.textContent = `${liveLabParams.multiplicity} (${SPIN_NAMES[liveLabParams.multiplicity] || '2S+1'})`;
-  box.replaceChildren(...choices.map(m => {
-    const b = node('button', `${m} · ${SPIN_NAMES[m] || ''}`.replace(/ · $/, ''));
-    b.type = 'button';
-    b.classList.toggle('active', m === liveLabParams.multiplicity);
-    b.onclick = () => {
-      pushLiveParams({ multiplicity: m });
-      if (!activeMdRunId) {
-        byId('multiplicity').value = m;
-        onPhysicsParamChange(true);
-      }
-      flash(`Spin state set to 2S+1 = ${m} (${SPIN_NAMES[m] || 'multiplicity ' + m}).`);
-    };
-    return b;
-  }));
-}
-
 function syncLiveLabUi(running = activeMdRunId != null) {
-  const panel = byId('live-lab'), toggle = byId('toggle-live-lab'), badge = byId('live-lab-state');
-  if (!panel) return;
-  const show = !isEmbedMode && (liveLabUserToggled === true || (running && liveLabUserToggled !== false));
-  panel.hidden = !show;
-  if (toggle) toggle.setAttribute('aria-expanded', String(show));
-  if (badge) {
-    badge.classList.toggle('running', running);
-    badge.textContent = running ? 'Running' : 'Ready';
+  const strip = byId('md-live-strip');
+  const tempEl = byId('md-temp');
+  const multEl = byId('multiplicity');
+  const liveActive = Boolean(running && !isEmbedMode);
+  if (strip) {
+    strip.hidden = !liveActive;
+    strip.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+    strip.querySelectorAll('[data-temp]').forEach((b) =>
+      b.classList.toggle('active', Math.abs(Number(b.dataset.temp) - liveLabParams.temperature) < 0.5),
+    );
   }
-  byId('live-temp').value = Math.round(liveLabParams.temperature);
-  byId('live-temp-val').textContent = Math.round(liveLabParams.temperature) + ' K';
-
-  panel.querySelectorAll('[data-temp]').forEach(b => b.classList.toggle('active', Math.abs(Number(b.dataset.temp) - liveLabParams.temperature) < 0.5));
-  rebuildLiveSpinButtons();
+  if (tempEl) {
+    if (liveActive) tempEl.disabled = false;
+    tempEl.classList.toggle('is-live', liveActive);
+  }
+  if (multEl && molecule && !molecule.cell) {
+    if (liveActive) multEl.disabled = false;
+    multEl.classList.toggle('is-live', liveActive);
+  } else if (multEl) {
+    multEl.classList.remove('is-live');
+  }
 }
 
 function resetLiveLabForMolecule(entry, cfg = null) {
@@ -4813,44 +4792,13 @@ function pushLiveParams(patch) {
   }
 }
 
-byId('toggle-live-lab').onclick = () => {
-  const currentlyOpen = !byId('live-lab').hidden;
-  liveLabUserToggled = !currentlyOpen;
-  syncLiveLabUi(activeMdRunId != null);
-};
-byId('live-collapse').onclick = () => {
-  liveLabUserToggled = false;
-  syncLiveLabUi(activeMdRunId != null);
-};
 byId('live-pin-ghost').onclick = () => setLiveGhostPinned(!liveLabPinnedCoords);
-byId('live-reset').onclick = () => {
-  pushLiveParams({
-    temperature: liveLabBase.temperature,
-    multiplicity: liveLabBase.multiplicity,
-  });
-  if (!activeMdRunId) {
-    byId('md-temp').value = liveLabBase.temperature;
-    if (!molecule?.cell && Number.isInteger(liveLabBase.multiplicity) && Number(byId('multiplicity').value) !== liveLabBase.multiplicity) {
-      byId('multiplicity').value = liveLabBase.multiplicity;
-      onPhysicsParamChange(true);
-    }
-  }
-  flash('Live MD controls reset to defaults.');
-};
-byId('live-temp').oninput = (e) => {
-  const t = Number(e.target.value);
-  pushLiveParams({ temperature: t });
-  if (!activeMdRunId) byId('md-temp').value = t;
-};
-
-byId('live-lab').addEventListener('click', (e) => {
-  const btn = e.target.closest('button');
+byId('md-live-strip').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-temp]');
   if (!btn) return;
-  if (btn.dataset.temp != null) {
-    const t = Number(btn.dataset.temp);
-    pushLiveParams({ temperature: t });
-    if (!activeMdRunId) byId('md-temp').value = t;
-  }
+  const t = Number(btn.dataset.temp);
+  byId('md-temp').value = t;
+  pushLiveParams({ temperature: t });
 });
 
 // ---- Unified Molecule Omnibox & Zero-Chrome Embed ---------------------------------------------
@@ -5187,8 +5135,17 @@ async function openBenchmarkDialog(autoStart = false) {
     byId('bench-copy').hidden = true;
   }
   byId('bench-error').hidden = true;
-  byId('bench-gpu-info').textContent = gpuAdapterInfo
-    ? `${bench.formatAdapterName(gpuAdapterInfo)} · SO3LR Tauri-M WebGPU steady-state gauntlet`
+  const fallbackGl = bench.detectWebGLRendererName();
+  const resolvedGpu = gpuAdapterInfo ? bench.formatAdapterName(gpuAdapterInfo, fallbackGl) : fallbackGl;
+  const editWrap = byId('bench-gpu-edit'), editInput = byId('bench-gpu-input');
+  if (editWrap && editInput) {
+    const showEdit = Boolean(resolvedGpu && bench.isGenericAdapterName(resolvedGpu));
+    editWrap.hidden = !showEdit;
+    if (!editInput.value && resolvedGpu && !bench.isGenericAdapterName(resolvedGpu)) editInput.value = resolvedGpu;
+  }
+  const activeGpuLabel = editInput?.value.trim() || resolvedGpu;
+  byId('bench-gpu-info').textContent = activeGpuLabel
+    ? `${activeGpuLabel} · SO3LR Tauri-M WebGPU steady-state gauntlet`
     : 'SO3LR Tauri-M · WebGPU 4-system steady-state gauntlet (DHA → Ala15 → Water → Chignolin)';
   byId('bench-dialog').showModal();
   if (autoStart) runBenchmarkGauntlet();
@@ -5279,7 +5236,11 @@ async function runBenchmarkGauntlet() {
       if (res.adapterInfo) { detectedAdapter = gpuAdapterInfo = res.adapterInfo; }
       f16Flag = gpuHasF16 = Boolean(res.f16);
       sgFlag = gpuHasSubgroups = Boolean(res.subgroups);
-      const gpuName = bench.formatAdapterName(detectedAdapter);
+      const fallbackGl = bench.detectWebGLRendererName();
+      const detectedName = bench.formatAdapterName(detectedAdapter, fallbackGl);
+      const editWrap = byId('bench-gpu-edit'), editInput = byId('bench-gpu-input');
+      if (editWrap) editWrap.hidden = !bench.isGenericAdapterName(detectedName);
+      const gpuName = editInput?.value.trim() || detectedName;
       byId('bench-gpu-info').textContent = `${gpuName} · ${f16Flag ? 'shader-f16' : 'float32'}${sgFlag ? ' · subgroups-32' : ''}`;
 
       const rec = {
@@ -5306,11 +5267,13 @@ async function runBenchmarkGauntlet() {
     }
 
     if (!cancelled && collected.length) {
-      const gpuName = bench.formatAdapterName(detectedAdapter);
+      const detectedName = bench.formatAdapterName(detectedAdapter, bench.detectWebGLRendererName());
+      const gpuName = byId('bench-gpu-input')?.value.trim() || detectedName;
       const summary = bench.summarizeBenchmark(collected);
       const env = bench.detectClientEnv();
       benchLastReport = {
         gpuName,
+        detectedName,
         results: collected,
         summary,
         f16: f16Flag,
@@ -5350,6 +5313,17 @@ byId('bench-dialog').addEventListener('close', () => {
     browserWorker.postMessage({ control: 'cancel', runId: benchCancelRunId });
   }
 });
+byId('bench-gpu-input').oninput = async (e) => {
+  const bench = await loadBench();
+  const custom = e.target.value.trim();
+  const fallback = benchLastReport?.detectedName || bench.formatAdapterName(gpuAdapterInfo, bench.detectWebGLRendererName());
+  const nextName = custom || fallback;
+  if (benchLastReport) {
+    benchLastReport.gpuName = nextName;
+    renderBenchBars(bench, nextName, benchLastReport.summary);
+  }
+  byId('bench-gpu-info').textContent = `${nextName} · ${gpuHasF16 ? 'shader-f16' : 'float32'}${gpuHasSubgroups ? ' · subgroups-32' : ''}`;
+};
 byId('bench-submit').onclick = async () => {
   if (!benchLastReport) return;
   const bench = await loadBench();
