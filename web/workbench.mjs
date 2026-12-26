@@ -6,7 +6,6 @@ import {alignedView} from './alignment.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
 import {decodedBytes} from './download.mjs';
-import {findDefaultDihedral} from './pes-scan.mjs';
 import {createLabTools} from './lab-tools.mjs';
 
 // Match chemistry.mjs atomLimits inline so initial boot does not pull chemistry.mjs.
@@ -46,7 +45,7 @@ const browserForces = new URLSearchParams(location.search).get('engine') === 'ke
 let focusIndices=null;
 // the examples in the menu (a page made of separate peptides runs each on its example's page)
 let exampleItems=[], allCatalogItems=[];
-let selectedAtom = null, currentMeasure = null, lastAtomPickText = '', lastAtomPickSig = '', playback = 0, toastTimeout = 0;
+let selectedAtom = null, currentMeasure = null, measureIsAuto = false, settingAutoMeasure = false, lastAtomPickText = '', lastAtomPickSig = '', playback = 0, toastTimeout = 0;
 let trajectoryRequest = null, hostStatus = null, engineCheck;
 let tugEnabled = false, pesRelaxed = true;
 let liveMdPull = null, pullThrottleTimer = 0;
@@ -167,6 +166,7 @@ const scene = createScene(byId('structure'),{
   onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},
   onMeasure(m){
     currentMeasure=m?{...m,atoms:m.atoms.map(i=>focusIndices?.[i]??i)}:null;
+    if(!settingAutoMeasure) measureIsAuto=false;
     describeAtom();
   },
   onSecondary:showSecondary,
@@ -1913,14 +1913,14 @@ function canScanPes(structure) {
 function defaultMeasureFor(entry) {
   if (!entry || !Array.isArray(entry.elements) || !Array.isArray(entry.coordinates)) return null;
   const n = entry.elements.length;
-  if (n < 4 || n > 100 || entry.coordinates.length !== n) return null;
+  if (n < 2 || n > 100 || entry.coordinates.length !== n) return null;
   if (isPeriodic(entry) || entry.recording || runParts(entry) || entry.calculation_allowed === false) return null;
-  if (currentResidues >= MIN_CARTOON_RESIDUES || focusIndices || !canScanPes(entry)) return null;
+  if (currentResidues >= MIN_CARTOON_RESIDUES || focusIndices) return null;
   if (Array.isArray(entry.default_measure) && entry.default_measure.length >= 2 && entry.default_measure.length <= 4) {
     const clean = entry.default_measure.filter(i => Number.isInteger(i) && i >= 0 && i < n);
     if (clean.length === entry.default_measure.length && new Set(clean).size === clean.length) return clean;
   }
-  return findDefaultDihedral(entry.elements, entry.coordinates);
+  return null;
 }
 function makePickDismiss() {
   const btn = node('button', undefined, 'pick-dismiss');
@@ -1942,7 +1942,7 @@ function describeAtom(phys = null) {
     const label=currentMeasure.atoms.map(i=>molecule.elements[i]+(i+1)).join('–');
     const text=label+' · '+currentMeasure.text;
     const trackable=Boolean(shown?.result?.frames?.length>1);
-    const scannable=canScanPes(molecule);
+    const scannable=!measureIsAuto && canScanPes(molecule);
     const sig=[label,trackable,scannable,pesRelaxed,working].join('|');
     if(sig!==lastAtomPickSig){
       lastAtomPickSig=sig;
@@ -2256,7 +2256,11 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
   applyResolvedPhysics({redraw:true});
   if(preselect){
     const defAtoms=defaultMeasureFor(entry);
-    if(defAtoms)scene.setMeasuredAtoms(defAtoms);
+    if(defAtoms){
+      measureIsAuto=true;
+      settingAutoMeasure=true;
+      try{scene.setMeasuredAtoms(defAtoms);}finally{settingAutoMeasure=false;}
+    }
   }
   resetLiveLabForMolecule(entry, config);
   syncEmbedBar();

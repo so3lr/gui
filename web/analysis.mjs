@@ -2443,7 +2443,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
         onSelectPair?.(ev.atoms);
       };
       wrap.append(row);
-      if (onFindTs) {
+      if (onFindTs && (result?.task === 'md' || result?.analysis?.has_time)) {
         const tsBtn = element('button', 'pa-bond-ts-btn', 'Find Exact TS');
         tsBtn.type = 'button';
         tsBtn.title = `Launch CI-NEB + Dimer TS search bracketing ${ev.label} ${ev.type} at frame ${ev.frame + 1}`;

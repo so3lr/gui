@@ -67,6 +67,7 @@
     "structure_kind": "Molecular geometry",
     "default_task": "relax",
     "default_model": "so3lr-tauri-m",
+    "default_measure": [32, 33],
     "relax_steps": 400,
     "periodic": false,
     "pbc": [

@@ -60,7 +60,7 @@ nav button:hover,.references a:hover,footer a:hover,.execution-note button:hover
 #structure{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
 .selectbox{display:flex;position:relative;align-items:center;border-radius:6px}
 .selectbox select{z-index:1;position:relative;padding:0 30px 0 35px;width:100%;height:100%;line-height:35px;background:transparent;appearance:none;-webkit-appearance:none;-moz-appearance:none;border:0;border-radius:inherit;font-size:.9rem;font-weight:525;text-overflow:ellipsis}
-.selectbox select::picker-icon,.examples select::picker-icon{display:none}
+.selectbox select::picker-icon,.examples select::picker-icon{display:none!important;content:none!important}
 .selectbox>.glyph{position:absolute;top:50%;transform:translateY(-50%);width:16px;height:16px;left:11px;pointer-events:none}.selectbox>.glyph:last-child{width:13px;height:13px;left:auto;right:10px}
 .view-options{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:6px;margin-top:2px;flex:0 1 auto;max-width:540px}
 @media(min-width:1100px){.view-options{flex-wrap:nowrap;flex-shrink:0}}
@@ -409,8 +409,10 @@ body.embed-mode .view-options{display:none}
   .viewfield,.viewer:not(:has(#viewport-player:not([hidden]))) .viewfield{min-height:360px}
   .camera button,.close{width:40px;height:40px}
   .atom-pick{max-width:calc(100% - 255px)}
-  .input-bar button,.examples select{min-height:40px}
-  .view-pill,.shading{height:38px}
+  .input-bar button{min-height:36px}
+  .examples select{height:36px;line-height:36px;min-height:36px}
+  .view-pill,.shading{height:36px}
+  .view-options select{height:34px;line-height:34px}
   #animate,#save-trajectory,#share-result{min-height:38px}
 }
 @media(max-width:650px){
@@ -423,6 +425,7 @@ body.embed-mode .view-options{display:none}
   .view-options{max-width:100%;width:100%;justify-content:flex-start;flex-wrap:nowrap;gap:5px}
   .view-options .shading{min-width:0;flex:1 1 0;height:36px}
   .view-options .color-select{min-width:0;flex:1 1 0;height:36px}
+  .view-options select{height:34px;line-height:34px}
   .view-options .view-pill{height:36px;padding:0 8px}
   .measurements,.measurements:has(> :nth-child(6):last-child){grid-template-columns:1fr}
   .measurements div{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
