@@ -14,11 +14,11 @@ const modules = new Map(),
 
 function instance(key) {
   const name = family[key];
-  if (!modules.has(name))
-    modules.set(
-      name,
-      import(moduleUrls[name]).then((glue) => glue.default()),
-    );
+  if (!modules.has(name)) {
+    const loading = import(moduleUrls[name]).then((glue) => glue.default());
+    modules.set(name, loading);
+    loading.catch(() => modules.delete(name));
+  }
   return modules.get(name);
 }
 

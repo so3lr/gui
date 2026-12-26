@@ -19,9 +19,8 @@ def validate_periodic_geometry(cell, positions):
     if pos.ndim != 2 or pos.shape[1] != 3 or not len(pos) or not np.isfinite(pos).all():
         raise ValueError("Each atom needs three finite Cartesian coordinates in ångströms.")
     tolerance = 1e-4
-    heights = 1.0 / np.linalg.norm(np.linalg.inv(box), axis=0)
     s_min = float(np.linalg.svd(box, compute_uv=False)[-1])
-    if float(np.min(heights)) <= tolerance or s_min <= 2.0 * tolerance:
+    if not np.isfinite(s_min) or s_min <= 2.0 * tolerance:
         raise ValueError("The periodic cell is too thin or skewed for distinct periodic sites.")
     # First find candidates in a wrapped fractional cell, then measure in Å.
     # This also keeps standalone jobs on complete solvent boxes linear in memory.
@@ -86,7 +85,7 @@ def run_periodic(elements, coordinates, cell, *, model, precision, task, steps=1
             if stress.shape == (6,) and np.isfinite(stress).all():
                 stress_info["stress_eV_A3"] = stress.tolist()
                 stress_info["pressure_bar"] = float(-np.mean(stress[:3]) * 1602176.634)
-        except Exception:
+        except (AttributeError, KeyError, RuntimeError, ValueError):
             pass
     return dict(task=task, energy=energies[-1], energies=energies, forces=forces.tolist(),
                 coordinates=frames[-1], frames=frames, cells=cells, cell=cells[-1],

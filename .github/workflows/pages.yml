@@ -36,7 +36,7 @@ jobs:
         run: |
           python3 - "${GITHUB_SHA::12}" <<'EOF'
           import pathlib, re, sys
-          ref = re.compile(r"""(["'])((?:\./)?[\w./-]+\.(?:mjs|css))\1""")
+          ref = re.compile(r"""(["'])((?:\./)?[\w./-]+\.(?:mjs|css|wasm))\1""")
           for path in pathlib.Path('_site').rglob('*'):
               if path.suffix in ('.mjs', '.html'):
                   text = path.read_text()

@@ -19,6 +19,8 @@
 // (the file's, 100 A). The neighbour rows (the rows kernel) widen when an atom has more partners
 // than they hold, as CpuSO3LR's do.
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -207,12 +209,12 @@ struct Weights {
   size_t data0 = 0;
 
   bool load(const uint8_t* p, size_t len) {
-    if (len < 12 || std::memcmp(p, "SO3LRW01", 8)) return fail("not an SO3LR weights file");
+    if (!p || len < 12 || std::memcmp(p, "SO3LRW01", 8)) return fail("not an SO3LR weights file");
     uint32_t hl;
     std::memcpy(&hl, p + 8, 4);
-    if (12 + (size_t)hl > len) return fail("truncated weights file");
+    if ((size_t)hl > len - 12) return fail("truncated weights file");
     blob.assign(p, p + len);
-    data0 = 12 + hl;
+    data0 = 12 + (size_t)hl;
     const char* cur = reinterpret_cast<const char*>(p + 12);
     const char* end = cur + hl;
     auto skip_ws = [](const char*& s, const char* e) {
@@ -224,6 +226,15 @@ struct Weights {
       while (s < e && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') ++s;
       if (s == t0) return false;
       out.assign(t0, (size_t)(s - t0));
+      return true;
+    };
+    auto parse_u64 = [](const std::string& s, uint64_t& out) -> bool {
+      if (s.empty() || s[0] < '0' || s[0] > '9') return false;
+      errno = 0;
+      char* ep = nullptr;
+      unsigned long long v = std::strtoull(s.c_str(), &ep, 10);
+      if (errno == ERANGE || !ep || *ep != '\0') return false;
+      out = (uint64_t)v;
       return true;
     };
     std::string kind, name, tok;
@@ -238,17 +249,21 @@ struct Weights {
       } else if (kind == "a") {
         std::string t, off_s, rank_s;
         if (!next_tok(ls, le, t) || !next_tok(ls, le, off_s) || !next_tok(ls, le, rank_s)) continue;
-        const size_t off = (size_t)std::strtoull(off_s.c_str(), nullptr, 10);
-        const int rank = std::atoi(rank_s.c_str());
-        if (rank < 0 || rank > 8) return fail("invalid rank for " + name);
+        uint64_t off64 = 0, rank64 = 0;
+        if (!parse_u64(off_s, off64) || off64 > SIZE_MAX) return fail("invalid offset for " + name);
+        if (!parse_u64(rank_s, rank64) || rank64 > 8) return fail("invalid rank for " + name);
+        const size_t off = (size_t)off64;
+        const int rank = (int)rank64;
         Arr a{t == "f8" ? F64 : F32, off, 1, {}};
         for (int k = 0; k < rank; ++k) {
           if (!next_tok(ls, le, tok)) return fail("truncated shape for " + name);
-          const int64_t d = std::strtoll(tok.c_str(), nullptr, 10);
-          if (d < 0 || (d > 0 && (size_t)d > SIZE_MAX / std::max<size_t>(a.count, 1)))
+          uint64_t d64 = 0;
+          if (!parse_u64(tok, d64) || d64 > (uint64_t)INT64_MAX || d64 > SIZE_MAX)
             return fail("invalid shape for " + name);
-          a.shape.push_back(d);
-          a.count *= (size_t)d;
+          const size_t ds = (size_t)d64;
+          if (ds > 0 && a.count > SIZE_MAX / ds) return fail("invalid shape for " + name);
+          a.shape.push_back((int64_t)d64);
+          a.count *= ds;
         }
         const size_t bytes_per = kBytes[a.dt];
         if (off > len - data0 || a.count > (len - data0 - off) / bytes_per)
@@ -1179,6 +1194,11 @@ API void* so3lr_model_load(const uint8_t* data, int len, int precision) {
     auto* x = new ModelP<float>();
     x->prec = precision;
     m = x;
+  }
+  if (!data || len < 12) {
+    g_error = "truncated weights file";
+    delete m;
+    return nullptr;
   }
   bool ok = m->w.load(data, (size_t)len);
 #ifdef SO3LR_FLOAT32_ONLY

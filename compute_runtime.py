@@ -1,6 +1,5 @@
 """Choose a local JAX device for the requested SO3LR precision."""
 
-from functools import lru_cache
 import logging
 import sys
 from threading import Lock
@@ -56,41 +55,41 @@ _DEVICES_LOCK = Lock()
 _DEVICES_CACHE = None
 
 
+def _discover_devices():
+    cpu = jax.local_devices(backend="cpu")[0]
+    # The first traced SO3LR inference affects cached constants used by later
+    # mixed-precision jobs. Initialize them at full state precision on CPU;
+    # otherwise a float32 first job perturbs subsequent mixed CPU results.
+    _water_prediction(cpu, "mixed")
+    devices = {"cpu": (cpu, ("mixed", "float32"))}
+    if sys.platform == "darwin":
+        return devices
+    try:
+        gpu_devices = jax.local_devices(backend="gpu")
+    except RuntimeError:
+        return devices
+    for target in gpu_devices:
+        supported = []
+        for precision in ("mixed", "float32"):
+            try:
+                if _probe_jax(target, precision):
+                    supported.append(precision)
+            except RuntimeError as error:
+                logging.warning("%s could not use %s precision: %s", target, precision, error)
+        if supported:
+            devices["gpu"] = (target, tuple(supported))
+            break
+    return devices
+
+
 def _devices():
     global _DEVICES_CACHE
     if _DEVICES_CACHE is not None:
         return _DEVICES_CACHE
     with _DEVICES_LOCK:
-        if _DEVICES_CACHE is not None:
-            return _DEVICES_CACHE
-        cpu = jax.local_devices(backend="cpu")[0]
-        # The first traced SO3LR inference affects cached constants used by later
-        # mixed-precision jobs. Initialize them at full state precision on CPU;
-        # otherwise a float32 first job perturbs subsequent mixed CPU results.
-        _water_prediction(cpu, "mixed")
-        devices = {"cpu": (cpu, ("mixed", "float32"))}
-        if sys.platform == "darwin":
-            _DEVICES_CACHE = devices
-            return devices
-
-        try:
-            gpu_devices = jax.local_devices(backend="gpu")
-        except RuntimeError:
-            _DEVICES_CACHE = devices
-            return devices
-        for target in gpu_devices:
-            supported = []
-            for precision in ("mixed", "float32"):
-                try:
-                    if _probe_jax(target, precision):
-                        supported.append(precision)
-                except RuntimeError as error:
-                    logging.warning("%s could not use %s precision: %s", target, precision, error)
-            if supported:
-                devices["gpu"] = (target, tuple(supported))
-                break
-        _DEVICES_CACHE = devices
-        return devices
+        if _DEVICES_CACHE is None:
+            _DEVICES_CACHE = _discover_devices()
+        return _DEVICES_CACHE
 
 
 def warm_devices():

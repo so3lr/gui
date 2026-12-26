@@ -151,12 +151,13 @@ def calculator(model, atom_count, device, precision):
 
 def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, progress, precision="mixed", cell=None, on_frame=None, paused_time=None):
     platform, target = choose_device(device, precision)
-    step_t0 = [None]
+    step_t0 = None
 
     def timed_progress(step, total):
-        if step == 0 and step_t0[0] is None:
-            step_t0[0] = time.perf_counter()
-        return progress(step, total)
+        nonlocal step_t0
+        if step_t0 is None:
+            step_t0 = time.perf_counter()
+        return progress(step, total) if progress else False
 
     t0 = time.perf_counter()
     with precision_context(precision), jax.default_device(target):
@@ -172,7 +173,7 @@ def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, p
             # ASE does not compare atoms.info when deciding whether a result is reusable.
             atoms.calc.reset()
             result = static_or_relax(atoms, task, steps, fmax, timed_progress, on_frame)
-    start = step_t0[0] if step_t0[0] is not None else t0
+    start = step_t0 if step_t0 is not None else t0
     elapsed_s = max(0.0, time.perf_counter() - start - (paused_time() if paused_time else 0.0))
     steps_done = result["frame_steps"][-1] if result.get("frame_steps") else 0
     result["timing"] = {
@@ -366,7 +367,6 @@ class JobQueue:
                 self.changed.wait_for(lambda: self.waiting)
                 key, settings = self.waiting.popleft()
                 self.records[key] = {"status": "running"}
-                self.started.pop(key, None)
                 self.paused_total[key] = 0.0
             try:
                 result = solve(**settings, progress=partial(self.progress, key),
@@ -384,9 +384,7 @@ class JobQueue:
 
 
 class Handler(SimpleHTTPRequestHandler):
-    def setup(self):
-        super().setup()
-        self.request.settimeout(30.0)
+    timeout = 30.0
 
     def end_headers(self):
         self.send_header("X-Frame-Options", "DENY")
@@ -400,13 +398,13 @@ class Handler(SimpleHTTPRequestHandler):
         return None
 
     def translate_path(self, path):
-        raw = Path(super().translate_path(path))
+        base = Path(getattr(self, "directory", DIST)).resolve()
         try:
-            resolved = raw.resolve()
-        except OSError:
-            return str(DIST_RESOLVED / "__nonexistent__")
-        if resolved != DIST_RESOLVED and DIST_RESOLVED not in resolved.parents:
-            return str(DIST_RESOLVED / "__nonexistent__")
+            resolved = Path(super().translate_path(path)).resolve()
+        except (OSError, ValueError):
+            return str(base / "__nonexistent__")
+        if resolved != base and base not in resolved.parents:
+            return str(base / "__nonexistent__")
         return str(resolved)
 
     def parse_request(self):
@@ -449,40 +447,37 @@ class Handler(SimpleHTTPRequestHandler):
         job_action = parts[3] if len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] in ("cancel", "pause", "resume") else None
         if not job_action and path not in ("/api/calculate", "/api/smiles", "/api/analyze"):
             return self.reply(404, {"error": "Unknown API endpoint."})
-        origin = self.headers.get("Origin")
-        if origin and origin.lower() != ("http://" + self.headers.get("Host", "")).lower():
+        origins = self.headers.get_all("Origin", [])
+        if len(origins) > 1 or (len(origins) == 1 and origins[0].lower() != ("http://" + self.headers.get("Host", "")).lower()):
             return self.reply(403, {"error": "Submit calculations from this local workbench."})
-        if self.headers.get_content_type() != "application/json" and not (job_action and self.headers.get("Content-Length", "0") == "0"):
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_content_type() != "application/json" and not (job_action and (not lengths or lengths == ["0"])):
             return self.reply(415, {"error": "Send the request as application/json."})
         if job_action:
             record = getattr(self.server.jobs, job_action)(parts[2])
             return self.reply(200 if record else 404, record or {"error": "Job no longer available."})
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
+        if not lengths:
             return self.reply(411, {"error": "Content-Length header is required."})
-        try:
-            length = int(raw_len)
-        except ValueError:
+        if len(lengths) > 1 or not re.fullmatch(r"[0-9]+", lengths[0].strip()):
             return self.reply(400, {"error": "Invalid Content-Length header."})
+        length = int(lengths[0].strip())
         if length <= 0:
             return self.reply(400, {"error": "Request body must not be empty."})
         maximum = MAX_UPLOAD if path == "/api/analyze" else 1_000_000
         if length > maximum:
             return self.reply(413, {"error": "The upload exceeds the limit for this request."})
+        heavy = path in ("/api/analyze", "/api/smiles")
+        if heavy and not HEAVY_POST_LIMIT.acquire(blocking=False):
+            return self.reply(503, {"error": "Too many concurrent structure requests. Try again shortly."})
         try:
             body = json.loads(self.rfile.read(length))
-            if path in ("/api/analyze", "/api/smiles"):
-                if not HEAVY_POST_LIMIT.acquire(blocking=False):
-                    return self.reply(503, {"error": "Too many concurrent structure requests. Try again shortly."})
-                try:
-                    if path == "/api/analyze":
-                        return self.reply(200, analyze_file(body))
-                    from molecule_input import from_smiles
-                    if not isinstance(body, dict):
-                        raise ValueError("Supply a SMILES string.")
-                    return self.reply(200, from_smiles(body.get("smiles")))
-                finally:
-                    HEAVY_POST_LIMIT.release()
+            if path == "/api/analyze":
+                return self.reply(200, analyze_file(body))
+            if path == "/api/smiles":
+                from molecule_input import from_smiles
+                if not isinstance(body, dict):
+                    raise ValueError("Supply a SMILES string.")
+                return self.reply(200, from_smiles(body.get("smiles")))
             settings = validate(body)
             job = self.server.jobs.submit(settings)
         except (ValueError, OverflowError, RecursionError, TypeError) as error:
@@ -491,6 +486,9 @@ class Handler(SimpleHTTPRequestHandler):
             return self.reply(503, {"error": "The calculation queue is full. Try again shortly."})
         except RuntimeError as error:
             return self.reply(500, {"error": str(error) or "Internal calculation error."})
+        finally:
+            if heavy:
+                HEAVY_POST_LIMIT.release()
         self.reply(202, {"id": job, "status": "queued"})
 
 

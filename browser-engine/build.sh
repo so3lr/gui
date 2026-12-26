@@ -3,7 +3,7 @@
 # in KERNELS_COMMIT, checked against KERNELS.sha256) and engine.cc.
 #
 #   SO3LR=<so3lr checkout> EMSDK=<emsdk dir, 4.0.21 activated> PYTHON=<python with jax> \
-#     ./build.sh [web|check|native|all] [build dir]
+#     ./build.sh [web|check|check-f32|native|all] [build dir]
 #
 #   web       web/browser-engine/so3lr-engine-{sm,l}.{mjs,wasm}: ES modules (SIMD128, one thread,
 #             the float32 model only: its float64 kernels are left out)
@@ -21,9 +21,15 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 GUI=$(cd "$HERE/.." && pwd)
 WHAT=${1:-all}
+case "$WHAT" in
+  web|check|check-f32|native|all) ;;
+  *) echo "usage: $0 [web|check|check-f32|native|all] [build dir]" >&2; exit 2 ;;
+esac
 B=${2:-$HERE/build}
+PY="${PYTHON:-python3}"
 COMMIT=$(cat "$HERE/KERNELS_COMMIT")
 mkdir -p "$B"
+rm -f "$B"/log_*.txt
 
 # ---- the kernels at the pinned commit -------------------------------------------------------------
 K="$B/kernels"
@@ -38,24 +44,24 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   (cd "$K" && shasum -a 256 -c --quiet "$HERE/KERNELS.sha256") || { echo "the kernels are not those of $COMMIT"; exit 1; }
 fi
-python3 - "$K" <<'EOF'
-import pathlib, sys
+"$PY" - "$K" <<'EOF'
+import pathlib, re, sys
 k = pathlib.Path(sys.argv[1])
 for fn, macro, var in (("heads.cc", "HEADS_MR", "HMR"), ("proj.cc", "PROJ_MR", "PMR")):
     p = k / fn
-    old = f"constexpr int {var} = 6, "
-    new = f"#ifndef {macro}\n#define {macro} 6\n#endif\nconstexpr int {var} = {macro}, "
+    pat = re.compile(rf"^([ \t]*)(constexpr int {var} = )6, ", re.MULTILINE)
     txt = p.read_text()
-    assert old in txt, f"tile patch no longer applies to {fn}"
-    p.write_text(txt.replace(old, new, 1))
+    new, count = pat.subn(rf"#ifndef {macro}\n#define {macro} 6\n#endif\n\1\g<2>{macro}, ", txt, count=1)
+    assert count == 1, f"tile patch no longer applies to {fn}"
+    p.write_text(new)
 EOF
 SRC=("$HERE/engine.cc" "$K/attn.cc" "$K/attn_none.cc" "$K/terms.cc" "$K/rows.cc" "$K/post.cc" "$K/proj.cc" "$K/heads.cc" "$K/serial.cc")
 
 # ---- the XLA FFI headers (jaxlib's) -----------------------------------------------------------------
-INC=${FFI_INCLUDE:-$("$PYTHON" -c "import jax.ffi; print(jax.ffi.include_dir())")}
+INC=${FFI_INCLUDE:-$("$PY" -c "import jax.ffi; print(jax.ffi.include_dir())")}
 W32="$B/ffi_include_wasm32"
 rm -rf "$W32" && mkdir -p "$W32" && cp -r "$INC/xla" "$W32/"
-python3 - "$W32/xla/ffi/api/ffi.h" <<'EOF'
+"$PY" - "$W32/xla/ffi/api/ffi.h" <<'EOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 txt = p.read_text()
@@ -100,9 +106,13 @@ for v in sm l; do
   esac
 done
 status=0
-for p in "${pids[@]}"; do wait "$p" || status=1; done
+if [ "${#pids[@]}" -gt 0 ]; then
+  for p in "${pids[@]}"; do wait "$p" || status=1; done
+fi
 for f in "$B"/log_*.txt; do
-  if [ -f "$f" ] && grep -qE "error" "$f"; then echo "== $f"; grep -E "error" "$f" | head -20; fi
+  if [ -f "$f" ] && [ -s "$f" ]; then
+    if [ "$status" -ne 0 ] || grep -qiE "error" "$f"; then echo "== $f"; head -40 "$f"; fi
+  fi
 done
 if [ "$status" -eq 0 ]; then
   case $WHAT in web|all)

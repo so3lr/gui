@@ -146,11 +146,9 @@ def run_dynamics(numbers, positions, *, model, charge, precision, temperature, t
         sr_full, lr_full = jax.device_get(overflow)
         if sr_full or lr_full:
             # Discard the entire tentative block including its random keys and grow
-            # sparse neighbor capacity exponentially up to full N*(N-1) if needed.
+            # per-atom sparse neighbor capacity (jax_md multiplies extra_capacity by N).
             r, v, f, key, small, large = state
-            max_edges = len(numbers) * max(len(numbers) - 1, 1)
-            for attempt in range(4):
-                extra = min(max_edges, max(len(numbers), 4 * len(numbers) * (1 << attempt)))
+            for extra in (8, 32, len(numbers)):
                 if sr_full:
                     small = neighbors.allocate(r, extra_capacity=extra)
                 if lr_full:

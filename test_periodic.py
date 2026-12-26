@@ -32,8 +32,16 @@ class PeriodicTest(unittest.TestCase):
             validate_periodic_geometry(self.cell, [[0., 0., 0.], [1., 9., 0.]])
         with self.assertRaisesRegex(ValueError, "thin or skewed"):
             validate_periodic_geometry([[10., 0., 0.], [10., 1e-5, 0.], [0., 0., 10.]], self.xyz)
+        with self.assertRaisesRegex(ValueError, "thin or skewed"):
+            validate_periodic_geometry([[1.5e-4, 0., 0.], [0., 10., 0.], [0., 0., 10.]], [[0., 0., 0.]])
         with self.assertRaisesRegex(ValueError, "finite"):
             validate_periodic_geometry(self.cell, [[float("nan"), 0., 0.], [1., 1., 1.]])
+        with self.assertRaisesRegex(ValueError, "finite"):
+            validate_periodic_geometry(self.cell, [[float("inf"), 0., 0.]])
+        with self.assertRaisesRegex(ValueError, "right-handed"):
+            validate_periodic_geometry([[-10., 0., 0.], [0., 10., 0.], [0., 0., 10.]], self.xyz)
+        with self.assertRaisesRegex(ValueError, "finite Cartesian"):
+            validate_periodic_geometry(self.cell, [])
         validate_periodic_geometry(self.cell, self.xyz)
 
     def test_replay_cells_and_export_are_real(self):
