@@ -145,17 +145,20 @@ def run_dynamics(numbers, positions, *, model, charge, precision, temperature, t
         next_state, history, overflow = advance(state, dt, kT, decay, noise_factor, count)
         sr_full, lr_full = jax.device_get(overflow)
         if sr_full or lr_full:
-            # Discard the entire tentative block including its random keys.
-            # At <=256 atoms full sparse capacity is bounded and guarantees a
-            # complete list even for a structure that rapidly compacts.
+            # Discard the entire tentative block including its random keys and grow
+            # per-atom sparse neighbor capacity (jax_md multiplies extra_capacity by N).
             r, v, f, key, small, large = state
-            if sr_full:
-                small = neighbors.allocate(r, extra_capacity=len(numbers))
-            if lr_full:
-                large = long_neighbors.allocate(r, extra_capacity=len(numbers))
-            state = r, v, f, key, small, large
-            next_state, history, overflow = advance(state, dt, kT, decay, noise_factor, count)
-            if jax.device_get(overflow).any():
+            for extra in (8, 32, len(numbers)):
+                if sr_full:
+                    small = neighbors.allocate(r, extra_capacity=extra)
+                if lr_full:
+                    large = long_neighbors.allocate(r, extra_capacity=extra)
+                state = r, v, f, key, small, large
+                next_state, history, overflow = advance(state, dt, kT, decay, noise_factor, count)
+                sr_full, lr_full = jax.device_get(overflow)
+                if not (sr_full or lr_full):
+                    break
+            else:
                 raise RuntimeError("Unable to allocate complete molecular neighbor lists.")
         stop = bool(progress and progress(step + count, steps))
         saved = [i for i in range(count) if (step + i + 1) % stride == 0 or step + i + 1 == steps]

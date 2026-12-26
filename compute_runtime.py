@@ -1,8 +1,8 @@
 """Choose a local JAX device for the requested SO3LR precision."""
 
-from functools import lru_cache
 import logging
 import sys
+from threading import Lock
 
 import jax
 import numpy as np
@@ -51,8 +51,11 @@ def _water_prediction(device, precision):
                 calc.results["aux"]["partial_charges"])
 
 
-@lru_cache(maxsize=1)
-def _devices():
+_DEVICES_LOCK = Lock()
+_DEVICES_CACHE = None
+
+
+def _discover_devices():
     cpu = jax.local_devices(backend="cpu")[0]
     # The first traced SO3LR inference affects cached constants used by later
     # mixed-precision jobs. Initialize them at full state precision on CPU;
@@ -61,7 +64,6 @@ def _devices():
     devices = {"cpu": (cpu, ("mixed", "float32"))}
     if sys.platform == "darwin":
         return devices
-
     try:
         gpu_devices = jax.local_devices(backend="gpu")
     except RuntimeError:
@@ -78,6 +80,21 @@ def _devices():
             devices["gpu"] = (target, tuple(supported))
             break
     return devices
+
+
+def _devices():
+    global _DEVICES_CACHE
+    if _DEVICES_CACHE is not None:
+        return _DEVICES_CACHE
+    with _DEVICES_LOCK:
+        if _DEVICES_CACHE is None:
+            _DEVICES_CACHE = _discover_devices()
+        return _DEVICES_CACHE
+
+
+def warm_devices():
+    """Pre-initialize and cache available JAX devices safely before serving requests."""
+    _devices()
 
 
 def choose_device(request, precision="mixed"):

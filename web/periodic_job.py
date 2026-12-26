@@ -15,15 +15,21 @@ def validate_periodic_geometry(cell, positions):
     volume = float(np.linalg.det(box))
     if not np.isfinite(volume) or volume <= 0:
         raise ValueError("The periodic cell must be three-dimensional and right-handed.")
+    pos = np.asarray(positions, dtype=float)
+    if pos.ndim != 2 or pos.shape[1] != 3 or not len(pos) or not np.isfinite(pos).all():
+        raise ValueError("Each atom needs three finite Cartesian coordinates in ångströms.")
+    tolerance = 1e-4
+    s_min = float(np.linalg.svd(box, compute_uv=False)[-1])
+    if not np.isfinite(s_min) or s_min <= 2.0 * tolerance:
+        raise ValueError("The periodic cell is too thin or skewed for distinct periodic sites.")
     # First find candidates in a wrapped fractional cell, then measure in Å.
     # This also keeps standalone jobs on complete solvent boxes linear in memory.
-    scaled = np.linalg.solve(box.T, np.asarray(positions, dtype=float).T).T % 1.
+    scaled = np.linalg.solve(box.T, pos.T).T % 1.
     scaled[scaled >= 1.] = 0.
-    tolerance = 1e-4
-    fractional_radius = tolerance / np.linalg.svd(box, compute_uv=False)[-1]
+    fractional_radius = tolerance / s_min
     pairs = cKDTree(scaled, boxsize=1.).query_pairs(fractional_radius, output_type="ndarray")
     if len(pairs):
-        vectors = np.asarray(positions)[pairs[:, 0]] - np.asarray(positions)[pairs[:, 1]]
+        vectors = pos[pairs[:, 0]] - pos[pairs[:, 1]]
         _, distances = find_mic(vectors, box, pbc=True)
         if np.any(distances < tolerance):
             raise ValueError("Two sites coincide across periodic boundaries. Check the coordinates and cell.")
@@ -72,9 +78,18 @@ def run_periodic(elements, coordinates, cell, *, model, precision, task, steps=1
     forces = atoms.get_forces()
     if not np.isfinite(forces).all():
         raise ValueError("The periodic force field returned nonfinite forces.")
+    stress_info = {}
+    if relax:
+        try:
+            stress = np.asarray(atoms.get_stress(voigt=True), dtype=float)
+            if stress.shape == (6,) and np.isfinite(stress).all():
+                stress_info["stress_eV_A3"] = stress.tolist()
+                stress_info["pressure_bar"] = float(-np.mean(stress[:3]) * 1602176.634)
+        except (AttributeError, KeyError, RuntimeError, ValueError):
+            pass
     return dict(task=task, energy=energies[-1], energies=energies, forces=forces.tolist(),
                 coordinates=frames[-1], frames=frames, cells=cells, cell=cells[-1],
-                pbc=[True]*3, frame_steps=indices, converged=converged,
+                pbc=[True]*3, frame_steps=indices, converged=converged, **stress_info,
                 analysis={"cell_volumes": np.linalg.det(cells).tolist(), "peptide":None, "rmsd":None},
                 units={"energy":"eV", "forces":"eV/Å", "coordinates":"Å", "cell":"Å", "cell_volume":"Å³"},
                 periodic={"neighbor_backend":"exact", "electrostatics":"PME", "lr_cutoff_A":12.,
