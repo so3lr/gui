@@ -1632,6 +1632,46 @@ fn main() {
 `;
 }
 
+// Clamped harmonic pull force on one dragged atom plus gentle anchor forces on up to 3 distant
+// atoms for on-GPU batched Neural Sculpting (leaves FE[i].w unbiased per-atom energy untouched).
+// SculptU (96 bytes): atoms (drag, a0, a1, a2), params (kPull, fmaxPull, kAnchor, fmaxAnchor),
+// target (xyz in GPU frame, w = anchorCount), anc0..anc2 (anchor rest positions in GPU frame).
+export function sculptBiasWGSL() {
+  return /* wgsl */ `
+struct SculptU {
+  atoms: vec4u,
+  params: vec4f,
+  goal: vec4f,
+  anc0: vec4f,
+  anc1: vec4f,
+  anc2: vec4f,
+}
+@group(0) @binding(0) var<uniform> SU: SculptU;
+@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
+@group(0) @binding(2) var<storage, read> XL: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> FE: array<vec4f>;
+@group(0) @binding(4) var<storage, read> ST: array<u32, 8>;
+fn add_spring(idx: u32, dst: vec3f, k: f32, fmax: f32) {
+  if (idx >= arrayLength(&FE) || !(k > 0.0)) { return; }
+  let pos = POS[idx].xyz + XL[idx].xyz;
+  var f = k * (dst - pos);
+  let fmag = length(f);
+  if (fmag > fmax && fmag > 0.0) { f *= fmax / fmag; }
+  let fe = FE[idx];
+  FE[idx] = vec4f(fe.xyz + f, fe.w);
+}
+@compute @workgroup_size(1)
+fn main() {
+  if (ST[1] != 0u) { return; }
+  add_spring(SU.atoms.x, SU.goal.xyz, SU.params.x, SU.params.y);
+  let na = u32(SU.goal.w);
+  if (na > 0u && SU.atoms.y != SU.atoms.x) { add_spring(SU.atoms.y, SU.anc0.xyz, SU.params.z, SU.params.w); }
+  if (na > 1u && SU.atoms.z != SU.atoms.x) { add_spring(SU.atoms.z, SU.anc1.xyz, SU.params.z, SU.params.w); }
+  if (na > 2u && SU.atoms.w != SU.atoms.x) { add_spring(SU.atoms.w, SU.anc2.xyz, SU.params.z, SU.params.w); }
+}
+`;
+}
+
 // ASE's fixed-step L-BFGS (m = 20, H0 = 1/70, the longest atom step 0.15 Å, no line search), as
 // browser-simulation.mjs lbfgsStep() takes it. 'check': the largest force, and ST[1] |= 8 when converged.
 // 'step': the move. SY [2 20][n]: the last 20 pairs s, y; DOTS [2][20][20] their products s·y (older with

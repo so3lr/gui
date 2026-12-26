@@ -20,7 +20,7 @@ const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').match
 const scrollBehavior = () => reducedMotion() ? 'auto' : 'smooth';
 const taskLabel = {energy:'Single-point energy',relax:'Geometry optimization',md:'Molecular dynamics',scan:'1D PES scan',trajectory:'Imported trajectory',structure:'Molecular structure'};
 const EV_A_TO_PN = 1602.176634;
-const TUG_K = 3.0, TUG_FMAX = 12.0, TUG_DAMP = 0.85;
+const TUG_K = 6.0, TUG_FMAX = 18.0, TUG_DAMP = 0.92;
 function announce(text) {
   const el = byId('sr-status');
   if (!el || !text) return;
@@ -42,7 +42,7 @@ let selectedAtom = null, currentMeasure = null, lastAtomPickText = '', lastAtomP
 let smilesRequest = null, trajectoryRequest = null, hostStatus = null, engineCheck;
 let tugEnabled = false, pesRelaxed = true;
 let liveMdPull = null, pullThrottleTimer = 0;
-let sculptState = null, sculptThrottleTimer = 0, sculptReqSeq = 0;
+let sculptState = null, sculptReqSeq = 0;
 
 function node(name,text,cls) {
   const element = document.createElement(name);
@@ -1042,6 +1042,7 @@ function getBrowserWorker() {
     if(browserWorker===w)browserWorker=null;
     w.terminate();
     if(gpuUsable===null)gpuProbe=null;
+    if(sculptState){sculptState.inFlight=false;sculptState.pending=false;sculptState.pendingNewDrag=false;sculptState.dragging=false;}
     for(const fn of probeListeners)fn({gpu:false,transient:true});
     failAnalyzeWaiters('Analysis worker stopped.');
     h?.onError(event);
@@ -1342,7 +1343,7 @@ function mapViewTargetToSim(mdState, simAtom, worldTarget, atomWorld) {
 function flushMdPull(immediate = false) {
   if (!liveMdPull || liveMdPull.activeAtom == null || !liveMdPull.targetSim) return;
   const now = performance.now();
-  const wait = immediate ? 0 : 32 - (now - liveMdPull.lastSentAt);
+  const wait = immediate ? 0 : 16 - (now - liveMdPull.lastSentAt);
   if (wait > 0) {
     if (!pullThrottleTimer) {
       pullThrottleTimer = setTimeout(() => {
@@ -1367,23 +1368,18 @@ function flushMdPull(immediate = false) {
     damp: TUG_DAMP,
   });
 }
-function flushSculpt(newDrag = false, immediate = false) {
+function flushSculpt(newDrag = false) {
   if (!sculptState?.dragging || !molecule || working || liveMdPull) return;
-  const now = performance.now();
-  const wait = immediate ? 0 : 40 - (now - sculptState.lastSentAt);
-  if (wait > 0) {
-    if (!sculptThrottleTimer) {
-      sculptThrottleTimer = setTimeout(() => {
-        sculptThrottleTimer = 0;
-        flushSculpt(false, true);
-      }, wait);
-    }
+  if (sculptState.inFlight) {
+    sculptState.pending = true;
+    if (newDrag) sculptState.pendingNewDrag = true;
     return;
   }
-  clearTimeout(sculptThrottleTimer);
-  sculptThrottleTimer = 0;
-  sculptState.lastSentAt = now;
-  const cfg = settings();
+  sculptState.inFlight = true;
+  sculptState.pending = false;
+  const sendNewDrag = Boolean(newDrag || sculptState.pendingNewDrag);
+  sculptState.pendingNewDrag = false;
+  const { model, charge, multiplicity } = snapshotProbeParams(molecule, null);
   const reqId = ++sculptReqSeq;
   sculptState.latestReqId = reqId;
   const isFirst = !sculptState.initialized;
@@ -1393,17 +1389,16 @@ function flushSculpt(newDrag = false, immediate = false) {
     sculpt: {
       reqId,
       structure: { id, elements, coordinates: sculptState.coords },
-      model: cfg.model,
-      charge: Number.isFinite(cfg.charge) ? cfg.charge : (molecule.charge ?? 0),
-      multiplicity: cfg.multiplicity ?? 1,
+      model,
+      charge,
+      multiplicity,
       engine: browserForces,
       atom: sculptState.atom,
       target: sculptState.target,
-      ...(newDrag ? { startCoords: sculptState.coords } : {}),
-      ...(isFirst || newDrag ? { baseCoords: sculptState.baseCoords } : {}),
+      ...(sendNewDrag ? { startCoords: sculptState.coords } : {}),
+      ...(isFirst || sendNewDrag ? { baseCoords: sculptState.baseCoords } : {}),
       ...(isFirst ? { resetBase: true } : {}),
-      newDrag,
-      steps: 6,
+      newDrag: sendNewDrag,
     },
   });
 }
@@ -1411,10 +1406,13 @@ function handleSculptResult(data) {
   if (!sculptState || !molecule || working || liveMdPull) return;
   if ((data.reqId ?? 0) < (sculptState.sessionStartReqId ?? 0)) return;
   sculptState.completedReqId = Math.max(sculptState.completedReqId ?? 0, data.reqId ?? 0);
+  if ((data.reqId ?? 0) >= (sculptState.latestReqId ?? 0)) sculptState.inFlight = false;
   if (data.error) {
     flash('Sculpt failed: ' + data.error);
     scene.cancelTug(false);
     sculptState.dragging = false;
+    sculptState.pending = false;
+    sculptState.pendingNewDrag = false;
     return;
   }
   if (!data.coordinates || data.coordinates.length !== molecule.elements.length) return;
@@ -1423,20 +1421,71 @@ function handleSculptResult(data) {
   sculptState.lastDeltaKcal = data.delta_kcal_mol;
   sculptState.dirty = true;
   molecule.coordinates = data.coordinates;
-  scene.positions(data.coordinates, null, null, null, false);
+
+  const partial_charges = data.partial_charges ?? null;
+  const hirshfeld_ratios = data.hirshfeld_ratios ?? null;
+  const forces = data.forces ?? null;
+  const dipole = data.dipole_debye ?? null;
+  let shownDipole = null;
+  if (partial_charges || hirshfeld_ratios || forces) {
+    const scale = computePhysicsScale({
+      chargeFrames: partial_charges ? [partial_charges] : null,
+      hirshfeldFrames: hirshfeld_ratios ? [hirshfeld_ratios] : null,
+      forceFrames: forces ? [forces] : null,
+    });
+    const fallbackParams = snapshotProbeParams(molecule, null);
+    const probeModel = data.model ?? fallbackParams.model;
+    const probeCharge = Number.isInteger(data.charge) ? data.charge : fallbackParams.charge;
+    const probeMult = Number.isInteger(data.multiplicity) ? data.multiplicity : fallbackParams.multiplicity;
+    const cacheKey = [
+      entryKeyFor(molecule, null),
+      activeFrameIndex(),
+      coordFingerprint(data.coordinates),
+      cellFingerprint(null),
+      probeModel,
+      probeCharge,
+      probeMult,
+    ].join('|');
+    cacheSetProbe(cacheKey, {
+      partial_charges,
+      hirshfeld_ratios,
+      forces,
+      scale,
+      energy: data.energy,
+      energy_components: data.energy_components ?? null,
+      dipole_debye: dipole,
+      force_backend: data.engine === 'webgpu' ? 'SO3LR WebGPU kernels (GPU)' : (data.engine ?? null),
+      engine: data.engine ?? null,
+    });
+    if (dipole) {
+      byId('dipole-control').hidden = false;
+      byId('dipole-label').textContent = 'Dipole · ' + Math.hypot(...dipole).toFixed(2) + ' D';
+      if (byId('dipole-toggle').checked) shownDipole = dipole;
+    }
+    if (PHYSICS_COLOR_MODES.has(byId('color-mode').value) || byId('forces-toggle').checked) {
+      scene.setPhysics({
+        charges: sliceVisible(partial_charges),
+        hirshfeld: sliceVisible(hirshfeld_ratios),
+        forces: sliceVisible(forces),
+        scale,
+      }, false);
+    }
+  }
+  sceneHasDipole = Boolean(shownDipole);
+  scene.positions(data.coordinates, shownDipole, null, null, false);
   const label = formatDeltaE(data.delta_kcal_mol);
   if (sculptState.dragging) scene.setTugLabel(label);
   byId('view-status').hidden = false;
   byId('view-status').textContent = 'Sculpted · ' + label;
   byId('reset-geometry').hidden = false;
-  if (!sculptState.dragging && sculptState.completedReqId >= sculptState.latestReqId) {
+  if (sculptState.dragging && sculptState.pending) {
+    flushSculpt(false);
+  } else if (!sculptState.dragging && sculptState.completedReqId >= sculptState.latestReqId) {
     applyResolvedPhysics({ redraw: true, updateDipole: true });
     scheduleSnapshotProbe({ immediate: true });
   }
 }
 function resetSculptState({ notifyWorker = false } = {}) {
-  clearTimeout(sculptThrottleTimer);
-  sculptThrottleTimer = 0;
   sculptState = null;
   byId('reset-geometry').hidden = true;
   if (notifyWorker && browserWorker) browserWorker.postMessage({ sculptReset: true });
@@ -1470,7 +1519,8 @@ function handlePullStart(viewIdx, worldTarget, atomWorld) {
   }
   if (playback) haltPlayback();
   cancelPendingSnapshotProbe();
-  if (PHYSICS_COLOR_MODES.has(byId('color-mode').value) || byId('forces-toggle').checked) {
+  const hasWebGpuLens = browserForces === 'webgpu' && gpuUsable !== false;
+  if (!hasWebGpuLens && (byId('color-mode').value === 'charge' || byId('color-mode').value === 'hirshfeld')) {
     scene.setPhysics(null, false);
   }
   if (!sculptState || sculptState.molecule !== molecule) {
@@ -1487,9 +1537,11 @@ function handlePullStart(viewIdx, worldTarget, atomWorld) {
       initialized: false,
       dirty: false,
       dragging: false,
+      inFlight: false,
+      pending: false,
+      pendingNewDrag: false,
       atom: viewIdx,
       target: worldTarget,
-      lastSentAt: 0,
       sessionStartReqId: sculptReqSeq + 1,
       latestReqId: 0,
       completedReqId: 0,
@@ -1499,7 +1551,7 @@ function handlePullStart(viewIdx, worldTarget, atomWorld) {
   sculptState.atom = viewIdx;
   sculptState.target = worldTarget;
   scene.setTugLabel(sculptState.lastDeltaKcal != null ? formatDeltaE(sculptState.lastDeltaKcal) : 'Sculpting…');
-  flushSculpt(true, true);
+  flushSculpt(true);
 }
 function handlePullMove(viewIdx, worldTarget, atomWorld) {
   if (liveMdPull && liveMdPull.activeAtom != null) {
@@ -1516,7 +1568,7 @@ function handlePullMove(viewIdx, worldTarget, atomWorld) {
   if (sculptState?.dragging) {
     sculptState.atom = viewIdx;
     sculptState.target = worldTarget;
-    flushSculpt(false, false);
+    flushSculpt(false);
   }
 }
 function handlePullEnd() {
@@ -1530,9 +1582,9 @@ function handlePullEnd() {
     return;
   }
   if (sculptState) {
-    clearTimeout(sculptThrottleTimer);
-    sculptThrottleTimer = 0;
     sculptState.dragging = false;
+    sculptState.pending = false;
+    sculptState.pendingNewDrag = false;
     if (sculptState.dirty && sculptState.completedReqId >= sculptState.latestReqId) {
       applyResolvedPhysics({ redraw: true, updateDipole: true });
       scheduleSnapshotProbe({ immediate: true });
@@ -2288,12 +2340,14 @@ function runInBrowser(structure,config,start) {
       }
     }
     scene.positions(view.positions,null,focusIndices?null:drawCell);
-    nextDraw=performance.now()+4*(performance.now()-started);
+    const drawMult=liveMdPull?.activeAtom!=null?1:4;
+    nextDraw=performance.now()+drawMult*(performance.now()-started);
   };
   const hardStop=()=>{
     worker.terminate();
     if(browserWorker===worker)browserWorker=null;
     if(gpuUsable===null)gpuProbe=null;
+    if(sculptState){sculptState.inFlight=false;sculptState.pending=false;sculptState.pendingNewDrag=false;sculptState.dragging=false;}
     for(const fn of probeListeners)fn({gpu:false,transient:true});
     failAnalyzeWaiters('Analysis worker stopped.');
   };
@@ -2408,6 +2462,7 @@ async function runScanPes() {
     worker.terminate();
     if(browserWorker===worker)browserWorker=null;
     if(gpuUsable===null)gpuProbe=null;
+    if(sculptState){sculptState.inFlight=false;sculptState.pending=false;sculptState.pendingNewDrag=false;sculptState.dragging=false;}
     for(const fn of probeListeners)fn({gpu:false,transient:true});
     failAnalyzeWaiters('Analysis worker stopped.');
   };
@@ -2621,6 +2676,21 @@ byId('tug-mode').onclick=()=>{
   tugEnabled=!tugEnabled;
   byId('tug-mode').setAttribute('aria-pressed',String(tugEnabled));
   scene.setTugMode(tugEnabled);
+  if(tugEnabled && molecule && !working && !liveMdPull && !isPeriodic(molecule) && molecule.calculation_allowed!==false && atomCount(molecule)>=2 && atomCount(molecule)<=atomLimits.browser && !runParts(molecule)){
+    const {model,charge,multiplicity}=snapshotProbeParams(molecule,null);
+    const warmCoords=shown?.result?.frames?.length && !isSculptedActive()
+      ? frameView(shown.result,+byId('scrub').value).positions
+      : molecule.coordinates;
+    getBrowserWorker().postMessage({
+      sculptWarmup:{
+        structure:{id:molecule.id,elements:molecule.elements,coordinates:warmCoords},
+        model,
+        charge,
+        multiplicity,
+        engine:browserForces,
+      },
+    });
+  }
   announce(tugEnabled?'Molecular tweezers active. Drag an atom to steer MD or sculpt geometry.':'Molecular tweezers off.');
 };
 byId('reset-geometry').onclick=()=>{
