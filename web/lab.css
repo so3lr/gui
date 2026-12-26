@@ -104,7 +104,6 @@ nav button:hover,.references a:hover,footer a:hover,.execution-note button:hover
 .field-title,legend,.extra label{font-size:.85rem;font-weight:615}
 .field-title,legend{display:block;margin-bottom:5px}
 .white{height:37px;border:1px solid #c9cdd4}.white .glyph{color:#5e636b}
-.explain{color:var(--soft);font-size:.8rem;margin-top:7px;line-height:1.42}
 fieldset{border:0;margin:10px 0;min-width:0}
 .model-choice{display:flex;padding:3px;background:#edf0f4;border:1px solid #d7dbe1;border-radius:7px;gap:3px}
 .model-choice label{position:relative;flex:1;cursor:pointer}
@@ -203,6 +202,7 @@ textarea{width:100%;border:1px solid #c6ccd5;border-radius:6px;padding:9px;font:
   .desk{grid-template-columns:1fr}
   .viewfield,.viewer:not(:has(#viewport-player:not([hidden]))) .viewfield{min-height:360px}
   .camera button,.close{width:40px;height:40px}
+  .atom-pick{max-width:calc(100% - 255px)}
   .input-bar button,.examples select{min-height:40px}
   .view-pill,.shading{height:38px}
   #animate,#save-trajectory,#share-result{min-height:38px}
@@ -224,7 +224,7 @@ textarea{width:100%;border:1px solid #c6ccd5;border-radius:6px;padding:9px;font:
   .result{padding:15px}.result .row-head{align-items:start;flex-wrap:wrap}.result .outline{font-size:.77rem;padding:6px 9px;min-height:36px}
   .row-head h2{font-size:1.08rem}.elements span{font-size:.71rem}
   #dipole-control,.foot-toggle{font-size:.71rem}
-  .atom-pick{bottom:64px;left:13px;max-width:calc(100% - 26px)}
+  .atom-pick{bottom:68px;left:13px;max-width:calc(100% - 26px)}
 }
 @media(max-width:520px){.share-row{grid-template-columns:1fr}}
 @media(max-width:470px){

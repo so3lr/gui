@@ -89,7 +89,8 @@ def from_smiles(smiles):
     elements = [atom.GetSymbol() for atom in molecule.GetAtoms()]
     radicals = sum(atom.GetNumRadicalElectrons() for atom in molecule.GetAtoms())
     total_electrons = sum(atom.GetAtomicNum() for atom in molecule.GetAtoms()) - charge
-    multiplicity = radicals + 1 if radicals > 0 and (total_electrons - radicals) % 2 == 0 else (2 if total_electrons % 2 == 1 else 1)
+    max_mult = 10 if total_electrons % 2 == 1 else 11
+    multiplicity = min(max_mult, radicals + 1) if radicals > 0 and (total_electrons - radicals) % 2 == 0 else (2 if total_electrons % 2 == 1 else 1)
     formula = Formula.from_list(elements).format('hill')
     return {
         "id": "smiles-" + hashlib.sha256(canonical.encode()).hexdigest()[:16],

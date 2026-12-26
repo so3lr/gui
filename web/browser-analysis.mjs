@@ -289,7 +289,8 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
   const dPbcA2Ns = dPbcA2Ps * 1000;
   const dYhDeltaA2Ns = nearlyCubic ? yehHummerDeltaA2Ns(temperatureK, boxLA) : null;
   const dYhA2Ns = dYhDeltaA2Ns !== null ? dPbcA2Ns + dYhDeltaA2Ns : null;
-  const expD1e5 = holzWaterDiffusion1e5(temperatureK);
+  const expDT = Math.max(273.15, Math.min(373.15, Number.isFinite(temperatureK) ? temperatureK : 298.15));
+  const expD1e5 = holzWaterDiffusion1e5(expDT);
 
   return {
     tau_ps: tauPs,
@@ -303,7 +304,7 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
     } : {}),
     eta_mPa_s: round(waterViscosityMPaS(temperatureK), 3),
     exp_D_1e5_cm2_s: round(expD1e5, 3),
-    exp_D_T_K: round(temperatureK, 1),
+    exp_D_T_K: round(expDT, 1),
     fit_slope_A2_ps: round(slope, 5),
     fit_intercept_A2: round(intercept, 5),
     fit_start_ps: fitStartPs,
@@ -328,9 +329,9 @@ function countWaterFrame(oFrac, hVecs, pbc, rMax, rMax2, invDr, nBins, { rawOO, 
   const M = oFrac.length / 3;
   const [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = pbc.cell;
   const [[r00, r01, r02], [r10, r11, r12], [r20, r21, r22]] = pbc.reciprocal;
-  const rOO = Math.max(rMax + 2.2, 4.5);
+  const rOO = Math.max(rMax + 2.7, 4.5);
   const rOO2 = rOO * rOO;
-  const safeInner = Math.max(0, pbc.half - 2.3);
+  const safeInner = Math.max(0, pbc.half - 2.7);
   const safeInner2 = safeInner * safeInner;
 
   // Per-molecule 4 nearest O neighbors for tetrahedral order q (distances squared + unit vectors)
@@ -663,14 +664,15 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
   const rhoMean = rhoSum / Math.max(1, prodDensities.length);
   const rhoStd = Math.sqrt(Math.max(0, rhoSum2 / Math.max(1, prodDensities.length) - rhoMean * rhoMean));
   const isNpt = F > 1 && rhoMax - rhoMin > 1e-4;
-  const expRho = iapws95Density1Bar(targetT);
+  const expRhoT = Math.max(273.15, Math.min(370, Number.isFinite(targetT) ? targetT : 300));
+  const expRho = iapws95Density1Bar(expRhoT);
   const densityInfo = {
     is_npt: isNpt,
     series_g_cm3: densitySeries,
     mean_g_cm3: round(rhoMean, 4),
     std_g_cm3: round(rhoStd, 4),
     exp_g_cm3: round(expRho, 4),
-    exp_T_K: round(targetT, 1),
+    exp_T_K: round(expRhoT, 1),
     deviation_pct: round(((rhoMean - expRho) / expRho) * 100, 2),
   };
 

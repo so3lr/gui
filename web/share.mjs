@@ -190,7 +190,7 @@ function compactStructure(s, omitCoords = false) {
   if (!omitCoords && s.coordinates) {
     keep.coordinates = s.coordinates.map(p => p.map(v => Math.round(v * 1000) / 1000));
   }
-  for (const key of ['cell', 'pbc', 'periodic', 'description', 'source', 'source_url', 'view',
+  for (const key of ['multiplicity', 'cell', 'pbc', 'periodic', 'description', 'source', 'source_url', 'view',
     'cartoon_coil', 'focus_range', 'focus_indices', 'focus_images', 'focus_label']) {
     if (s[key] !== undefined) keep[key] = s[key];
   }
@@ -337,6 +337,9 @@ function received(doc) {
   const s = compactStructure(rawStruct);
   if (!s.coordinates && doc.result?.frames?.length) s.coordinates = doc.result.frames[0];
   if (!validCoords(s.coordinates)) throw Error('Shared structure is missing valid coordinates.');
+  if (s.multiplicity !== undefined && (!Number.isInteger(s.multiplicity) || s.multiplicity < 1 || s.multiplicity > 11)) {
+    delete s.multiplicity;
+  }
   if (s.cell !== undefined && (!Array.isArray(s.cell) || s.cell.length !== 3
       || !s.cell.every(r => Array.isArray(r) && r.length === 3 && r.every(isNum)))) {
     delete s.cell; delete s.pbc;
@@ -566,7 +569,7 @@ ${safeJs}
 const { elementName } = __atomic;
 const { lattice } = __cell;
 const { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, cartoonColor, chainColor } = __secondary;
-const { createScene, tint } = __renderer;
+const { createScene, tint, LARGE_ATOM_LIMIT } = __renderer;
 const { alignedView } = __alignment;
 const { createAnalysis, formatTime } = __analysis;
 const { glyph, mountGlyphs } = __glyphs;
@@ -584,7 +587,7 @@ if (typeof doc.openUrl === 'string' && (doc.openUrl.startsWith('https://') || do
 if (doc.note) { byId('note-box').hidden = false; byId('note-text').textContent = doc.note; }
 if (doc.createdAt) byId('timestamp').textContent = new Date(doc.createdAt).toLocaleString();
 byId('molecular-info').textContent = [prettyFormula(s.formula), s.elements.length + ' atoms'].filter(Boolean).join(' · ');
-byId('provenance').textContent = [doc.provenance, c.model, r.md?.integrator, r.optimizer].filter(Boolean).join(' · ');
+byId('provenance').textContent = [doc.provenance, c.model, Number.isInteger(c.multiplicity) && c.multiplicity > 1 ? '2S+1 = ' + c.multiplicity : '', r.md?.integrator, r.optimizer].filter(Boolean).join(' · ');
 if (s.cell) { byId('cell-info').hidden = false; byId('cell-info').textContent = 'Unit cell · periodic in 3D'; }
 
 if (doc.metrics?.length) {
@@ -628,13 +631,13 @@ const scene = createScene(byId('structure'), {
 });
 
 const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given', coil: s.cartoon_coil });
-const mode = byId('mode'), colorMode = byId('color-mode'), large = s.elements.length > 3000;
+const mode = byId('mode'), colorMode = byId('color-mode'), large = s.elements.length > LARGE_ATOM_LIMIT;
 for (const opt of mode.options) opt.disabled = ribbonOnlyModes.has(opt.value) ? loaded.residues < MIN_CARTOON_RESIDUES : (opt.value === 'tube' ? (large && loaded.residues < MIN_CARTOON_RESIDUES) : (large && opt.value !== 'points'));
 for (const opt of colorMode.options) if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < MIN_CARTOON_RESIDUES;
 byId('draw-sketch').disabled = large && loaded.residues < MIN_CARTOON_RESIDUES;
 const vStyle = view.style;
 if (vStyle && [...mode.options].some(o => o.value === vStyle && !o.disabled)) mode.value = vStyle;
-else mode.value = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : (s.elements.length > 3000 ? 'points' : 'illustrative');
+else mode.value = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : (large ? 'points' : 'illustrative');
 const vColor = ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto'}[view.color] ?? view.color);
 if (vColor && [...colorMode.options].some(o => o.value === vColor && !o.disabled)) colorMode.value = vColor;
 

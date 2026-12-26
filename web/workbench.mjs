@@ -1,5 +1,5 @@
 import {createScene,tint,LARGE_ATOM_LIMIT} from './renderer.mjs';
-import {elementName,symbols} from './atomic-data.mjs';
+import {defaultMultiplicity,elementName} from './atomic-data.mjs';
 import {lattice} from './cell.mjs';
 import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,chainColor,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
@@ -18,14 +18,6 @@ const byId = name => document.getElementById(name);
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const scrollBehavior = () => reducedMotion() ? 'auto' : 'smooth';
 const taskLabel = {energy:'Single-point energy',relax:'Geometry optimization',md:'Molecular dynamics',trajectory:'Imported trajectory',structure:'Molecular structure'};
-function inferMultiplicity(elements, charge = 0) {
-  let electrons = -Math.trunc(Number(charge) || 0);
-  for (const el of elements ?? []) {
-    const z = symbols.indexOf(el);
-    if (z > 0) electrons += z;
-  }
-  return Math.abs(electrons) % 2 === 1 ? 2 : 1;
-}
 function announce(text) {
   const el = byId('sr-status');
   if (!el || !text) return;
@@ -307,18 +299,26 @@ function getBrowserWorker() {
   browserWorker=w;warmed=null;
   return w;
 }
-async function analyzeOffThread(structure, frames, options = {}) {
-  try {
-    const worker = getBrowserWorker();
-    const reqId = ++analyzeReqId;
-    return await new Promise((resolve, reject) => {
-      analyzeWaiters.set(reqId, { resolve, reject });
-      const { id, elements, cell, pbc } = structure;
-      worker.postMessage({ analyze: { reqId, structure: { id, elements, ...(cell ? { cell, pbc } : {}) }, frames, options } });
+async function analyzeOffThread(structure, frames, options = {}, signal = null) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  let worker;
+  try { worker = getBrowserWorker(); }
+  catch { return (await loadBrowserAnalysis()).analyzeFrames(structure, frames, options); }
+  const reqId = ++analyzeReqId;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      analyzeWaiters.delete(reqId);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    analyzeWaiters.set(reqId, {
+      resolve: (value) => { cleanup(); resolve(value); },
+      reject: (error) => { cleanup(); reject(error); },
     });
-  } catch {
-    return (await loadBrowserAnalysis()).analyzeFrames(structure, frames, options);
-  }
+    const { id, elements, cell, pbc } = structure;
+    worker.postMessage({ analyze: { reqId, structure: { id, elements, ...(cell ? { cell, pbc } : {}) }, frames, options } });
+  });
 }
 // Up to atomLimits.gpu atoms (and 3D periodic cells) in the browser on this device's GPU, once the
 // persistent worker has found WebGPU usable (gpuUsable: null until it answers).
@@ -538,6 +538,7 @@ function describeAtom() {
 }
 function haltPlayback() {
   cancelAnimationFrame(playback); playback=0;
+  byId('atom-pick').removeAttribute('aria-live');
   playButton('play');
 }
 function playButton(action) {
@@ -619,8 +620,8 @@ function displayStructure(entry,fresh=false){
     element.title=elementName(symbol);element.dataset.symbol=symbol;
     element.append(swatch(tint(symbol)),symbol);return element;
   }));
-  byId('h-toggle').checked=true;
-  scene.setShowHydrogens(true);
+  if(fresh){byId('h-toggle').checked=true;scene.setShowHydrogens(true);}
+  else scene.setShowHydrogens(byId('h-toggle').checked);
   showStyle();
   selectedAtom=null;currentMeasure=null;describeAtom();
 }
@@ -663,7 +664,7 @@ function loadMolecule(entry,config) {
   byId('molecular-info').replaceChildren(document.createTextNode(prettyFormula(entry.formula)),node('span','·'),document.createTextNode(entry.elements.length+' atoms'));
   const initCharge=config?.charge??entry.charge??0;
   byId('charge').value=initCharge;
-  byId('multiplicity').value=entry.cell?1:(config?.multiplicity??entry.multiplicity??inferMultiplicity(entry.elements,initCharge));
+  byId('multiplicity').value=entry.cell?1:(config?.multiplicity??entry.multiplicity??defaultMultiplicity(entry.elements,initCharge));
   const periodicMDAllowed=!entry.cell || !engine || browserForces==='webgpu';
   byId('method').querySelector('[value=md]').disabled=!periodicMDAllowed;
   // molecular dynamics unless the example or a restored run asks otherwise; other periodic cells optimize
@@ -1040,6 +1041,12 @@ function runInBrowser(structure,config,start) {
       byId('engine-note').textContent=paused?'Paused · loading SO3LR…':'Loading SO3LR on this device…';
       return;
     }
+    if(config.task==='energy'){
+      byId('view-status').hidden=false;
+      byId('view-status').textContent='Single-point energy';
+      byId('engine-note').textContent='Evaluating single-point energy…';
+      return;
+    }
     byId('view-status').hidden=false;
     // a continued run counts on from the steps before it
     const before=config.start?.step??0, totalStep=before+lastStatus.step, step=totalStep.toLocaleString();
@@ -1224,7 +1231,7 @@ byId('setup').oninput=event=>{
     const q=byId('charge').valueAsNumber;
     if(Number.isInteger(q)){
       const curM=byId('multiplicity').valueAsNumber;
-      const defM=inferMultiplicity(molecule.elements,q);
+      const defM=defaultMultiplicity(molecule.elements,q);
       if(!Number.isInteger(curM) || curM<1 || ((curM - defM) & 1) !== 0){
         byId('multiplicity').value=defM;
       }
@@ -1299,7 +1306,10 @@ document.addEventListener('keydown',e=>{
   }
 });
 for(const dlg of document.querySelectorAll('dialog')){
-  dlg.addEventListener('click',e=>{if(e.target===dlg)dlg.close();});
+  let outsideDown=false;
+  const isOutside=e=>{const r=dlg.getBoundingClientRect();return e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom;};
+  dlg.addEventListener('pointerdown',e=>{outsideDown=e.target===dlg && isOutside(e);});
+  dlg.addEventListener('click',e=>{if(outsideDown && e.target===dlg && isOutside(e))dlg.close();outsideDown=false;});
 }
 byId('runs').onclick=()=>{
   const entries=byId('entries');entries.replaceChildren();
@@ -1343,9 +1353,14 @@ byId('trajectory-pane').onsubmit=async event=>{
       const parsed=parseTrajectoryXYZ(await file.text(),{name:trajName,spacingFs:Number.isFinite(spacing)?spacing:undefined});
       if(controller.signal.aborted)return;
       ({structure,result}=parsed);
-      result.analysis=await analyzeOffThread(structure,result.frames,{
-        times_fs:result.times_fs,cells:result.cells,temperature_K:result.md?.temperature,
-      }).catch(()=>({}));
+      try{
+        result.analysis=await analyzeOffThread(structure,result.frames,{
+          times_fs:result.times_fs,cells:result.cells,temperature_K:result.md?.temperature,
+        },controller.signal);
+      }catch(err){
+        if(err?.name==='AbortError')throw err;
+        result.analysis={};
+      }
       if(controller.signal.aborted)return;
     }
     const config={task:result.task??'trajectory',model:result.model,charge:structure.charge,multiplicity:structure.multiplicity??1,temperature:result.md?.temperature,timestep:result.md?.timestep,seed:result.md?.seed};
@@ -1411,10 +1426,11 @@ byId('animate').onclick=()=>{
   const data=shown.result, end=data.frames.length-1;
   if(+byId('scrub').value>=end)changeFrame(0);
   playButton('pause');
+  byId('atom-pick').setAttribute('aria-live','off');
   const scrub=byId('scrub'), speed=byId('playback-speed');
   let position=Number(scrub.value), previous=performance.now();
   let cachedIdx=-1, viewA=null, viewB=null, blended=null;
-  const fixedCell=!data.cells && molecule.cell && molecule.elements.length<=3000?molecule.cell:null;
+  const fixedCell=!data.cells && molecule.cell && molecule.elements.length<=LARGE_ATOM_LIMIT?molecule.cell:null;
   const cellLat=fixedCell?lattice(fixedCell):null;
   function advance(now) {
     position+=Math.max(0,now-previous)*30*Number(speed.value)/1000;
@@ -1755,7 +1771,7 @@ async function initialize(){
     // picker label "Examples" (the heading names the structure shown).
     const exampleSection = item => {
       if (isPeriodic(item)) return 'Condensed phase (periodic)';
-      if (['ala4', 'ala15_folded', 'ala15_lys_last', 'ala15_lys_first', 'polyala_trio'].includes(item.id)) return 'Peptides & biomolecules';
+      if (['ala4', 'ala15_folded', 'ala15_lys_last', 'ala15_lys_first', 'polyala_trio', 'paper-test-lip', 'paper-test-sug'].includes(item.id)) return 'Peptides & biomolecules';
       if (['stacked-gc', 'paper-test-dna', 'paper-test-ion'].includes(item.id)) return 'Nucleic acids & ions';
       return 'Small molecules';
     };

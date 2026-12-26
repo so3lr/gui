@@ -42,13 +42,12 @@ export function cellGeometry(cell,coords,elements,bondRadius,drawBonds,bondCheck
   const radii=new Float64Array(n);
   let maxR=0;
   for(let i=0;i<n;i++){const r=bondRadius(elements[i]); radii[i]=r; if(r>maxR)maxR=r;}
-  const distance=2.38*maxR, invD=1/distance;
+  const distance=Math.max(2.38*maxR,elements.includes('F')?1.55:(elements.includes('H')?0.90:0)), invD=1/(distance||1);
   const fm0=distance*Math.hypot(r00,r01,r02);
   const fm1=distance*Math.hypot(r10,r11,r12);
   const fm2=distance*Math.hypot(r20,r21,r22);
 
-  // Collect all in-cell and periodic-image entries into flat arrays, then index with a zero-string
-  // integer-hashed cell-linked list.
+  // Collect all in-cell and periodic-image entries into flat arrays, then index with a cell-linked list.
   const eJ=[], eShifted=[], eFx=[], eFy=[], eFz=[], ePx=[], ePy=[], ePz=[];
   let minBx=Infinity, minBy=Infinity, minBz=Infinity, maxBx=-Infinity, maxBy=-Infinity, maxBz=-Infinity;
   const addEntry=(j,shifted,fx,fy,fz,px,py,pz)=>{
@@ -118,8 +117,8 @@ export function cellGeometry(cell,coords,elements,bondRadius,drawBonds,bondCheck
         if(eFz[e]<0)end=Math.min(end,-fz/dfz); if(eFz[e]>1)end=Math.min(end,(1-fz)/dfz);
         const t1=Math.min(end,.5), ox=ex-px, oy=ey-py, oz=ez-pz;
         const mid=[px+t1*ox, py+t1*oy, pz+t1*oz];
-        outside.push([p,mid,i]);
-        if(end>.5)outside.push([mid,[px+end*ox, py+end*oy, pz+end*oz],j]);
+        outside.push([p,mid,i,j]);
+        if(end>.5)outside.push([mid,[px+end*ox, py+end*oy, pz+end*oz],j,i]);
       }
     }
   }

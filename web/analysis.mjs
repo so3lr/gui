@@ -256,7 +256,7 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
     }
     marker=vector('line',{y1:top,y2:bottom,class:'pa-marker'});svg.append(marker);
     for(const line of series.filter(s=>s.visible!==false)){
-      const point=vector('circle',{r:3.2,fill:line.color,stroke:'#fff','stroke-width':1});
+      const point=vector('circle',{r:3.2,fill:line.color,stroke:'#fff','stroke-width':1,class:'pa-marker'});
       points.push([point,line]);svg.append(point);
     }
     move(index);
@@ -392,7 +392,7 @@ function curveChart(host, {
     hoverLine = vector('line', { y1: top, y2: bottom, class: 'pa-marker', visibility: 'hidden' });
     svg.append(hoverLine);
     for (const s of series.filter((item) => item.visible !== false && !item.noDot)) {
-      const dot = vector('circle', { r: 3.1, fill: s.color, stroke: '#fff', 'stroke-width': 1, visibility: 'hidden' });
+      const dot = vector('circle', { r: 3.1, fill: s.color, stroke: '#fff', 'stroke-width': 1, class: 'pa-marker', visibility: 'hidden' });
       hoverDots.push([dot, s]);
       svg.append(dot);
     }
@@ -769,7 +769,7 @@ export function createAnalysis(host,{onFrame}={}) {
     const plots=[
       ...(water?.density?.is_npt ? [
         {name:'Mass density ρ',values:water.density.series_g_cm3,unit:'g/cm³',color:'#32769a',digits:4,
-         caption:`g/cm³ · Mean ${water.density.mean_g_cm3.toFixed(3)} ± ${water.density.std_g_cm3.toFixed(3)} g/cm³ (${water.density.deviation_pct>=0?'+':''}${water.density.deviation_pct.toFixed(1)}%) · Target ${water.density.exp_g_cm3.toFixed(3)} g/cm³`,
+         caption:`g/cm³ · Mean ${water.density.mean_g_cm3.toFixed(3)} ± ${water.density.std_g_cm3.toFixed(3)} g/cm³ (${water.density.deviation_pct>=0?'+':''}${water.density.deviation_pct.toFixed(1)}%) · Target ${water.density.exp_g_cm3.toFixed(3)} g/cm³${Number.isFinite(water.density.exp_T_K)?` (${Math.round(water.density.exp_T_K)} K)`:''}`,
          captionRef:{label:'Wagner & Pruß 2002',href:'https://doi.org/10.1063/1.1461829',title:'The IAPWS Formulation 1995 for the Thermodynamic Properties of Ordinary Water Substance, J. Phys. Chem. Ref. Data 31, 387 (2002)'},
          reference:water.density.exp_g_cm3,eqEnd:waterEqEnd},
       ] : []),

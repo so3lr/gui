@@ -1,19 +1,13 @@
-import {symbols} from './atomic-data.mjs';
+import {defaultMultiplicity, symbols, validateMultiplicity} from './atomic-data.mjs';
+import {lattice} from './cell.mjs';
+
+export {defaultMultiplicity, validateMultiplicity};
 
 const supported = new Set(symbols.slice(1));
 
 // Browser calculations take 2-256 atoms on every engine, and up to atomLimits.gpu on the device's
 // GPU (WebGPU); imports may hold that many.
 export const atomLimits = { browser: 256, gpu: 10000 };
-
-export function defaultMultiplicity(elements, charge = 0) {
-  let electrons = -Math.trunc(Number(charge) || 0);
-  for (const el of elements ?? []) {
-    const z = symbols.indexOf(el);
-    if (z > 0) electrons += z;
-  }
-  return Math.abs(electrons) % 2 === 1 ? 2 : 1;
-}
 
 export function validate({ elements, coordinates, charge }, maxAtoms = atomLimits.browser) {
   if (!Array.isArray(elements) || elements.length < 2 || elements.length > maxAtoms) {
@@ -119,13 +113,16 @@ function parseExtxyzComment(comment) {
 function parsePropertiesOffsets(propStr) {
   if (!propStr) return { speciesCol: 0, posCol: 1 };
   const parts = propStr.split(':');
-  let col = 0, speciesCol = 0, posCol = 1;
+  if (parts.length % 3 !== 0) throw new Error('Invalid Properties header in extended XYZ.');
+  let col = 0, speciesCol = -1, posCol = -1;
   for (let i = 0; i + 2 < parts.length; i += 3) {
-    const name = parts[i].toLowerCase(), count = Math.max(1, Number(parts[i + 2]) || 1);
-    if (name === 'species') speciesCol = col;
-    else if (name === 'pos') posCol = col;
+    const name = parts[i].toLowerCase(), count = Number(parts[i + 2]);
+    if (!Number.isInteger(count) || count < 1) throw new Error('Invalid column count in Properties header.');
+    if (name === 'species' && count === 1) speciesCol = col;
+    else if (name === 'pos' && count === 3) posCol = col;
     col += count;
   }
+  if (speciesCol < 0 || posCol < 0) throw new Error('Extended XYZ Properties must include species:S:1 and pos:R:3.');
   return { speciesCol, posCol };
 }
 
@@ -133,11 +130,16 @@ function parsePropertiesOffsets(propStr) {
 // (up to 5,000 frames, 500,000 atom positions, 2–10,000 atoms per frame).
 export function parseTrajectoryXYZ(text, { name = 'Imported trajectory', spacingFs = undefined } = {}) {
   if (typeof text !== 'string' || !text.trim()) throw new Error('The trajectory file is empty.');
+  if (spacingFs !== undefined && (!Number.isFinite(spacingFs) || spacingFs <= 0)) {
+    throw new Error('The time between saved frames must be positive.');
+  }
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   let cursor = 0;
   const frames = [], cells = [], energies = [], timesFs = [], frameSteps = [], temps = [], kes = [], pressures = [];
   let elements = null, charge = 0, multiplicity = null, isPeriodic = null, meta0 = {};
   const real = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+  const validLengthUnits = new Set(['angstrom', 'angstroms', 'å', 'ångström', 'ångströms']);
+  const optNum = (kv, k) => (kv[k] !== undefined && kv[k] !== '' && Number.isFinite(Number(kv[k])) ? Number(kv[k]) : null);
 
   while (cursor < lines.length) {
     while (cursor < lines.length && !lines[cursor].trim()) cursor++;
@@ -153,11 +155,21 @@ export function parseTrajectoryXYZ(text, { name = 'Imported trajectory', spacing
     }
     if (frames.length >= 5000) throw new Error('Trajectories support at most 5,000 frames.');
     if ((frames.length + 1) * count > 500000) throw new Error('Trajectories support at most 500,000 total atom positions.');
-    if (cursor + count >= lines.length + 1) throw new Error(`Frame ${frames.length + 1} is incomplete.`);
+    if (cursor + 1 + count > lines.length) throw new Error(`Frame ${frames.length + 1} is incomplete.`);
 
     const comment = lines[cursor++] ?? '';
     const kv = parseExtxyzComment(comment);
     if (!frames.length) meta0 = kv;
+    const lengthUnit = (kv.length_unit ?? kv.coordinate_unit ?? kv.units ?? 'angstrom').toLowerCase();
+    if (!validLengthUnits.has(lengthUnit)) {
+      throw new Error('Trajectory coordinates must use ångströms.');
+    }
+    if (kv.energy !== undefined && kv.energy_unit !== undefined && kv.energy_unit.toLowerCase() !== 'ev') {
+      throw new Error('Trajectory potential energies must use eV.');
+    }
+    if (kv.force_unit !== undefined && !['ev/angstrom', 'ev/å'].includes(kv.force_unit.toLowerCase())) {
+      throw new Error('Trajectory forces must use eV/Å.');
+    }
     const { speciesCol, posCol } = parsePropertiesOffsets(kv.Properties);
 
     let frameCell = null;
@@ -167,6 +179,9 @@ export function parseTrajectoryXYZ(text, { name = 'Imported trajectory', spacing
         throw new Error(`Frame ${frames.length + 1} has an invalid Lattice header.`);
       }
       frameCell = [nums.slice(0, 3), nums.slice(3, 6), nums.slice(6, 9)];
+      try { lattice(frameCell); } catch {
+        throw new Error(`Frame ${frames.length + 1} requires three independent lattice vectors.`);
+      }
     }
     const pbcTokens = kv.pbc ? kv.pbc.trim().split(/\s+/) : null;
     const pbcAllTrue = pbcTokens?.length === 3 && pbcTokens.every(t => /^(?:T|True|1)$/i.test(t));
@@ -179,11 +194,28 @@ export function parseTrajectoryXYZ(text, { name = 'Imported trajectory', spacing
     if (isPeriodic === null) isPeriodic = periodicFrame;
     else if (periodicFrame !== isPeriodic) throw new Error('Periodic boundary conditions must stay consistent across all frames.');
 
+    const rawQ = kv.charge ?? kv.total_charge;
+    let frameQ = 0;
+    if (rawQ !== undefined) {
+      if (!/^[+-]?\d+(?:\.0+)?$/.test(rawQ) || Math.abs(Number(rawQ)) > 10) {
+        throw new Error(`Frame ${frames.length + 1} has an invalid charge (must be an integer from −10 to +10).`);
+      }
+      frameQ = Number(rawQ);
+    }
+    const rawM = kv.multiplicity ?? kv.spin;
+    let frameM = null;
+    if (rawM !== undefined) {
+      if (!/^\d+$/.test(rawM) || Number(rawM) < 1 || Number(rawM) > 11) {
+        throw new Error(`Frame ${frames.length + 1} has an invalid spin multiplicity (must be 1 to 11).`);
+      }
+      frameM = Number(rawM);
+    }
     if (!frames.length) {
-      const rawQ = kv.charge ?? kv.total_charge;
-      if (rawQ !== undefined && /^[+-]?\d+(?:\.0+)?$/.test(rawQ)) charge = Number(rawQ);
-      const rawM = kv.multiplicity ?? kv.spin;
-      if (rawM !== undefined && /^\d+$/.test(rawM) && Number(rawM) >= 1 && Number(rawM) <= 11) multiplicity = Number(rawM);
+      charge = frameQ;
+      multiplicity = frameM;
+    } else {
+      if (frameQ !== charge) throw new Error('Total charge must stay consistent across all frames.');
+      if (frameM !== multiplicity) throw new Error('Spin multiplicity must stay consistent across all frames.');
     }
 
     const frameEls = [], coords = [];
@@ -205,27 +237,46 @@ export function parseTrajectoryXYZ(text, { name = 'Imported trajectory', spacing
     }
     frames.push(coords);
     if (periodicFrame) cells.push(frameCell);
-    const num = (k) => { const v = Number(kv[k]); return kv[k] !== undefined && Number.isFinite(v) ? v : null; };
-    const eVal = num('energy'); if (eVal !== null) energies.push(eVal);
-    const tVal = num('time_fs'); if (tVal !== null) timesFs.push(tVal);
-    const sVal = num('step'); if (sVal !== null && Number.isInteger(sVal)) frameSteps.push(sVal);
-    const tempVal = num('temperature_K'); if (tempVal !== null) temps.push(tempVal);
-    const keVal = num('kinetic_energy_eV'); if (keVal !== null) kes.push(keVal);
-    const pVal = num('pressure_bar'); if (pVal !== null) pressures.push(pVal);
+    const eVal = optNum(kv, 'energy'); if (eVal !== null) energies.push(eVal);
+    const tVal = optNum(kv, 'time_fs'); if (tVal !== null) timesFs.push(tVal);
+    const sVal = optNum(kv, 'step');
+    if (sVal !== null) {
+      if (!Number.isInteger(sVal) || sVal < 0) throw new Error('Trajectory step numbers must be nonnegative integers.');
+      frameSteps.push(sVal);
+    }
+    const tempVal = optNum(kv, 'temperature_K');
+    if (tempVal !== null) {
+      if (tempVal < 0) throw new Error('Kinetic temperatures must be nonnegative.');
+      temps.push(tempVal);
+    }
+    const keVal = optNum(kv, 'kinetic_energy_eV');
+    if (keVal !== null) {
+      if (keVal < 0) throw new Error('Kinetic energies must be nonnegative.');
+      kes.push(keVal);
+    }
+    const pVal = optNum(kv, 'pressure_bar'); if (pVal !== null) pressures.push(pVal);
   }
   if (!frames.length) throw new Error('No frames found in the trajectory file.');
 
   const F = frames.length;
   const formula = validate({ elements, coordinates: frames[0], charge }, atomLimits.gpu);
-  const resolvedMult = multiplicity ?? defaultMultiplicity(elements, charge);
+  const resolvedMult = multiplicity !== null
+    ? validateMultiplicity(elements, charge, multiplicity, Boolean(isPeriodic))
+    : (isPeriodic ? 1 : defaultMultiplicity(elements, charge));
+  if (timesFs.length === F) {
+    for (let i = 1; i < F; i++) if (!(timesFs[i] > timesFs[i - 1])) throw new Error('Frame times must be strictly increasing.');
+  }
+  if (frameSteps.length === F) {
+    for (let i = 1; i < F; i++) if (!(frameSteps[i] > frameSteps[i - 1])) throw new Error('Frame steps must be strictly increasing.');
+  }
   const finalTimes = timesFs.length === F
     ? timesFs
     : (Number.isFinite(spacingFs) && spacingFs > 0 ? Array.from({ length: F }, (_, i) => i * spacingFs) : undefined);
   const finalSteps = frameSteps.length === F ? frameSteps : Array.from({ length: F }, (_, i) => i);
   const task = ['energy', 'relax', 'md'].includes(meta0.task) ? meta0.task : (finalTimes ? 'md' : 'trajectory');
-  const targetT = Number(meta0.target_temperature_K);
-  const targetP = Number(meta0.target_pressure_bar);
-  const dt = Number(meta0.timestep_fs);
+  const targetT = optNum(meta0, 'target_temperature_K');
+  const targetP = optNum(meta0, 'target_pressure_bar');
+  const dt = optNum(meta0, 'timestep_fs');
 
   const structure = {
     id: 'imported-traj',
@@ -254,9 +305,9 @@ export function parseTrajectoryXYZ(text, { name = 'Imported trajectory', spacing
       md: {
         ...(meta0.ensemble ? { ensemble: meta0.ensemble } : {}),
         ...(meta0.integrator ? { integrator: meta0.integrator } : {}),
-        ...(Number.isFinite(targetT) ? { temperature: targetT } : {}),
-        ...(Number.isFinite(targetP) ? { pressure_bar: targetP } : {}),
-        ...(Number.isFinite(dt) ? { timestep: dt } : {}),
+        ...(targetT !== null ? { temperature: targetT } : {}),
+        ...(targetP !== null ? { pressure_bar: targetP } : {}),
+        ...(dt !== null ? { timestep: dt } : {}),
       },
     } : {}),
   };
@@ -279,11 +330,16 @@ export function makePython(structure, model, task, params = {}, nativeSource = '
   if (!['auto', 'cpu', 'gpu'].includes(device)) throw new Error('Choose Auto, CPU, or GPU.');
   const precision = params.precision ?? 'mixed';
   if (!['mixed', 'float32'].includes(precision)) throw new Error('Choose mixed or float32 precision.');
-  const multiplicity = parameter(params.multiplicity ?? structure.multiplicity, 1, 1, 11, 'spin multiplicity', true);
+  const periodic = Boolean(structure.pbc?.some(Boolean) || structure.cell);
+  const multiplicity = validateMultiplicity(
+    structure.elements,
+    structure.charge,
+    parameter(params.multiplicity ?? structure.multiplicity, 1, 1, 11, 'spin multiplicity', true),
+    periodic,
+  );
   let imports = '';
   let mdSettings = '';
   let calculation = '';
-  const periodic = structure.pbc?.some(Boolean);
   if (task === 'relax' && !periodic) {
     const fmax = parameter(params.fmax, 0.01, 0.001, 1, 'force tolerance (eV/Å)');
     const steps = parameter(params.steps, 100, 1, 2000, 'optimization steps', true);
@@ -350,12 +406,16 @@ print(f"Final maximum force (eV/Å): {np.linalg.norm(sample['forces'], axis=1).m
         ? 'from ase.md.nptberendsen import NPTBerendsen\nfrom ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary'
         : 'from ase.md.langevin import Langevin\nfrom ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary';
       mdSettings = `temperature_K, timestep_fs, steps, stride = ${temperature}, ${timestep}, ${steps}, ${stride}`;
-      calculation = `atoms.calc = So3lrCalculator(model=model, lr_cutoff=12., precision=precision, calculate_stress=${isNpt ? 'True' : 'False'})
+      calculation = `atoms.calc = So3lrCalculator(
+    model=model, lr_cutoff=12., precision=precision, neighbor_backend="exact",
+    kspace_electrostatics="pme", kspace_smearing=4., kspace_spacing=0.5,
+    calculate_stress=${isNpt ? 'True' : 'False'},
+)
 MaxwellBoltzmannDistribution(atoms, temperature_K=temperature_K)
 Stationary(atoms)
 ${isNpt
   ? `dyn = NPTBerendsen(atoms, timestep=timestep_fs * units.fs, temperature_K=temperature_K, pressure_au=${pressureBar} * units.bar, taut=100 * units.fs, taup=1000 * units.fs, compressibility_au=4.5e-5 / units.bar)`
-  : `dyn = Langevin(atoms, timestep=timestep_fs * units.fs, temperature_K=temperature_K, friction=0.001 / units.fs)`}
+  : `dyn = Langevin(atoms, timestep=timestep_fs * units.fs, temperature_K=temperature_K, friction=${timestep > 1 ? 0.01 : 0.001} / units.fs)`}
 saved_count = [0]
 def save_md_frame():
     step = dyn.nsteps
@@ -370,8 +430,9 @@ def save_md_frame():
     write("so3lr_periodic_md.extxyz", frame, format="extxyz", append=saved_count[0] > 0)
     saved_count[0] += 1
 dyn.attach(save_md_frame, interval=stride)
-save_md_frame()
 dyn.run(steps)
+if dyn.nsteps % stride != 0:
+    save_md_frame()
 print(f"Wrote {saved_count[0]} periodic frames to so3lr_periodic_md.extxyz")`;
     } else {
       if (!nativeSource.includes('def run_periodic(')) throw Error('The periodic calculation source could not be loaded.');

@@ -111,3 +111,21 @@ class LocalRequestTest(unittest.TestCase):
         finally:
             serve.HEAVY_POST_LIMIT.release()
             serve.HEAVY_POST_LIMIT.release()
+
+    def test_validate_multiplicity_and_electron_parity(self):
+        ch3 = {"elements": ["C", "H", "H", "H"],
+               "coordinates": [[0.0, 0.0, 0.0], [1.08, 0.0, 0.0], [-0.54, 0.935, 0.0], [-0.54, -0.935, 0.0]],
+               "charge": 0, "multiplicity": 2, "task": "energy", "model": "so3lr-tauri-s", "device": "cpu"}
+        self.assertEqual(serve.validate(ch3)["multiplicity"], 2)
+        o2 = {"elements": ["O", "O"], "coordinates": [[0.0, 0.0, 0.0], [1.21, 0.0, 0.0]],
+              "charge": 0, "multiplicity": 3, "task": "energy", "model": "so3lr-tauri-s", "device": "cpu"}
+        self.assertEqual(serve.validate(o2)["multiplicity"], 3)
+        for bad in (
+            {**ch3, "multiplicity": 1},
+            {**o2, "multiplicity": 2},
+            {**o2, "multiplicity": 0},
+            {**o2, "multiplicity": 12},
+            {**o2, "multiplicity": 3, "pbc": True, "cell": [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                serve.validate(bad)

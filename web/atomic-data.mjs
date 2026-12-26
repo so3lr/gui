@@ -87,6 +87,33 @@ export function elementName(symbol) {
   return elementNames[symbol] ?? symbol;
 }
 
+export function electronCount(elements, charge = 0) {
+  let electrons = -Math.trunc(Number(charge) || 0);
+  for (const el of elements ?? []) {
+    const z = symbols.indexOf(el);
+    if (z > 0) electrons += z;
+  }
+  return electrons;
+}
+
+export function defaultMultiplicity(elements, charge = 0) {
+  return Math.abs(electronCount(elements, charge)) % 2 === 1 ? 2 : 1;
+}
+
+export function validateMultiplicity(elements, charge, multiplicity, periodic = false) {
+  if (!Number.isInteger(multiplicity) || multiplicity < 1 || multiplicity > 11) {
+    throw new Error('Spin multiplicity must be a whole number from 1 to 11.');
+  }
+  if (periodic && multiplicity !== 1) {
+    throw new Error('Periodic calculations require spin multiplicity 1.');
+  }
+  const electrons = electronCount(elements, charge);
+  if (electrons < 0 || multiplicity - 1 > electrons || ((electrons + multiplicity) & 1) !== 1) {
+    throw new Error(`Spin multiplicity ${multiplicity} is incompatible with ${electrons} electrons.`);
+  }
+  return multiplicity;
+}
+
 // Ionic alkali / heavy alkaline-earth cations (coordination shells are electrostatic, not covalent sticks).
 const IONIC_METALS = new Set(["Na", "K", "Rb", "Cs", "Mg", "Ca", "Sr", "Ba"]);
 

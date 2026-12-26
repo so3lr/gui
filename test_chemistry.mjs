@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readFileSync} from 'node:fs';
-import {makePython, parseXYZ} from './web/chemistry.mjs';
+import {defaultMultiplicity, makePython, parseTrajectoryXYZ, parseXYZ, validate, validateMultiplicity} from './web/chemistry.mjs';
 
 const atoms = 'H 0 0 0\nF 0 0 0.917';
 const molecule = parseXYZ('2\nHF\n' + atoms, 'HF');
@@ -46,4 +46,65 @@ test('Python optimization exports accept the larger step budget and tighter defa
   const periodic = {...molecule, cell:[[10,0,0],[0,10,0],[0,0,10]], pbc:[true,true,true]};
   const source = readFileSync(new URL('./web/periodic_job.py', import.meta.url), 'utf8');
   assert.match(makePython(periodic, model, 'relax', settings, source), /steps=2000, fmax=0\.01/);
+});
+
+test('spin multiplicity inference and parity validation', () => {
+  assert.equal(defaultMultiplicity(['O', 'H', 'H'], 0), 1);
+  assert.equal(defaultMultiplicity(['C', 'H', 'H', 'H'], 0), 2);
+  assert.equal(validateMultiplicity(['C', 'H', 'H', 'H'], 0, 2), 2);
+  assert.equal(validateMultiplicity(['O', 'O'], 0, 3), 3);
+  assert.throws(() => validateMultiplicity(['O', 'H', 'H'], 0, 2), /incompatible with 10 electrons/);
+  assert.throws(() => validateMultiplicity(['O', 'H', 'H'], 0, 2, true), /require spin multiplicity 1/);
+  assert.throws(() => validate({ elements: ['H', 'H'], coordinates: [[0, 0, 0], [0, 0, 0]], charge: 0 }), /overlap/);
+});
+
+test('makePython supports single-point energy and periodic PME MD without duplicate step 0', () => {
+  const sp = makePython(molecule, 'so3lr-tauri-s', 'energy', {});
+  assert.match(sp, /so3lr_energy\.extxyz/);
+  const periodic = {...molecule, cell:[[10,0,0],[0,10,0],[0,0,10]], pbc:[true,true,true]};
+  const nvt = makePython(periodic, 'so3lr-tauri-s', 'md', {steps: 5, timestep: 1.5, ensemble: 'nvt'});
+  assert.match(nvt, /kspace_electrostatics="pme"/);
+  assert.match(nvt, /neighbor_backend="exact"/);
+  assert.match(nvt, /friction=0\.01 \/ units\.fs/);
+  assert.match(nvt, /dyn\.attach\(save_md_frame, interval=stride\)\n\s+dyn\.run\(steps\)/);
+  assert.match(nvt, /if dyn\.nsteps % stride != 0:\n\s+save_md_frame\(\)/);
+  const npt = makePython(periodic, 'so3lr-tauri-s', 'md', {steps: 10, ensemble: 'npt', pressure: 2.5});
+  assert.match(npt, /NPTBerendsen/);
+  assert.match(npt, /pressure_au=2\.5 \* units\.bar/);
+  assert.throws(() => makePython(periodic, 'so3lr-tauri-s', 'md', {multiplicity: 2}), /spin multiplicity 1/);
+});
+
+test('parseTrajectoryXYZ handles extxyz metadata and rejects singular lattices, bad units, and truncation', () => {
+  const reordered = [
+    '2',
+    'Properties=pos:R:3:species:S:1 pbc="T T T" Lattice="10 0 0 0 10 0 0 0 10" charge=0 task=md time_fs=0 step=0 energy=-5.0',
+    '0 0 0 H', '0 0 0.92 F',
+    '2',
+    'Properties=pos:R:3:species:S:1 pbc="T T T" Lattice="10 0 0 0 10 0 0 0 10" charge=0 task=md time_fs=1 step=1 energy=-5.1',
+    '0 0 0.01 H', '0 0 0.93 F',
+  ].join('\n');
+  const parsed = parseTrajectoryXYZ(reordered, {name: 'hf-periodic'});
+  assert.equal(parsed.result.frames.length, 2);
+  assert.deepEqual(parsed.structure.elements, ['H', 'F']);
+  assert.equal(parsed.result.cells.length, 2);
+  assert.deepEqual(parsed.result.energies, [-5.0, -5.1]);
+
+  // Singular lattice
+  assert.throws(() => parseTrajectoryXYZ(
+    '2\nLattice="4 0 0 0 0 0 0 0 4" pbc="T T T"\nH 0 0 0\nF 0 0 0.92\n',
+  ), /independent lattice vectors/);
+  // Non-angstrom units
+  assert.throws(() => parseTrajectoryXYZ(
+    '2\nlength_unit=bohr\nH 0 0 0\nF 0 0 0.92\n',
+  ), /ångströms/);
+  // Truncated last atom line (off-by-one check)
+  assert.throws(() => parseTrajectoryXYZ('2\ncomment\nH 0 0 0'), /incomplete/);
+  // Non-monotonic times
+  assert.throws(() => parseTrajectoryXYZ(
+    '2\ntime_fs=5\nH 0 0 0\nF 0 0 0.92\n2\ntime_fs=5\nH 0 0 0\nF 0 0 0.92\n',
+  ), /strictly increasing/);
+  // Non-positive spacingFs
+  assert.throws(() => parseTrajectoryXYZ('2\nplain\nH 0 0 0\nF 0 0 0.92\n', {spacingFs: 0}), /positive/);
+  // Malformed charge
+  assert.throws(() => parseTrajectoryXYZ('2\ncharge=abc\nH 0 0 0\nF 0 0 0.92\n'), /invalid charge/);
 });

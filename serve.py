@@ -111,6 +111,9 @@ def validate(payload):
         raise ValueError("Spin multiplicity must be an integer between 1 and 11.")
     if periodic and multiplicity != 1:
         raise ValueError("Periodic calculations require spin multiplicity 1.")
+    total_electrons = sum(atomic_numbers[el] for el in elements) - charge
+    if total_electrons < 0 or multiplicity - 1 > total_electrons or (total_electrons + multiplicity) % 2 != 1:
+        raise ValueError(f"Spin multiplicity {multiplicity} is incompatible with {total_electrons} electrons.")
     task, model = payload.get("task"), payload.get("model")
     if model not in MODELS or task not in ("energy", "relax", "md"):
         raise ValueError("Choose a supported SO3LR model and calculation type.")

@@ -236,7 +236,8 @@ export function neighbors(elements, coords) {
     if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
     if (p[2] < z0) z0 = p[2]; if (p[2] > z1) z1 = p[2];
   }
-  const inv = 1 / (2.38 * maxR || 1);
+  const maxCut = Math.max(2.38 * maxR, elements.includes('F') ? 1.55 : (elements.includes('H') ? 0.90 : 0));
+  const inv = 1 / (maxCut || 1);
   const nx = Math.floor((x1 - x0) * inv) + 1, ny = Math.floor((y1 - y0) * inv) + 1, nz = Math.floor((z1 - z0) * inv) + 1;
   const nc = nx * ny * nz, sparse = nc > 8 * n + 4096;
   const first = sparse ? new Map() : new Int32Array(nc).fill(-1), next = new Int32Array(n);
@@ -1352,7 +1353,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     if (cell) {
       const view = cellGeometry(cell, coords, elements, bondRadius, elements.length <= LARGE_ATOM_LIMIT, isCovalentBond);
       sketch = view.points.map(convert); corners = view.corners.map(convert); links = view.links;
-      outside = view.outside.map(([a,b,i]) => [convert(a), convert(b), i]);
+      outside = view.outside.map(([a,b,i,j]) => [convert(a), convert(b), i, j]);
       linksDirty = false;
       invalidateMetrics();
     } else {
@@ -1507,7 +1508,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
           });
         }
       }
-      if (styleName !== 'space') for (const [p, q, i] of outside) {
+      if (styleName !== 'space') for (const [p, q, i, j] of outside) {
+        if (!shown(i) || (j != null && !shown(j))) continue;
         const a = project(p), b = project(q);
         if (!a || !b) continue;
         items.push({a, b, width: a[3] * size * rodWidth[styleName], color: atomColor(i), depth: (a[2] + b[2]) / 2});
@@ -1698,8 +1700,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       add(A, M, 'L', {...atomSegment(i), j0: getJoint(i), j1: jm});
       add(M, B, 'L', {...atomSegment(j), group, j0: jm, j1: getJoint(j)});
     }
-    for (const [p, q, i] of outside) {
-      if (!shown(i)) continue;
+    for (const [p, q, i, j] of outside) {
+      if (!shown(i) || (j != null && !shown(j))) continue;
       deg[i]++;
       add(turn(camera, p), turn(camera, q), 'L', {...atomSegment(i), j0: jointSeq++, j1: jointSeq++, term0: true, term1: true});
     }
@@ -1864,7 +1866,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
         });
       }
     }
-    for (const [p, q, i] of outside) {
+    for (const [p, q, i, j] of outside) {
+      if (!shown(i) || (j != null && !shown(j))) continue;
       const a = project(p), b = project(q), d = dots[i];
       if (!a || !b) continue;
       const atAtom = d && Math.hypot(a[0] - d.x, a[1] - d.y) < 0.75;
@@ -2693,9 +2696,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     draw();
   }
   function snapshotPng() {
+    if (pendingDrawRaf || !canvas.width || !canvas.height) draw();
+    if (!canvas.width || !canvas.height) return Promise.reject(Error('Viewer is not ready yet.'));
     const out = canvas.ownerDocument.createElement('canvas');
-    out.width = canvas.width || Math.max(1, Math.round((canvasW || canvas.clientWidth || 800) * (window.devicePixelRatio || 1)));
-    out.height = canvas.height || Math.max(1, Math.round((canvasH || canvas.clientHeight || 600) * (window.devicePixelRatio || 1)));
+    out.width = canvas.width;
+    out.height = canvas.height;
     const octx = out.getContext('2d');
     if (!paper && mode === 'cartoon') {
       const g = octx.createRadialGradient(out.width * 0.52, out.height * 0.54, 0, out.width * 0.52, out.height * 0.54, Math.hypot(out.width, out.height) * 0.65);
@@ -2784,10 +2789,14 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
         const hit = at(...point(e));
         if (e.shiftKey && hit != null) {
           const pos = measured.indexOf(hit);
-          if (pos >= 0) measured.splice(pos, 1);
-          else if (measured.length >= 4) measured = [hit];
-          else measured.push(hit);
-          picked = hit;
+          if (pos >= 0) {
+            measured.splice(pos, 1);
+            picked = measured.at(-1) ?? null;
+          } else {
+            if (measured.length >= 4) measured = [hit];
+            else measured.push(hit);
+            picked = hit;
+          }
           onMeasure?.(computeMeasurement());
           onSelect?.(picked);
         } else {
@@ -2809,6 +2818,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       zoom(Math.exp(-Math.max(-200, Math.min(200, pixels)) * 0.002));
     }, {passive: false});
     on('keydown', e => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const rotations = {ArrowLeft:[-0.12,0], ArrowRight:[0.12,0], ArrowUp:[0,-0.12], ArrowDown:[0,0.12]};
       if (rotations[e.key]) {
         if (e.shiftKey) {
@@ -2821,9 +2831,19 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       else if (e.key === '-') zoom(1 / 1.18);
       else if ((e.key === '[' || e.key === ']') && elements.length) {
         const direction = e.key === ']' ? 1 : -1;
-        picked = picked === null ? (direction === 1 ? 0 : elements.length - 1) : (picked + direction + elements.length) % elements.length;
+        const n = elements.length;
+        let next = picked === null ? (direction === 1 ? -1 : 0) : picked;
+        let found = null;
+        for (let step = 0; step < n; step++) {
+          next = (next + direction + n) % n;
+          if (shown(next)) { found = next; break; }
+        }
+        if (found === null) return;
+        if (measured.length) { measured = []; onMeasure?.(null); }
+        picked = found;
         onSelect?.(picked); draw();
       } else if (e.key === 'Escape' && measured.length) {
+        e.stopPropagation();
         clearMeasure();
       } else if (e.key === 'Home') reset();
       else return;
