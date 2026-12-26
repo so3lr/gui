@@ -120,7 +120,6 @@ let preferredBackboneStyle = backboneModes.has(initStyle) ? initStyle : 'richard
 let preferredAtomStyle = initStyle && !ribbonOnlyModes.has(initStyle) ? initStyle : 'illustrative';
 let startupExplicitStyle = initStyle;
 const initColor = normalizeColorParam(initParams.get('color'));
-let startupExplicitColor = initColor;
 if (initColor && [...byId('color-mode').options].some(o => o.value === initColor)) {
   byId('color-mode').value = initColor;
 }
@@ -606,10 +605,6 @@ function displayStructure(entry,fresh=false){
   for(const option of mode.options)option.disabled=ribbonOnlyModes.has(option.value)?residues<MIN_CARTOON_RESIDUES:(option.value==='tube'?(large && residues<MIN_CARTOON_RESIDUES):(large && option.value!=='points'));
   const colorPicker=byId('color-mode');
   for(const option of colorPicker.options)if(['pymol','jmol'].includes(option.value))option.disabled=residues<MIN_CARTOON_RESIDUES;
-  if(fresh && !startupExplicitColor){
-    const desiredColor=normalizeColorParam(entry.default_color)||'auto';
-    if([...colorPicker.options].some(o=>o.value===desiredColor && !o.disabled))colorPicker.value=desiredColor;
-  }
   if(colorPicker.selectedOptions[0]?.disabled)colorPicker.value='auto';
   if(startupExplicitStyle && [...mode.options].some(o=>o.value===startupExplicitStyle && !o.disabled)){
     mode.value=startupExplicitStyle;
@@ -1670,7 +1665,6 @@ async function restoreSharedDoc(doc) {
     && !Number.isFinite(entry.result?.energy);
   loadMolecule(entry.structure, structureOnly ? undefined : liveConfig(entry));
   startupExplicitStyle = null;
-  startupExplicitColor = null;
   const colorPicker = byId('color-mode');
   colorPicker.value = [...colorPicker.options].some(o => o.value === vColor && !o.disabled) ? vColor : 'auto';
   showStyle();
@@ -1780,8 +1774,7 @@ async function initialize(){
     const exampleSection = item => {
       if (item.section) return item.section;
       if (isPeriodic(item)) return 'Condensed phase (periodic)';
-      if (['pd-oxidative-addition', 'fe-bpy3-spin'].includes(item.id)) return 'Metals, spin & catalysis';
-      if (['ala4', 'ala5-lysh', 'ala15_folded', 'ala15_lys_last', 'ala15_lys_first', 'polyala_trio', 'paper-test-lip', 'paper-test-sug'].includes(item.id)) return 'Peptides & biomolecules';
+      if (['ala4', 'ala15_folded', 'ala15_lys_last', 'ala15_lys_first', 'polyala_trio', 'paper-test-lip', 'paper-test-sug'].includes(item.id)) return 'Peptides & biomolecules';
       if (['stacked-gc', 'paper-test-dna', 'paper-test-ion'].includes(item.id)) return 'Nucleic acids & ions';
       return 'Small molecules & non-covalent';
     };
@@ -1825,7 +1818,6 @@ async function initialize(){
       await selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example && !query.get('draw') && !query.has('frame')});
     }
     startupExplicitStyle=null;
-    startupExplicitColor=null;
     if(sharedDoc){
       await restoreSharedDoc(sharedDoc);
     }else if(!shouldReconnect){
