@@ -9,8 +9,8 @@
 // energy is (heads + repulsion) + long range and the gradient geometry + long range.
 //
 // What CpuSO3LR builds in Python from the model is built here from the weights file
-// (export_weights.py): per model the radial filters' cubic Hermite tables (4096 intervals on
-// [0, 1.05 cutoff]), the long range's electrostatic table, the dense layers' panels; per system
+// (export_weights.py): per model the radial filters' cubic Hermite tables (512 intervals under
+// SO3LR_FLOAT32_ONLY or 4096 intervals on [0, 1.05 cutoff]), the long range's electrostatic table, the dense layers' panels; per system
 // (elements, charge, unpaired electrons) the embedding per element, layer 0's element-pair
 // tables, the heads' per-element table. All in double, then cast to the model's precision, as
 // the engine casts its float64 numpy tables.
@@ -240,14 +240,19 @@ struct Weights {
         if (!next_tok(ls, le, t) || !next_tok(ls, le, off_s) || !next_tok(ls, le, rank_s)) continue;
         const size_t off = (size_t)std::strtoull(off_s.c_str(), nullptr, 10);
         const int rank = std::atoi(rank_s.c_str());
+        if (rank < 0 || rank > 8) return fail("invalid rank for " + name);
         Arr a{t == "f8" ? F64 : F32, off, 1, {}};
         for (int k = 0; k < rank; ++k) {
           if (!next_tok(ls, le, tok)) return fail("truncated shape for " + name);
           const int64_t d = std::strtoll(tok.c_str(), nullptr, 10);
+          if (d < 0 || (d > 0 && (size_t)d > SIZE_MAX / std::max<size_t>(a.count, 1)))
+            return fail("invalid shape for " + name);
           a.shape.push_back(d);
           a.count *= (size_t)d;
         }
-        if (data0 + off + a.count * kBytes[a.dt] > len) return fail("array " + name + " past the end of the file");
+        const size_t bytes_per = kBytes[a.dt];
+        if (off > len - data0 || a.count > (len - data0 - off) / bytes_per)
+          return fail("array " + name + " past the end of the file");
         arrays[name] = a;
       }
     }

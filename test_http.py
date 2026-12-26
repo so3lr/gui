@@ -39,3 +39,20 @@ class LocalRequestTest(unittest.TestCase):
         for headers in (b"", b"Host: example.org\r\n", b"Host: localhost\r\nHost: localhost\r\n"):
             with self.subTest(headers=headers):
                 self.assertFalse(self.accepted(headers))
+
+    def test_security_headers_and_disabled_directory_listing(self):
+        handler = Handler.__new__(Handler)
+        sent = []
+        errors = []
+        handler._headers_buffer = []
+        handler.wfile = BytesIO()
+        handler.send_header = lambda k, v: sent.append((k, v))
+        handler.send_error = lambda code, msg=None: errors.append((code, msg))
+        handler.request_version = "HTTP/1.1"
+        handler.end_headers()
+        hdrs = dict(sent)
+        self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
+        self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+        self.assertIn("frame-ancestors 'none'", hdrs.get("Content-Security-Policy", ""))
+        self.assertIsNone(handler.list_directory("."))
+        self.assertEqual(errors, [(404, "Not found")])

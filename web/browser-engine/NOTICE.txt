@@ -13,8 +13,16 @@ https://creativecommons.org/licenses/by-nc/4.0/
 
 The code is MIT licensed. The WebGPU engine (../webgpu-force.mjs, ../webgpu-kernels.mjs) is this
 repository's. so3lr-engine-{sm,l}.{mjs,wasm} are the so3lr CPU engine's C++ kernels
-(so3lr/flash/cpp, MIT licensed: licenses/SO3LR.txt) with
-browser-engine/engine.cc (MIT, this repository), compiled by Emscripten 4.0.21. They incorporate
-the XLA FFI API headers (Apache-2.0: licenses/XLA.txt) and Emscripten's runtime, musl and LLVM's
-libc++ and compiler-rt (licenses/{Emscripten,musl,LLVM}.txt). The reproducible
-build is in browser-engine/.
+(so3lr/flash/cpp at commit 3a400011c6b1178833604c71dcdfe10cffcb5c83, MIT licensed:
+licenses/SO3LR.txt) with browser-engine/engine.cc (MIT, this repository), compiled by
+Emscripten 4.0.21. They incorporate the XLA FFI API headers (Apache-2.0: licenses/XLA.txt) and
+Emscripten's runtime, musl and LLVM's libc++ and compiler-rt (licenses/{Emscripten,musl,LLVM}.txt).
+The reproducible build is in browser-engine/.
+
+Third-party browser components bundled by this site:
+
+- MDTraj DSSP (../vendor/mdtraj/dssp.{mjs,wasm}): GNU LGPL v2.1 (../vendor/mdtraj/LICENSE).
+  Corresponding C++ source archive: ../vendor/mdtraj/source.tar.gz (build script:
+  browser-build/dssp.sh).
+- OpenChemLib 9.25.1 (../vendor/openchemlib/): BSD-3-Clause (../vendor/openchemlib/LICENSE).
+- DM Sans font (../dm-sans.woff2): SIL Open Font License 1.1 (../font-license.txt).

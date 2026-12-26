@@ -23,22 +23,21 @@ async function main() {
             const worker = new Worker('./simulation-worker.mjs', {type:'module'});
             try {
               const elapsed = await new Promise((resolve, reject) => {
-                let start, last, step;
                 worker.onerror = e => reject(Error(e.message));
                 worker.onmessage = ({data}) => {
                   const error = data.error ?? data.result?.stopped?.error;
                   if (error) return reject(Error(error));
                   if (data.ended) return;
                   if (data.result) {
-                    if (step <= 2) return reject(Error('Run ended during warm-up: ' + id));
-                    return resolve((last - start) / (step - 2));
+                    const t = data.result.timing;
+                    if (!t || !(t.steps > 0) || !(t.elapsed_s >= 0))
+                      return reject(Error('No timing returned for: ' + id));
+                    return resolve((t.elapsed_s * 1000) / t.steps);
                   }
-                  step = data.step;
-                  last = performance.now();
-                  if (step === 2) start = last;
                 };
                 worker.postMessage({structure,config:{
-                  task,model,charge:structure.charge,steps:24,fmax:0.01,seed:51,timestep:1,temperature:300,engine,
+                  task,model,charge:structure.charge,steps:60,fmax:0.01,seed:51,timestep:1,temperature:300,engine,
+                  analysis:false,
                 }});
               });
               results.push({id,model,engine,task,msPerStep:Number(elapsed.toFixed(2))});

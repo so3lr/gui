@@ -5,10 +5,11 @@
 #   SO3LR=<so3lr checkout> EMSDK=<emsdk dir, 4.0.21 activated> PYTHON=<python with jax> \
 #     ./build.sh [web|check|native|all] [build dir]
 #
-#   web     web/browser-engine/so3lr-engine-{sm,l}.{mjs,wasm}: ES modules (SIMD128, one thread,
-#           the float32 model only: its float64 kernels are left out)
-#   check   the reference checker (check.cc) as WebAssembly for Node, both widths
-#   native  the checker natively (g++, -march=native and the generic 128-bit paths), both widths
+#   web       web/browser-engine/so3lr-engine-{sm,l}.{mjs,wasm}: ES modules (SIMD128, one thread,
+#             the float32 model only: its float64 kernels are left out)
+#   check     the reference checker (check.cc) as WebAssembly for Node, both widths
+#   check-f32 the float32-only browser build of check.cc as WebAssembly for Node, both widths
+#   native    the checker natively (g++, -march=native and the generic 128-bit paths), both widths
 #
 # The kernels' widths are compile-time: features, heads, degree columns and the spherical
 # filters' hidden width (S and M: 128 4 24 32, one build; L: 256 8 48 64). The jaxlib XLA FFI
@@ -25,60 +26,88 @@ COMMIT=$(cat "$HERE/KERNELS_COMMIT")
 mkdir -p "$B"
 
 # ---- the kernels at the pinned commit -------------------------------------------------------------
-K=$B/kernels
+K="$B/kernels"
 rm -rf "$K" && mkdir -p "$K"
 if [ -d "$SO3LR/.git" ] || git -C "$SO3LR" rev-parse --git-dir >/dev/null 2>&1; then
   git -C "$SO3LR" archive "$COMMIT" so3lr/flash/cpp | tar -x -C "$K" --strip-components=3
 else
   cp "$SO3LR"/so3lr/flash/cpp/*.cc "$SO3LR"/so3lr/flash/cpp/*.h "$K/"
 fi
-(cd "$K" && sha256sum -c --quiet "$HERE/KERNELS.sha256") || { echo "the kernels are not those of $COMMIT"; exit 1; }
-sed -i 's/^constexpr int HMR = 6, HNB = 2, HB = 24; /#ifndef HEADS_MR\n#define HEADS_MR 6\n#endif\nconstexpr int HMR = HEADS_MR, HNB = 2, HB = 24; /' "$K/heads.cc"
-sed -i 's/^constexpr int PMR = 6, PNB = 2, PB = 24; /#ifndef PROJ_MR\n#define PROJ_MR 6\n#endif\nconstexpr int PMR = PROJ_MR, PNB = 2, PB = 24; /' "$K/proj.cc"
-grep -q HEADS_MR "$K/heads.cc" && grep -q PROJ_MR "$K/proj.cc" || { echo "the tile patches no longer apply"; exit 1; }
-SRC="$HERE/engine.cc $K/attn.cc $K/attn_none.cc $K/terms.cc $K/rows.cc $K/post.cc $K/proj.cc $K/heads.cc $K/serial.cc"
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$K" && sha256sum -c --quiet "$HERE/KERNELS.sha256") || { echo "the kernels are not those of $COMMIT"; exit 1; }
+else
+  (cd "$K" && shasum -a 256 -c --quiet "$HERE/KERNELS.sha256") || { echo "the kernels are not those of $COMMIT"; exit 1; }
+fi
+python3 - "$K" <<'EOF'
+import pathlib, sys
+k = pathlib.Path(sys.argv[1])
+for fn, macro, var in (("heads.cc", "HEADS_MR", "HMR"), ("proj.cc", "PROJ_MR", "PMR")):
+    p = k / fn
+    old = f"constexpr int {var} = 6, "
+    new = f"#ifndef {macro}\n#define {macro} 6\n#endif\nconstexpr int {var} = {macro}, "
+    txt = p.read_text()
+    assert old in txt, f"tile patch no longer applies to {fn}"
+    p.write_text(txt.replace(old, new, 1))
+EOF
+SRC=("$HERE/engine.cc" "$K/attn.cc" "$K/attn_none.cc" "$K/terms.cc" "$K/rows.cc" "$K/post.cc" "$K/proj.cc" "$K/heads.cc" "$K/serial.cc")
 
 # ---- the XLA FFI headers (jaxlib's) -----------------------------------------------------------------
 INC=${FFI_INCLUDE:-$("$PYTHON" -c "import jax.ffi; print(jax.ffi.include_dir())")}
-W32=$B/ffi_include_wasm32
+W32="$B/ffi_include_wasm32"
 rm -rf "$W32" && mkdir -p "$W32" && cp -r "$INC/xla" "$W32/"
-sed -i 's/static_assert(alignof(std::max_align_t) >= 8 \&\& sizeof(Waiter\*) == 8);/static_assert(alignof(std::max_align_t) >= 8);/; s/static_assert(sizeof(uintptr_t) == sizeof(int64_t));//' "$W32/xla/ffi/api/ffi.h"
+python3 - "$W32/xla/ffi/api/ffi.h" <<'EOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text()
+txt = txt.replace("static_assert(alignof(std::max_align_t) >= 8 && sizeof(Waiter*) == 8);",
+                  "static_assert(alignof(std::max_align_t) >= 8);")
+txt = txt.replace("static_assert(sizeof(uintptr_t) == sizeof(int64_t));", "")
+p.write_text(txt)
+EOF
 
-COMMON="-O3 -std=c++17 -DNDEBUG -fno-exceptions -fno-rtti -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -Wno-unknown-pragmas -Wno-psabi -fopenmp-simd"
-# no build-machine paths in the binaries (the FFI headers' file names reach their messages)
-COMMON="$COMMON -ffile-prefix-map=$B/= -ffile-prefix-map=$HERE/=browser-engine/ -ffile-prefix-map=${EMSDK:-/emsdk}/=emsdk/"
-widths() { case $1 in sm) echo "-DVF=128 -DVNH=4 -DVM=24 -DVSH=32";; l) echo "-DVF=256 -DVNH=8 -DVM=48 -DVSH=64";; esac; }
+COMMON=(-O3 -std=c++17 -DNDEBUG -fno-exceptions -fno-rtti -fno-math-errno -fno-trapping-math -Wno-unknown-pragmas -Wno-psabi -fopenmp-simd
+  "-ffile-prefix-map=$B/=" "-ffile-prefix-map=$HERE/=browser-engine/" "-ffile-prefix-map=${EMSDK:-/emsdk}/=emsdk/")
+WEB_MATH=(-fno-signed-zeros -freciprocal-math)
+widths() { case $1 in sm) echo -DVF=128 -DVNH=4 -DVM=24 -DVSH=32;; l) echo -DVF=256 -DVNH=8 -DVM=48 -DVSH=64;; esac; }
 init_mem() { case $1 in sm) echo "32MB";; l) echo "64MB";; esac; }
-TILE="-DPOST_MR=2 -DHEADS_MR=2 -DPROJ_MR=2"
+TILE=(-DPOST_MR=2 -DHEADS_MR=2 -DPROJ_MR=2)
 EMXX="${EMSDK:-}/upstream/emscripten/em++"
 EXPORTS='["_malloc","_free","_so3lr_model_load","_so3lr_model_free","_so3lr_model_info","_so3lr_system","_so3lr_system_free","_so3lr_evaluate","_so3lr_system_info","_so3lr_error"]'
 pids=()
 for v in sm l; do
+  read -r -a WFLAGS <<< "$(widths "$v")"
   case $WHAT in web|all)
-    "$EMXX" $COMMON -flto $(widths $v) $TILE -DSO3LR_FLOAT32_ONLY -I"$W32" -msimd128 $SRC -o "$B/so3lr-engine-$v.mjs" \
-      -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=$(init_mem $v) -sMAXIMUM_MEMORY=4GB \
+    "$EMXX" "${COMMON[@]}" "${WEB_MATH[@]}" -flto "${WFLAGS[@]}" "${TILE[@]}" -DSO3LR_FLOAT32_ONLY -I"$W32" -msimd128 "${SRC[@]}" -o "$B/so3lr-engine-$v.mjs" \
+      -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY="$(init_mem "$v")" -sMAXIMUM_MEMORY=4GB \
       -sSTACK_SIZE=8MB -sFILESYSTEM=0 -sEXPORTED_FUNCTIONS="$EXPORTS" \
       -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAP32","HEAPF64","UTF8ToString"]' >"$B/log_web_$v.txt" 2>&1 & pids+=($!);;
   esac
   case $WHAT in check|all)
-    "$EMXX" $COMMON $(widths $v) $TILE -I"$W32" -msimd128 $SRC "$HERE/check.cc" -o "$B/check-$v.js" \
+    "$EMXX" "${COMMON[@]}" "${WFLAGS[@]}" "${TILE[@]}" -I"$W32" -msimd128 "${SRC[@]}" "$HERE/check.cc" -o "$B/check-$v.js" \
       -sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB -sENVIRONMENT=node \
       >"$B/log_check_$v.txt" 2>&1 & pids+=($!);;
   esac
+  case $WHAT in check-f32|all)
+    "$EMXX" "${COMMON[@]}" "${WEB_MATH[@]}" "${WFLAGS[@]}" "${TILE[@]}" -DSO3LR_FLOAT32_ONLY -I"$W32" -msimd128 "${SRC[@]}" "$HERE/check.cc" -o "$B/check-f32-$v.js" \
+      -sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB -sENVIRONMENT=node \
+      >"$B/log_check_f32_$v.txt" 2>&1 & pids+=($!);;
+  esac
   case $WHAT in native|all)
-    g++ $COMMON $(widths $v) -I"$INC" -march=native $SRC "$HERE/check.cc" -o "$B/check-$v-native" \
+    g++ "${COMMON[@]}" "${WFLAGS[@]}" -I"$INC" -march=native "${SRC[@]}" "$HERE/check.cc" -o "$B/check-$v-native" \
       >"$B/log_native_$v.txt" 2>&1 & pids+=($!)
-    g++ $COMMON $(widths $v) -I"$INC" -march=native -mno-avx -mno-avx2 -mno-fma $SRC "$HERE/check.cc" \
+    g++ "${COMMON[@]}" "${WFLAGS[@]}" -I"$INC" -march=native -mno-avx -mno-avx2 -mno-fma "${SRC[@]}" "$HERE/check.cc" \
       -o "$B/check-$v-generic" >"$B/log_generic_$v.txt" 2>&1 & pids+=($!);;
   esac
 done
 status=0
 for p in "${pids[@]}"; do wait "$p" || status=1; done
 for f in "$B"/log_*.txt; do
-  if grep -qE "error" "$f"; then echo "== $f"; grep -E "error" "$f" | head -20; fi
+  if [ -f "$f" ] && grep -qE "error" "$f"; then echo "== $f"; grep -E "error" "$f" | head -20; fi
 done
-case $WHAT in web|all)
-  for v in sm l; do cp "$B/so3lr-engine-$v.mjs" "$B/so3lr-engine-$v.wasm" "$GUI/web/browser-engine/"; done;;
-esac
+if [ "$status" -eq 0 ]; then
+  case $WHAT in web|all)
+    for v in sm l; do cp "$B/so3lr-engine-$v.mjs" "$B/so3lr-engine-$v.wasm" "$GUI/web/browser-engine/"; done;;
+  esac
+fi
 ls -la "$B" | grep -E "check-|so3lr-engine" || true
 exit $status

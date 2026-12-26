@@ -145,17 +145,22 @@ def run_dynamics(numbers, positions, *, model, charge, precision, temperature, t
         next_state, history, overflow = advance(state, dt, kT, decay, noise_factor, count)
         sr_full, lr_full = jax.device_get(overflow)
         if sr_full or lr_full:
-            # Discard the entire tentative block including its random keys.
-            # At <=256 atoms full sparse capacity is bounded and guarantees a
-            # complete list even for a structure that rapidly compacts.
+            # Discard the entire tentative block including its random keys and grow
+            # sparse neighbor capacity exponentially up to full N*(N-1) if needed.
             r, v, f, key, small, large = state
-            if sr_full:
-                small = neighbors.allocate(r, extra_capacity=len(numbers))
-            if lr_full:
-                large = long_neighbors.allocate(r, extra_capacity=len(numbers))
-            state = r, v, f, key, small, large
-            next_state, history, overflow = advance(state, dt, kT, decay, noise_factor, count)
-            if jax.device_get(overflow).any():
+            max_edges = len(numbers) * max(len(numbers) - 1, 1)
+            for attempt in range(4):
+                extra = min(max_edges, max(len(numbers), 4 * len(numbers) * (1 << attempt)))
+                if sr_full:
+                    small = neighbors.allocate(r, extra_capacity=extra)
+                if lr_full:
+                    large = long_neighbors.allocate(r, extra_capacity=extra)
+                state = r, v, f, key, small, large
+                next_state, history, overflow = advance(state, dt, kT, decay, noise_factor, count)
+                sr_full, lr_full = jax.device_get(overflow)
+                if not (sr_full or lr_full):
+                    break
+            else:
                 raise RuntimeError("Unable to allocate complete molecular neighbor lists.")
         stop = bool(progress and progress(step + count, steps))
         saved = [i for i in range(count) if (step + i + 1) % stride == 0 or step + i + 1 == steps]

@@ -5,6 +5,10 @@
 import { evictWeights, fetchWeights } from './download.mjs';
 
 const family = { s: 'sm', m: 'sm', l: 'l' };
+const moduleUrls = {
+  sm: './browser-engine/so3lr-engine-sm.mjs',
+  l: './browser-engine/so3lr-engine-l.mjs',
+};
 const modules = new Map(),
   models = new Map();
 
@@ -13,7 +17,7 @@ function instance(key) {
   if (!modules.has(name))
     modules.set(
       name,
-      import('./browser-engine/so3lr-engine-' + name + '.mjs').then((glue) => glue.default()),
+      import(moduleUrls[name]).then((glue) => glue.default()),
     );
   return modules.get(name);
 }

@@ -294,23 +294,29 @@ function warmUp() {
   worker.postMessage({warmup:{model,task,elements,cell,barostat:ensemble==='npt'}});
 }
 for(const type of ['pointerenter','focusin','change'])byId('setup').addEventListener(type,warmUp);
-function onGPU(structure) {
+// Whether the local Python service handles this structure and task (2-256 atoms, isolated or neutral periodic non-MD).
+function usesLocalService(structure, task = byId('method').value) {
+  return Boolean(engine && withinLimits(structure) && !(isPeriodic(structure) && task === 'md'));
+}
+function onGPU(structure, task = byId('method').value) {
   const atoms=atomCount(structure);
-  return !engine && structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.gpu
+  if(usesLocalService(structure, task))return false;
+  if(isPeriodic(structure) && (structure.charge??0)!==0)return false;
+  return structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.gpu
     && (isPeriodic(structure) || atoms>atomLimits.browser) && gpuUsable===true;
 }
-const canCalculate=structure=>withinLimits(structure) || onGPU(structure);
+const canCalculate=(structure, task = byId('method').value)=>usesLocalService(structure, task) || withinLimits(structure) && !engine || onGPU(structure, task);
 // why a structure over 256 atoms (or a periodic cell) cannot run here
 function largeNote(structure) {
   const atoms=atomCount(structure), periodic=isPeriodic(structure);
-  if(atoms>atomLimits.gpu || engine)
-    return 'Calculations support 2–256 atoms'+(engine?'':', or up to '+atomLimits.gpu.toLocaleString('en-US')+' on a GPU')+'.';
+  if(atoms>atomLimits.gpu)
+    return 'Calculations support 2–256 atoms, or up to '+atomLimits.gpu.toLocaleString('en-US')+' on a GPU.';
   if(gpuUsable===null)probeGPU();
   if(gpuUsable===null)return 'Checking this device’s GPU…';
   if(!gpuUsable)return browserForces==='webgpu'
-    ?(periodic?'Periodic cells need a GPU through WebGPU, which this browser does not offer here.'
+    ?(periodic?'Periodic MD and >256-atom cells need a GPU through WebGPU, which this browser does not offer here.'
       :'Structures over 256 atoms need a GPU through WebGPU, which this browser does not offer here.')
-    :(periodic?'Periodic cells need the WebGPU engine.':'Structures over 256 atoms need the WebGPU engine.');
+    :(periodic?'Periodic MD needs the WebGPU engine.':'Structures over 256 atoms need the WebGPU engine.');
   return 'Calculations support 2–256 atoms.';
 }
 function updateAction() {
@@ -344,16 +350,16 @@ function updateAction() {
   action.replaceChildren(glyph('play'),node('span',label));
   byId('python').hidden=!withinLimits(molecule);
   byId('local-guide').hidden=!needsService;
-  const large=molecule.calculation_allowed!==false && (atomCount(molecule)>atomLimits.browser || (!engine && isPeriodic(molecule)));
+  const large=molecule.calculation_allowed!==false && (atomCount(molecule)>atomLimits.browser || (isPeriodic(molecule) && (!engine || byId('method').value==='md')));
   byId('engine-note').textContent=!supported?(isPeriodic(molecule) && (molecule.charge??0)!==0?'Periodic calculations require a neutral cell (charge 0).':large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
-    :engine?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
+    :usesLocalService(molecule)?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
   updateContinue();
 }
 // A browser MD run goes on from its last frame and velocities (same model, charge, temperature and
 // time step) for the time picked beside the button; the trajectory grows by the new frames.
 function continuable() {
   const r=shown?.result;
-  return !working && !engine && shown?.structure===molecule && shown.config.task==='md' && !!r?.velocities
+  return !working && shown?.structure===molecule && shown.config.task==='md' && !!r?.velocities
     && byId('method').value==='md' && !runParts(molecule);
 }
 function updateContinue() {
@@ -482,7 +488,7 @@ function configureMethod() {
     group.hidden=!enabled;
     group.querySelectorAll('input').forEach(input=>input.disabled=!enabled);
   }
-  const showEnsemble=method==='md' && Boolean(molecule?.cell) && !engine;
+  const showEnsemble=method==='md' && Boolean(molecule?.cell) && (!engine || onGPU(molecule, 'md') || gpuUsable===null);
   const isNpt=showEnsemble && byId('md-ensemble').value==='npt';
   byId('ensemble-field').hidden=!showEnsemble;
   byId('pressure-field').hidden=!showEnsemble;
@@ -576,7 +582,7 @@ function loadMolecule(entry,config) {
   }
   byId('molecular-info').replaceChildren(document.createTextNode(prettyFormula(entry.formula)),node('span','·'),document.createTextNode(entry.elements.length+' atoms'));
   byId('charge').value=config?.charge??entry.charge;
-  const periodicMDAllowed=!entry.cell || !engine;
+  const periodicMDAllowed=!entry.cell || !engine || browserForces==='webgpu';
   byId('method').querySelector('[value=md]').disabled=!periodicMDAllowed;
   // molecular dynamics unless the example or a restored run asks otherwise; local service periodic cells optimize
   const requestedTask=config?.task??entry.default_task??'md';
@@ -1058,7 +1064,7 @@ async function calculate(event) {
   try{
     if(config.task==='md')config.seed=Math.floor(Math.random()*101);
     byId('action').textContent='Calculating…';
-    if(engine){
+    if(usesLocalService(molecule, config.task)){
       const {id}=await post('api/calculate',{...config,elements:molecule.elements,coordinates:molecule.coordinates,cell:molecule.cell,pbc:molecule.pbc});
       await monitor({id,config,structure:molecule});
     }else{

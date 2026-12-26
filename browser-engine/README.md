@@ -6,7 +6,7 @@
 
 ## Rebuilding
 
-The kernels come from a so3lr checkout at the commit in `KERNELS_COMMIT`; `build.sh` checks them against `KERNELS.sha256` and patches two register-tile constants into macros. The XLA FFI headers come from jaxlib 0.10.1 (`jax.ffi.include_dir()`). Install Emscripten 4.0.21 as in `browser-build/README.md`, then run:
+The kernels come from a so3lr checkout at the commit in `KERNELS_COMMIT`; `build.sh` checks them against `KERNELS.sha256` and patches two register-tile constants into macros. The XLA FFI headers come from jaxlib 0.10.1 (`jax.ffi.include_dir()`). Install Emscripten 4.0.21 (`git clone https://github.com/emscripten-core/emsdk.git && cd emsdk && ./emsdk install 4.0.21 && ./emsdk activate 4.0.21`), then run:
 
 ```sh
 SO3LR=/path/to/so3lr EMSDK=/path/to/emsdk PYTHON=/path/to/python-with-jaxlib browser-engine/build.sh web
@@ -45,7 +45,7 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 
 **The radial filters' tables** (512 intervals with half precision, 1,024 without) are made in JavaScript in float64 when the model loads, since rounding from node to node in float32 would show in the forces. An interval holds the parabola through its two nodes with the mean of their second differences. Layer 0's scores by element pair are cubics over the same intervals, each through the four nodes around it.
 
-**Requirements.** The engine needs subgroups of 32 laid out as consecutive invocations (in workgroups of 128 and of 256 threads), ten storage buffers per shader stage and 24 KB of workgroup memory (26 KB for L without `shader-f16`). It checks these when the device opens. If they are missing, if the device is lost, or if the GPU refuses any work (out of memory, for instance), it throws, and `browser-force.mjs` goes on with the CPU kernels.
+**Requirements.** The engine needs subgroups of 32 laid out as consecutive invocations (in workgroups of 32, 64, 128 and 256 threads), ten storage buffers per shader stage and 16 KB of workgroup memory with `shader-f16` (24 KB without). It checks these when the device opens. If they are missing, if the device is lost, or if the GPU refuses any work (out of memory, for instance), it throws, and `browser-force.mjs` goes on with the CPU kernels.
 
 ### Accuracy
 
