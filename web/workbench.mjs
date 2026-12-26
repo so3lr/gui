@@ -316,8 +316,8 @@ async function analyzeOffThread(structure, frames, options = {}, signal = null) 
       resolve: (value) => { cleanup(); resolve(value); },
       reject: (error) => { cleanup(); reject(error); },
     });
-    const { id, elements, cell, pbc } = structure;
-    worker.postMessage({ analyze: { reqId, structure: { id, elements, ...(cell ? { cell, pbc } : {}) }, frames, options } });
+    const { id, elements, cell, pbc, focus_range } = structure;
+    worker.postMessage({ analyze: { reqId, structure: { id, elements, ...(cell ? { cell, pbc } : {}), ...(focus_range ? { focus_range } : {}) }, frames, options } });
   });
 }
 // Up to atomLimits.gpu atoms (and 3D periodic cells) in the browser on this device's GPU, once the
@@ -644,6 +644,7 @@ function loadMolecule(entry,config) {
       const header=['Properties=species:S:1:pos:R:3','pbc="'+(entry.cell?'T T T':'F F F')+'"'];
       if(entry.cell)header.push('Lattice="'+entry.cell.flat().join(' ')+'"');
       if(Number.isInteger(entry.charge))header.push('charge='+entry.charge);
+      if(Number.isInteger(entry.multiplicity)&&entry.multiplicity>1)header.push('multiplicity='+entry.multiplicity);
       const body=entry.elements.map((el,i)=>[el,...entry.coordinates[i]].join(' ')).join('\n');
       download(entry.id+'.extxyz',entry.elements.length+'\n'+header.join(' ')+'\n'+body+'\n','text/plain');
     };
@@ -671,17 +672,18 @@ function loadMolecule(entry,config) {
   const requestedTask=config?.task??entry.default_task??(entry.cell?'relax':'md');
   byId('method').value=requestedTask==='energy'?'energy':(requestedTask==='md' && periodicMDAllowed?'md':'relax');
   byId('environment').closest('.property').hidden=!entry.cell;
-  byId('scope-control').hidden=!(entry.focus_range||entry.focus_indices);
+  const hasScope=Boolean(entry.focus_range||entry.focus_indices);
+  byId('scope-control').hidden=!hasScope;
   byId('structure-scope').options[0].textContent=entry.focus_label??'Solute';
-  byId('structure-scope').value=entry.focus_range||entry.focus_indices?'solute':'cell';
+  byId('structure-scope').value=hasScope?(entry.default_scope==='cell'?'cell':'solute'):'cell';
   const forceLimit=byId('force-limit');
   forceLimit.value=config?.fmax??forceLimit.defaultValue;
-  byId('max-steps').value=(config?.task==='relax'?config.steps:null)??entry.relax_steps??100;
+  byId('max-steps').value=(config?.task==='relax'?config.steps:null)??entry.relax_steps??(entry.default_task==='relax'?entry.default_steps:null)??100;
   const mdSteps=byId('md-steps');
   // 20 ps under 100 atoms, 10 ps from 100 atoms on
-  mdSteps.value=(config?.task==='md'?config.steps:null)??(atomCount(entry)<100?20000:10000);
+  mdSteps.value=(config?.task==='md'?config.steps:null)??(entry.default_task!=='relax'?entry.default_steps:null)??(atomCount(entry)<100?20000:10000);
   byId('md-temp').value=config?.temperature??300;
-  byId('md-dt').value=config?.timestep??byId('md-dt').defaultValue;
+  byId('md-dt').value=config?.timestep??entry.default_dt??byId('md-dt').defaultValue;
   const defaultEns=entry.default_ensemble??(isPeriodicWater(entry)?'npt':'nvt');
   byId('md-ensemble').value=String(config?.ensemble??defaultEns).toLowerCase()==='npt'?'npt':'nvt';
   byId('md-pressure').value=Number.isFinite(config?.pressure)?config.pressure:1.0;
@@ -1130,8 +1132,8 @@ function runInBrowser(structure,config,start) {
       },
     };
     activeRunHandler=handler;
-    const {id,elements,coordinates,cell,pbc}=structure;
-    worker.postMessage({runId,structure:{id,elements,coordinates:start??coordinates,...(cell?{cell,pbc}:{})},config});
+    const {id,elements,coordinates,cell,pbc,focus_range}=structure;
+    worker.postMessage({runId,structure:{id,elements,coordinates:start??coordinates,...(cell?{cell,pbc}:{}),...(focus_range?{focus_range}:{})},config});
   });
   return promise.finally(()=>{
       ended=true;
@@ -1770,12 +1772,19 @@ async function initialize(){
     // Group examples by scientific category, smallest-first inside each group, while keeping the
     // picker label "Examples" (the heading names the structure shown).
     const exampleSection = item => {
+      if (item.section) return item.section;
       if (isPeriodic(item)) return 'Condensed phase (periodic)';
       if (['ala4', 'ala15_folded', 'ala15_lys_last', 'ala15_lys_first', 'polyala_trio', 'paper-test-lip', 'paper-test-sug'].includes(item.id)) return 'Peptides & biomolecules';
       if (['stacked-gc', 'paper-test-dna', 'paper-test-ion'].includes(item.id)) return 'Nucleic acids & ions';
-      return 'Small molecules';
+      return 'Small molecules & non-covalent';
     };
-    const sectionOrder = ['Small molecules', 'Peptides & biomolecules', 'Nucleic acids & ions', 'Condensed phase (periodic)'];
+    const sectionOrder = [
+      'Small molecules & non-covalent',
+      'Metals, spin & catalysis',
+      'Peptides & biomolecules',
+      'Nucleic acids & ions',
+      'Condensed phase (periodic)',
+    ];
     const picker=byId('example');
     const optGroups = sectionOrder.map(label => {
       const members = items.filter(item => exampleSection(item) === label);
