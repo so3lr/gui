@@ -148,12 +148,24 @@ def analyze_file(payload):
             qtotal = finite_scalar(info.get("charge", info.get("total_charge", 0)), "system charge")
             if not qtotal.is_integer() or abs(qtotal) > 10:
                 raise ValueError("Total charge must be an integer between −10 and +10.")
+            raw_mult = info.get("multiplicity")
+            if raw_mult is not None:
+                mult_val = finite_scalar(raw_mult, "spin multiplicity")
+                if not mult_val.is_integer() or not 1 <= mult_val <= 11:
+                    raise ValueError("Spin multiplicity must be an integer between 1 and 11.")
+                if periodic and int(mult_val) != 1:
+                    raise ValueError("Periodic trajectories require spin multiplicity 1.")
+                frame_mult = int(mult_val)
+            else:
+                frame_mult = None
             if index == 0:
                 elements, charge, formula = symbols, int(qtotal), atoms.get_chemical_formula()
+                multiplicity = frame_mult
+                total_electrons = int(atoms.numbers.sum()) - charge
                 if np.any((atoms.numbers < 1) | (atoms.numbers > 85)):
                     raise ValueError("Use elements from hydrogen (H) through astatine (At).")
-            if elements != symbols or qtotal != charge:
-                raise ValueError("Keep the same atoms, element order and total charge in every frame.")
+            if elements != symbols or qtotal != charge or frame_mult != multiplicity:
+                raise ValueError("Keep the same atoms, element order, total charge and spin multiplicity in every frame.")
             frames.append(vector(atoms.positions, (len(elements), 3), "Cartesian coordinates").tolist())
             times.append(finite_scalar(info["time_fs"], "time_fs") if "time_fs" in info else None)
             step = finite_scalar(info["step"], "step") if "step" in info else None
@@ -278,7 +290,10 @@ def analyze_file(payload):
                     key = {"timestep_fs": "timestep", "target_pressure_bar": "pressure_bar"}.get(field, field)
                     result.setdefault("md", {})[key] = value
     name = str(payload.get("name") or "Imported trajectory")[:150]
-    structure = dict(id="trajectory", name=name, formula=formula, charge=charge, elements=elements,
+    resolved_mult = multiplicity if multiplicity is not None else (1 if periodic else (2 if total_electrons % 2 == 1 else 1))
+    if not periodic and (total_electrons < 0 or resolved_mult - 1 > total_electrons or (total_electrons + resolved_mult) % 2 != 1):
+        raise ValueError(f"Spin multiplicity {resolved_mult} is incompatible with {total_electrons} electrons.")
+    structure = dict(id="trajectory", name=name, formula=formula, charge=charge, multiplicity=resolved_mult, elements=elements,
                      coordinates=frames[0], source="Imported molecular trajectory in ångströms.")
     if periodic:
         structure.update(pbc=[True, True, True], cell=cells[0], source="Imported periodic structure in ångströms.")

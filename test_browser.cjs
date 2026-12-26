@@ -28,8 +28,8 @@ async function main() {
     assert.equal(await page.locator('#action').textContent(), 'Run dynamics');
     await page.getByRole('button', { name: 'Open trajectory' }).click();
     const importer = page.getByRole('dialog', { name: 'Open trajectory' });
-    assert.ok(await importer.getByRole('link', { name: 'Local setup instructions' }).isVisible());
-    assert.ok(await importer.locator('#trajectory-pane').isHidden());
+    assert.ok(await importer.getByRole('link', { name: 'Local service setup' }).isVisible());
+    assert.ok(await importer.locator('#trajectory-pane').isVisible());
     await page.keyboard.press('Escape');
 
     const selectedModel = page.locator('input[name=potential]:checked');
@@ -232,6 +232,41 @@ async function main() {
     const n1 = cross(bonds[0], bonds[1]), n2 = cross(bonds[1], bonds[2]);
     const cosine = n1.reduce((sum, v, i) => sum + v*n2[i], 0) / (Math.hypot(...n1) * Math.hypot(...n2));
     assert.ok(Math.abs(cosine) > Math.cos(3 * Math.PI / 180), 'Final inter-ring torsion within 3° of planar');
+
+    // Track C: single-point energy on CH3 radical (multiplicity=2) and client-side trajectory import.
+    await page.getByRole('button', { name: 'Open XYZ' }).click();
+    await page.locator('#coordinates').fill('4\nCH3 radical\nC 0 0 0\nH 1.08 0 0\nH -0.54 0.935 0\nH -0.54 -0.935 0');
+    await page.click('#read-paste');
+    await page.locator('#importer').waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#multiplicity').inputValue(), '2');
+    await page.selectOption('#method', 'energy');
+    assert.equal(await page.locator('#action').textContent(), 'Calculate energy');
+    await page.click('#action');
+    await waitForResult();
+    assert.match(await page.locator('#provenance').textContent(), /2S\+1 = 2/);
+    assert.match(await page.locator('#measurements').textContent(), /Potential energy/);
+    assert.ok(await page.locator('#viewport-player').isHidden());
+
+    await page.getByRole('button', { name: 'Open trajectory' }).click();
+    const trajDialog = page.getByRole('dialog', { name: 'Open trajectory' });
+    const sampleTraj = [
+      '3',
+      'Properties=species:S:1:pos:R:3 pbc="F F F" charge=0 task=md time_fs=0 step=0 energy=-10.12 temperature_K=295',
+      'O 0 0 0', 'H 0.96 0 0', 'H -0.24 0.93 0',
+      '3',
+      'Properties=species:S:1:pos:R:3 pbc="F F F" charge=0 task=md time_fs=5 step=5 energy=-10.11 temperature_K=305',
+      'O 0.01 0 0', 'H 0.97 0.01 0', 'H -0.23 0.92 0',
+    ].join('\n');
+    await trajDialog.locator('#trajectory-file').setInputFiles({
+      name: 'water-mini.extxyz',
+      mimeType: 'text/plain',
+      buffer: Buffer.from(sampleTraj, 'utf8'),
+    });
+    await trajDialog.locator('#analyze-file').click();
+    await trajDialog.waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#trajectory-name').textContent(), 'Imported trajectory');
+    assert.equal(await page.locator('#scrub').getAttribute('max'), '1');
+
     assert.deepEqual(calculations, []);
   } finally {
     await browser.close();

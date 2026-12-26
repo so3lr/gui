@@ -1,7 +1,7 @@
 import { atomLimits, validate } from './chemistry.mjs';
 import { analyzeFrames } from './browser-analysis.mjs';
 import { createForceEvaluator } from './browser-force.mjs';
-import { symbols, masses } from './atomic-data.mjs';
+import { symbols, masses, validateMultiplicity } from './atomic-data.mjs';
 import { lattice } from './cell.mjs';
 
 const fsInAseUnits = 0.09822694788464063;
@@ -137,6 +137,7 @@ export function repartitionHydrogenMasses(z, x, mass, targetH = 3.024, cell = nu
 
 export async function simulate(structure, config, onFrame, control) {
   validate({ ...structure, charge: config.charge }, atomLimits.gpu);
+  validateMultiplicity(structure.elements, config.charge, config.multiplicity ?? 1, Boolean(structure.cell));
   const z = structure.elements.map((el) => symbols.indexOf(el));
   const x = Float64Array.from(structure.coordinates.flat());
   const mass = z.map((i) => masses[i]);
@@ -189,6 +190,7 @@ export async function simulate(structure, config, onFrame, control) {
       : 0;
   try {
   checkCancelled();
+  const evalStart = performance.now();
   state = await evaluate(x);
   checkCancelled();
   result.force_backend = backends[state.engine];
@@ -366,6 +368,13 @@ export async function simulate(structure, config, onFrame, control) {
       else reportProgress(step, x);
       if (step < config.steps) await pauseOrStop(ke);
     }
+  } else if (config.task === 'energy') {
+    stepStart = evalStart;
+    basePausedMs = control ? control.pausedMs() : 0;
+    const p0Bar = currentCell && state.virial !== undefined
+      ? (-state.virial / (3 * Math.abs(lattice(currentCell).volume))) * 1602176.634
+      : undefined;
+    record(undefined, currentCell, p0Bar);
   } else {
     result.optimizer = 'LBFGS';
     const advance = lbfgsStep();

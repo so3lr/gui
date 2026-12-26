@@ -122,3 +122,21 @@ class PeriodicTrajectoryTest(unittest.TestCase):
         self.assertEqual(result["md"]["force_backend"], "SO3LR WebGPU kernels (GPU)")
         self.assertEqual(result["md"]["seeds"], [7, 42])
         self.assertEqual(result["pressures_bar"], [12.5, -4.2])
+
+    def test_multiplicity_roundtrip_and_validation(self):
+        ch3 = (
+            "4\nProperties=species:S:1:pos:R:3 charge=0 multiplicity=2 time_fs=0\n"
+            "C 0 0 0\nH 1.08 0 0\nH -0.54 0.935 0\nH -0.54 -0.935 0\n"
+            "4\nProperties=species:S:1:pos:R:3 charge=0 multiplicity=2 time_fs=1\n"
+            "C 0 0 0\nH 1.09 0 0\nH -0.54 0.935 0\nH -0.54 -0.935 0\n"
+        )
+        self.assertEqual(analyze_file({"xyz": ch3})["structure"]["multiplicity"], 2)
+        for bad in (
+            ch3.replace("multiplicity=2", "multiplicity=1"),
+            ch3.replace("multiplicity=2", "multiplicity=12"),
+            ch3.replace("multiplicity=2 time_fs=1", "multiplicity=4 time_fs=1"),
+            '2\nLattice="10 0 0 0 10 0 0 0 10" pbc="T T T" multiplicity=3 time_fs=0\nO 0 0 0\nO 1.2 0 0\n'
+            '2\nLattice="10 0 0 0 10 0 0 0 10" pbc="T T T" multiplicity=3 time_fs=1\nO 0 0 0\nO 1.2 0 0\n',
+        ):
+            with self.subTest(bad=bad[:80]), self.assertRaises(ValueError):
+                analyze_file({"xyz": bad})

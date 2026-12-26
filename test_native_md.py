@@ -50,3 +50,21 @@ class NativeDynamicsTest(unittest.TestCase):
                 atoms.positions = frame["positions"]
                 np.testing.assert_allclose(frame["forces"], atoms.get_forces(), atol=4e-5, rtol=2e-5)
                 self.assertAlmostEqual(frame["energy"], atoms.get_potential_energy(), delta=3e-5)
+
+    def test_open_shell_doublet_matches_so3lr_calculator(self):
+        cpu = jax.local_devices(backend="cpu")[0]
+        numbers = (6, 1, 1, 1)
+        positions = [[0.0, 0.0, 0.0], [1.08, 0.0, 0.0], [-0.54, 0.935, 0.0], [-0.54, -0.935, 0.0]]
+        with jax.default_device(cpu), jax.enable_x64(True):
+            from so3lr import So3lrCalculator
+            frames = list(native_md.run_dynamics(
+                numbers, positions, model="so3lr-tauri-s", charge=0, multiplicity=2, precision="mixed",
+                temperature=300, timestep=0.5, seed=3, steps=2, sample_stride=1))
+            self.assertEqual(len(frames), 3)
+            atoms = Atoms(numbers=numbers)
+            atoms.info["charge"] = 0
+            atoms.info["multiplicity"] = 2
+            atoms.calc = So3lrCalculator(model="so3lr-tauri-s", lr_cutoff=100., precision="mixed")
+            atoms.positions = frames[0]["positions"]
+            self.assertAlmostEqual(frames[0]["energy"], atoms.get_potential_energy(), delta=3e-5)
+            np.testing.assert_allclose(frames[0]["forces"], atoms.get_forces(), atol=4e-5, rtol=2e-5)

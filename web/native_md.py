@@ -49,9 +49,9 @@ def _thermostat(numbers, precision, device):
 
 
 @lru_cache(maxsize=4)
-def _dynamics_kernel(numbers, model, charge, precision, device):
-    # Create parameters on the selected device. Cache keys include species, charge
-    # and placement because those are constant for an entire trajectory.
+def _dynamics_kernel(numbers, model, charge, precision, device, multiplicity=1):
+    # Create parameters on the selected device. Cache keys include species, charge,
+    # spin multiplicity, and placement because those are constant for an entire trajectory.
     from jax_md import space
     from so3lr import So3lrPotential, to_jax_md
 
@@ -61,7 +61,8 @@ def _dynamics_kernel(numbers, model, charge, precision, device):
         raise ValueError("The selected SO3LR model does not support all supplied elements.")
     neighbors, long_neighbors, energy = to_jax_md(
         potential, space.free()[0], box_size=None, species=jnp.asarray(numbers, jnp.int32),
-        total_charge=charge, dr_threshold=0.5, disable_cell_list=True, fractional_coordinates=False)
+        total_charge=charge, num_unpaired_electrons=float(multiplicity - 1),
+        dr_threshold=0.5, disable_cell_list=True, fractional_coordinates=False)
 
     def potential_energy(r, short_idx, long_idx):
         per_atom, aux = energy(r, short_idx, long_idx, has_aux=True)
@@ -112,7 +113,7 @@ def _snapshot(step, data, charge, force_backend="SO3LR JAX-MD"):
 
 
 def run_dynamics(numbers, positions, *, model, charge, precision, temperature, timestep, seed, steps,
-                 progress=None, block_size=16, sample_stride=None):
+                 multiplicity=1, progress=None, block_size=16, sample_stride=None):
     """Yield initial, sampled and final snapshots on the active JAX device.
 
     Input/output geometry is in Å, forces in eV/Å, time in fs and temperature
@@ -133,7 +134,7 @@ def run_dynamics(numbers, positions, *, model, charge, precision, temperature, t
     damping = friction(timestep) * timestep
     decay = jnp.asarray(math.exp(-damping), r.dtype)
     noise_factor = jnp.asarray(math.sqrt(-math.expm1(-2 * damping)), r.dtype)  # accurate at small timesteps
-    neighbors, long_neighbors, initialize, advance = _dynamics_kernel(numbers, model, charge, precision, r.device)
+    neighbors, long_neighbors, initialize, advance = _dynamics_kernel(numbers, model, charge, precision, r.device, int(multiplicity))
     small, large = neighbors.allocate(r), long_neighbors.allocate(r)
     state, initial = initialize(r, jax.random.PRNGKey(seed), kT, small, large)
     yield _snapshot(0, jax.device_get(initial), charge)
