@@ -296,6 +296,41 @@ export async function simulate(structure, config, onFrame, control) {
         velocity[i] += (0.5 * dt * state.forces[i]) / mass[Math.floor(i / 3)];
       removeCOM(velocity);
     }
+    // Identical clamped harmonic steering force + gentle velocity damping as WebGPU biasSpringWGSL
+    // so Molecular Tweezers works seamlessly on both WebGPU and CPU WASM backends.
+    function applyPullBias(forcesArr, posArr, velArr) {
+      const pull = control?.getPull?.();
+      if (!pull || !Number.isInteger(pull.atom) || pull.atom < 0 || pull.atom >= z.length || !Array.isArray(pull.target)) return;
+      const a = pull.atom;
+      const o = 3 * a;
+      let dx = pull.target[0] - posArr[o];
+      let dy = pull.target[1] - posArr[o + 1];
+      let dz = pull.target[2] - posArr[o + 2];
+      if (currentCell) {
+        const lat = lattice(currentCell);
+        const f = lat.fractions([dx, dy, dz]).map((u) => u - Math.round(u));
+        [dx, dy, dz] = lat.cart(f);
+      }
+      const k = Number.isFinite(pull.k) ? Math.max(0, pull.k) : 3.0;
+      const fmax = Number.isFinite(pull.fmax) ? Math.max(0.1, pull.fmax) : 12.0;
+      const damp = Number.isFinite(pull.damp) ? Math.max(0.1, Math.min(1.0, pull.damp)) : 0.85;
+      let fx = k * dx, fy = k * dy, fz = k * dz;
+      const fmag = Math.hypot(fx, fy, fz);
+      if (fmag > fmax && fmag > 0) {
+        const s = fmax / fmag;
+        fx *= s; fy *= s; fz *= s;
+      }
+      forcesArr[o] += fx;
+      forcesArr[o + 1] += fy;
+      forcesArr[o + 2] += fz;
+      let vx = velArr[o] * damp, vy = velArr[o + 1] * damp, vz = velArr[o + 2] * damp;
+      const vmag = Math.hypot(vx, vy, vz);
+      if (vmag > 0.65) {
+        const s = 0.65 / vmag;
+        vx *= s; vy *= s; vz *= s;
+      }
+      velArr[o] = vx; velArr[o + 1] = vy; velArr[o + 2] = vz;
+    }
     Object.assign(result, {
       times_fs: [],
       temperatures: [],
@@ -375,6 +410,7 @@ export async function simulate(structure, config, onFrame, control) {
         result.md.engine = state.engine === 'webgpu' ? 'webgpu' : 'webgpu-then-wasm';
       }
     }
+    if (from < config.steps) applyPullBias(state.forces, x, velocity);
     for (step = from + 1; step <= config.steps; step++) {
       kick();
       draw(noise);
@@ -384,6 +420,7 @@ export async function simulate(structure, config, onFrame, control) {
         x[i] += 0.5 * dt * velocity[i];
       }
       state = await evaluate(x);
+      applyPullBias(state.forces, x, velocity);
       // (before the second half kick, where BAOAB samples it at the temperature)
       const ke = kinetic();
       kick();

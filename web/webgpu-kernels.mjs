@@ -1600,6 +1600,38 @@ ${pbc ? `@group(0) @binding(7) var<storage, read> VIR: array<f32>;
   }`);
 export const mdWGSL = (phase, skin, pbc, rc = 4.5) => (phase === 'A' ? mdA(pbc, skin, rc) : mdB(pbc));
 
+// Clamped harmonic steering force on one atom ("Molecular Tweezers") with gentle velocity damping
+// on the pulled atom so interactive dragging cannot destabilize the MD integrator.
+// BiasU (32 bytes): atom (GPU index), active (0/1), k (eV/Å²), fmax (eV/Å), target xyz (GPU frame), damp.
+export function biasSpringWGSL(pbc = false) {
+  return PBC_MIC(pbc, 6) + /* wgsl */ `
+struct BiasU { atom: u32, on: u32, k: f32, fmax: f32, tx: f32, ty: f32, tz: f32, damp: f32 }
+@group(0) @binding(0) var<uniform> BU: BiasU;
+@group(0) @binding(1) var<storage, read> POS: array<vec4f>;
+@group(0) @binding(2) var<storage, read> XL: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> V: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> FE: array<vec4f>;
+@group(0) @binding(5) var<storage, read> ST: array<u32, 8>;
+@compute @workgroup_size(1)
+fn main() {
+  if (BU.on == 0u || ST[1] != 0u) { return; }
+  let i = BU.atom;
+  if (i >= arrayLength(&FE)) { return; }
+  let pos = POS[i].xyz + XL[i].xyz;
+  let d = ${pbc ? 'mic(vec3f(BU.tx, BU.ty, BU.tz) - pos)' : 'vec3f(BU.tx, BU.ty, BU.tz) - pos'};
+  var f = BU.k * d;
+  let fmag = length(f);
+  if (fmag > BU.fmax && fmag > 0.0) { f *= BU.fmax / fmag; }
+  let fe = FE[i];
+  FE[i] = vec4f(fe.xyz + f, fe.w);
+  var v = V[i].xyz * BU.damp;
+  let vmag = length(v);
+  if (vmag > 0.65) { v *= 0.65 / vmag; }
+  V[i] = vec4f(v, 0.0);
+}
+`;
+}
+
 // ASE's fixed-step L-BFGS (m = 20, H0 = 1/70, the longest atom step 0.15 Å, no line search), as
 // browser-simulation.mjs lbfgsStep() takes it. 'check': the largest force, and ST[1] |= 8 when converged.
 // 'step': the move. SY [2 20][n]: the last 20 pairs s, y; DOTS [2][20][20] their products s·y (older with

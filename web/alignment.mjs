@@ -47,5 +47,9 @@ export function alignedView(points,reference,elements,vector=null,forces=null) {
     const u=2*(y*c-z*b),v=2*(z*a-x*c),t=2*(x*b-y*a);
     return [a+w*u+y*t-z*v,b+w*v+z*u-x*t,c+w*t+x*v-y*u];
   }
-  return {positions:points.map(rotate),vector:vector && rotate(vector),forces:forces && forces.map(rotate)};
+  function unrotate([a,b,c]){
+    const u=2*(-y*c+z*b),v=2*(-z*a+x*c),t=2*(-x*b+y*a);
+    return [a+w*u-y*t+z*v,b+w*v-z*u+x*t,c+w*t-x*v+y*u];
+  }
+  return {positions:points.map(rotate),vector:vector && rotate(vector),forces:forces && forces.map(rotate),unrotate};
 }

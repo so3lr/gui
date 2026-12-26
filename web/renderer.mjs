@@ -1357,12 +1357,13 @@ function computeTubeShadows(segs, order) {
   return {shadows, tints};
 }
 
-export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onDrawDone,interactive=true,insets=null}={}) {
+export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onDrawDone,onPullStart,onPullMove,onPullEnd,interactive=true,insets=null}={}) {
   const ctx = canvas.getContext('2d', {alpha: true});
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
   let picked=null, hover=null, measured=[], mode='richardson', colorMode='auto', paper=true, showHydrogens=true, showForces=false, factor=1, panX=0, panY=0, disposed=false, dots=[];
   let physics = { charges: null, hirshfeld: null, forces: null, scale: null };
   let residueAtomGroups = null;
+  let tugMode=false, tugState=null, tugRaf=0, viewProj=null;
   const initialCamera = compose(quaternion([0,0,1],0.25), compose(quaternion([0,1,0],0.3), quaternion([1,0,0],-0.9)));
   let home = initialCamera;
   let span=null, edges=null, depthCache=null, padCache=null;
@@ -1541,6 +1542,55 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
   }
 
   const convert = p => basis.map(axis => inner(minus(p, origin), axis));
+  const unconvert = q => [
+    origin[0] + q[0] * basis[0][0] + q[1] * basis[1][0] + q[2] * basis[2][0],
+    origin[1] + q[0] * basis[0][1] + q[1] * basis[1][1] + q[2] * basis[2][1],
+    origin[2] + q[0] * basis[0][2] + q[1] * basis[1][2] + q[2] * basis[2][2],
+  ];
+  function unprojectPoint(sx, sy, planeZ) {
+    if (!viewProj || !basis.length) return null;
+    const { ox, oy, size, focal } = viewProj;
+    const pe = focal / Math.max(focal * 0.18, focal - planeZ);
+    const f = size * pe;
+    if (!(f > 1e-9)) return null;
+    const xc = (sx - ox) / f;
+    const yc = (oy - sy) / f;
+    const p = turn([camera[0], -camera[1], -camera[2], -camera[3]], [xc, yc, planeZ]);
+    return unconvert(p);
+  }
+  function unproject(sx, sy, planeWorldPoint) {
+    if (!viewProj || !basis.length || !planeWorldPoint) return null;
+    const planeZ = turn(camera, convert(planeWorldPoint))[2];
+    return unprojectPoint(sx, sy, planeZ);
+  }
+  function projectWorld(worldPoint) {
+    if (!viewProj || !basis.length || !worldPoint) return null;
+    const { ox, oy, size, focal } = viewProj;
+    const [x, y, z] = turn(camera, convert(worldPoint));
+    const pe = focal / Math.max(focal * 0.18, focal - z);
+    const f = size * pe;
+    return [ox + x * f, oy - y * f, z, pe];
+  }
+  function stopTugAnim() {
+    if (tugRaf) { cancelAnimationFrame(tugRaf); tugRaf = 0; }
+  }
+  function startTugAnim() {
+    if (tugRaf || disposed) return;
+    if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const tick = () => {
+      if (!tugState || disposed) { tugRaf = 0; return; }
+      scheduleDraw();
+      tugRaf = requestAnimationFrame(tick);
+    };
+    tugRaf = requestAnimationFrame(tick);
+  }
+  function cancelTug(notify = true) {
+    stopTugAnim();
+    if (!tugState) return;
+    tugState = null;
+    if (notify) onPullEnd?.();
+    scheduleDraw();
+  }
   function micVec(a, b) {
     const d = minus(b, a);
     if (!cell) return d;
@@ -1577,7 +1627,9 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
       linksDirty = false;
       invalidateMetrics();
     } else {
-      origin = [0,1,2].map(i => coords.reduce((sum,p) => sum + p[i], 0) / coords.length);
+      if (!tugState) {
+        origin = [0,1,2].map(i => coords.reduce((sum,p) => sum + p[i], 0) / coords.length);
+      }
       sketch = coords.map(convert); corners = []; outside = [];
       if (isBackboneDrawn() && pureProtein) {
         links = []; linksDirty = true;
@@ -1588,7 +1640,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
         links = elements.length <= LARGE_ATOM_LIMIT ? neighbors(elements, sketch) : [];
         linksDirty = false;
       }
-      if (reference.length) {
+      if (reference.length && !tugState) {
         const bp = boundPoints(sketch);
         if (depthCache) {
           let maxR2 = 0;
@@ -1940,6 +1992,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     const size = factor * baseSize, room = h - above - below;
     const ox = w / 2 + panX - (box.left + box.right) * size / 2, oy = above + room / 2 + panY + (box.bottom + box.top) * size / 2;
     const zoomW = Math.max(0.35, Math.min(1.5, factor));
+    viewProj = { ox, oy, size, focal };
 
     dots = [];
     sketch.forEach((p, i) => {
@@ -2145,6 +2198,131 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
         }
       }
       ctx.restore();
+    }
+
+    // Hover ring for backbone Cα atoms in Tug mode (when ribbon hides individual atom sprites).
+    if (hover != null && !dots[hover] && sketch[hover] && tugMode) {
+      const hp = project(sketch[hover]);
+      if (hp) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(hp[0], hp[1], Math.max(7, 0.75 * size * hp[3]), 0, Math.PI * 2);
+        ctx.strokeStyle = dark ? '#fbbf24' : '#ae4e18';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 3]);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Animated elastic spring tether & live force/ΔE pill for Molecular Tweezers / Neural Sculpting.
+    if (tugState && sketch[tugState.atom]) {
+      const atomDot = dots[tugState.atom];
+      const atomPt = atomDot ? [atomDot.x, atomDot.y, atomDot.r] : (() => {
+        const p = project(sketch[tugState.atom]);
+        return p ? [p[0], p[1], Math.max(6.5, 0.65 * size * p[3])] : null;
+      })();
+      const targetPt = tugState.targetWorld ? project(convert(tugState.targetWorld)) : null;
+      if (atomPt && targetPt) {
+        const [ax, ay, ar] = atomPt;
+        const [tx, ty] = targetPt;
+        const dx = tx - ax, dy = ty - ay, dist = Math.hypot(dx, dy);
+        const accent = dark ? '#ffbe55' : '#ae4e18';
+        const glow = dark ? 'rgba(255,190,85,0.25)' : 'rgba(174,78,24,0.20)';
+        ctx.save();
+
+        // Grabbed atom glowing anchor ring
+        ctx.beginPath();
+        ctx.arc(ax, ay, Math.max(6.5, ar + 4), 0, Math.PI * 2);
+        ctx.strokeStyle = glow;
+        ctx.lineWidth = 5.5;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(ax, ay, Math.max(6.5, ar + 3.5), 0, Math.PI * 2);
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+
+        // Elastic tether line (soft glow + animated dashed spring)
+        if (dist > 2) {
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(ax, ay);
+          ctx.lineTo(tx, ty);
+          ctx.strokeStyle = glow;
+          ctx.lineWidth = 6;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(ax, ay);
+          ctx.lineTo(tx, ty);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 2.3;
+          ctx.setLineDash([7, 5]);
+          ctx.lineDashOffset = -((performance.now() / 36) % 12);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          if (dist > 22) {
+            const ang = Math.atan2(dy, dx);
+            const tipX = tx - (dx / dist) * 8;
+            const tipY = ty - (dy / dist) * 8;
+            ctx.fillStyle = accent;
+            ctx.beginPath();
+            ctx.moveTo(tipX, tipY);
+            ctx.lineTo(tipX - 8 * Math.cos(ang - 0.45), tipY - 8 * Math.sin(ang - 0.45));
+            ctx.lineTo(tipX - 8 * Math.cos(ang + 0.45), tipY - 8 * Math.sin(ang + 0.45));
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+
+        // Pointer target crosshair reticle
+        ctx.beginPath();
+        ctx.arc(tx, ty, 6.5, 0, Math.PI * 2);
+        ctx.fillStyle = dark ? 'rgba(20,24,32,0.75)' : 'rgba(255,255,255,0.85)';
+        ctx.fill();
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(tx, ty, 2.3, 0, Math.PI * 2);
+        ctx.fillStyle = accent;
+        ctx.fill();
+
+        // Midpoint live force / ΔE pill
+        if (tugState.label) {
+          ctx.font = '600 11.5px "SFMono-Regular",Consolas,monospace';
+          const tw = ctx.measureText(tugState.label).width;
+          const bw = tw + 14, bh = 22;
+          const mx = (ax + tx) * 0.5;
+          const my = (ay + ty) * 0.5;
+          const clearOff = Math.max(24, ar + 14);
+          let oxPill = 0, oyPill = -clearOff;
+          if (dist > 26) {
+            const nx = -dy / dist, ny = dx / dist;
+            const sign = ny <= 0 ? 1 : -1;
+            oxPill = nx * sign * 22;
+            oyPill = ny * sign * 22;
+          }
+          const pxPill = Math.max(bw / 2 + 8, Math.min(w - bw / 2 - 8, mx + oxPill));
+          const pyPill = Math.max(bh / 2 + 8, Math.min(h - bh / 2 - 8, my + oyPill));
+          const bx = pxPill - bw / 2, by = pyPill - bh / 2;
+          ctx.fillStyle = dark ? 'rgba(18,22,30,0.94)' : 'rgba(255,255,255,0.96)';
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.3;
+          ctx.beginPath();
+          if (ctx.roundRect) ctx.roundRect(bx, by, bw, bh, 6);
+          else ctx.rect(bx, by, bw, bh);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = dark ? '#ffefc4' : '#7c2d12';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tugState.label, pxPill, pyPill + 0.5);
+        }
+        ctx.restore();
+      }
     }
   }
 
@@ -3134,6 +3312,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
   function load(nextElements, coords, nextCell = null, {given:isGiven = false, coil:coilRadius = null} = {}) {
     if (nextElements.length !== coords.length) throw new Error('Expected one position per atom.');
     stopDraw(false);
+    cancelTug(false);
     occPool.length = 0; occGrid = [];
     elements = Array.from(nextElements);
     cell = nextCell;
@@ -3317,6 +3496,29 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     onMeasure?.(null);
     draw();
   }
+  function setMeasure(atoms) {
+    const clean = Array.isArray(atoms) ? atoms.filter((i) => Number.isInteger(i) && i >= 0 && i < sketch.length) : [];
+    measured = clean.slice(0, 4);
+    picked = measured.at(-1) ?? null;
+    onMeasure?.(computeMeasurement());
+    draw();
+  }
+  function setTugMode(enabled) {
+    const want = Boolean(enabled);
+    if (tugMode === want) return;
+    tugMode = want;
+    if (!tugMode) cancelTug(true);
+    if (interactive) canvas.style.cursor = tugMode ? 'crosshair' : 'grab';
+    scheduleDraw();
+  }
+  function setTugLabel(text) {
+    if (!tugState) return;
+    const next = String(text ?? '');
+    if (tugState.label !== next) {
+      tugState.label = next;
+      scheduleDraw();
+    }
+  }
   function snapshotPng() {
     if (pendingDrawRaf || !canvas.width || !canvas.height) draw();
     if (!canvas.width || !canvas.height) return Promise.reject(Error('Viewer is not ready yet.'));
@@ -3342,7 +3544,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
   function reset() {
     camera = home; factor = 1; panX = 0; panY = 0; draw();
   }
-  function at(x, y) {
+  function at(x, y, includeBackbone = false) {
     let index = null, nearest = -Infinity;
     for (const p of dots) {
       if (!p) continue;
@@ -3350,6 +3552,23 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
       if (inside < 0) continue;
       const front = p.z + Math.sqrt(inside) / p.f;
       if (front > nearest) { nearest = front; index = p.i; }
+    }
+    if (index === null && includeBackbone && isBackboneDrawn() && cartoonGuides?.length && viewProj) {
+      const { ox, oy, size, focal } = viewProj;
+      for (const i of cartoonGuides) {
+        const pt = sketch[i];
+        if (!pt) continue;
+        const [cx, cy, cz] = turn(camera, pt);
+        const dz = focal - cz;
+        if (dz <= 0.1) continue;
+        const pe = focal / dz, f = size * pe;
+        const sx = ox + cx * f, sy = oy - cy * f;
+        const hitR = Math.max(13, 1.35 * f);
+        if ((x - sx) ** 2 + (y - sy) ** 2 <= hitR * hitR && cz > nearest) {
+          nearest = cz;
+          index = i;
+        }
+      }
     }
     return index;
   }
@@ -3373,18 +3592,51 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     on('contextmenu', e => e.preventDefault());
     on('pointerdown', e => {
       if (e.button !== 0 && e.button !== 2) return;
-      canvas.focus({preventScroll: true}); canvas.setPointerCapture(e.pointerId);
-      start = point(e); active.set(e.pointerId, start); dragging = active.size > 1;
+      canvas.focus({preventScroll: true});
+      try { canvas.setPointerCapture(e.pointerId); } catch {}
+      start = point(e);
+      if (e.button === 0 && !e.shiftKey && active.size === 0 && (tugMode || e.altKey)) {
+        const hit = at(start[0], start[1], true);
+        if (hit != null && sketch[hit]) {
+          if (e.altKey) e.preventDefault();
+          const planeZ = turn(camera, sketch[hit])[2];
+          const worldTarget = unprojectPoint(start[0], start[1], planeZ);
+          const atomWorld = unconvert(sketch[hit]);
+          if (worldTarget) {
+            tugState = { atom: hit, pointerId: e.pointerId, planeZ, targetWorld: worldTarget, label: '' };
+            hover = null;
+            canvas.style.cursor = 'grabbing';
+            startTugAnim();
+            onPullStart?.(hit, worldTarget, atomWorld);
+            scheduleDraw();
+            return;
+          }
+        }
+      }
+      active.set(e.pointerId, start); dragging = active.size > 1;
       downButton = e.button; panMode = e.button === 2 || e.shiftKey;
       const hadHover = hover !== null;
       hover = null; canvas.style.cursor = panMode ? 'move' : 'grabbing'; if (hadHover) scheduleDraw();
     });
     on('pointermove', e => {
-      const p = point(e), prev = active.get(e.pointerId);
+      const p = point(e);
+      if (tugState && e.pointerId === tugState.pointerId) {
+        const worldTarget = unprojectPoint(p[0], p[1], tugState.planeZ);
+        if (worldTarget) {
+          tugState.targetWorld = worldTarget;
+          const atomWorld = sketch[tugState.atom] ? unconvert(sketch[tugState.atom]) : worldTarget;
+          onPullMove?.(tugState.atom, worldTarget, atomWorld);
+          scheduleDraw();
+        }
+        return;
+      }
+      const prev = active.get(e.pointerId);
       if (!prev) {
         if (active.size || e.pointerType === 'touch') return;
-        const hit = at(...p);
-        if (hover !== hit) { hover = hit; canvas.style.cursor = hover === null ? 'grab' : 'pointer'; scheduleDraw(); }
+        const hit = at(p[0], p[1], tugMode);
+        const idleCursor = tugMode ? 'crosshair' : 'grab';
+        const hitCursor = tugMode ? 'grab' : 'pointer';
+        if (hover !== hit) { hover = hit; canvas.style.cursor = hover === null ? idleCursor : hitCursor; scheduleDraw(); }
         return;
       }
       const oldSpread = active.size === 2 ? spread() : 0;
@@ -3404,6 +3656,15 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
       }
     });
     const finish = e => {
+      if (tugState && e.pointerId === tugState.pointerId) {
+        if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+        stopTugAnim();
+        tugState = null;
+        canvas.style.cursor = tugMode ? 'crosshair' : 'grab';
+        onPullEnd?.();
+        scheduleDraw();
+        return;
+      }
       if (!active.has(e.pointerId)) return;
       active.delete(e.pointerId);
       if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
@@ -3430,7 +3691,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
       }
       if (active.size) start = active.values().next().value;
       else panMode = false;
-      canvas.style.cursor = active.size ? 'grabbing' : 'grab';
+      canvas.style.cursor = active.size ? 'grabbing' : (tugMode ? 'crosshair' : 'grab');
     };
     on('pointerup', finish); on('pointercancel', finish); on('lostpointercapture', finish);
     on('pointerleave', () => { if (hover !== null) { hover = null; scheduleDraw(); } });
@@ -3487,9 +3748,10 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
   resize.observe(canvas);
   function dispose() {
     stopDraw(false);
+    cancelTug(false);
     if (pendingDrawRaf) { cancelAnimationFrame(pendingDrawRaf); pendingDrawRaf = 0; }
     disposed = true; resize.disconnect(); events.abort(); dots = []; offCv = null; grainCv = null;
     occPool.length = 0; occGrid = [];
   }
-  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
+  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,setMeasure,getMeasure:computeMeasurement,setTugMode,setTugLabel,cancelTug,unproject,projectWorld,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
 }
