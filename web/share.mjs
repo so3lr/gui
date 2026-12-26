@@ -182,6 +182,10 @@ function slimResult(r, task, keepForces = false) {
     const a = { ...out.analysis };
     if (a.rmsd) a.rmsd = roundArr(a.rmsd, 4);
     if (a.displacement) a.displacement = roundArr(a.displacement, 4);
+    if (a.protons?.frame_tracks) {
+      const { frame_tracks: _drop, ...compactProtons } = a.protons;
+      a.protons = compactProtons;
+    }
     out.analysis = a;
   }
   return out;
@@ -290,13 +294,51 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
         } : {}),
       };
     }
+    const nearestFrame = orig => {
+      let best = 0, bestD = Infinity;
+      for (let p = 0; p < idx.length; p++) { const d = Math.abs(idx[p] - orig); if (d < bestD) { bestD = d; best = p; } }
+      return best;
+    };
+    const ceilFrame = orig => {
+      for (let p = 0; p < idx.length; p++) if (idx[p] >= orig) return p;
+      return idx.length - 1;
+    };
+    const floorFrame = orig => {
+      for (let p = idx.length - 1; p >= 0; p--) if (idx[p] <= orig) return p;
+      return -1;
+    };
     if (a.bond_events?.events?.length) {
-      const mapFrame = orig => {
-        let best = 0, bestD = Infinity;
-        for (let p = 0; p < idx.length; p++) { const d = Math.abs(idx[p] - orig); if (d < bestD) { bestD = d; best = p; } }
-        return best;
+      a.bond_events = { ...a.bond_events, events: a.bond_events.events.map(ev => ({ ...ev, frame: nearestFrame(ev.frame) })) };
+    }
+    if (a.protons?.n_h3o?.length === F) {
+      const { frame_tracks: _drop, ...pr } = a.protons;
+      const remapHops = list => {
+        if (!Array.isArray(list)) return list;
+        const out = [];
+        for (let k = 0; k < list.length; k++) {
+          const h = list[k];
+          const mf = ceilFrame(Array.isArray(h) ? h[0] : h.frame);
+          const o = Array.isArray(h) ? h[1] : h.oxygen;
+          const nOut = out.length;
+          if (nOut && out[nOut - 1][1] === o) continue;
+          if (nOut >= 2 && out[nOut - 1][0] === mf && out[nOut - 2][1] === o) { out.pop(); continue; }
+          out.push([mf, o]);
+        }
+        return out;
       };
-      a.bond_events = { ...a.bond_events, events: a.bond_events.events.map(ev => ({ ...ev, frame: mapFrame(ev.frame) })) };
+      a.protons = {
+        ...pr,
+        n_h3o: pick(pr.n_h3o),
+        ...(pr.n_zundel ? { n_zundel: pick(pr.n_zundel) } : {}),
+        ...(pr.n_oh ? { n_oh: pick(pr.n_oh) } : {}),
+        ...(Array.isArray(pr.tracks) ? {
+          tracks: pr.tracks.map(tr => tr ? { ...tr, start: ceilFrame(tr.start), end: floorFrame(tr.end) } : tr),
+        } : {}),
+        ...(Array.isArray(pr.track_hops) ? { track_hops: pr.track_hops.map(remapHops) } : {}),
+        ...(Array.isArray(pr.hop_events) ? {
+          hop_events: pr.hop_events.map(ev => ({ ...ev, frame: ceilFrame(ev.frame) })),
+        } : {}),
+      };
     }
     if (a.general_periodic?.density?.series_g_cm3?.length === F) {
       const origProd = a.general_periodic.production_start_frame ?? 0;
@@ -353,6 +395,7 @@ export async function encodeShareUrl({ entry, view, note = '', dsspCodes = null,
     if (view.style) url.searchParams.set('style', view.style);
     if (view.color && view.color !== 'auto') url.searchParams.set('color', view.color);
     if (typeof view.paper === 'boolean') url.searchParams.set('paper', view.paper ? '1' : '0');
+    if (view.protons) url.searchParams.set('protons', '1');
     if (Number.isInteger(view.frame) && view.frame >= 0) url.searchParams.set('frame', String(view.frame));
     if (cleanNote) url.searchParams.set('note', cleanNote);
     return { url: url.href, bytes: url.href.length, subsampled: false, keptFrames: entry.result.frames.length, totalFrames: entry.result.frames.length };
@@ -459,19 +502,20 @@ function stripModuleSyntax(source, neutralizeDssp = false) {
 let moduleBundlePromise = null;
 function loadViewerBundleSources() {
   return (moduleBundlePromise ??= Promise.all([
-    './atomic-data.mjs', './cell.mjs', './secondary.mjs', './renderer.mjs', './alignment.mjs',
+    './atomic-data.mjs', './cell.mjs', './protons.mjs', './secondary.mjs', './renderer.mjs', './alignment.mjs',
     './analysis.mjs', './glyphs.mjs', './analysis.css',
   ].map(path => fetch(new URL(path, import.meta.url)).then(r => {
     if (!r.ok) throw Error(`Could not load report viewer asset (${r.status}).`);
     return r.text();
-  }))).then(([atomSrc, cellSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
+  }))).then(([atomSrc, cellSrc, protSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
     js: [
       `const __atomic = (() => {\n${stripModuleSyntax(atomSrc)}\nreturn { symbols, masses, elementNames, elementName, elementHex, covalentRadii, vdwRadii, isCovalentBond };\n})();`,
       `const __cell = (() => {\n${stripModuleSyntax(cellSrc)}\nreturn { lattice, cellGeometry };\n})();`,
+      `const __protons = (({ lattice }, { covalentRadii }) => {\n${stripModuleSyntax(protSrc)}\nreturn { PROTON_COLORS, OH_COLOR, classifyWaterTopology, detectProtonDefects, createLiveProtonTracker, analyzeProtons };\n})(__cell, __atomic);`,
       `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, mobilityColor, MOBILITY_STOPS, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
-      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, mobilityColor, chainColor }, { elementHex, covalentRadii, vdwRadii, isCovalentBond }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors, LARGE_ATOM_LIMIT };\n})(__cell, __secondary, __atomic);`,
+      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, mobilityColor, chainColor }, { elementHex, covalentRadii, vdwRadii, isCovalentBond }, { PROTON_COLORS, OH_COLOR, classifyWaterTopology, detectProtonDefects, createLiveProtonTracker }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors, LARGE_ATOM_LIMIT };\n})(__cell, __secondary, __atomic, __protons);`,
       `const __alignment = (() => {\n${stripModuleSyntax(alignSrc)}\nreturn { alignedView };\n})();`,
-      `const __analysis = (({ secondaryClasses: classes }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary);`,
+      `const __analysis = (({ secondaryClasses: classes }, { PROTON_COLORS, OH_COLOR }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary, __protons);`,
       `const __glyphs = (() => {\n${stripModuleSyntax(glyphSrc)}\nreturn { glyph, mountGlyphs };\n})();`,
     ].join('\n\n'),
     anaCss,
@@ -561,6 +605,7 @@ button{cursor:pointer}
 .elements i.rainbow-bar{width:18px;height:7px;border-radius:99px;background:linear-gradient(90deg,#4040ff,#40ffff,#40ff40,#ffff40,#ff4040)}
 .elements i.rmsf-bar{width:22px;height:7px;border-radius:99px;background:linear-gradient(90deg,#2563ab,#5298ce,#ced4da,#eb8658,#cc2e24)}
 .foot-toggle{display:inline-flex;align-items:center;gap:5px;color:#4a525e;font:.75rem var(--mono);cursor:pointer;margin-left:auto}
+.foot-toggle:not([hidden])~.foot-toggle{margin-left:0}
 .foot-toggle input{accent-color:#ae4e18;cursor:pointer}
 .view-heading{position:absolute;inset:14px 16px auto;z-index:2;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;pointer-events:none}
 .view-heading h1{margin:0;font-size:1.35rem;line-height:1.18;letter-spacing:-.03em;color:#1b2028}
@@ -635,7 +680,9 @@ ${safeCss}
       <div id="elements" class="elements"></div>
       <div id="secondary" class="elements secondary" hidden></div>
       <span id="cell-info" hidden></span>
+      <label id="water-control" class="foot-toggle" hidden><input id="water-toggle" type="checkbox" checked><span>Show water</span></label>
       <label id="hbond-control" class="foot-toggle" hidden><input id="hbond-toggle" type="checkbox"><span id="hbond-label">H-bonds</span></label>
+      <label id="proton-control" class="foot-toggle" hidden><input id="proton-toggle" type="checkbox"><span id="proton-label">H⁺</span></label>
     </div>
     <div class="player" id="player" hidden>
       <div class="player-top"><span id="trajectory-name">Saved trajectory</span><span id="frame-count"></span></div>
@@ -715,6 +762,17 @@ const scene = createScene(byId('structure'), {
     const lbl = byId('hbond-label');
     if (lbl) lbl.textContent = byId('hbond-toggle')?.checked && count > 0 ? 'H-bonds · ' + count : 'H-bonds';
   },
+  onProtons: info => {
+    const lbl = byId('proton-label');
+    if (!lbl) return;
+    if (!byId('proton-toggle')?.checked || !info?.active) { lbl.textContent = 'H⁺'; return; }
+    const parts = [];
+    const eigen = Math.max(0, (info.nH3O || 0) - (info.nZundel || 0));
+    if (eigen > 0) parts.push(eigen + ' H₃O⁺');
+    if (info.nZundel > 0) parts.push(info.nZundel + ' H₅O₂⁺');
+    if (info.nOH > 0) parts.push(info.nOH + ' OH⁻');
+    lbl.textContent = parts.length ? 'H⁺ · ' + parts.join(' · ') : 'H⁺';
+  },
   onDrawDone: () => byId('draw-sketch').setAttribute('aria-pressed', 'false'),
   insets: () => {
     const c = byId('structure').getBoundingClientRect(), box = el => el ? el.getBoundingClientRect() : { bottom: c.top, top: c.bottom, left: c.right };
@@ -734,11 +792,30 @@ for (const opt of colorMode.options) {
   if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < MIN_CARTOON_RESIDUES;
   else if (opt.value === 'rmsf') opt.disabled = !hasRmsf;
 }
+if (scene.hasSolvatedWater()) {
+  byId('water-control').hidden = false;
+  const initW = typeof view.water === 'boolean' ? view.water : true;
+  byId('water-toggle').checked = initW;
+  scene.setShowWater(initW);
+  byId('water-toggle').onchange = () => scene.setShowWater(byId('water-toggle').checked);
+}
 if (scene.hasHBondPotential()) {
   byId('hbond-control').hidden = false;
   byId('hbond-toggle').checked = Boolean(view.hbonds);
   scene.setShowHBonds(Boolean(view.hbonds));
   byId('hbond-toggle').onchange = () => scene.setShowHBonds(byId('hbond-toggle').checked);
+}
+if (scene.hasProtonWater()) {
+  byId('proton-control').hidden = false;
+  const initP = typeof view.protons === 'boolean' ? view.protons : Boolean(r.analysis?.protons);
+  byId('proton-toggle').checked = initP;
+  scene.setProtonTrajectory(r.analysis?.protons ?? null, Number.isInteger(view.frame) ? view.frame : 0);
+  scene.setShowProtons(initP);
+  byId('proton-toggle').onchange = () => {
+    const on = byId('proton-toggle').checked;
+    if (!on) byId('proton-label').textContent = 'H⁺';
+    scene.setShowProtons(on);
+  };
 }
 byId('draw-sketch').disabled = large && loaded.residues < MIN_CARTOON_RESIDUES;
 const vStyle = view.style;
@@ -843,6 +920,14 @@ const analysis = createAnalysis(byId('trajectory-analysis'), {
   },
   onHighlightHBond: pair => scene.setHighlightedHBond(pair),
   onSelectPair: atoms => scene.setMeasuredAtoms(atoms),
+  onSelectProtonHop: frameIdx => {
+    stopPlay();
+    if (!byId('proton-control').hidden && !byId('proton-toggle').checked) {
+      byId('proton-toggle').checked = true;
+      scene.setShowProtons(true);
+    }
+    showFrame(frameIdx);
+  },
 });
 analysis.load(r);
 if (frames.length > 1) {
@@ -858,6 +943,7 @@ function showFrame(i, drawScene = true) {
   byId('scrub').value = idx;
   const cell = r.cells?.[idx] ?? s.cell ?? null;
   const codes = dsspCodes?.[idx] ?? null;
+  scene.setProtonFrame(idx);
   if (drawScene) scene.positions(frameCoords(idx), null, cell, codes);
   renderSecondaryLegend(codes);
   analysis.frame(idx);

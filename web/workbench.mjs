@@ -125,6 +125,7 @@ const initStyle = initParams.get('style');
 let preferredBackboneStyle = backboneModes.has(initStyle) ? initStyle : 'richardson';
 let preferredAtomStyle = initStyle && !ribbonOnlyModes.has(initStyle) ? initStyle : 'illustrative';
 let startupExplicitStyle = initStyle;
+let startupProtons = initParams.has('protons') ? ['1', 'true'].includes(initParams.get('protons')) : null;
 const initColor = normalizeColorParam(initParams.get('color'));
 if (initColor && [...byId('color-mode').options].some(o => o.value === initColor)) {
   byId('color-mode').value = initColor;
@@ -137,6 +138,16 @@ const activeSsePalette = () => {
   return c === 'auto' || c === 'so3lr' ? 'so3lr' : (c === 'pymol' || c === 'jmol' ? c : null);
 };
 
+function formatProtonLabel(info) {
+  if (!info?.active) return 'H⁺';
+  const parts = [];
+  const eigen = Math.max(0, (info.nH3O || 0) - (info.nZundel || 0));
+  if (eigen > 0) parts.push(`${eigen} H₃O⁺`);
+  if (info.nZundel > 0) parts.push(`${info.nZundel} H₅O₂⁺`);
+  if (info.nOH > 0) parts.push(`${info.nOH} OH⁻`);
+  return parts.length ? 'H⁺ · ' + parts.join(' · ') : 'H⁺';
+}
+
 const scene = createScene(byId('structure'),{
   onSelect(index){selectedAtom=index==null?null:(focusIndices?.[index]??index);describeAtom();},
   onMeasure(m){
@@ -147,6 +158,10 @@ const scene = createScene(byId('structure'),{
   onHBonds(count){
     const lbl=byId('hbond-label');
     if(lbl)lbl.textContent=byId('hbond-toggle')?.checked && count>0?'H-bonds · '+count:'H-bonds';
+  },
+  onProtons(info){
+    const lbl=byId('proton-label');
+    if(lbl)lbl.textContent=byId('proton-toggle')?.checked?formatProtonLabel(info):'H⁺';
   },
   onDrawDone(){byId('draw-sketch').setAttribute('aria-pressed','false');},
   onPullStart:handlePullStart,
@@ -199,7 +214,10 @@ async function smoothShown(entry){
   calm=null;
   const r=entry.result;
   if(r.frames.length<3)return;
-  const series=await scene.secondarySeries(r.frames.map((c,k)=>visiblePositions(molecule,c,r.cells?.[k]??molecule.cell)));
+  const series=await scene.secondarySeries(
+    r.frames.map((c,k)=>visiblePositions(molecule,c,r.cells?.[k]??molecule.cell)),
+    focusIndices ? null : r.cells
+  );
   if(!series||shown!==entry)return;
   calm={entry,codes:smoothSecondary(series)};
   changeFrame(+byId('scrub').value, true, 'none');
@@ -876,6 +894,20 @@ const analysis=createAnalysis(byId('trajectory-analysis'),{
     const mapped=focusIndices?atoms.map(i=>focusIndices.indexOf(i)):atoms;
     if(mapped.some(i=>i<0))return;
     scene.setMeasuredAtoms(mapped);
+  },
+  onSelectProtonHop(frameIdx){
+    if(!shown)return;
+    haltPlayback();
+    if(focusIndices && byId('structure-scope').value!=='cell'){
+      byId('structure-scope').value='cell';
+      displayStructure(molecule);
+    }
+    if(!byId('proton-control').hidden && !byId('proton-toggle').checked){
+      byId('proton-toggle').checked=true;
+      scene.setShowProtons(true);
+    }
+    changeFrame(frameIdx,true,'debounce');
+    byId('viewer').scrollIntoView({block:'nearest',behavior:scrollBehavior()});
   },
 });
 
@@ -1715,7 +1747,7 @@ function playButton(action) {
 function clearOutput(syncControls = true) {
   haltPlayback();
   cancelPendingSnapshotProbe();
-  shown=null; shownPhysicsScale=null; selectedAtom=null; currentMeasure=null; lastAtomPickText=''; lastAtomPickSig=''; sceneHasDipole=false; analysis.clear(); syncMobility(null); scene.setHighlightedHBond(null); updateContinue();
+  shown=null; shownPhysicsScale=null; selectedAtom=null; currentMeasure=null; lastAtomPickText=''; lastAtomPickSig=''; sceneHasDipole=false; analysis.clear(); syncMobility(null); scene.setHighlightedHBond(null); scene.resetProtonTracker(); updateContinue();
   scene.setPhysics(null, false);
   byId('view-status').hidden=true;
   byId('run-input-note').hidden=true;
@@ -1794,6 +1826,10 @@ function displayStructure(entry,fresh=false){
   }));
   if(fresh){byId('h-toggle').checked=true;scene.setShowHydrogens(true);}
   else scene.setShowHydrogens(byId('h-toggle').checked);
+  const canWater=scene.hasSolvatedWater();
+  byId('water-control').hidden=!canWater;
+  if(!canWater || fresh){byId('water-toggle').checked=true;scene.setShowWater(true);}
+  else scene.setShowWater(byId('water-toggle').checked);
   const canHBond=scene.hasHBondPotential();
   byId('hbond-control').hidden=!canHBond;
   if(fresh || !canHBond){
@@ -1802,6 +1838,23 @@ function displayStructure(entry,fresh=false){
     scene.setShowHBonds(false);
   }else{
     scene.setShowHBonds(byId('hbond-toggle').checked);
+  }
+  const canProtons=scene.hasProtonWater();
+  byId('proton-control').hidden=!canProtons;
+  if(!canProtons){
+    byId('proton-toggle').checked=false;
+    byId('proton-label').textContent='H⁺';
+    scene.setShowProtons(false);
+  }else if(fresh){
+    const autoOn=startupProtons ?? Boolean(entry.default_protons);
+    byId('proton-toggle').checked=autoOn;
+    if(!autoOn)byId('proton-label').textContent='H⁺';
+    scene.setShowProtons(autoOn);
+  }else{
+    scene.setShowProtons(byId('proton-toggle').checked);
+  }
+  if(!focusIndices && shown?.result?.analysis?.protons){
+    scene.setProtonTrajectory(shown.result.analysis.protons, +byId('scrub').value);
   }
   if(shown?.result?.analysis)syncMobility(shown.result.analysis);
   showStyle();
@@ -1931,10 +1984,11 @@ async function enrichShown(entry){
     }
   }
   const cur=+byId('scrub').value;
+  scene.setProtonTrajectory(!focusIndices ? (enriched.protons ?? null) : null, cur);
   analysis.load(r,{preserveCvs:true});
   analysis.frame(cur);
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
-  if(calm?.entry===entry)changeFrame(cur,true,'none');
+  if(calm?.entry===entry || (enriched.protons && byId('proton-toggle').checked))changeFrame(cur,true,'none');
 }
 function liveConfig(entry){
   if(entry.result.recording?.production_duration_fs || entry.config.steps>1000000)
@@ -2074,6 +2128,7 @@ function changeFrame(index, drawScene = true, probeMode = 'immediate') {
     scale: phys?.scale,
   }, false);
   syncPhysicsControls(index, phys);
+  scene.setProtonFrame(index);
   if(drawScene){
     const shownDipole=byId('dipole-toggle').checked?view.vector:null;
     sceneHasDipole=Boolean(shownDipole);
@@ -2175,6 +2230,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   const fragCoords=r.frames?.[initialFrame]??entry.structure.coordinates;
   r.fragments=detectFragments(entry.structure,fragCoords,c.charge??entry.structure.charge??0,r.partial_charges?.[initialFrame]);
   syncMobility(r.analysis);
+  scene.setProtonTrajectory(!focusIndices ? (r.analysis?.protons ?? null) : null, initialFrame);
   analysis.load(r);
   // one zoom for the whole trajectory: the view fits every frame as it will be drawn
   if(multi)scene.cover(r.frames.map((_,i)=>frameView(r,i).positions));
@@ -2213,7 +2269,7 @@ async function monitor(job) {
   activeJob=job;remember(job);
   const pausable=job.config.task!=='energy', {cancel,pause}=runButtons(pausable);
   try{
-    let retries=0, lastPreviewStep=-1;
+    let retries=0, lastPreviewStep=-1, firstLiveFrame=true;
     while(true){
       let state;
       try{state=await request(jobRoute(job.id));retries=0;}
@@ -2244,6 +2300,7 @@ async function monitor(job) {
       const timing=p?liveTimingText(p.elapsed_s,p.step,atoms):'';
       if(frame && frame.step>lastPreviewStep){
         lastPreviewStep=frame.step;
+        if(firstLiveFrame){firstLiveFrame=false;scene.resetProtonTracker();}
         scene.positions(drawn(molecule,frame.positions,frame.cell).positions,null,focusIndices?null:frame.cell);
       }
       const shownStep=p?.step??(frame?.step>0?frame.step:null);
@@ -2286,7 +2343,7 @@ function runInBrowser(structure,config,start) {
   announce((taskLabel[config.task]??'Calculation')+' started.');
   // The live view draws the latest frame only, and spends at most a fifth of the time drawing:
   // large structures draw slowly, and drawing competes with the run for the GPU.
-  let latest=null, latestCell=null, queued=false, ended=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null;
+  let latest=null, latestCell=null, queued=false, ended=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null, firstLiveFrame=true;
   if(config.task==='md'){
     liveMdPull={runId,structure,latestCoords:start??structure.coordinates,latestCell:structure.cell??null,unrotate:null,activeAtom:null,targetWorld:null,targetSim:null,lastSentAt:0};
   }
@@ -2339,6 +2396,7 @@ function runInBrowser(structure,config,start) {
         scene.setTugLabel(formatPullForce(pSim,liveMdPull.targetSim,drawCell));
       }
     }
+    if(firstLiveFrame){firstLiveFrame=false;scene.resetProtonTracker();}
     scene.positions(view.positions,null,focusIndices?null:drawCell);
     const drawMult=liveMdPull?.activeAtom!=null?1:4;
     nextDraw=performance.now()+drawMult*(performance.now()-started);
@@ -2648,7 +2706,13 @@ byId('forces-toggle').onchange=()=>{
   scheduleSnapshotProbe({immediate:true});
 };
 byId('h-toggle').onchange=()=>{scene.setShowHydrogens(byId('h-toggle').checked);};
+byId('water-toggle').onchange=()=>{scene.setShowWater(byId('water-toggle').checked);};
 byId('hbond-toggle').onchange=()=>{scene.setShowHBonds(byId('hbond-toggle').checked);};
+byId('proton-toggle').onchange=()=>{
+  const on=byId('proton-toggle').checked;
+  if(!on)byId('proton-label').textContent='H⁺';
+  scene.setShowProtons(on);
+};
 byId('snapshot-png').onclick=async()=>{
   if(!molecule)return;
   try{
@@ -3010,6 +3074,8 @@ async function currentShareContext() {
     frame: shown ? +byId('scrub').value : 0,
     dipole: byId('dipole-toggle').checked,
     hbonds: byId('hbond-toggle').checked,
+    protons: byId('proton-toggle').checked,
+    water: byId('water-toggle').checked,
   };
   const metrics = shown
     ? Array.from(byId('measurements').children, el => [
@@ -3021,7 +3087,8 @@ async function currentShareContext() {
   if (!dsspCodes && currentResidues >= 3 && entry.result?.frames?.length) {
     try {
       const raw = await scene.secondarySeries(
-        entry.result.frames.map((c, k) => visiblePositions(entry.structure, c, entry.result.cells?.[k] ?? entry.structure.cell))
+        entry.result.frames.map((c, k) => visiblePositions(entry.structure, c, entry.result.cells?.[k] ?? entry.structure.cell)),
+        focusIndices ? null : entry.result.cells
       );
       if (raw) dsspCodes = raw.length >= 3 ? smoothSecondary(raw) : raw;
     } catch {}
@@ -3116,6 +3183,7 @@ async function restoreSharedDoc(doc) {
     && !Number.isFinite(entry.result?.energy);
   loadMolecule(entry.structure, structureOnly ? undefined : liveConfig(entry), { preselect: structureOnly });
   startupExplicitStyle = null;
+  startupProtons = null;
   const colorPicker = byId('color-mode');
   colorPicker.value = [...colorPicker.options].some(o => o.value === vColor && !o.disabled) ? vColor : 'auto';
   showStyle();
@@ -3140,19 +3208,22 @@ async function restoreSharedDoc(doc) {
       byId('dipole-toggle').checked = true;
       changeFrame(initialFrame, true, 'none');
     }
-    if (v.hbonds && byId('hbond-control') && !byId('hbond-control').hidden) {
-      byId('hbond-toggle').checked = true;
-      scene.setShowHBonds(true);
-    }
-  } else {
-    if (PHYSICS_COLOR_MODES.has(colorPicker.value)) {
-      applyResolvedPhysics({ redraw: true });
-      scheduleSnapshotProbe({ immediate: true });
-    }
-    if (v.hbonds && byId('hbond-control') && !byId('hbond-control').hidden) {
-      byId('hbond-toggle').checked = true;
-      scene.setShowHBonds(true);
-    }
+  } else if (PHYSICS_COLOR_MODES.has(colorPicker.value)) {
+    applyResolvedPhysics({ redraw: true });
+    scheduleSnapshotProbe({ immediate: true });
+  }
+  if (v.hbonds && byId('hbond-control') && !byId('hbond-control').hidden) {
+    byId('hbond-toggle').checked = true;
+    scene.setShowHBonds(true);
+  }
+  if (typeof v.protons === 'boolean' && byId('proton-control') && !byId('proton-control').hidden) {
+    byId('proton-toggle').checked = v.protons;
+    if (!v.protons) byId('proton-label').textContent = 'H⁺';
+    scene.setShowProtons(v.protons);
+  }
+  if (typeof v.water === 'boolean' && byId('water-control') && !byId('water-control').hidden) {
+    byId('water-toggle').checked = v.water;
+    scene.setShowWater(v.water);
   }
   showCollaboratorNote(doc.note);
   if (doc.note) byId('share-note').value = doc.note;
@@ -3291,6 +3362,7 @@ async function initialize(){
       await selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example && !query.get('draw') && !query.has('frame')});
     }
     startupExplicitStyle=null;
+    startupProtons=null;
     if(sharedDoc){
       await restoreSharedDoc(sharedDoc);
     }else if(!shouldReconnect){

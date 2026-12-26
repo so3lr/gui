@@ -1,4 +1,5 @@
 import {secondaryClasses as classes} from './secondary.mjs';
+import {PROTON_COLORS,OH_COLOR} from './protons.mjs';
 const svgNS = 'http://www.w3.org/2000/svg';
 
 // Ambient liquid water X-ray diffraction g_OO(r) at 295 K (APS sector 11-ID-C, Q_max = 20.8 Å^-1),
@@ -1065,7 +1066,7 @@ function pesChart(host, { scan, onFrame }) {
   return { move, render, svg, dispose };
 }
 
-export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMode, onHighlightHBond, onSelectPair } = {}) {
+export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMode, onHighlightHBond, onSelectPair, onSelectProtonHop } = {}) {
   host.hidden = true;
   let graphs = [], data, peptides = [], axis, n, activeIndex = 0;
   let readouts = [], frameCallbacks = [];
@@ -1073,11 +1074,12 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
   let cvHost = null;
   let activeHBondKey = null;
   let bondEventRows = [];
+  let protonHopRows = [];
 
   function clear() {
     graphs.forEach((graph) => graph.dispose());
     graphs = []; readouts = []; frameCallbacks = []; data = null; peptides = []; activeIndex = 0;
-    trackedCvs = []; cvHost = null; activeHBondKey = null; bondEventRows = [];
+    trackedCvs = []; cvHost = null; activeHBondKey = null; bondEventRows = []; protonHopRows = [];
     host.replaceChildren();
     host.hidden = true;
   }
@@ -1098,6 +1100,9 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     for (const fn of frameCallbacks) fn(i);
     for (const graph of graphs) graph.move(i);
     for (const { row, frame: evFrame } of bondEventRows) {
+      row.classList.toggle('is-active', evFrame === i);
+    }
+    for (const { row, frame: evFrame } of protonHopRows) {
       row.classList.toggle('is-active', evFrame === i);
     }
   }
@@ -2427,6 +2432,123 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     host.append(group);
   }
 
+  // Excess proton & Grotthuss hopping card (silent when no H3O+ or OH- defects appear).
+  function protonCard(parent, result) {
+    const pr = result?.analysis?.protons;
+    if (!pr || !(pr.max_h3o > 0 || pr.max_oh > 0)) return;
+    const hasTrace = n >= 2 && pr.n_h3o?.length === n;
+    const group = element('section', 'pa-group pa-protons');
+    const head = element('div', 'pa-heading');
+    const headRight = element('div', 'pa-head-right');
+    const formatFrame = (i) => {
+      const h3o = pr.n_h3o?.[i] ?? 0, zun = pr.n_zundel?.[i] ?? 0, oh = pr.n_oh?.[i] ?? 0;
+      const parts = [];
+      if (h3o > 0) parts.push(`${h3o} H₃O⁺${zun > 0 ? ` (${zun} H₅O₂⁺)` : ''}`);
+      if (oh > 0) parts.push(`${oh} OH⁻`);
+      return parts.length ? parts.join(' · ') : '0 defects';
+    };
+    const readout = element('output', 'pa-current', formatFrame(Math.min(activeIndex, Math.max(0, (pr.n_h3o?.length ?? 1) - 1))));
+    if (hasTrace) readouts.push({ output: readout, format: formatFrame });
+    let g = null;
+    headRight.append(readout, exportButtons('protons', () => {
+      if (hasTrace) {
+        return [`${axis.label}${axis.unit ? ' (' + axis.unit + ')' : ''},n_H3O+,n_H5O2+_Zundel,n_OH-`,
+          ...axis.x.map((x, i) => [x, pr.n_h3o[i] ?? 0, pr.n_zundel?.[i] ?? 0, pr.n_oh?.[i] ?? 0].join(','))].join('\n') + '\n';
+      }
+      return 'mean_h3o_2nd_half,zundel_fraction,net_hops,total_hops,unique_oxygens\n'
+        + `${pr.mean_h3o_2nd_half ?? 0},${pr.zundel_fraction ?? 0},${pr.net_hops ?? 0},${pr.total_hops ?? 0},${pr.unique_oxygens ?? 0}\n`;
+    }, hasTrace ? () => g?.svg : null));
+    head.append(element('h3', '', 'Excess proton & Grotthuss hopping'), headRight);
+
+    const stats = element('div', 'pa-proton-stats');
+    const addStat = (label, value, title) => {
+      const pill = element('div', 'pa-proton-stat');
+      if (title) pill.title = title;
+      pill.append(element('span', '', label), element('strong', '', String(value)));
+      stats.append(pill);
+    };
+    if (pr.max_h3o > 0) {
+      addStat('Mean H₃O⁺', numeric(pr.mean_h3o_2nd_half, 2), 'Mean excess protons over second half of trajectory');
+      addStat('Zundel H₅O₂⁺ %', `${Math.round((pr.zundel_fraction ?? 0) * 100)}%`, 'Fraction of excess-proton frames in Zundel H₅O₂⁺ shared-proton geometry (δ < 0.22 Å)');
+    }
+    addStat('Net hops', pr.net_hops ?? 0, `${pr.total_hops ?? 0} total raw transitions; non-rattling hops with ≥ 2-frame dwell`);
+    addStat("Unique O's", pr.unique_oxygens ?? 0, 'Distinct water oxygens visited by proton defects');
+    if (pr.max_oh > 0) addStat('Max OH⁻', pr.max_oh, 'Maximum hydroxide proton-hole count');
+
+    group.append(
+      head,
+      element('p', 'pa-sub', 'Hydronium H₃O⁺ (n_H ≥ 3) & Zundel H₅O₂⁺ (δ < 0.22 Å, r_OO < 2.85 Å) · click chart or hop chip to jump'),
+      stats,
+    );
+
+    if (hasTrace) {
+      const series = [];
+      if (pr.max_h3o > 0) {
+        series.push(
+          { name: 'Excess protons (H₃O⁺)', values: pr.n_h3o, color: '#e11d48', visible: true },
+          { name: 'Zundel (H₅O₂⁺)', values: pr.n_zundel ?? pr.n_h3o.map(() => 0), color: '#7c3aed', visible: true },
+        );
+      }
+      if (pr.max_oh > 0 && pr.n_oh?.length === n) {
+        series.push({ name: 'Hydroxide (OH⁻)', values: pr.n_oh, color: OH_COLOR, visible: true });
+      }
+      const legend = element('div', 'pa-legend pa-compact-legend');
+      for (const s of series) {
+        legend.append(legendItem(s.name, { color: s.color }, (btn) => {
+          s.visible = !s.visible;
+          btn.setAttribute('aria-pressed', String(s.visible));
+          g?.render();
+        }));
+      }
+      group.append(legend);
+      const surface = element('div', 'pa-surface pa-scalar');
+      group.append(surface);
+      const yTop = Math.max(2, pr.max_h3o || 0, pr.max_oh || 0);
+      const yStep = yTop <= 6 ? 1 : Math.ceil(yTop / 4);
+      const yTicks = [];
+      for (let v = 0; v <= yTop; v += yStep) yTicks.push(v);
+      if (yTicks.at(-1) < yTop) yTicks.push(yTicks.at(-1) + yStep);
+      g = chart(surface, {
+        axis, yRange: [0, yTicks.at(-1)], yTicks, series,
+        name: 'Excess proton count', onFrame: go, step: true, small: true,
+      });
+      graphs.push(g);
+    }
+
+    if (pr.hop_events?.length) {
+      const hopWrap = element('div', 'pa-hop-list');
+      const hopHead = element('div', 'pa-hop-head');
+      const countText = pr.net_hops > pr.hop_events.length
+        ? `Net Grotthuss hops (${pr.hop_events.length} of ${pr.net_hops})`
+        : `Net Grotthuss hops (${pr.hop_events.length})`;
+      hopHead.append(element('span', '', countText), element('span', '', 'Click to jump & track in 3D'));
+      const chips = element('div', 'pa-hop-chips');
+      for (const ev of pr.hop_events) {
+        const btn = element('button', 'pa-hop-chip');
+        btn.type = 'button';
+        const col = ev.kind === 'oh' ? OH_COLOR : PROTON_COLORS[(ev.colorIdx ?? 0) % PROTON_COLORS.length];
+        const dot = element('span', 'pa-hop-dot');
+        dot.style.background = col;
+        const tStr = Number.isFinite(ev.time_fs) ? formatTime(ev.time_fs) : `Frame ${ev.frame + 1}`;
+        btn.append(
+          dot,
+          element('span', '', ev.label || `O${ev.fromO + 1} → O${ev.toO + 1}`),
+          element('span', 'pa-hop-time', `· ${tStr}`),
+        );
+        btn.onclick = () => {
+          if (onSelectProtonHop) onSelectProtonHop(ev.frame, ev.fromO, ev.toO);
+          else go(ev.frame);
+        };
+        protonHopRows.push({ row: btn, frame: ev.frame });
+        chips.append(btn);
+      }
+      hopWrap.append(hopHead, chips);
+      group.append(hopWrap);
+    }
+
+    parent.append(group);
+  }
+
   function scalarGraph(grid,{name,values,unit,color,caption,captionRef,digits=3,zero=false,reference,eqEnd}) {
     if(n<2 || values?.length!==n || !values.every(Number.isFinite))return;
     const group=element('section','pa-group'),head=element('div','pa-heading');
@@ -2579,6 +2701,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     const rama = data.ramachandran;
     const hbonds = data.hbonds;
     const bondEvents = data.bond_events;
+    const protons = data.protons;
 
     const vols = cellVolumes(result);
     const varyingVolumes = !water && !gp?.density?.is_npt && vols?.length === n && Math.max(...vols) - Math.min(...vols) > 1e-4;
@@ -2640,12 +2763,14 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     const hasAtlas = Boolean(rmsf?.chains?.length || rama?.chains?.length);
     const hasHB = Boolean(hbonds && (!water || n >= 2));
     const hasBE = Boolean(bondEvents?.events?.length);
-    if (!peptides.length && !hasAtlas && !water && !gp && !hasDecomp && !hasFragments && !hasHB && !hasBE && !hasScalars && !savedCvs.length) {
+    const hasProtons = Boolean(protons && (protons.max_h3o > 0 || protons.max_oh > 0));
+    if (!peptides.length && !hasAtlas && !water && !gp && !hasDecomp && !hasFragments && !hasHB && !hasBE && !hasProtons && !hasScalars && !savedCvs.length) {
       data = null;
       return;
     }
 
     host.hidden = false;
+    if (hasProtons) protonCard(host, result);
     if (hasBE) bondEventsCard(bondEvents);
     for (const peptide of peptides) populations(result, peptide);
     if (hasAtlas) peptideAtlasRow(rmsf, rama);
