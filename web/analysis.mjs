@@ -49,6 +49,18 @@ function vector(tag,attributes,text) {
   return el;
 }
 function numeric(value,digits=3) {return Number(value.toFixed(digits)).toString();}
+const KCAL_PER_EV = 23.06054783061903;
+function signed(value, digits = 4) {
+  if (!Number.isFinite(value)) return '—';
+  const rounded = Math.abs(value) < 0.5 * 10 ** -digits ? 0 : value;
+  return (rounded > 0 ? '+' : rounded < 0 ? '−' : '') + Math.abs(rounded).toFixed(digits);
+}
+const DECOMP_TERMS = [
+  { key: 'short', label: 'Short-range ML', shortLabel: 'Short-range', color: '#6d598a' },
+  { key: 'zbl',   label: 'ZBL repulsion',  shortLabel: 'ZBL',         color: '#d97706' },
+  { key: 'elec',  label: 'Electrostatics', shortLabel: 'Electrostatic', color: '#2563eb' },
+  { key: 'disp',  label: 'Dispersion',     shortLabel: 'Dispersion',  color: '#0d9488' },
+];
 export function formatTime(fs) {
   return fs>=1e6?(fs/1e6).toLocaleString(undefined,{maximumFractionDigits:4})+' ns':fs>=1000?(fs/1000).toLocaleString(undefined,{maximumFractionDigits:4})+' ps':fs.toLocaleString(undefined,{maximumFractionDigits:3})+' fs';
 }
@@ -454,14 +466,14 @@ function curveChart(host, {
   return { move() {}, render, svg, dispose };
 }
 
-export function createAnalysis(host,{onFrame}={}) {
+export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
   host.hidden=true;
-  let graphs=[],data,peptides=[],axis,n;
-  let readouts=[];
+  let graphs=[],data,peptides=[],axis,n,activeIndex=0;
+  let readouts=[],frameCallbacks=[];
 
   function clear() {
     graphs.forEach(graph=>graph.dispose());
-    graphs=[];readouts=[];data=null;peptides=[];
+    graphs=[];readouts=[];frameCallbacks=[];data=null;peptides=[];activeIndex=0;
     host.replaceChildren();host.hidden=true;
   }
   function go(i) {
@@ -470,7 +482,9 @@ export function createAnalysis(host,{onFrame}={}) {
   }
   function frame(i) {
     if(!data || !Number.isInteger(i)||i<0||i>=n)return;
+    activeIndex=i;
     for(const {output,values,unit,digits} of readouts)output.textContent=numeric(values[i],digits)+' '+unit;
+    for(const fn of frameCallbacks)fn(i);
     for(const graph of graphs)graph.move(i);
   }
   function populations(result,peptide) {
@@ -731,6 +745,447 @@ export function createAnalysis(host,{onFrame}={}) {
     }
   }
 
+  function signedBarsChart(surface, getRows, { unit = 'eV', digits = 4, splitFirst = false, valWidth = 108, labelWidth = 108 } = {}) {
+    const svg = vector('svg', { class: 'pa-chart pa-static-chart pa-bar-chart', role: 'img', 'aria-label': 'Signed energy decomposition bar chart' });
+    surface.append(svg);
+    function render() {
+      const rows = getRows();
+      const width = Math.max(240, Math.floor(surface.clientWidth) || 420);
+      const compact = width < 380;
+      const lw = compact ? Math.min(labelWidth, 92) : labelWidth;
+      const vw = compact ? Math.min(valWidth, 92) : valWidth;
+      const barL = lw + 6, barR = Math.max(barL + 60, width - vw - 6);
+      const rowH = 26, barH = 14;
+      const physVals = rows.slice(1).map(r => Math.abs(r.value));
+      const maxPhys = Math.max(...physVals, 1e-6);
+      const doSplit = splitFirst && rows.length > 1 && Math.abs(rows[0].value) > 3 * maxPhys;
+      const totalH = doSplit
+        ? (10 + rowH + 26 + (rows.length - 1) * rowH + 24)
+        : (10 + rows.length * rowH + 24);
+      svg.setAttribute('viewBox', `0 0 ${width} ${totalH}`);
+      svg.replaceChildren();
+
+      const drawGroup = (items, y0, showAxis) => {
+        const vals = items.map(r => r.value);
+        let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+        if (hi - lo < 1e-6) { lo = -1; hi = 1; }
+        const pad = 0.09 * (hi - lo);
+        if (lo < 0) lo -= pad;
+        if (hi > 0) hi += pad;
+        const xOf = v => barL + ((v - lo) / (hi - lo)) * (barR - barL);
+        const xz = xOf(0);
+        const yBot = y0 + items.length * rowH;
+
+        if (showAxis) {
+          const { ticks } = niceScale(lo, hi, { divs: compact ? 3 : 4, minSpan: 1e-3 });
+          const cleanTicks = ticks.filter(t => t >= lo - 1e-9 && t <= hi + 1e-9);
+          for (const tk of cleanTicks) {
+            const x = xOf(tk);
+            svg.append(
+              vector('line', { x1: x, y1: y0 - 2, x2: x, y2: yBot, class: 'pa-grid', opacity: Math.abs(tk) < 1e-9 ? 0 : 0.7 }),
+              vector('text', { x, y: yBot + 14, 'text-anchor': Math.abs(x - barL) < 8 ? 'start' : Math.abs(x - barR) < 8 ? 'end' : 'middle' },
+                Math.abs(tk) < 1e-9 ? '0' : (tk < 0 ? '−' : '+') + numeric(Math.abs(tk), 2)),
+            );
+          }
+          svg.append(vector('text', { x: barR + 4, y: yBot + 14, 'text-anchor': 'start', class: 'pa-bar-unit' }, unit));
+        }
+
+        svg.append(vector('line', { x1: xz, y1: y0 - 3, x2: xz, y2: yBot, stroke: '#8c96a6', 'stroke-width': 1.25 }));
+
+        items.forEach((item, idx) => {
+          const yc = y0 + idx * rowH + rowH * 0.5;
+          const xEnd = xOf(item.value);
+          const xLeft = Math.min(xz, xEnd), wBar = Math.max(1.5, Math.abs(xEnd - xz));
+          const lbl = vector('text', { x: lw, y: yc + 4, 'text-anchor': 'end', class: 'pa-bar-label' }, compact && item.shortLabel ? item.shortLabel : item.label);
+          if (item.title) lbl.append(vector('title', {}, item.title));
+          const rect = vector('rect', {
+            x: xLeft, y: yc - barH * 0.5, width: wBar, height: barH, rx: 3,
+            fill: item.color, 'fill-opacity': 0.88,
+          });
+          rect.append(vector('title', {}, item.title || `${item.label}: ${signed(item.value, digits)} ${unit}`));
+          const valText = item.text ?? `${signed(item.value, digits)} ${unit}`;
+          const valEl = vector('text', { x: width - 2, y: yc + 4, 'text-anchor': 'end', class: 'pa-bar-val' }, valText);
+          if (item.title) valEl.append(vector('title', {}, item.title));
+          svg.append(lbl, rect, valEl);
+        });
+        return yBot;
+      };
+
+      if (doSplit) {
+        const yAfterFirst = drawGroup([rows[0]], 10, false);
+        const ySep = yAfterFirst + 10;
+        svg.append(
+          vector('line', { x1: barL, y1: ySep, x2: width - 2, y2: ySep, stroke: '#e2e6ed', 'stroke-dasharray': '3 3', 'stroke-width': 1 }),
+          vector('text', { x: barL, y: ySep + 13, 'text-anchor': 'start', class: 'pa-bar-sub' }, 'Explicit repulsion & long-range terms (shared scale)'),
+        );
+        drawGroup(rows.slice(1), ySep + 19, true);
+      } else {
+        drawGroup(rows, 10, true);
+      }
+    }
+    const dispose = observeWidth(surface, render);
+    render();
+    return { move() {}, render, svg, dispose };
+  }
+
+  function energyDecompositionCard(parent, result) {
+    const ec = result.energy_components;
+    if (!ec || !DECOMP_TERMS.every(t => ec[t.key]?.length === n && ec[t.key].every(Number.isFinite))) return false;
+    const section = element('section', 'pa-group pa-decomp');
+    const head = element('div', 'pa-heading');
+    const headRight = element('div', 'pa-head-right');
+    const totalOut = element('output', 'pa-current');
+    let viewMode = n >= 2 ? 'series' : 'bars';
+    let barGraph = null, tsGraph = null;
+
+    let modeWrap = null;
+    if (n >= 2) {
+      modeWrap = element('div', 'pa-seg');
+      const btnSeries = element('button', 'pa-seg-btn', 'ΔE(t)');
+      const btnBars = element('button', 'pa-seg-btn', 'Bars');
+      btnSeries.type = btnBars.type = 'button';
+      const syncMode = () => {
+        btnSeries.setAttribute('aria-pressed', String(viewMode === 'series'));
+        btnBars.setAttribute('aria-pressed', String(viewMode === 'bars'));
+        seriesWrap.hidden = viewMode !== 'series';
+        barsWrap.hidden = viewMode !== 'bars';
+        if (viewMode === 'bars') barGraph?.render();
+        else tsGraph?.render();
+      };
+      btnSeries.onclick = () => { if (viewMode !== 'series') { viewMode = 'series'; syncMode(); } };
+      btnBars.onclick = () => { if (viewMode !== 'bars') { viewMode = 'bars'; syncMode(); } };
+      modeWrap.append(btnSeries, btnBars);
+      headRight.append(modeWrap);
+    }
+
+    const csvBuilder = () => {
+      const hdr = n > 1
+        ? [axis.label + (axis.unit ? ' (' + axis.unit + ')' : ''), 'E_total (eV)', 'E_short_ML (eV)', 'E_ZBL (eV)', 'E_elec (eV)', 'E_disp (eV)']
+        : ['component', 'energy_eV', 'energy_kcal_mol'];
+      if (n > 1) {
+        return [hdr.join(','), ...axis.x.map((x, i) => [
+          x, result.energies[i], ec.short[i], ec.zbl[i], ec.elec[i], ec.disp[i],
+        ].join(','))].join('\n') + '\n';
+      }
+      const rows = [
+        ['total', result.energies[0], result.energies[0] * KCAL_PER_EV],
+        ['short_range_ml', ec.short[0], ec.short[0] * KCAL_PER_EV],
+        ['zbl_repulsion', ec.zbl[0], ec.zbl[0] * KCAL_PER_EV],
+        ['electrostatics', ec.elec[0], ec.elec[0] * KCAL_PER_EV],
+        ['dispersion', ec.disp[0], ec.disp[0] * KCAL_PER_EV],
+      ];
+      return [hdr.join(','), ...rows.map(r => r.join(','))].join('\n') + '\n';
+    };
+    headRight.append(totalOut, exportButtons('energy-decomposition', csvBuilder, () => (viewMode === 'bars' ? barGraph?.svg : tsGraph?.svg)));
+    head.append(element('h3', '', 'Physical energy decomposition'), headRight);
+    section.append(head);
+    const subText = n > 1
+      ? 'SO3LR energy terms: short-range ML + ZBL repulsion + electrostatics + dispersion · ΔE(t) relative to frame 1'
+      : 'SO3LR additive physics terms: E_total = E_SR + E_ZBL + E_elec + E_disp';
+    section.append(element('p', 'pa-sub', subText));
+
+    const barsWrap = element('div', 'pa-surface pa-scalar');
+    const seriesWrap = element('div', 'pa-decomp-series');
+    section.append(barsWrap);
+    if (n >= 2) section.append(seriesWrap);
+
+    let currentIdx = n - 1;
+    barGraph = signedBarsChart(barsWrap, () => DECOMP_TERMS.map(t => {
+      const v = ec[t.key][currentIdx];
+      return {
+        label: t.label,
+        shortLabel: t.shortLabel,
+        color: t.color,
+        value: v,
+        title: `${t.label}: ${signed(v, 5)} eV (${signed(v * KCAL_PER_EV, 2)} kcal/mol)`,
+      };
+    }), { unit: 'eV', digits: 4, splitFirst: true });
+    graphs.push(barGraph);
+
+    const badgeEls = new Map();
+    let tsSeries = null;
+    const rebuildTs = () => {
+      if (!tsSeries) return;
+      if (tsGraph) {
+        tsGraph.dispose();
+        const pos = graphs.indexOf(tsGraph);
+        if (pos >= 0) graphs.splice(pos, 1);
+      }
+      tsSurface.replaceChildren();
+      const vis = tsSeries.filter(s => s.visible);
+      const allVals = (vis.length ? vis : tsSeries).flatMap(s => s.values);
+      const lo = Math.min(0, ...allVals), hi = Math.max(0, ...allVals);
+      const { range, ticks } = niceScale(lo, hi, { minSpan: 1e-4 });
+      tsGraph = chart(tsSurface, {
+        axis, yRange: range, yTicks: ticks, series: tsSeries,
+        name: 'Energy component changes ΔE (eV)', onFrame: go, reference: 0, small: true,
+      });
+      graphs.push(tsGraph);
+      tsGraph.move(currentIdx);
+    };
+    const tsSurface = element('div', 'pa-surface pa-scalar');
+    if (n >= 2) {
+      const legend = element('div', 'pa-legend pa-compact-legend');
+      tsSeries = DECOMP_TERMS.map(t => {
+        const v0 = ec[t.key][0];
+        return {
+          key: t.key, label: t.label, color: t.color, visible: true,
+          values: ec[t.key].map(v => v - v0),
+        };
+      });
+      for (const s of tsSeries) {
+        const btn = legendItem(s.label, { color: s.color, badge: '', title: 'Toggle ' + s.label }, (visible) => {
+          s.visible = visible;
+          rebuildTs();
+        });
+        badgeEls.set(s.key, btn.querySelector('.pa-value'));
+        legend.append(btn);
+      }
+      seriesWrap.append(legend, tsSurface);
+      barsWrap.hidden = true;
+      modeWrap.children[0].setAttribute('aria-pressed', 'true');
+      modeWrap.children[1].setAttribute('aria-pressed', 'false');
+      rebuildTs();
+    }
+
+    frameCallbacks.push((idx) => {
+      currentIdx = idx;
+      const sum = ec.short[idx] + ec.zbl[idx] + ec.elec[idx] + ec.disp[idx];
+      totalOut.textContent = `Σ = ${signed(sum, 4)} eV`;
+      totalOut.title = `E_total = ${result.energies[idx].toFixed(6)} eV · Σ components = ${sum.toFixed(6)} eV (Δ = ${(result.energies[idx] - sum).toExponential(2)} eV)`;
+      for (const t of DECOMP_TERMS) {
+        const el = badgeEls.get(t.key);
+        if (el) el.textContent = signed(ec[t.key][idx], 3) + ' eV';
+      }
+      if (!barsWrap.hidden) barGraph.render();
+    });
+
+    parent.append(section);
+    return true;
+  }
+
+  function fragmentInteractionCard(parent, result) {
+    const frag = result.fragments;
+    if (!frag || !frag.components || frag.components.length < 2 || !onFragmentInteraction) return false;
+    const section = element('section', 'pa-group pa-frag');
+    const head = element('div', 'pa-heading');
+    const headRight = element('div', 'pa-head-right');
+    const heroOut = element('output', 'pa-current', `${frag.components.length} fragments detected`);
+    let lastInteraction = frag.initialResult ?? null;
+    let fragBarGraph = null;
+    let computedAtFrame = lastInteraction ? activeIndex : null;
+
+    const exportWrap = element('span', 'pa-frag-export');
+    headRight.append(heroOut, exportWrap);
+    head.append(element('h3', '', 'Fragment interaction'), headRight);
+    section.append(head);
+
+    const sub = element('p', 'pa-sub');
+    section.append(sub);
+
+    // State: which component indices are in A (Set); rest are in B.
+    const inA = new Set(frag.defaultGroupA ?? [0]);
+    let chargeA = frag.defaultChargeA ?? 0;
+    const totalCharge = frag.totalCharge ?? 0;
+
+    const groupInfo = () => {
+      const idxA = [], idxB = [], compA = [], compB = [];
+      frag.components.forEach((c, ci) => {
+        if (inA.has(ci)) { idxA.push(...c.indices); compA.push(c); }
+        else { idxB.push(...c.indices); compB.push(c); }
+      });
+      const describe = (list) => {
+        if (!list.length) return 'none';
+        const counts = new Map();
+        for (const c of list) counts.set(c.prettyFormula, (counts.get(c.prettyFormula) ?? 0) + 1);
+        return [...counts.entries()].map(([f, k]) => (k > 1 ? `${k}×${f}` : f)).join(' + ');
+      };
+      return {
+        idxA, idxB,
+        labelA: `${describe(compA)} (${idxA.length} ${idxA.length === 1 ? 'atom' : 'atoms'})`,
+        labelB: `${describe(compB)} (${idxB.length} ${idxB.length === 1 ? 'atom' : 'atoms'})`,
+      };
+    };
+
+    const controls = element('div', 'pa-frag-controls');
+    const qALabel = element('label', 'pa-frag-charge');
+    qALabel.append(document.createTextNode('q(A)'));
+    const qAInput = document.createElement('input');
+    qAInput.type = 'number'; qAInput.step = '1'; qAInput.min = '-10'; qAInput.max = '10';
+    qAInput.value = String(chargeA);
+    qAInput.setAttribute('aria-label', 'Fragment A integer charge');
+    qALabel.append(qAInput, document.createTextNode('e'));
+    const qBOut = element('span', 'pa-frag-qb');
+    const runBtn = element('button', 'pa-frag-btn', 'Compute E(AB) − E(A) − E(B)');
+    runBtn.type = 'button';
+    controls.append(qALabel, qBOut, runBtn);
+    section.append(controls);
+
+    let chipBar = null;
+    if (frag.components.length >= 3 && frag.components.length <= 8) {
+      chipBar = element('div', 'pa-frag-chips');
+      section.append(chipBar);
+    }
+
+    const errEl = element('p', 'pa-frag-err');
+    errEl.hidden = true;
+    const outputWrap = element('div', 'pa-frag-output');
+    outputWrap.hidden = true;
+    section.append(errEl, outputWrap);
+
+    const syncLabels = () => {
+      const { labelA, labelB, idxA, idxB } = groupInfo();
+      const qB = totalCharge - chargeA;
+      sub.textContent = `A: ${labelA}  ↔  B: ${labelB} · E(AB) − E(A) − E(B)`;
+      qBOut.textContent = `q(B) = ${qB > 0 ? '+' : qB < 0 ? '−' : ''}${Math.abs(qB)} e`;
+      runBtn.disabled = !idxA.length || !idxB.length;
+      if (chipBar) {
+        chipBar.replaceChildren(...frag.components.map((c, ci) => {
+          const isA = inA.has(ci);
+          const chip = element('button', 'pa-frag-chip' + (isA ? ' is-a' : ' is-b'), `${c.prettyFormula} · ${isA ? 'A' : 'B'}`);
+          chip.type = 'button';
+          chip.title = `Click to move ${c.prettyFormula} to Fragment ${isA ? 'B' : 'A'}`;
+          chip.onclick = () => {
+            if (isA && inA.size === 1) return;
+            if (!isA && inA.size === frag.components.length - 1) return;
+            if (isA) inA.delete(ci); else inA.add(ci);
+            // Re-infer default charge of A from current frame partial charges if available
+            const qFrame = result.partial_charges?.[activeIndex];
+            if (qFrame) {
+              let sumA = 0;
+              for (const k of groupInfo().idxA) sumA += qFrame[k];
+              chargeA = Math.round(sumA);
+              qAInput.value = String(chargeA);
+            }
+            syncLabels();
+          };
+          return chip;
+        }));
+      }
+    };
+
+    const renderResult = (res) => {
+      lastInteraction = res;
+      if (fragBarGraph) {
+        fragBarGraph.dispose();
+        const pos = graphs.indexOf(fragBarGraph);
+        if (pos >= 0) graphs.splice(pos, 1);
+        fragBarGraph = null;
+      }
+      outputWrap.replaceChildren();
+      exportWrap.replaceChildren();
+      if (!res) { outputWrap.hidden = true; return; }
+      outputWrap.hidden = false;
+      heroOut.textContent = `ΔE = ${signed(res.dE_kcal, 2)} kcal/mol (${signed(res.dE_eV, 4)} eV)`;
+
+      const summary = element('div', 'pa-frag-metrics');
+      const addMetric = (k, v, detail) => {
+        const box = element('div', 'pa-frag-metric');
+        box.append(element('small', '', k), element('strong', '', v));
+        if (detail) box.append(element('span', '', detail));
+        summary.append(box);
+      };
+      addMetric('Total ΔE', `${signed(res.dE_kcal, 2)} kcal/mol`, `${signed(res.dE_eV, 4)} eV`);
+      if (res.chargeTransfer) {
+        const dq = res.chargeTransfer.dQ;
+        const absDq = Math.abs(dq);
+        const dir = absDq < 0.0005 ? 'negligible' : (dq > 0 ? 'e⁻: A → B' : 'e⁻: B → A');
+        addMetric('Charge transfer ΔQ', `${signed(dq, 3)} e`, `${dir} · q(A) = ${signed(res.chargeTransfer.qA_in_AB, 3)} e`);
+      }
+      outputWrap.append(summary);
+
+      if (res.components) {
+        const c = res.components;
+        const barSurface = element('div', 'pa-surface pa-scalar');
+        outputWrap.append(barSurface);
+        fragBarGraph = signedBarsChart(barSurface, () => [
+          {
+            label: 'ΔE_SR+ZBL', shortLabel: 'SR+ZBL', color: '#6d598a', value: c.sr_zbl_kcal,
+            text: `${signed(c.sr_zbl_kcal, 2)} kcal/mol`,
+            title: `ΔE_SR+ZBL = ${signed(c.sr_zbl_kcal, 3)} kcal/mol (${signed(c.sr_zbl_eV, 5)} eV; short = ${signed(c.short_eV, 5)} eV, ZBL = ${signed(c.zbl_eV, 5)} eV)`,
+          },
+          {
+            label: 'ΔE_elec', shortLabel: 'Elec', color: '#2563eb', value: c.elec_kcal,
+            text: `${signed(c.elec_kcal, 2)} kcal/mol`,
+            title: `ΔE_elec = ${signed(c.elec_kcal, 3)} kcal/mol (${signed(c.elec_eV, 5)} eV)`,
+          },
+          {
+            label: 'ΔE_disp', shortLabel: 'Disp', color: '#0d9488', value: c.disp_kcal,
+            text: `${signed(c.disp_kcal, 2)} kcal/mol`,
+            title: `ΔE_disp = ${signed(c.disp_kcal, 3)} kcal/mol (${signed(c.disp_eV, 5)} eV)`,
+          },
+        ], { unit: 'kcal/mol', digits: 2, splitFirst: false, labelWidth: 86, valWidth: 120 });
+        graphs.push(fragBarGraph);
+      }
+
+      const info = groupInfo();
+      exportWrap.append(exportButtons('fragment-interaction', () => {
+        const rows = [
+          ['term', 'eV', 'kcal_mol'],
+          ['dE_total', res.dE_eV, res.dE_kcal],
+          ...(res.components ? [
+            ['dE_SR_plus_ZBL', res.components.sr_zbl_eV, res.components.sr_zbl_kcal],
+            ['dE_short', res.components.short_eV, res.components.short_eV * KCAL_PER_EV],
+            ['dE_zbl', res.components.zbl_eV, res.components.zbl_eV * KCAL_PER_EV],
+            ['dE_elec', res.components.elec_eV, res.components.elec_kcal],
+            ['dE_disp', res.components.disp_eV, res.components.disp_kcal],
+          ] : []),
+          ...(res.chargeTransfer ? [['dQ_A_e', res.chargeTransfer.dQ, '']] : []),
+        ];
+        return `# Fragment A (${info.labelA}, q=${res.chargeA}) vs Fragment B (${info.labelB}, q=${res.chargeB})\n`
+          + rows.map(r => r.join(',')).join('\n') + '\n';
+      }, () => fragBarGraph?.svg));
+    };
+
+    qAInput.oninput = () => {
+      const v = qAInput.valueAsNumber;
+      if (Number.isInteger(v) && Math.abs(v) <= 10 && Math.abs(totalCharge - v) <= 10) {
+        chargeA = v;
+        errEl.hidden = true;
+        syncLabels();
+      }
+    };
+
+    runBtn.onclick = async () => {
+      const v = qAInput.valueAsNumber;
+      if (!Number.isInteger(v) || Math.abs(v) > 10 || Math.abs(totalCharge - v) > 10) {
+        errEl.textContent = 'Enter an integer charge so both q(A) and q(B) stay within −10 to +10 e.';
+        errEl.hidden = false;
+        return;
+      }
+      chargeA = v;
+      const { idxA, idxB } = groupInfo();
+      errEl.hidden = true;
+      runBtn.disabled = true;
+      const oldLabel = runBtn.textContent;
+      runBtn.textContent = 'Computing…';
+      try {
+        const frameIdx = activeIndex;
+        const res = await onFragmentInteraction({ frameIdx, idxA, idxB, chargeA, chargeB: totalCharge - chargeA });
+        computedAtFrame = frameIdx;
+        renderResult(res);
+        runBtn.textContent = 'Recompute';
+      } catch (error) {
+        errEl.textContent = error.message || 'Could not compute fragment interaction.';
+        errEl.hidden = false;
+        runBtn.textContent = oldLabel;
+      } finally {
+        runBtn.disabled = false;
+      }
+    };
+
+    frameCallbacks.push((idx) => {
+      if (lastInteraction && computedAtFrame !== null && computedAtFrame !== idx) {
+        runBtn.textContent = `Recompute (step ${result.frame_steps?.[idx] ?? idx})`;
+      }
+    });
+
+    syncLabels();
+    if (lastInteraction) renderResult(lastInteraction);
+    parent.append(section);
+    return true;
+  }
+
   function scalarGraph(grid,{name,values,unit,color,caption,captionRef,digits=3,zero=false,reference,eqEnd}) {
     if(n<2 || values?.length!==n || !values.every(Number.isFinite))return;
     const group=element('section','pa-group'),head=element('div','pa-heading');
@@ -787,10 +1242,18 @@ export function createAnalysis(host,{onFrame}={}) {
        caption:'K · Instantaneous kinetic temperature'+(Number.isFinite(result.md?.temperature)?' · Target '+result.md.temperature+' K':''),eqEnd:waterEqEnd},
     ];
     const hasScalars = n >= 2 && plots.some(p=>p.values?.length===n && p.values.every(Number.isFinite));
-    if(!peptides.length && !water && !hasScalars){data=null;return;}
+    const hasDecomp = Boolean(result.energy_components && DECOMP_TERMS.every(t => result.energy_components[t.key]?.length === n && result.energy_components[t.key].every(Number.isFinite)));
+    const hasFragments = Boolean(result.fragments?.components?.length >= 2 && onFragmentInteraction);
+    if(!peptides.length && !water && !hasScalars && !hasDecomp && !hasFragments){data=null;return;}
     host.hidden=false;
     for(const peptide of peptides)populations(result,peptide);
     if(water)waterAnalysis(result,water);
+    if(hasDecomp || hasFragments){
+      const physicsParent = (hasDecomp && hasFragments) ? element('div', 'pa-plots pa-physics-top') : host;
+      if (physicsParent !== host) host.append(physicsParent);
+      if (hasDecomp) energyDecompositionCard(physicsParent, result);
+      if (hasFragments) fragmentInteractionCard(physicsParent, result);
+    }
     if(hasScalars){
       if(water)host.append(element('div','pa-section-label','Trajectory time series · click or drag to scrub frames'));
       const grid=element('div','pa-plots');host.append(grid);

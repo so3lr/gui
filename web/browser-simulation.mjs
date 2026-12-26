@@ -5,6 +5,8 @@ import { symbols, masses, validateMultiplicity } from './atomic-data.mjs';
 import { lattice } from './cell.mjs';
 
 const fsInAseUnits = 0.09822694788464063;
+// 1 / ase.units.Debye (e·Å -> Debye)
+const E_ANG_TO_DEBYE = 4.803204712570263;
 const backends = {
   webgpu: 'SO3LR WebGPU kernels (GPU)',
   kernels: 'so3lr CPU-engine kernels (WebAssembly)',
@@ -192,6 +194,28 @@ export async function simulate(structure, config, onFrame, control) {
     result.frames.push(frame);
     result.frame_steps.push(step);
     result.energies.push(state.energy);
+    if (state.forces) (result.frame_forces ??= []).push(triples(state.forces));
+    if (state.partial_charges) {
+      const q = Array.from(state.partial_charges);
+      (result.partial_charges ??= []).push(q);
+      if (!structure.cell && config.charge === 0) {
+        let dx = 0, dy = 0, dz = 0;
+        for (let i = 0; i < q.length; i++) {
+          dx += q[i] * x[3 * i];
+          dy += q[i] * x[3 * i + 1];
+          dz += q[i] * x[3 * i + 2];
+        }
+        (result.dipoles_debye ??= []).push([dx * E_ANG_TO_DEBYE, dy * E_ANG_TO_DEBYE, dz * E_ANG_TO_DEBYE]);
+      }
+    }
+    if (state.hirshfeld_ratios) (result.hirshfeld_ratios ??= []).push(Array.from(state.hirshfeld_ratios));
+    if (state.energy_components) {
+      result.energy_components ??= { short: [], zbl: [], elec: [], disp: [] };
+      result.energy_components.short.push(state.energy_components.short);
+      result.energy_components.zbl.push(state.energy_components.zbl);
+      result.energy_components.elec.push(state.energy_components.elec);
+      result.energy_components.disp.push(state.energy_components.disp);
+    }
     kept = { forces: state.forces, velocity: velocity?.slice(), elapsed_s: activeElapsedS() };
     if (isNpt && frameCell) result.cells.push(frameCell);
     if (Number.isFinite(pressureBar)) (result.pressures_bar ??= []).push(Math.round(pressureBar * 10) / 10);
@@ -332,7 +356,14 @@ export async function simulate(structure, config, onFrame, control) {
           velocity.set(frame.v);
           if (frame.cell) currentCell = frame.cell;
           step = from = frame.step;
-          state = { energy: frame.energy, forces: frame.forces, engine: 'webgpu' };
+          state = {
+            energy: frame.energy,
+            forces: frame.forces,
+            partial_charges: frame.partial_charges,
+            hirshfeld_ratios: frame.hirshfeld_ratios,
+            energy_components: frame.energy_components,
+            engine: 'webgpu',
+          };
           record(frame.kinetic, currentCell, frame.pressure_bar);
         }, reportProgress);
       } catch (error) {
@@ -387,7 +418,14 @@ export async function simulate(structure, config, onFrame, control) {
         }, (frame) => {
           x.set(frame.x);
           step = frame.step;
-          state = { energy: frame.energy, forces: frame.forces, engine: 'webgpu' };
+          state = {
+            energy: frame.energy,
+            forces: frame.forces,
+            partial_charges: frame.partial_charges,
+            hirshfeld_ratios: frame.hirshfeld_ratios,
+            energy_components: frame.energy_components,
+            engine: 'webgpu',
+          };
           record();
         }, reportProgress);
         doneOnGpu = true;
@@ -426,6 +464,12 @@ export async function simulate(structure, config, onFrame, control) {
     }
   }
   const steps = result.frame_steps.at(-1), { elapsed_s } = kept;
+  const nf = result.frames.length;
+  if (result.partial_charges?.length !== nf) delete result.partial_charges;
+  if (result.hirshfeld_ratios?.length !== nf) delete result.hirshfeld_ratios;
+  if (result.dipoles_debye?.length !== nf) delete result.dipoles_debye;
+  if (result.frame_forces?.length !== nf) delete result.frame_forces;
+  if (result.energy_components?.short?.length !== nf) delete result.energy_components;
   result.timing = { elapsed_s, steps, atoms: z.length, s_per_atom_step: steps > 0 ? elapsed_s / (z.length * steps) : null };
   result.coordinates = result.frames.at(-1);
   if (kept.velocity) result.velocities = triples(kept.velocity);

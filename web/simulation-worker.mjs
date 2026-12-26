@@ -1,5 +1,8 @@
 import { simulate } from './browser-simulation.mjs';
-import { symbols } from './atomic-data.mjs';
+import { createForceEvaluator } from './browser-force.mjs';
+import { symbols, defaultMultiplicity, validateMultiplicity } from './atomic-data.mjs';
+
+const KCAL_PER_EV = 23.06054783061903;
 
 function createRunControl() {
   let paused = false;
@@ -64,6 +67,85 @@ self.onmessage = async ({ data }) => {
       .then((m) => m.analyzeFrames(s, frames, options))
       .then((analysis) => postMessage({ analyzeResult: true, reqId, analysis }))
       .catch((error) => postMessage({ analyzeResult: true, reqId, error: error.message }));
+    return;
+  }
+  if (data?.fragmentInteraction) {
+    const req = data.fragmentInteraction;
+    inTurn(async () => {
+      try {
+        const evalSub = async (els, coords, chg, mult) => {
+          validateMultiplicity(els, chg, mult, false);
+          const z = els.map((el) => symbols.indexOf(el));
+          const ev = createForceEvaluator(req.model, z, chg, {
+            engine: req.engine ?? 'webgpu',
+            multiplicity: mult,
+            task: 'energy',
+          });
+          try {
+            const out = await ev(Float64Array.from(coords.flat()));
+            return {
+              energy: out.energy,
+              energy_components: out.energy_components ?? null,
+              partial_charges: out.partial_charges ? Array.from(out.partial_charges) : null,
+              engine: out.engine,
+            };
+          } finally {
+            await ev.free();
+          }
+        };
+        const { elements, coordinates, charge, multiplicity, idxA, idxB, chargeA, chargeB } = req;
+        const elA = idxA.map((i) => elements[i]), cA = idxA.map((i) => coordinates[i]);
+        const elB = idxB.map((i) => elements[i]), cB = idxB.map((i) => coordinates[i]);
+        const multA = defaultMultiplicity(elA, chargeA);
+        const multB = defaultMultiplicity(elB, chargeB);
+        const rAB = req.abResult?.energy_components && req.abResult?.partial_charges
+          ? req.abResult
+          : await evalSub(elements, coordinates, charge, multiplicity ?? defaultMultiplicity(elements, charge));
+        const rA = await evalSub(elA, cA, chargeA, multA);
+        const rB = await evalSub(elB, cB, chargeB, multB);
+        const dE_eV = rAB.energy - rA.energy - rB.energy;
+        let components = null;
+        if (rAB.energy_components && rA.energy_components && rB.energy_components) {
+          const dShort = rAB.energy_components.short - rA.energy_components.short - rB.energy_components.short;
+          const dZbl = rAB.energy_components.zbl - rA.energy_components.zbl - rB.energy_components.zbl;
+          const dElec = rAB.energy_components.elec - rA.energy_components.elec - rB.energy_components.elec;
+          const dDisp = rAB.energy_components.disp - rA.energy_components.disp - rB.energy_components.disp;
+          components = {
+            short_eV: dShort,
+            zbl_eV: dZbl,
+            sr_zbl_eV: dShort + dZbl,
+            elec_eV: dElec,
+            disp_eV: dDisp,
+            sr_zbl_kcal: (dShort + dZbl) * KCAL_PER_EV,
+            elec_kcal: dElec * KCAL_PER_EV,
+            disp_kcal: dDisp * KCAL_PER_EV,
+          };
+        }
+        let chargeTransfer = null;
+        if (rAB.partial_charges?.length === elements.length) {
+          let qAInAB = 0, qBInAB = 0;
+          for (const i of idxA) qAInAB += rAB.partial_charges[i];
+          for (const i of idxB) qBInAB += rAB.partial_charges[i];
+          chargeTransfer = { qA_in_AB: qAInAB, qB_in_AB: qBInAB, dQ: qAInAB - chargeA };
+        }
+        postMessage({
+          fragmentResult: true,
+          reqId: req.reqId,
+          interaction: {
+            model: req.model,
+            engine: rA.engine,
+            chargeA, chargeB, multA, multB,
+            eAB_eV: rAB.energy, eA_eV: rA.energy, eB_eV: rB.energy,
+            dE_eV,
+            dE_kcal: dE_eV * KCAL_PER_EV,
+            components,
+            chargeTransfer,
+          },
+        });
+      } catch (error) {
+        postMessage({ fragmentResult: true, reqId: req.reqId, error: error.message });
+      }
+    });
     return;
   }
   const { structure, config, probe, warmup, runId } = data;

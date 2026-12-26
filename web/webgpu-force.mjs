@@ -720,7 +720,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const counts = zu.map((_, t) => elem.reduce((s, e) => s + (e === t), 0));
   const NT = zu.length;
   const lrBlock = n < 2500 ? 64 : 128, lrBlocks = Math.ceil(n / lrBlock);
-  const lrParts = lrBlocks * n * (pbc ? 9 : 8), useLrSym = n >= 768 && !field.constants.images && 4 * lrParts <= device.limits.maxStorageBufferBindingSize;
+  const lrParts = lrBlocks * n * (pbc ? 10 : 9), useLrSym = n >= 768 && !field.constants.images && 4 * lrParts <= device.limits.maxStorageBufferBindingSize;
   const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, maxCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
@@ -773,9 +773,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     XA: keep(zeros(device, n * 2 * F)), HO: keep(zeros(device, n * 4)),
     GH: keep(zeros(device, n * 4)),
     ...(rowsApart ? { GXA: keep(zeros(device, half * n * 5 * F)), GEVA: keep(zeros(device, n * M)) } : {}),
-    // the long range: positions, per-atom constants, charges and ratios, per-atom results (lrSg4WGSL)
+    // the long range: positions, per-atom constants, charges and ratios, per-atom results (lrSg4WGSL),
+    // and per-atom energy components [short_no_offset, zbl, elec, disp]
     POS: keep(zeros(device, n * 4)), PA: keep(upload(device, pa)), QA: keep(zeros(device, n * 4)),
-    LRO: keep(zeros(device, n * 8)),
+    LRO: keep(zeros(device, n * 8)), EC: keep(zeros(device, n * 4)),
     LRP: keep(zeros(device, useLrSym ? lrParts : 8)),
     LU: constants([n, 0], [charge, 0]),
     // positions' low parts (POS holds the high ones), forces and energies, atomic numbers, the status
@@ -821,8 +822,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   if (pairs) {
     for (let t = 0; t < NT; t++) write(per[0].SAVE, XE.subarray((t * 5 + 2) * F, (t * 5 + 3) * F), 4 * (n * (F + sv.total) + t * F));
   }
-  // FE [n 4] | ST [8] (| VIR [n] under PBC): one read per evaluation
-  const feRead = keep(device.createBuffer({ size: 16 * n + 32 + (pbc ? 4 * n : 0), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
+  // FE [n 4] | ST [8] | QA [n 4] | EC [n 4] (| VIR [n] under PBC): one read per evaluation
+  const feRead = keep(device.createBuffer({ size: 48 * n + 32 + (pbc ? 4 * n : 0), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
   // the per-element energy offsets (float64, constant)
   let offsetSum = 0;
   for (let i = 0; i < n; i++) offsetSum += model.perElement.offset[z[i]];
@@ -895,14 +896,14 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const l = useLrSym ? [
       run('lrPrep', [buf.LU, buf.HO, buf.PA, buf.QA], one),
       own('lrSym' + lrBlock, [buf.LU, buf.POS, buf.QA, field.table, buf.LRP], grid(1, (lrBlocks * (lrBlocks + 1)) / 2)),
-      own('lrSum' + lrBlock, [buf.LU, buf.LRP, buf.LRO], atoms, [buf.VIR]),
+      run('lrSum' + lrBlock, [buf.LU, buf.LRP, buf.LRO, pbc ? buf.VIR : null, buf.EC], atoms, field.pipes),
       ...ewald,
       run('lrFinish', [buf.LU, buf.HO, buf.PA, buf.LRO, buf.GH], one),
-    ] : [run('lrSg4', [buf.LU, buf.POS, buf.QA, field.table, buf.LRO, pbc && buf.PBCS, pbc && buf.VIR, buf.HO, buf.PA], grid(4), field.pipes), ...ewald];
+    ] : [run('lrSg4', [buf.LU, buf.POS, buf.QA, field.table, buf.LRO, pbc && buf.PBCS, pbc && buf.VIR, buf.HO, buf.PA, buf.EC], grid(4), field.pipes), ...ewald];
     // the rows and pair geometry before the model, the force sums after it
     return [own('rows', [buf.VU, buf.POS, IDX_V, IDX, buf.ST, buf.POS_REF], atoms), run('pairStarts', [per[0].U, IDX, PL, buf.ST], one),
       own('pairs', [per[0].U, buf.POS, buf.XL, IDX, buf.ZB, model.pairTable, PL, GP, null, Y], grid(64, n * K)), ...f, ...l, ...b,
-      own('assemble', [per[0].U, IDX, FP, pbc && GP, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST], atoms, [buf.VIR])];
+      run('assemble', [per[0].U, IDX, FP, pbc ? GP : null, buf.HO, buf.LRO, buf.PA, buf.FE, buf.ST, pbc ? buf.VIR : null, buf.EC], atoms, field.pipes)];
   }
 
   const FAULT_SAME = 'Two atoms occupy the same position.';
@@ -998,15 +999,18 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       else if (!perm && n >= 64) applyOrder(compactOrder(x));
       if (pbc) write(buf.PBCS, packPbcState(pbc, minCellScale));
       putPositions(x, pbc ? [0, 0, 0] : centroid(x), Boolean(pbc));
-      let energy = offsetSum, virial;
+      let energy = offsetSum, virial, energy_components;
       const forces = new Float64Array(3 * n);
+      const partial_charges = new Float64Array(n), hirshfeld_ratios = new Float64Array(n);
       for (let sized = Boolean(R); ; sized = true) {   // the first one's rows only count: the most neighbours of an atom, the pairs
         if (!R) sizeRows(1, 1);
         clearStatus();
         submitSteps(device, sized ? steps : steps.slice(0, 1), (enc) => {
           enc.copyBufferToBuffer(buf.FE, 0, feRead, 0, 16 * n);
           enc.copyBufferToBuffer(buf.ST, 0, feRead, 16 * n, 32);
-          if (pbc) enc.copyBufferToBuffer(buf.VIR, 0, feRead, 16 * n + 32, 4 * n);
+          enc.copyBufferToBuffer(buf.QA, 0, feRead, 16 * n + 32, 16 * n);
+          enc.copyBufferToBuffer(buf.EC, 0, feRead, 32 * n + 32, 16 * n);
+          if (pbc) enc.copyBufferToBuffer(buf.VIR, 0, feRead, 48 * n + 32, 4 * n);
         });
         await feRead.mapAsync(GPUMapMode.READ);
         if (device.so3lrFault) feRead.unmap();
@@ -1018,14 +1022,24 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         if (!sized || faults & 2) { feRead.unmap(); sizeRows(widest, twice / 2); continue; }
         most = Math.max(most, widest);
         const fe = new Float32Array(mapped, 0, 4 * n);
+        const qa = new Float32Array(mapped, 16 * n + 32, 4 * n);
+        const ec = new Float32Array(mapped, 32 * n + 32, 4 * n);
         energy = offsetSum;
+        let eShort = offsetSum, eZbl = 0, eElec = 0, eDisp = 0;
         for (let i = 0; i < n; i++) {
           const oi = at(i);
           energy += fe[4 * i + 3];
+          eShort += ec[4 * i];
+          eZbl += ec[4 * i + 1];
+          eElec += ec[4 * i + 2];
+          eDisp += ec[4 * i + 3];
+          partial_charges[oi] = qa[4 * i];
+          hirshfeld_ratios[oi] = qa[4 * i + 1] / pa[8 * oi + 3];
           for (let a = 0; a < 3; a++) forces[3 * oi + a] = fe[4 * i + a];
         }
+        energy_components = { short: eShort, zbl: eZbl, elec: eElec, disp: eDisp };
         if (pbc) {
-          const vr = new Float32Array(mapped, 16 * n + 32, n);
+          const vr = new Float32Array(mapped, 48 * n + 32, n);
           let vsum = 0;
           for (let i = 0; i < n; i++) vsum += vr[i];
           virial = vsum;
@@ -1034,7 +1048,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         break;
       }
       took = performance.now() - started;
-      if (!debug) return { energy, forces, ...(pbc ? { virial, virial_pressure_bar: (-virial / (3 * pbc.vol)) * 1602176.634 } : {}) };
+      if (!debug) return {
+        energy, forces, partial_charges, hirshfeld_ratios, energy_components,
+        ...(pbc ? { virial, virial_pressure_bar: (-virial / (3 * pbc.vol)) * 1602176.634 } : {}),
+      };
       // the energy's parts and the long range's inputs, read again (checks)
       const ho = await readBack(buf.HO, 4 * n), lro = await readBack(buf.LRO, 8 * n);
       const np = new Uint32Array((await readBack(R.PL, 2)).buffer)[0], gp = await readBack(R.GP, 8 * np);
@@ -1044,7 +1061,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         elr += lro[8 * i] + lro[8 * i + 1];
       }
       for (let p = 0; p < np; p++) erep += 2 * gp[8 * p + 7];
-      return { energy, forces, parts: { e_loc: eloc, e_rep: erep, e_lr: elr }, ...lrInfo(ho, lro, await readBack(buf.QA, 4 * n)),
+      return { energy, forces, partial_charges, hirshfeld_ratios, energy_components,
+        parts: { e_loc: eloc, e_rep: erep, e_lr: elr }, ...lrInfo(ho, lro, await readBack(buf.QA, 4 * n)),
         K, read: (b, len) => readBack(b, len), buffers: { buf, per } };
     } finally {
       unlock();
@@ -1080,18 +1098,26 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       await ready;
       checkCancel();
       const { after, move, each = true } = start(mine);
-      const frameBytes = (velocities ? 64 : 48) * n + 32;
+      const frameBytes = (velocities ? 96 : 80) * n + 32;
       const frameU = mine(upload(device, new Uint32Array([n, frameBytes >> 4]), UNIFORM)), frameMeta = mine(zeros(device, 4));
       let gpuStage = null, keepFrame = null;
       const unpack = (data, o) => {
         const part = (k) => new Float32Array(data, o + 16 * n * k, 4 * n), st = new Float32Array(data, o + frameBytes - 32, 8);
         const hi = part(0), lo = part(1), vv = velocities && part(2), fe = part(velocities ? 3 : 2);
+        const qa = part(velocities ? 4 : 3), ec = part(velocities ? 5 : 4);
         const x = new Float64Array(3 * n), v = new Float64Array(3 * n), forces = new Float64Array(3 * n);
+        const partial_charges = new Float64Array(n), hirshfeld_ratios = new Float64Array(n);
         const cellScale = pbc && velocities ? (st[5] + st[6] || 1) : 1;
-        let energy = offsetSum;
+        let energy = offsetSum, eShort = offsetSum, eZbl = 0, eElec = 0, eDisp = 0;
         for (let i = 0; i < n; i++) {
           const oi = at(i);
           energy += fe[4 * i + 3];
+          eShort += ec[4 * i];
+          eZbl += ec[4 * i + 1];
+          eElec += ec[4 * i + 2];
+          eDisp += ec[4 * i + 3];
+          partial_charges[oi] = qa[4 * i];
+          hirshfeld_ratios[oi] = qa[4 * i + 1] / pa[8 * oi + 3];
           for (let a = 0; a < 3; a++) {
             x[3 * oi + a] = hi[4 * i + a] + lo[4 * i + a] + c[a] * cellScale;
             forces[3 * oi + a] = fe[4 * i + a];
@@ -1099,8 +1125,12 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           }
         }
         if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
-        return { step: new Uint32Array(data, st.byteOffset, 3)[2], x, v, energy, forces, kinetic: st[3],
-          ...(pbc && velocities ? { cell: pbc.cell.map((v) => v.map((e) => e * cellScale)), pressure_bar: st[7] } : {}) };
+        return {
+          step: new Uint32Array(data, st.byteOffset, 3)[2], x, v, energy, forces, kinetic: st[3],
+          partial_charges, hirshfeld_ratios,
+          energy_components: { short: eShort, zbl: eZbl, elec: eElec, disp: eDisp },
+          ...(pbc && velocities ? { cell: pbc.cell.map((v) => v.map((e) => e * cellScale)), pressure_bar: st[7] } : {}),
+        };
       };
       const perStep = (ms) => Math.max(4, Math.min(maxPer, Math.round(target / ms)));
       let next = first, per = perStep(took ?? guess), rate = null, since = performance.now(), last = null;
@@ -1112,7 +1142,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         b.bytes = b.slots * frameBytes;
         if (!gpuStage || gpuStage.size < b.bytes) {
           gpuStage = mine(device.createBuffer({ size: b.bytes, usage: STORAGE() }));
-          keepFrame = run(keepName, [frameU, buf.POS, buf.XL, buf.FE, buf.ST, gpuStage, frameMeta, ...(velocities ? [buf.VF] : [])], one);
+          keepFrame = run(keepName, [frameU, buf.POS, buf.XL, buf.FE, buf.ST, gpuStage, frameMeta, velocities ? buf.VF : null, buf.QA, buf.EC], one);
         }
         const fits = pool.findIndex((stage) => stage.size >= b.bytes);
         b.stage = fits < 0 ? device.createBuffer({ size: b.bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : pool.splice(fits, 1)[0];

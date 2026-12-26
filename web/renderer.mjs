@@ -397,6 +397,120 @@ const mix = (a, b, t) => [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2
 const clamp01 = v => v <= 0 ? 0 : v >= 1 ? 1 : v;
 const smooth = t => t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t);
 
+// 65-bin quantized scientific colormaps for 3D physics lenses (keeps sphereCache <= 65 entries/size).
+const PHYSICS_BINS = 65;
+function buildRamp(stops, bins = PHYSICS_BINS) {
+  const toHex2 = v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+  const parsed = stops.map(([t, hex]) => [t, rgb(hex)]);
+  return Array.from({ length: bins }, (_, i) => {
+    const u = i / (bins - 1);
+    let s = 0;
+    while (s + 1 < parsed.length - 1 && parsed[s + 1][0] < u) s++;
+    const [t0, c0] = parsed[s], [t1, c1] = parsed[s + 1];
+    const f = t1 > t0 ? clamp01((u - t0) / (t1 - t0)) : 0;
+    const c = mix(c0, c1, f);
+    return '#' + toHex2(c[0]) + toHex2(c[1]) + toHex2(c[2]);
+  });
+}
+export const CHARGE_STOPS = [[0, '#1d4ed8'], [0.25, '#60a5fa'], [0.5, '#eef1f6'], [0.75, '#f87171'], [1, '#b91c1c']];
+export const HIRSHFELD_STOPS = [[0, '#0f766e'], [0.3, '#4db6ac'], [0.55, '#f3ebd8'], [0.8, '#f59e0b'], [1, '#b45309']];
+export const FORCE_STOPS = [[0, '#e2e8f0'], [0.32, '#fdba74'], [0.68, '#ea580c'], [1, '#991b1b']];
+const chargeTable = buildRamp(CHARGE_STOPS);
+const hirshfeldTable = buildRamp(HIRSHFELD_STOPS);
+const forceTable = buildRamp(FORCE_STOPS);
+function sampleRamp(table, t) {
+  const u = clamp01(Number.isFinite(t) ? t : 0.5);
+  return table[Math.round(u * (table.length - 1))];
+}
+function buildResidueAtomGroups(protein, links, n) {
+  if (!protein?.chains?.length) return null;
+  const adj = Array.from({ length: n }, () => []);
+  for (const [a, b] of links) { adj[a].push(b); adj[b].push(a); }
+  const owner = new Int32Array(n).fill(-1);
+  const groups = [];
+  let resGlobal = 0;
+  for (const chain of protein.chains) {
+    const cg = [];
+    for (const r of chain.residues) {
+      const id = resGlobal++;
+      const list = [];
+      for (const a of [r.n, r.ca, r.c, r.o]) {
+        if (a != null && owner[a] < 0) { owner[a] = id; list.push(a); }
+      }
+      cg.push({ id, list });
+    }
+    groups.push(cg);
+  }
+  const flat = groups.flat();
+  const queue = [];
+  for (const g of flat) for (const a of g.list) queue.push(a);
+  for (let q = 0; q < queue.length; q++) {
+    const u = queue[q], id = owner[u];
+    for (const v of adj[u]) {
+      if (owner[v] < 0 && protein.role[v] > 0) {
+        owner[v] = id;
+        flat[id].list.push(v);
+        queue.push(v);
+      }
+    }
+  }
+  return groups.map(cg => cg.map(g => g.list));
+}
+function drawForceArrow(ctx, a, dark) {
+  const { x0, y0, x1, y1, pe, frac, pointingFront } = a;
+  const dx = x1 - x0, dy = y1 - y0, d = Math.hypot(dx, dy);
+  const cLo = dark ? [251, 191, 36] : [217, 119, 6];
+  const cHi = dark ? [251, 113, 133] : [185, 28, 28];
+  const col = css(mix(cLo, cHi, clamp01(frac)));
+  const halo = dark ? 'rgba(12,16,24,0.72)' : 'rgba(255,255,255,0.88)';
+  const shaftW = Math.max(1.6, Math.min(4.0, (1.7 + 1.5 * frac) * pe));
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  if (d < 3.5) {
+    const r = Math.max(2.4, shaftW * 1.15);
+    ctx.fillStyle = col;
+    ctx.strokeStyle = halo;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(x1, y1, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    if (pointingFront) {
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(x1, y1, r * 0.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    return;
+  }
+  const ux = dx / d, uy = dy / d;
+  const headL = Math.min(d * 0.46, Math.max(6.2, shaftW * 3.1));
+  const headW = headL * 0.56;
+  const sx = x1 - ux * headL * 0.85, sy = y1 - uy * headL * 0.85;
+  // Crisp halo under shaft and arrowhead so vectors stay legible over busy atoms.
+  ctx.strokeStyle = halo;
+  ctx.lineWidth = shaftW + 2.2;
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(sx, sy); ctx.stroke();
+  ctx.strokeStyle = col;
+  ctx.lineWidth = shaftW;
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(sx, sy); ctx.stroke();
+  const bx = x1 - ux * headL, by = y1 - uy * headL;
+  const nx = -uy * headW, ny = ux * headW;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(bx + nx, by + ny);
+  ctx.lineTo(bx - nx, by - ny);
+  ctx.closePath();
+  ctx.strokeStyle = halo;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = col;
+  ctx.fill();
+  ctx.restore();
+}
+
 function quantize(v, lo, hi, levels = CEL_LEVELS) {
   if (hi - lo < 1e-9) return v;
   const t = clamp01((v - lo) / (hi - lo));
@@ -1246,7 +1360,9 @@ function computeTubeShadows(segs, order) {
 export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,interactive=true,insets=null}={}) {
   const ctx = canvas.getContext('2d', {alpha: true});
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
-  let picked=null, hover=null, measured=[], mode='richardson', colorMode='auto', paper=true, showHydrogens=true, factor=1, panX=0, panY=0, disposed=false, dots=[];
+  let picked=null, hover=null, measured=[], mode='richardson', colorMode='auto', paper=true, showHydrogens=true, showForces=false, factor=1, panX=0, panY=0, disposed=false, dots=[];
+  let physics = { charges: null, hirshfeld: null, forces: null, scale: null };
+  let residueAtomGroups = null;
   const initialCamera = compose(quaternion([0,0,1],0.25), compose(quaternion([0,1,0],0.3), quaternion([1,0,0],-0.9)));
   let home = initialCamera;
   let span=null, edges=null, depthCache=null, padCache=null;
@@ -1290,8 +1406,47 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     if (colorMode === 'pymol') return 'pymol';
     return null;
   }
+  function chargeHex(q) {
+    const qMax = Math.max(0.2, physics.scale?.qMax ?? 0.5);
+    return sampleRamp(chargeTable, 0.5 + 0.5 * (q / qMax));
+  }
+  function hirshfeldHex(a0) {
+    const lo = physics.scale?.a0Min ?? 0.4, hi = Math.max(lo + 0.1, physics.scale?.a0Max ?? 1.2);
+    return sampleRamp(hirshfeldTable, (a0 - lo) / (hi - lo));
+  }
+  function forceHex(fMag) {
+    const fMax = Math.max(0.05, physics.scale?.fMax ?? 1.0);
+    return sampleRamp(forceTable, fMag / fMax);
+  }
   function residueColor(chainIdx, resIdx, resCount, ssCode) {
     const eff = effectivePolymerColorMode();
+    if (eff === 'charge' && physics.charges) {
+      const atoms = residueAtomGroups?.[chainIdx]?.[resIdx];
+      if (atoms?.length) {
+        let sum = 0;
+        for (const idx of atoms) sum += physics.charges[idx] ?? 0;
+        return sampleRamp(chargeTable, 0.5 + 0.5 * (sum / Math.max(0.5, physics.scale?.qMax ?? 0.5)));
+      }
+    }
+    if (eff === 'hirshfeld' && physics.hirshfeld) {
+      const atoms = residueAtomGroups?.[chainIdx]?.[resIdx];
+      if (atoms?.length) {
+        let sum = 0;
+        for (const idx of atoms) sum += physics.hirshfeld[idx] ?? 0;
+        return hirshfeldHex(sum / atoms.length);
+      }
+    }
+    if (eff === 'force' && physics.forces) {
+      const atoms = residueAtomGroups?.[chainIdx]?.[resIdx];
+      if (atoms?.length) {
+        let maxF = 0;
+        for (const idx of atoms) {
+          const f = physics.forces[idx];
+          if (f) maxF = Math.max(maxF, len3(f[0], f[1], f[2]));
+        }
+        return forceHex(maxF);
+      }
+    }
     if (eff === 'rainbow') return rainbowColor(resCount > 1 ? resIdx / (resCount - 1) : 0.5);
     if (eff === 'chain') return chainColor(chainIdx);
     if (eff === 'element') return elementHex.C;
@@ -1299,6 +1454,16 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
   }
   function atomColor(i) {
     const el = elements[i];
+    if (colorMode === 'charge' && physics.charges && Number.isFinite(physics.charges[i])) {
+      return chargeHex(physics.charges[i]);
+    }
+    if (colorMode === 'hirshfeld' && physics.hirshfeld && Number.isFinite(physics.hirshfeld[i])) {
+      return hirshfeldHex(physics.hirshfeld[i]);
+    }
+    if (colorMode === 'force' && physics.forces?.[i]) {
+      const f = physics.forces[i];
+      return forceHex(len3(f[0], f[1], f[2]));
+    }
     if (colorMode === 'element' || colorMode === 'auto' || colorMode === 'so3lr') return tint(el);
     if (colorMode === 'rainbow') return rainbowColor(chainLayout.chainT[i] ?? 0);
     if (colorMode === 'chain') {
@@ -1309,6 +1474,46 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       return (ssePalettes[colorMode] ?? ssePalettes.pymol).L;
     }
     return tint(el);
+  }
+  function buildForceArrows(project) {
+    if (!showForces || !physics.forces?.length || !sketch.length) return [];
+    const fRef = Math.max(0.05, physics.scale?.fMax ?? 1.0);
+    const arrows = [];
+    const candidates = [];
+    for (let i = 0; i < sketch.length; i++) {
+      if (shown(i)) candidates.push({ i, r: radiusAt(i) });
+    }
+    if (isBackboneDrawn() && protein) {
+      for (const chain of protein.chains) {
+        for (const r of chain.residues) candidates.push({ i: r.ca, r: 0.55 });
+      }
+    }
+    for (const { i, r: rad } of candidates) {
+      const fWorld = physics.forces[i];
+      if (!fWorld) continue;
+      const fMag = len3(fWorld[0], fWorld[1], fWorld[2]);
+      if (!(fMag > 1e-4) || fMag < 0.015 * fRef) continue;
+      const fLocal = basis.map(axis => inner(fWorld, axis));
+      const uDir = [fLocal[0] / fMag, fLocal[1] / fMag, fLocal[2] / fMag];
+      const frac = clamp01(fMag / fRef);
+      const lenA = Math.min(1.85, Math.max(0.24, 1.55 * (fMag / fRef)));
+      const p0 = plus(sketch[i], scale(uDir, rad * 0.78));
+      const p1 = plus(p0, scale(uDir, lenA));
+      const s0 = project(p0), s1 = project(p1);
+      if (!s0 || !s1) continue;
+      const zMid = 0.5 * (s0[2] + s1[2]);
+      arrows.push({
+        kind: 'arrow',
+        x0: s0[0], y0: s0[1], x1: s1[0], y1: s1[1],
+        pe: 0.5 * (s0[3] + s1[3]),
+        frac,
+        pointingFront: s1[2] >= s0[2],
+        depth: zMid,
+        z: zMid,
+        u: chainLayout.drawU[i] ?? 0,
+      });
+    }
+    return arrows;
   }
   function chainURange(chainIdx) {
     if (!protein?.chains.length) return [0, 1];
@@ -1478,9 +1683,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     }
 
     const owner = canvas.ownerDocument;
+    const forceArrows = buildForceArrows(project);
     if (styleName === 'points' || (elements.length > LARGE_ATOM_LIMIT && !isBackboneDrawn())) {
-      const ordered = dots.filter(Boolean).sort((a, b) => a.z - b.z);
+      const ordered = [...dots.filter(Boolean), ...forceArrows].sort((a, b) => (a.z ?? a.depth) - (b.z ?? b.depth));
       for (const d of ordered) {
+        if (d.kind === 'arrow') { drawForceArrow(ctx, d, dark); continue; }
         const r = Math.max(1.1, d.r);
         ctx.drawImage(fogged(owner, atomColor(d.i), classicFade(d.z), fog, r > 6 ? 64 : 24), d.x - r, d.y - r, 2 * r, 2 * r);
       }
@@ -1489,7 +1696,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       }
     } else if (!isPy2d) {
       // Classic SO3LR 3D cartoon and all-atom modes (cartoon, ball, sticks, space, wire).
-      const items = dots.filter(Boolean);
+      const items = [...dots.filter(Boolean), ...forceArrows];
       const bonds = styleName === 'cartoon' && elements.length > LARGE_ATOM_LIMIT ? topology : links;
       if (styleName !== 'space') for (const [i, j] of bonds) {
         const a = dots[i], b = dots[j];
@@ -1553,6 +1760,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       items.sort((a, b) => a.depth - b.depth);
       ctx.lineJoin = 'round';
       for (const item of items) {
+        if (item.kind === 'arrow') { drawForceArrow(ctx, item, dark); continue; }
         if (item.poly) {
           const q = item.poly;
           ctx.beginPath(); ctx.moveTo(q[0], q[1]);
@@ -1580,9 +1788,13 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       // Exact py2Dmol Tube painter (src/core/mol.js _paintTubeSegments + src/parts/shadow.js).
       if (protein) ensureSecondary();
       paintPy2dTube(ctx, w, h, size, focal, projectCam, dark);
+      if (forceArrows.length) {
+        forceArrows.sort((a, b) => a.z - b.z);
+        for (const a of forceArrows) drawForceArrow(ctx, a, dark);
+      }
     } else {
       // Exact py2Dmol Cartoon & Illustrative 2D painter (src/cartoon/geom.js + src/cartoon/paint2d.js).
-      paintPy2dCartoonAndAtoms(ctx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB);
+      paintPy2dCartoonAndAtoms(ctx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows);
     }
 
     if (dipole && Math.hypot(...dipole) > 1e-6) {
@@ -1810,7 +2022,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
 
   // Exact py2Dmol Cartoon (Richardson, Ribbon, 3D) + Illustrative 2D painter with CAD hidden-line ink pass
   // and 0.4x fine paper-tooth grain (src/cartoon/geom.js + src/cartoon/paint2d.js).
-  function paintPy2dCartoonAndAtoms(realCtx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB) {
+  function paintPy2dCartoonAndAtoms(realCtx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows = []) {
     const rich = lookKey === 'richardson';
     const cel = !look.smooth;
     const soft = v => 1 + (v - 1) * look.shade;
@@ -1840,11 +2052,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     const prims = [];
     const inkCurves = [];
 
-    // 1. Collect visible non-protein / small-molecule atoms & bonds.
+    // 1. Collect visible non-protein / small-molecule atoms, bonds, and 3D force arrows.
     for (const d of dots) {
       if (!d) continue;
       prims.push({kind: 'atom', ...d, color: atomColor(d.i), z: d.depth, id: 100000 + d.i});
     }
+    for (const a of forceArrows) prims.push(a);
     const activeBonds = isBackboneDrawn() && elements.length > LARGE_ATOM_LIMIT ? topology : links;
     let bondSeq = 200000;
     for (const [i, j] of activeBonds) {
@@ -2058,6 +2271,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     // 4. Paint opaque surfaces back-to-front (src/cartoon/paint2d.js L510-1554).
     for (const g of prims) {
       if (anim && (animWash <= 0 || g.u > animWash)) continue;
+
+      if (g.kind === 'arrow') {
+        if (!anim) drawForceArrow(pCtx, g, dark);
+        continue;
+      }
 
       if (g.kind === 'atom') {
         const sz = g.r > 12 ? 128 : 64;
@@ -2426,7 +2644,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     if (pCtx !== realCtx && offCv) {
       let minX = w, minY = h, maxX = 0, maxY = 0;
       for (const g of prims) {
-        if (g.kind === 'atom') {
+        if (g.kind === 'arrow') {
+        if (!anim) drawForceArrow(pCtx, g, dark);
+        continue;
+      }
+
+      if (g.kind === 'atom') {
           if (g.x - g.r < minX) minX = g.x - g.r;
           if (g.x + g.r > maxX) maxX = g.x + g.r;
           if (g.y - g.r < minY) minY = g.y - g.r;
@@ -2435,6 +2658,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
           const padB = Math.max(g.width || 0, g.endR || 0);
           const x0 = Math.min(g.endX, g.mx) - padB, x1 = Math.max(g.endX, g.mx) + padB;
           const y0 = Math.min(g.endY, g.my) - padB, y1 = Math.max(g.endY, g.my) + padB;
+          if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1;
+          if (y0 < minY) minY = y0; if (y1 > maxY) maxY = y1;
+        } else if (g.kind === 'arrow') {
+          const x0 = Math.min(g.x0, g.x1) - 14, x1 = Math.max(g.x0, g.x1) + 14;
+          const y0 = Math.min(g.y0, g.y1) - 14, y1 = Math.max(g.y0, g.y1) + 14;
           if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1;
           if (y0 < minY) minY = y0; if (y1 > maxY) maxY = y1;
         } else if (g.kind === 'rib') {
@@ -2618,6 +2846,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     if (cell) origin = lattice(cell).cart([0.5, 0.5, 0.5]);
     topology = cell ? [] : neighbors(elements, coords);
     protein = cell ? null : findBackbone(elements, topology);
+    residueAtomGroups = buildResidueAtomGroups(protein, topology, elements.length);
+    physics = { charges: null, hirshfeld: null, forces: null, scale: null };
     cartoonGuides = protein ? [
       ...protein.chains.flatMap(c => [c.head, ...c.residues.map(r => r.ca), c.tail].filter(i => i != null)),
       ...elements.map((_,i) => i).filter(i => protein.role[i] === 0),
@@ -2663,9 +2893,27 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     draw();
   }
   function setColorMode(next) {
-    if (!['auto','so3lr','pymol','jmol','rainbow','chain','element'].includes(next)) return;
+    if (!['auto','so3lr','pymol','jmol','rainbow','chain','element','charge','hirshfeld','force'].includes(next)) return;
     colorMode = next;
     cartoonCache = null; tubes = null;
+    draw();
+  }
+  function setPhysics(next, redraw = true) {
+    physics = {
+      charges: next?.charges ?? null,
+      hirshfeld: next?.hirshfeld ?? null,
+      forces: next?.forces ?? null,
+      scale: next?.scale ?? null,
+    };
+    if (['charge', 'hirshfeld', 'force'].includes(colorMode)) {
+      cartoonCache = null; tubes = null;
+    }
+    if (redraw) draw();
+  }
+  function setShowForces(next) {
+    const want = Boolean(next);
+    if (showForces === want) return;
+    showForces = want;
     draw();
   }
   function setPaper(nextPaper) {
@@ -2869,5 +3117,5 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     disposed = true; resize.disconnect(); events.abort(); dots = []; offCv = null; grainCv = null;
     occPool.length = 0; occGrid = [];
   }
-  return {load,positions,cover,secondarySeries,style,setColorMode,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
+  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setShowForces,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
 }

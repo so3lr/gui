@@ -1,6 +1,6 @@
 // Horn's quaternion solution to a least-squares rigid fit on the heavy atoms.
 // The renderer centers each frame, so only the proper rotation is needed here.
-export function alignedView(points,reference,elements,vector=null) {
+export function alignedView(points,reference,elements,vector=null,forces=null) {
   const center=[0,0,0], target=[0,0,0];
   let count=0;
   for(let i=0;i<points.length;i++)if(elements[i]!=='H'){
@@ -47,5 +47,5 @@ export function alignedView(points,reference,elements,vector=null) {
     const u=2*(y*c-z*b),v=2*(z*a-x*c),t=2*(x*b-y*a);
     return [a+w*u+y*t-z*v,b+w*v+z*u-x*t,c+w*t+x*v-y*u];
   }
-  return {positions:points.map(rotate),vector:vector && rotate(vector)};
+  return {positions:points.map(rotate),vector:vector && rotate(vector),forces:forces && forces.map(rotate)};
 }

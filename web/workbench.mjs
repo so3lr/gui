@@ -1,4 +1,4 @@
-import {createScene,tint,LARGE_ATOM_LIMIT} from './renderer.mjs';
+import {createScene,tint,neighbors,LARGE_ATOM_LIMIT,CHARGE_STOPS,HIRSHFELD_STOPS,FORCE_STOPS} from './renderer.mjs';
 import {defaultMultiplicity,elementName} from './atomic-data.mjs';
 import {lattice} from './cell.mjs';
 import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,chainColor,smoothSecondary,loadDssp} from './secondary.mjs';
@@ -28,7 +28,7 @@ const sourceFrames = new Map();
 const journal = [];
 let activeJob=null;
 let cancelBrowserRun=null, toggleBrowserPause=null;
-let molecule, engine = false, working = false, shown = null;
+let molecule, engine = false, working = false, shown = null, shownPhysicsScale = null;
 // Browser forces: SO3LR on the GPU through WebGPU where it can run, else the so3lr CPU engine's
 // kernels (browser-force.mjs); ?engine=kernels picks the CPU kernels.
 const browserForces = new URLSearchParams(location.search).get('engine') === 'kernels' ? 'kernels' : 'webgpu';
@@ -201,24 +201,175 @@ function syncBackdrop(){
     span.querySelector('i').style.background=tint(span.dataset.symbol);
   }
 }
+const PHYSICS_COLOR_MODES = new Set(['charge', 'hirshfeld', 'force']);
+const rampCss = stops => `linear-gradient(90deg,${stops.map(([t, hex]) => `${hex} ${(t * 100).toFixed(0)}%`).join(',')})`;
+function frameForces(result, index) {
+  if (!result) return null;
+  if (result.frame_forces?.[index]) return result.frame_forces[index];
+  const last = (result.frames?.length ?? 1) - 1;
+  return index === last && result.forces?.length ? result.forces : null;
+}
+function sliceVisible(arr) {
+  if (!arr) return null;
+  return focusIndices ? focusIndices.map(i => arr[i]) : arr;
+}
+function computePhysicsScale(result) {
+  if (!result) return null;
+  let qMax = 0, a0Min = Infinity, a0Max = -Infinity, fMax = 0;
+  if (result.partial_charges?.length) {
+    for (const frame of result.partial_charges) for (const q of frame) if (Number.isFinite(q)) qMax = Math.max(qMax, Math.abs(q));
+  }
+  if (result.hirshfeld_ratios?.length) {
+    for (const frame of result.hirshfeld_ratios) for (const a of frame) if (Number.isFinite(a)) {
+      if (a < a0Min) a0Min = a;
+      if (a > a0Max) a0Max = a;
+    }
+  }
+  const fFrames = result.frame_forces?.length ? result.frame_forces : (result.forces?.length ? [result.forces] : null);
+  if (fFrames) {
+    for (const frame of fFrames) for (const v of frame) {
+      const m = Math.hypot(v[0], v[1], v[2]);
+      if (Number.isFinite(m) && m > fMax) fMax = m;
+    }
+  }
+  return {
+    qMax: qMax > 0 ? Math.max(0.2, qMax) : 0.5,
+    a0Min: Number.isFinite(a0Min) ? a0Min : 0.4,
+    a0Max: Number.isFinite(a0Max) ? Math.max(a0Min + 0.1, a0Max) : 1.2,
+    fMax: fMax > 0 ? Math.max(0.05, fMax) : 1.0,
+  };
+}
+function hillFormula(elements) {
+  const counts = new Map();
+  for (const el of elements) counts.set(el, (counts.get(el) ?? 0) + 1);
+  const alpha = [...counts.keys()].sort();
+  const order = counts.has('C') ? ['C', ...alpha.filter(x => x === 'H'), ...alpha.filter(x => x !== 'C' && x !== 'H')] : alpha;
+  return order.map(el => el + (counts.get(el) > 1 ? counts.get(el) : '')).join('');
+}
+function detectFragments(structure, coords, totalCharge = 0, partialCharges = null) {
+  if (!structure || structure.cell || structure.parts?.length > 1 || !coords?.length || structure.elements.length < 2) return null;
+  const n = structure.elements.length;
+  const links = neighbors(structure.elements, coords);
+  const adj = Array.from({ length: n }, () => []);
+  for (const [a, b] of links) { adj[a].push(b); adj[b].push(a); }
+  const seen = new Uint8Array(n);
+  const components = [];
+  for (let i = 0; i < n; i++) {
+    if (seen[i]) continue;
+    const q = [i]; seen[i] = 1;
+    for (let k = 0; k < q.length; k++) for (const nb of adj[q[k]]) if (!seen[nb]) { seen[nb] = 1; q.push(nb); }
+    q.sort((a, b) => a - b);
+    const formula = hillFormula(q.map(idx => structure.elements[idx]));
+    components.push({ indices: q, formula, prettyFormula: prettyFormula(formula), count: q.length });
+  }
+  if (components.length < 2) return null;
+  let defaultGroupA = [0];
+  if (components.length >= 3) {
+    const freq = new Map();
+    for (const c of components) freq.set(c.formula, (freq.get(c.formula) ?? 0) + 1);
+    const unique = components.map((c, i) => (freq.get(c.formula) === 1 ? i : -1)).filter(i => i >= 0);
+    const repeated = [...freq.values()].some(v => v >= 2);
+    if (repeated && unique.length > 0 && unique.length < components.length) defaultGroupA = unique;
+  }
+  const idxA = defaultGroupA.flatMap(ci => components[ci].indices);
+  let defaultChargeA = 0;
+  if (partialCharges?.length === n) {
+    let sumA = 0;
+    for (const i of idxA) sumA += partialCharges[i];
+    defaultChargeA = Math.max(-10, Math.min(10, Math.round(sumA)));
+    if (Math.abs(totalCharge - defaultChargeA) > 10) defaultChargeA = 0;
+  } else if (totalCharge !== 0 && idxA.length === 1) {
+    defaultChargeA = totalCharge;
+  }
+  return { components, defaultGroupA, defaultChargeA, totalCharge };
+}
+function renderColorLegend() {
+  const legend = byId('color-legend');
+  const color = byId('color-mode').value;
+  if (!PHYSICS_COLOR_MODES.has(color) || !shownPhysicsScale) {
+    legend.hidden = true;
+    legend.replaceChildren();
+    return;
+  }
+  legend.hidden = false;
+  const bar = node('i', undefined, 'color-legend-bar' + (color === 'charge' ? ' diverging' : ''));
+  if (color === 'charge') {
+    const qm = shownPhysicsScale.qMax;
+    bar.style.background = rampCss(CHARGE_STOPS);
+    legend.replaceChildren(
+      node('span', 'q', 'color-legend-title'),
+      node('span', '−' + qm.toFixed(2)),
+      bar,
+      node('span', '+' + qm.toFixed(2) + ' e'),
+    );
+  } else if (color === 'hirshfeld') {
+    const { a0Min, a0Max } = shownPhysicsScale;
+    bar.style.background = rampCss(HIRSHFELD_STOPS);
+    legend.replaceChildren(
+      node('span', 'α/α⁰', 'color-legend-title'),
+      node('span', a0Min.toFixed(2)),
+      bar,
+      node('span', a0Max.toFixed(2)),
+    );
+  } else {
+    const fm = shownPhysicsScale.fMax;
+    bar.style.background = rampCss(FORCE_STOPS);
+    legend.replaceChildren(
+      node('span', '|F|', 'color-legend-title'),
+      node('span', '0'),
+      bar,
+      node('span', fm.toFixed(2) + ' eV/Å'),
+    );
+  }
+}
+function syncPhysicsControls(frameIdx = 0) {
+  const r = shown?.result;
+  const hasCharge = Boolean(r?.partial_charges?.[frameIdx]?.length);
+  const hasHirshfeld = Boolean(r?.hirshfeld_ratios?.[frameIdx]?.length);
+  const hasForces = Boolean(frameForces(r, frameIdx)?.length);
+  const picker = byId('color-mode');
+  for (const opt of picker.options) {
+    if (opt.value === 'charge') opt.disabled = !hasCharge;
+    else if (opt.value === 'hirshfeld') opt.disabled = !hasHirshfeld;
+    else if (opt.value === 'force') opt.disabled = !hasForces;
+  }
+  if (picker.selectedOptions[0]?.disabled) {
+    picker.value = 'auto';
+    scene.setColorMode('auto');
+  }
+  const fCtrl = byId('forces-control');
+  fCtrl.hidden = !hasForces;
+  if (!hasForces && byId('forces-toggle').checked) {
+    byId('forces-toggle').checked = false;
+    scene.setShowForces(false);
+  }
+  renderColorLegend();
+  const isPhysics = PHYSICS_COLOR_MODES.has(picker.value);
+  const key = [...byId('elements').children];
+  if (isPhysics) byId('elements').hidden = true;
+  else byId('elements').hidden = key.every(span => span.style.display === 'none');
+}
 function showStyle(){
   const style=byId('mode').value, color=byId('color-mode').value;
   syncBackdrop();
   scene.setColorMode(color);
   scene.style(style);
   const isBackbone=backboneModes.has(style) && currentResidues>=MIN_CARTOON_RESIDUES;
+  const isPhysics=PHYSICS_COLOR_MODES.has(color);
   byId('secondary').hidden=!isBackbone;
   if(lastSecondaryCodes)showSecondary(lastSecondaryCodes);
   // Backbone styles draw no protein atoms: their element key lists only the other atoms' elements.
   const key=[...byId('elements').children];
   for(const span of key)span.style.display=isBackbone&&!otherElements?.has(span.dataset.symbol)?'none':'';
-  byId('elements').hidden=key.every(span=>span.style.display==='none');
+  byId('elements').hidden=isPhysics || key.every(span=>span.style.display==='none');
   const hasVisibleH = key.some(span => span.dataset.symbol === 'H' && span.style.display !== 'none');
   byId('h-toggle-control').hidden = !hasVisibleH;
+  renderColorLegend();
 }
 
 const analysis=createAnalysis(byId('trajectory-analysis'),{
   onFrame(index){if(shown){haltPlayback();changeFrame(index);}},
+  onFragmentInteraction(opts){return runFragmentInteraction(opts);},
 });
 
 function settings() {
@@ -261,12 +412,15 @@ function withinLimits(structure) {
 }
 // One persistent worker serves WebGPU probing, off-thread analysis, and browser runs, so the GPUDevice,
 // compiled pipelines, and model tables stay warm across runs, pauses, and cooperative cancels.
-let browserWorker=null, browserRunId=0, analyzeReqId=0, activeRunHandler=null, warmed=null;   // warmed: warmUp's, of this worker
+let browserWorker=null, browserRunId=0, analyzeReqId=0, fragmentReqId=0, activeRunHandler=null, warmed=null;   // warmed: warmUp's, of this worker
 const probeListeners=new Set();
 const analyzeWaiters=new Map();
+const fragmentWaiters=new Map();
 function failAnalyzeWaiters(reason) {
   for (const { reject } of analyzeWaiters.values()) reject(Error(reason));
   analyzeWaiters.clear();
+  for (const { reject } of fragmentWaiters.values()) reject(Error(reason));
+  fragmentWaiters.clear();
 }
 function getBrowserWorker() {
   if(browserWorker)return browserWorker;
@@ -285,6 +439,15 @@ function getBrowserWorker() {
       }
       return;
     }
+    if(data?.fragmentResult){
+      const waiter=fragmentWaiters.get(data.reqId);
+      if(waiter){
+        fragmentWaiters.delete(data.reqId);
+        if(data.error)waiter.reject(Error(data.error));
+        else waiter.resolve(data.interaction);
+      }
+      return;
+    }
     activeRunHandler?.onMessage(data);
   };
   w.onerror=event=>{
@@ -298,6 +461,37 @@ function getBrowserWorker() {
   };
   browserWorker=w;warmed=null;
   return w;
+}
+async function runFragmentInteraction({ frameIdx, idxA, idxB, chargeA, chargeB }) {
+  if (!shown?.structure || !shown?.result) throw Error('Run a calculation first.');
+  const { structure, result, config } = shown;
+  const coords = result.frames?.[frameIdx] ?? structure.coordinates;
+  const model = config?.model || document.querySelector('input[name=potential]:checked')?.value || 'so3lr-tauri-m';
+  const totalCharge = config?.charge ?? structure.charge ?? 0;
+  const multiplicity = config?.multiplicity ?? structure.multiplicity ?? defaultMultiplicity(structure.elements, totalCharge);
+  const ec = result.energy_components;
+  const abResult = (Number.isFinite(result.energies?.[frameIdx]) && ec?.short?.[frameIdx] !== undefined && result.partial_charges?.[frameIdx])
+    ? {
+        energy: result.energies[frameIdx],
+        energy_components: {
+          short: ec.short[frameIdx], zbl: ec.zbl[frameIdx], elec: ec.elec[frameIdx], disp: ec.disp[frameIdx],
+        },
+        partial_charges: result.partial_charges[frameIdx],
+      }
+    : null;
+  const worker = getBrowserWorker();
+  const reqId = ++fragmentReqId;
+  return new Promise((resolve, reject) => {
+    fragmentWaiters.set(reqId, { resolve, reject });
+    worker.postMessage({
+      fragmentInteraction: {
+        reqId, model, engine: browserForces,
+        elements: structure.elements, coordinates: coords,
+        charge: totalCharge, multiplicity,
+        idxA, idxB, chargeA, chargeB, abResult,
+      },
+    });
+  });
 }
 async function analyzeOffThread(structure, frames, options = {}, signal = null) {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -487,13 +681,24 @@ async function joinRuns(a,b,structure) {
   else delete b.cells;
   if(a.pressures_bar?.length===a.frames.length && b.pressures_bar?.length===b.frames.length)series.push('pressures_bar');
   else delete b.pressures_bar;
+  for(const extra of ['partial_charges','hirshfeld_ratios','dipoles_debye','frame_forces']){
+    if(a[extra]?.length===a.frames.length && b[extra]?.length===b.frames.length)series.push(extra);
+    else delete b[extra];
+  }
+  const hasEc = a.energy_components?.short?.length===a.frames.length && b.energy_components?.short?.length===b.frames.length;
   const shift={frame_steps:s=>s+step0,times_fs:t=>t+t0};
   const r={...b,md:{...b.md}};
   for(const key of series)r[key]=[...a[key].filter((_,i)=>keep[i]),...b[key].slice(1).map(shift[key]??(v=>v))];
+  if(hasEc){
+    r.energy_components={};
+    for(const ck of ['short','zbl','elec','disp'])
+      r.energy_components[ck]=[...a.energy_components[ck].filter((_,i)=>keep[i]),...b.energy_components[ck].slice(1)];
+  }else delete r.energy_components;
   const total=r.frame_steps.at(-1), cap=Math.min(total>2000?1000:100,Math.max(100,Math.floor(1e6/structure.elements.length)));
   while(r.frames.length-1>cap){
     const end=r.frames.length-1;
     for(const key of series)r[key]=r[key].filter((_,i)=>i%2===0||i===end);
+    if(r.energy_components)for(const ck of ['short','zbl','elec','disp'])r.energy_components[ck]=r.energy_components[ck].filter((_,i)=>i%2===0||i===end);
     grid*=2;
   }
   if(r.cells?.length)r.cell=r.cells.at(-1);
@@ -532,7 +737,15 @@ function describeAtom() {
     text=label+' · '+currentMeasure.text;
   }else{
     const sym=molecule.elements[selectedAtom];
-    text=elementName(sym)+' '+(selectedAtom+1);
+    const idx=shown?Math.max(0,Math.min((shown.result.frames?.length??1)-1,+byId('scrub').value||0)):0;
+    const q=shown?.result?.partial_charges?.[idx]?.[selectedAtom];
+    const a0=shown?.result?.hirshfeld_ratios?.[idx]?.[selectedAtom];
+    const f=frameForces(shown?.result,idx)?.[selectedAtom];
+    const bits=[];
+    if(Number.isFinite(q))bits.push('q = '+(q<0?'−':q>0?'+':'')+Math.abs(q).toFixed(3)+' e');
+    if(Number.isFinite(a0))bits.push('α/α⁰ = '+a0.toFixed(2));
+    if(f)bits.push('|F| = '+Math.hypot(f[0],f[1],f[2]).toFixed(3)+' eV/Å');
+    text=bits.length?(sym+' '+(selectedAtom+1)+' · '+bits.join(' · ')):(elementName(sym)+' '+(selectedAtom+1));
   }
   if(text!==lastAtomPickText){popup.textContent=text;lastAtomPickText=text;}
 }
@@ -549,11 +762,14 @@ function playButton(action) {
 }
 function clearOutput() {
   haltPlayback();
-  shown=null; selectedAtom=null; currentMeasure=null; lastAtomPickText=''; analysis.clear();updateContinue();
+  shown=null; shownPhysicsScale=null; selectedAtom=null; currentMeasure=null; lastAtomPickText=''; analysis.clear();updateContinue();
+  scene.setPhysics(null, false);
   byId('view-status').hidden=true;
   byId('run-input-note').hidden=true;
   byId('replay-peptide').textContent='Open 500 ps recording';
   byId('dipole-control').hidden=true;byId('dipole-toggle').checked=false;
+  byId('forces-control').hidden=true;byId('forces-toggle').checked=false;scene.setShowForces(false);
+  syncPhysicsControls();
   byId('atom-pick').hidden=true; byId('result').hidden=true; byId('viewport-player').hidden=true; byId('job-error').hidden=true;
 }
 function configureMethod() {
@@ -584,8 +800,8 @@ function visiblePositions(entry,coords,cell) {
   });
 }
 // A frame as drawn: the atoms in view, or a folded Ala15 turned onto `reference`.
-function drawn(structure,coords,cell,reference=structure.coordinates,vector=null,align=structure.id==='ala15_folded') {
-  return align?alignedView(coords,reference,structure.elements,vector):{positions:visiblePositions(structure,coords,cell),vector};
+function drawn(structure,coords,cell,reference=structure.coordinates,vector=null,align=structure.id==='ala15_folded',forces=null) {
+  return align?alignedView(coords,reference,structure.elements,vector,forces):{positions:visiblePositions(structure,coords,cell),vector,forces:sliceVisible(forces)};
 }
 // The cartoon is offered, and a new structure opens in it, only for a chain of ten residues or
 // more; `fresh` is false when the same structure is shown again (another scope, after a run).
@@ -830,7 +1046,7 @@ function liveTimingText(elapsedS,stepsDone,atoms) {
 function frameView(data,index) {
   const cell=data.cells?.[index]??molecule.cell;
   const align=molecule.id==='ala15_folded'||data.analysis?.peptide?.residue_count===15;
-  return {...drawn(molecule,data.frames[index],cell,data.frames[0],data.dipoles_debye?.[index],align),cell};
+  return {...drawn(molecule,data.frames[index],cell,data.frames[0],data.dipoles_debye?.[index],align,frameForces(data,index)),cell};
 }
 function changeFrame(index, drawScene = true) {
   const data=shown.result;
@@ -839,8 +1055,15 @@ function changeFrame(index, drawScene = true) {
   byId('dipole-control').hidden=!vector;
   byId('dipole-label').textContent=vector?'Dipole · '+Math.hypot(...vector).toFixed(2)+' D':'Dipole';
   const classes=calm?.entry===shown?calm.codes[index]:null;
+  const view=frameView(data,index);
+  scene.setPhysics({
+    charges: sliceVisible(data.partial_charges?.[index]),
+    hirshfeld: sliceVisible(data.hirshfeld_ratios?.[index]),
+    forces: view.forces,
+    scale: shownPhysicsScale,
+  }, false);
+  syncPhysicsControls(index);
   if(drawScene){
-    const view=frameView(data,index);
     scene.positions(view.positions,byId('dipole-toggle').checked?view.vector:null,focusIndices?null:view.cell,classes);
   }
   byId('secondary').title=classes?'Secondary structure (DSSP), smoothed over neighbouring frames for playback':'Secondary structure of this frame (DSSP)';
@@ -922,6 +1145,9 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
     :entry.provenance==='Imported coordinates'?'Imported trajectory':c.task==='md'?'Dynamics trajectory':'Optimization trajectory';
   byId('scrub').max=r.frames.length-1;
   byId('animate').disabled=!multi;
+  shownPhysicsScale=computePhysicsScale(r);
+  const fragCoords=r.frames?.[initialFrame]??entry.structure.coordinates;
+  r.fragments=detectFragments(entry.structure,fragCoords,c.charge??entry.structure.charge??0,r.partial_charges?.[initialFrame]);
   analysis.load(r);
   // one zoom for the whole trajectory: the view fits every frame as it will be drawn
   if(multi)scene.cover(r.frames.map((_,i)=>frameView(r,i).positions));
@@ -1244,6 +1470,7 @@ byId('setup').oninput=event=>{
 };
 byId('python').onclick=saveScript;
 byId('dipole-toggle').onchange=()=>{if(shown)changeFrame(+byId('scrub').value);};
+byId('forces-toggle').onchange=()=>{scene.setShowForces(byId('forces-toggle').checked);};
 byId('h-toggle').onchange=()=>{scene.setShowHydrogens(byId('h-toggle').checked);};
 byId('snapshot-png').onclick=async()=>{
   if(!molecule)return;
@@ -1676,6 +1903,10 @@ async function restoreSharedDoc(doc) {
       ? Math.max(0, Math.min(entry.result.frames.length - 1, v.frame))
       : entry.result.frames.length - 1;
     addResult(entry, initialFrame);
+    if (PHYSICS_COLOR_MODES.has(vColor) && [...colorPicker.options].some(o => o.value === vColor && !o.disabled)) {
+      colorPicker.value = vColor;
+      showStyle();
+    }
     if (v.dipole && byId('dipole-control') && !byId('dipole-control').hidden) {
       byId('dipole-toggle').checked = true;
       changeFrame(initialFrame);
