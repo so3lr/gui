@@ -120,5 +120,11 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-bond-badge.formed{background:#dff5ea;color:#186a44}
 .pa-bond-dist{margin-left:auto;color:#626b7a}
 
+/* 1D Potential Energy Surface */
+.pa-pes{background:linear-gradient(180deg,#fffdfb 0%,#ffffff 100%);border-color:#e5d2c4}
+.pa-barrier-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:#fff1e6;border:1px solid #e7b999;color:#9a4312;font:650 .74rem var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+.pa-pes-chart{touch-action:none}
+.pa-chart .pa-pes-ts-label{fill:#a84914;font:600 10.5px var(--mono)}
+
 @media(max-width:780px){.pa-plots{grid-template-columns:1fr}.pa-cv-body{grid-template-columns:1fr}.pa-cv-hist{max-height:110px}}
 @media(max-width:650px){.pa-group{padding:12px 10px}.pa-heading h3{font-size:.93rem}.pa-legend-item{font-size:.77rem}.pa-sub{font-size:.77rem}}

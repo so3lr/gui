@@ -233,6 +233,24 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
     }
     sub.energy_components = ec;
   }
+  if (sub.scan?.values?.length === F) {
+    const vals = pick(sub.scan.values);
+    const eEv = pick(sub.scan.energies_eV);
+    let minIdx = 0, maxIdx = 0;
+    for (let m = 1; m < eEv.length; m++) {
+      if (eEv[m] < eEv[minIdx]) minIdx = m;
+      if (eEv[m] > eEv[maxIdx]) maxIdx = m;
+    }
+    sub.scan = {
+      ...sub.scan,
+      values: vals,
+      actual_values: pick(sub.scan.actual_values),
+      energies_eV: eEv,
+      rel_kcal_mol: pick(sub.scan.rel_kcal_mol),
+      min_index: minIdx,
+      max_index: maxIdx,
+    };
+  }
   if (sub.analysis) {
     const a = { ...sub.analysis };
     if (a.rmsd) a.rmsd = pick(a.rmsd);
@@ -505,6 +523,7 @@ export async function buildInteractiveReportHtml({
     md: 'Molecular dynamics',
     relax: 'Geometry optimization',
     energy: 'Single-point energy',
+    scan: '1D PES scan',
     trajectory: 'Trajectory analysis',
     structure: 'Molecular structure',
   };
@@ -829,6 +848,7 @@ analysis.load(r);
 if (frames.length > 1) {
   byId('player').hidden = false;
   byId('scrub').max = frames.length - 1;
+  if (r.scan) byId('trajectory-name').textContent = (r.scan.relaxed ? 'Relaxed ' : 'Rigid ') + r.scan.label + ' scan';
   byId('frame-count').textContent = frames.length + ' frames';
   if (!s.cell) scene.cover(frames.map((_, i) => frameCoords(i)));
 }
@@ -842,9 +862,12 @@ function showFrame(i, drawScene = true) {
   renderSecondaryLegend(codes);
   analysis.frame(idx);
   const t = r.times_fs?.[idx];
-  byId('frame-index').textContent = Number.isFinite(t)
-    ? formatTime(t) + ' / ' + formatTime(r.times_fs.at(-1))
-    : 'Frame ' + (idx + 1) + ' / ' + frames.length;
+  const scanVal = r.scan?.values?.[idx];
+  byId('frame-index').textContent = Number.isFinite(scanVal)
+    ? scanVal.toFixed(r.scan.unit === 'Å' ? 2 : 1) + r.scan.unit + ' · ' + (idx + 1) + ' / ' + frames.length
+    : Number.isFinite(t)
+      ? formatTime(t) + ' / ' + formatTime(r.times_fs.at(-1))
+      : 'Frame ' + (idx + 1) + ' / ' + frames.length;
 }
 function stopPlay() {
   cancelAnimationFrame(playback); playback = 0;
@@ -901,7 +924,8 @@ byId('animate').onclick = () => {
 };
 
 applyStyle();
-showFrame(Number.isInteger(view.frame) ? view.frame : frames.length - 1);
+showFrame(Number.isInteger(view.frame) ? view.frame : (r.scan?.min_index ?? frames.length - 1));
+if (r.scan?.atoms?.length >= 2) scene.setMeasuredAtoms(r.scan.atoms);
 <\/script>
 </body>
 </html>`;

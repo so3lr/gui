@@ -887,6 +887,184 @@ function marginalHistogram(host, { values, yRange, color, height = 154, top = 12
   return { move, render, svg, dispose };
 }
 
+// Monotone cubic Hermite spline SVG path (Fritsch-Carlson) so 1D PES curves are smooth without
+// spurious overshoot below 0 kcal/mol or past transition-state peaks.
+function monotonePath(pts) {
+  const n = pts.length;
+  if (!n) return '';
+  if (n === 1) return `M${numeric(pts[0][0], 2)},${numeric(pts[0][1], 2)}`;
+  const dx = new Float64Array(n - 1), dy = new Float64Array(n - 1), slope = new Float64Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = pts[i + 1][0] - pts[i][0];
+    dy[i] = pts[i + 1][1] - pts[i][1];
+    slope[i] = Math.abs(dx[i]) > 1e-9 ? dy[i] / dx[i] : 0;
+  }
+  const m = new Float64Array(n);
+  m[0] = slope[0];
+  m[n - 1] = slope[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (slope[i - 1] * slope[i] <= 0) m[i] = 0;
+    else {
+      const w1 = 2 * dx[i] + dx[i - 1], w2 = dx[i] + 2 * dx[i - 1];
+      m[i] = (w1 + w2) / (w1 / slope[i - 1] + w2 / slope[i]);
+    }
+  }
+  let d = `M${numeric(pts[0][0], 2)},${numeric(pts[0][1], 2)}`;
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    const c1x = pts[i][0] + h, c1y = pts[i][1] + m[i] * h;
+    const c2x = pts[i + 1][0] - h, c2y = pts[i + 1][1] - m[i + 1] * h;
+    d += `C${numeric(c1x, 2)},${numeric(c1y, 2)} ${numeric(c2x, 2)},${numeric(c2y, 2)} ${numeric(pts[i + 1][0], 2)},${numeric(pts[i + 1][1], 2)}`;
+  }
+  return d;
+}
+
+// Interactive 1D Potential Energy Surface chart synced bidirectionally with the 3D frame scrubber.
+function pesChart(host, { scan, onFrame }) {
+  const xs = scan.values, ys = scan.rel_kcal_mol, count = xs.length;
+  const lo = xs[0], hi = xs.at(-1);
+  const topY = Math.max(0.4, ...ys) * 1.14;
+  const { range: yRange, ticks: yTicks } = niceScale(0, topY, { zero: true, divs: 4, minSpan: 0.2 });
+  const svg = vector('svg', {
+    class: 'pa-chart pa-pes-chart',
+    role: 'slider',
+    tabindex: 0,
+    'aria-label': `1D Potential Energy Surface (${scan.label}) · drag or use arrow keys to inspect conformers`,
+    'aria-valuemin': 1,
+    'aria-valuemax': count,
+    'aria-keyshortcuts': 'ArrowLeft ArrowRight Home End',
+  });
+  host.append(svg);
+
+  let width = 0, index = scan.min_index ?? 0, marker = null, activeDot = null, start = 44, end = 0, drag = null;
+  const height = 222, top = 16, bottom = height - 40;
+  const fmtY = (t) => Number(t.toPrecision(5)).toString();
+  start = Math.max(38, Math.max(...yTicks.map((t) => fmtY(t).length)) * 7.3 + 12);
+  const px = (v) => start + ((v - lo) / (hi - lo || 1)) * (end - start);
+  const py = (v) => bottom - ((v - yRange[0]) / (yRange[1] - yRange[0] || 1)) * (bottom - top);
+  const coordDigits = scan.unit === 'Å' ? 2 : 1;
+
+  function move(i) {
+    index = Math.max(0, Math.min(count - 1, i));
+    if (!marker || !activeDot) return;
+    const x = px(xs[index]), y = py(ys[index]);
+    marker.setAttribute('x1', x);
+    marker.setAttribute('x2', x);
+    activeDot.setAttribute('cx', x);
+    activeDot.setAttribute('cy', y);
+    svg.setAttribute('aria-valuenow', index + 1);
+    svg.setAttribute('aria-valuetext', `${xs[index].toFixed(coordDigits)}${scan.unit}, ΔE ${ys[index].toFixed(2)} kcal/mol`);
+  }
+
+  function render() {
+    width = Math.max(180, Math.floor(host.clientWidth));
+    end = width - 16;
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.replaceChildren();
+
+    for (const tick of yTicks) {
+      const y = py(tick);
+      svg.append(
+        vector('line', { x1: start, y1: y, x2: end, y2: y, class: 'pa-grid' }),
+        vector('text', { x: start - 7, y: y + 4, 'text-anchor': 'end' }, fmtY(tick)),
+      );
+    }
+
+    let xTicks;
+    if (scan.kind === 'dihedral' && Math.abs(lo) < 1e-6 && Math.abs(hi - 360) < 1e-6) {
+      xTicks = width < 420 ? [0, 90, 180, 270, 360] : [0, 45, 90, 135, 180, 225, 270, 315, 360];
+    } else {
+      const divs = width < 360 ? 3 : 5;
+      const nice = niceScale(lo, hi, { divs, minSpan: 1e-3 }).ticks.filter((v) => v >= lo - 1e-6 && v <= hi + 1e-6);
+      xTicks = nice.length >= 2 ? nice : [lo, (lo + hi) * 0.5, hi];
+    }
+    for (const v of xTicks) {
+      const pos = px(v);
+      const align = Math.abs(pos - start) < 4 ? 'start' : Math.abs(pos - end) < 4 ? 'end' : 'middle';
+      svg.append(vector('text', { x: pos, y: bottom + 18, 'text-anchor': align },
+        scan.unit === '°' ? `${numeric(v, 1)}°` : numeric(v, 2)));
+    }
+    svg.append(vector('text', {
+      x: (start + end) / 2, y: height - 3, 'text-anchor': 'middle', class: 'pa-axis-title',
+    }, `${scan.axis_label || scan.label} (${scan.unit}) · ΔE (kcal/mol)`));
+
+    const pts = xs.map((xv, idx) => [px(xv), py(ys[idx])]);
+    const curveD = monotonePath(pts);
+    const areaD = `${curveD}L${numeric(pts.at(-1)[0], 2)},${numeric(bottom, 2)}L${numeric(pts[0][0], 2)},${numeric(bottom, 2)}Z`;
+    svg.append(
+      vector('path', { d: areaD, fill: '#ae4e18', 'fill-opacity': '0.10', stroke: 'none' }),
+      vector('path', {
+        d: curveD,
+        stroke: '#ae4e18',
+        fill: 'none',
+        'stroke-width': 2.3,
+        'stroke-linejoin': 'round',
+        'stroke-linecap': 'round',
+        'vector-effect': 'non-scaling-stroke',
+      }),
+    );
+
+    // Subtle TS peak highlight & label
+    const maxI = scan.max_index;
+    if (Number.isInteger(maxI) && maxI >= 0 && maxI < count && ys[maxI] > 0.05) {
+      const tx = pts[maxI][0], ty = pts[maxI][1];
+      svg.append(
+        vector('line', {
+          x1: tx, y1: ty, x2: tx, y2: bottom,
+          stroke: '#c95715', 'stroke-width': 1, 'stroke-dasharray': '2.5 3', opacity: '0.55',
+        }),
+        vector('circle', { cx: tx, cy: ty, r: 5.5, fill: 'none', stroke: '#c95715', 'stroke-width': 1.4, opacity: '0.85' }),
+      );
+      const labelAnchor = tx > end - 58 ? 'end' : tx < start + 58 ? 'start' : 'middle';
+      const lx = labelAnchor === 'end' ? tx - 7 : labelAnchor === 'start' ? tx + 7 : tx;
+      svg.append(vector('text', {
+        x: lx, y: Math.max(top + 8, ty - 9), 'text-anchor': labelAnchor, class: 'pa-pes-ts-label',
+      }, `ΔE‡ ${ys[maxI].toFixed(1)}`));
+    }
+
+    // Data points
+    for (let i = 0; i < count; i++) {
+      const isMin = i === scan.min_index;
+      svg.append(vector('circle', {
+        cx: numeric(pts[i][0], 2),
+        cy: numeric(pts[i][1], 2),
+        r: isMin ? 3.8 : 2.9,
+        fill: isMin ? '#2e8b67' : '#ffffff',
+        stroke: isMin ? '#ffffff' : '#ae4e18',
+        'stroke-width': isMin ? 1.5 : 1.6,
+      }));
+    }
+
+    marker = vector('line', { y1: top, y2: bottom, class: 'pa-marker' });
+    activeDot = vector('circle', { r: 5.2, fill: '#ae4e18', stroke: '#ffffff', 'stroke-width': 2, class: 'pa-marker' });
+    svg.append(marker, activeDot);
+    move(index);
+  }
+
+  function seek(event) {
+    const bounds = svg.getBoundingClientRect();
+    const x = ((event.clientX - bounds.left) / (bounds.width || 1)) * width;
+    const target = lo + Math.max(0, Math.min(1, (x - start) / (end - start || 1))) * (hi - lo);
+    onFrame(closest(xs, target));
+  }
+  svg.onpointerdown = (e) => { if (e.button !== 0) return; drag = e.pointerId; try { svg.setPointerCapture(e.pointerId); } catch {} seek(e); };
+  svg.onpointermove = (e) => { if (e.pointerId === drag) seek(e); };
+  svg.onpointercancel = svg.onlostpointercapture = svg.onpointerup = () => { drag = null; };
+  svg.onkeydown = (e) => {
+    let next;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = Math.max(0, index - 1);
+    else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = Math.min(count - 1, index + 1);
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = count - 1;
+    else return;
+    e.preventDefault();
+    onFrame(next);
+  };
+  const dispose = observeWidth(host, render);
+  render();
+  return { move, render, svg, dispose };
+}
+
 export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMode, onHighlightHBond, onSelectPair } = {}) {
   host.hidden = true;
   let graphs = [], data, peptides = [], axis, n, activeIndex = 0;
@@ -913,14 +1091,60 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
   function frame(i) {
     if (!data || !Number.isInteger(i) || i < 0 || i >= n) return;
     activeIndex = i;
-    for (const { output, values, unit, digits } of readouts) {
-      output.textContent = numeric(values[i], digits) + (unit ? ' ' + unit : '');
+    for (const item of readouts) {
+      if (item.format) item.output.textContent = item.format(i);
+      else item.output.textContent = numeric(item.values[i], item.digits) + (item.unit ? ' ' + item.unit : '');
     }
     for (const fn of frameCallbacks) fn(i);
     for (const graph of graphs) graph.move(i);
     for (const { row, frame: evFrame } of bondEventRows) {
       row.classList.toggle('is-active', evFrame === i);
     }
+  }
+
+  function pesAnalysis(scan) {
+    const section = element('section', 'pa-group pa-pes');
+    const head = element('div', 'pa-heading');
+    const headRight = element('div', 'pa-head-right');
+    const badge = element('span', 'pa-barrier-badge', `ΔE‡ = ${scan.barrier_kcal_mol.toFixed(2)} kcal/mol`);
+    badge.title = 'Rotational / conformational barrier height (max ΔE − min ΔE)';
+    const coordDigits = scan.unit === 'Å' ? 2 : 1;
+    const output = element('output', 'pa-current');
+    readouts.push({
+      output,
+      format: (idx) => `${scan.values[idx].toFixed(coordDigits)}${scan.unit} · ΔE = +${scan.rel_kcal_mol[idx].toFixed(2)} kcal/mol`,
+    });
+    let g = null;
+    headRight.append(
+      badge,
+      output,
+      exportButtons('pes-' + slugify(scan.label), () => {
+        const hdr = `coordinate_${scan.unit === 'Å' ? 'A' : 'deg'},actual_${scan.kind}_${scan.unit === 'Å' ? 'A' : 'deg'},energy_eV,delta_E_kcal_mol`;
+        return [
+          hdr,
+          ...scan.values.map((v, i) => `${v},${scan.actual_values?.[i] ?? v},${scan.energies_eV[i]},${scan.rel_kcal_mol[i]}`),
+        ].join('\n') + '\n';
+      }, () => g?.svg),
+    );
+    head.append(element('h3', '', `1D Potential Energy Surface · ${scan.label}`), headRight);
+    const minCoord = scan.values[scan.min_index ?? 0];
+    const maxCoord = scan.values[scan.max_index ?? 0];
+    const modeDesc = scan.relaxed
+      ? `Relaxed scan (constrained L-BFGS, ${scan.unique_points ?? scan.values.length} points)`
+      : `Rigid scan (${scan.unique_points ?? scan.values.length} points)`;
+    section.append(
+      head,
+      element(
+        'p',
+        'pa-sub',
+        `${modeDesc} · Min at ${minCoord.toFixed(coordDigits)}${scan.unit} · Peak ΔE‡ at ${maxCoord.toFixed(coordDigits)}${scan.unit} (+${scan.barrier_kcal_mol.toFixed(2)} kcal/mol) · click or drag curve to drive 3D geometry`,
+      ),
+    );
+    const surface = element('div', 'pa-surface pa-scalar');
+    section.append(surface);
+    host.append(section);
+    g = pesChart(surface, { scan, onFrame: go });
+    graphs.push(g);
   }
 
   function populations(result, peptide) {
@@ -2330,6 +2554,19 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     n = result?.frames?.length || 0;
     if (!n) { data = null; return; }
     activeHBondKey = savedHBond;
+
+    const scan = result?.scan;
+    if (scan?.values?.length === n && scan?.rel_kcal_mol?.length === n) {
+      axis = { x: scan.values, label: scan.axis_label || scan.label, unit: scan.unit, scale: 1 };
+      host.hidden = false;
+      pesAnalysis(scan);
+      if (savedCvs.length) {
+        trackedCvs = savedCvs.filter((c) => c.values?.length === n);
+        for (const cv of trackedCvs) mountCvCard(cv);
+      }
+      frame(savedIdx != null ? Math.min(savedIdx, n - 1) : (scan.min_index ?? 0));
+      return;
+    }
 
     const candidate = data.peptide;
     const fits = (p) => Object.keys(classes).every((code) => p?.fractions?.[code]?.length === n);
