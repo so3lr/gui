@@ -2170,9 +2170,10 @@ function displayStructure(entry,fresh=false){
   selectedAtom=null;currentMeasure=null;describeAtom();
 }
 byId('structure-scope').onchange=()=>{displayStructure(molecule);if(shown)changeFrame(+byId('scrub').value,true,'immediate');else{applyResolvedPhysics({redraw:true});scheduleSnapshotProbe({immediate:true});}};
-function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner=false,preserveWorkflow=false}={}) {
+function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner=false,preserveWorkflow=false,keepOmnibox=false}={}) {
   resetSculptState({ notifyWorker: true });
   clearCustomLens();
+  if(!keepOmnibox){const oi=byId('omnibox-input'); if(oi && document.activeElement!==oi) oi.value='';}
   if(!keepDesignBanner && !entry?.biomol){
     activeDesignAudit=null;
     const b=byId('design-banner'); if(b)b.hidden=true;
@@ -4876,7 +4877,7 @@ async function runOmniboxSearch(rawQuery) {
           if (ok) return;
         }
       }
-      loadMolecule(res.structure);
+      loadMolecule(res.structure, undefined, { keepOmnibox: true });
       flash(res.structure.warning
         ? `${res.structure.name} (${res.structure.elements.length} atoms) · ${res.structure.warning}`
         : `Loaded ${res.structure.name} (${res.structure.elements.length} atoms).`);

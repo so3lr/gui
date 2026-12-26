@@ -13,7 +13,7 @@
 .sketch-mini-btn{padding:4px 9px;border:1px solid #cfd5df;border-radius:5px;background:#fff;color:#2c3340;font:560 .74rem var(--type);line-height:1.25;white-space:nowrap}
 .sketch-mini-btn:hover:enabled{background:#f2f5f9;border-color:#9ea7b4}
 .sketch-mini-btn[aria-pressed="true"]{border-color:#c66a2b;background:#fff3e8;color:#9a4312}
-.sketch-canvas-host{flex:1 1 285px;min-height:260px;position:relative;background:#fff;border-bottom:1px solid #e6e9ef;overflow:hidden}
+.sketch-canvas-host{flex:1 1 360px;min-height:360px;position:relative;background:#fff;border-bottom:1px solid #e6e9ef;overflow:hidden}
 .sketch-foot{padding:8px 11px;display:grid;gap:7px;background:#fafbfc;font-size:.76rem}
 .sketch-status-row{font:.73rem var(--mono);color:#47505e;line-height:1.35}
 .sketch-status-row .is-ok{color:#186a44}
