@@ -37,7 +37,7 @@ function announce(text) {
 const sourceFrames = new Map();
 const journal = [];
 let activeJob=null;
-let cancelBrowserRun=null, toggleBrowserPause=null;
+let cancelBrowserRun=null, toggleBrowserPause=null, runPaused=false, discardPausedRun=null;
 let molecule, engine = false, working = false, shown = null, shownPhysicsScale = null;
 // Browser forces: SO3LR on the GPU through WebGPU where it can run, else the so3lr CPU engine's
 // kernels (browser-force.mjs); ?engine=kernels picks the CPU kernels.
@@ -1942,7 +1942,7 @@ function describeAtom(phys = null) {
     const label=currentMeasure.atoms.map(i=>molecule.elements[i]+(i+1)).join('–');
     const text=label+' · '+currentMeasure.text;
     const trackable=Boolean(shown?.result?.frames?.length>1);
-    const scannable=!measureIsAuto && canScanPes(molecule);
+    const scannable=(!measureIsAuto || currentMeasure.atoms.length===4) && canScanPes(molecule);
     const sig=[label,trackable,scannable,pesRelaxed,working].join('|');
     if(sig!==lastAtomPickSig){
       lastAtomPickSig=sig;
@@ -2345,6 +2345,7 @@ async function buildFromSmiles(smiles,signal) {
   return post('api/smiles',{smiles},signal);
 }
 async function selectExample(item,{replay=!!item.recording,scroll=true,play=false,config,preserveWorkflow=false}={}){
+  await abortPausedRunIfNeeded();
   if(working)return;
   lock(true);
   try{
@@ -2604,8 +2605,29 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   updateContinue();
   syncEmbedBar();
 }
+const PAUSED_NAV_SELECTOR='#example,#omnibox-input,#open-file-btn,#runs,#open-bench,#starting-frame,#replay-peptide,.design-banner button';
+function setPausedNavUnlocked(unlocked) {
+  runPaused=Boolean(unlocked);
+  document.querySelectorAll(PAUSED_NAV_SELECTOR).forEach(el=>{el.disabled=!unlocked;});
+  if(unlocked){
+    document.body.classList.remove('working');
+    if(activeDesignAudit)renderDesignBanner(activeDesignAudit);
+  }else if(working){
+    document.body.classList.add('working');
+  }
+}
+async function abortPausedRunIfNeeded() {
+  if(!runPaused || !discardPausedRun) return;
+  const fn=discardPausedRun;
+  discardPausedRun=null;
+  runPaused=false;
+  await fn();
+  // Yield one macrotask/microtask tick so calculate()'s finally { lock(false) } completes first.
+  await new Promise(resolve=>setTimeout(resolve,0));
+}
 function lock(active) {
   working=active;
+  if(!active) runPaused=false;
   document.body.classList.toggle('working',active);
   document.querySelectorAll('#setup input,#setup button,#setup select,#setup textarea,#example,.input-bar button,#omnibox-input,.design-banner button,#runs,#open-bench,#starting-frame,#replay-peptide,#share-result,#share-single,#share-structure,#save-trajectory,#structure-scope,#reset-geometry').forEach(el=>el.disabled=active);
   describeAtom();
@@ -2633,12 +2655,20 @@ function runButtons(pausable=true) {
 async function monitor(job) {
   activeJob=job;remember(job);
   const pausable=job.config.task!=='energy', {cancel,pause}=runButtons(pausable);
+  let localDiscarded=false;
+  discardPausedRun=async()=>{
+    localDiscarded=true;
+    remember(null);
+    try{await post(jobRoute(job.id,'cancel'),{});}catch{}
+  };
   try{
     let retries=0, lastPreviewStep=-1, firstLiveFrame=true;
     while(true){
+      if(localDiscarded) return;
       let state;
       try{state=await request(jobRoute(job.id));retries=0;}
       catch(error){
+        if(localDiscarded) return;
         if(error instanceof TypeError && ++retries<8){
           byId('engine-note').textContent='Reconnecting to local engine…';
           await new Promise(resolve=>setTimeout(resolve,2000));continue;
@@ -2646,6 +2676,7 @@ async function monitor(job) {
         if(error instanceof TypeError)throw Error('Connection lost. Reload this tab with the local server running to reconnect.');
         remember(null);throw error;
       }
+      if(localDiscarded) return;
       if(['done','cancelled','error'].includes(state.status)){
         remember(null);
         if(state.status==='error')throw Error(state.error);
@@ -2660,6 +2691,7 @@ async function monitor(job) {
         pause.hidden=state.status==='cancelling';
         pause.disabled=state.status==='queued';
         pause.textContent=isPaused?'Resume':'Pause';
+        if(isPaused!==runPaused) setPausedNavUnlocked(isPaused);
       }
       const frame=state.preview, p=state.progress, atoms=job.structure.elements.length;
       const timing=p?liveTimingText(p.elapsed_s,p.step,atoms):'';
@@ -2677,8 +2709,8 @@ async function monitor(job) {
       byId('engine-note').textContent=state.status==='cancelling'?'Stopping at the next step…':state.status==='queued'?'Waiting for engine':isPaused?'Paused'+(p?' · Step '+p.step.toLocaleString()+' / '+p.total.toLocaleString()+(timing?' · '+timing:''):''):p?'Step '+p.step.toLocaleString()+' / '+p.total.toLocaleString()+(timing?' · '+timing:''):'Running '+resultModel(job.config);
       await new Promise(resolve=>setTimeout(resolve,state.status==='queued'?700:300));
     }
-  }finally{activeJob=null;cancel.hidden=true;pause.hidden=true;
-    if(!shown){byId('view-status').hidden=true;displayStructure(job.structure);}
+  }finally{activeJob=null;discardPausedRun=null;runPaused=false;cancel.hidden=true;pause.hidden=true;
+    if(!shown && !localDiscarded){byId('view-status').hidden=true;displayStructure(job.structure);}
   }
 }
 byId('pause-job').onclick=async()=>{
@@ -2806,14 +2838,25 @@ function runInBrowser(structure,config,start) {
       worker.postMessage({control:'cancel',runId});
       offerDiscard(true);
     };
+    discardPausedRun=()=>{
+      if(ended)return;
+      cancelling=true;
+      worker.postMessage({control:'cancel',runId});
+      finish(resolve,{_discardedOnSwitch:true});
+    };
     toggleBrowserPause=()=>{
       if(ended||cancelling)return;
       paused=!paused;
       pause.textContent=paused?'Resume':'Pause';
       worker.postMessage({control:paused?'pause':'resume',runId});
       announce(paused?'Calculation paused.':'Calculation resumed.');
-      if(paused){wake?.release().catch(()=>{});wake=null;}
-      else keepAwake();
+      if(paused){
+        wake?.release().catch(()=>{});wake=null;
+        setPausedNavUnlocked(true);
+      }else{
+        setPausedNavUnlocked(false);
+        keepAwake();
+      }
       renderStatus();
     };
     const handler={
@@ -2862,7 +2905,7 @@ function runInBrowser(structure,config,start) {
       if(config.task==='md')document.removeEventListener('visibilitychange',keepAwake);
       wake?.release().catch(()=>{});wake=null;
       cancel.hidden=true;pause.hidden=true;
-      cancelBrowserRun=null;toggleBrowserPause=null;
+      cancelBrowserRun=null;toggleBrowserPause=null;discardPausedRun=null;runPaused=false;
     });
 }
 async function runScanPes() {
@@ -3030,6 +3073,7 @@ async function calculate(event) {
     }else{
       config.precision='float32';config.engine=browserForces;
       const result=await runInBrowser(molecule,config);
+      if(result?._discardedOnSwitch)return;
       if(!result){clearOutput();displayStructure(molecule);showSnapshotPreview(molecule);flash('Run cancelled.');announce('Calculation cancelled.');return;}
       addResult({result,structure:molecule,config,provenance:result.stopped?'Stopped calculation':'Browser calculation'});
       announce(result.stopped?'Calculation stopped early.':'Calculation complete.');
@@ -3048,6 +3092,7 @@ function isPeriodicCrystalCif(text) {
   return hasCell && hasFract && !hasMmCartn;
 }
 async function loadText(text,title,filename='') {
+  await abortPausedRunIfNeeded();
   const {detectBiomolFormat}=await loadProtonate();
   if(!isPeriodicCrystalCif(text) && detectBiomolFormat(text, filename || title)){
     if(byId('importer').open)byId('importer').close();
@@ -4206,7 +4251,7 @@ byId('runs').onclick=()=>{
   if(!journal.length)entries.append(node('p','Open an example or run a calculation to start your history.','empty'));
   for(const entry of journal){
     const b=node('button',undefined,'entry');b.append(node('strong',entry.structure.name+(entry.structure.conformer_count>1?' · geometry '+(entry.structure.source_frame??1):'')),node('span',[taskLabel[entry.config.task],resultModel(entry.config),entry.provenance].filter(Boolean).join(' · ')));
-    b.onclick=()=>{byId('journal').close();loadMolecule(entry.structure,liveConfig(entry),{preselect:false});openResult(entry);};entries.append(b);
+    b.onclick=async()=>{byId('journal').close();await abortPausedRunIfNeeded();loadMolecule(entry.structure,liveConfig(entry),{preselect:false});openResult(entry);};entries.append(b);
   }
   byId('journal').showModal();
 };
@@ -4808,6 +4853,7 @@ byId('md-live-strip').addEventListener('click', (e) => {
 // ---- Unified Molecule Omnibox & Zero-Chrome Embed ---------------------------------------------
 let omniboxBusy = false;
 async function runOmniboxSearch(rawQuery) {
+  await abortPausedRunIfNeeded();
   const q = String(rawQuery || '').trim();
   if (!q || omniboxBusy || working) return;
   const form = byId('omnibox-form'), input = byId('omnibox-input');
@@ -5117,6 +5163,7 @@ function renderBenchBars(bench, gpuName, summary) {
 }
 
 async function openBenchmarkDialog(autoStart = false) {
+  await abortPausedRunIfNeeded();
   if (working) { flash('Wait for the current calculation to finish first.'); return; }
   const bench = await loadBench();
   const stateMap = new Map();
@@ -5421,9 +5468,10 @@ async function initialize(){
       Object.assign(node('option', 'RFD4 2KL8 Miniprotein (59 res)'), { value: 'rfd4:2kl8', title: 'Bundled MIT-licensed RFD4-Proteina 2KL8 α/β miniprotein scaffold (59 res)' }),
     );
     picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}), ...optGroups, rfd4Group);
-    picker.onchange=()=>{
+    picker.onchange=async()=>{
       const val=picker.value;
       picker.value='';
+      await abortPausedRunIfNeeded();
       if(val.startsWith('rfd4:')){
         selectRfd4PresetById(val.slice(5), { openModal: false }).catch(e=>flash(e.message));
         return;
