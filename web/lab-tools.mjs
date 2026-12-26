@@ -412,7 +412,7 @@ export function createLabTools(api) {
     sketchOpen = Boolean(open);
     sketchDrawer.hidden = !sketchOpen;
     if (sketchToggleBtn) sketchToggleBtn.setAttribute('aria-pressed', String(sketchOpen));
-    if (sketchOpen) initSketchDrawer();
+    if (sketchOpen) initSketchDrawer().catch((err) => setSketchStatus(err.message, 'is-err'));
     else {
       if (oclEditor) {
         try { oclEditor.destroy?.(); } catch {}

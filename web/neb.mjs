@@ -1490,6 +1490,7 @@ export async function runNebWorkbench(config, onProgress, control) {
           const asmData = await computeActivationStrain(evA.eval, evB.eval, finalImages, finalEnergies, fragInfo.idxA, fragInfo.idxB, checkCancel);
           asm = { ...fragInfo, ...asmData };
         } catch (asmErr) {
+          if (asmErr?.cancelled || control?.isCancelled?.()) throw asmErr;
           console.warn('SO3LR ASM skipped:', asmErr.message);
         } finally {
           await evA?.free?.().catch(() => {});

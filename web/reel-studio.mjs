@@ -415,6 +415,7 @@ export async function exportDeterministicReel({
       recorder.onstop = () => resolve();
       recorder.onerror = (e) => reject(e.error || new Error('Video recording failed.'));
     });
+    stopped.catch(() => {});
     recorder.start(250);
     const frameMs = 1000 / fps;
     try {

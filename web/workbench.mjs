@@ -2813,6 +2813,7 @@ function runInBrowser(structure,config,start) {
     if(sculptState){sculptState.inFlight=false;sculptState.pending=false;sculptState.pendingNewDrag=false;sculptState.dragging=false;}
     for(const fn of probeListeners)fn({gpu:false,transient:true});
     failAnalyzeWaiters('Analysis worker stopped.');
+    labTools.onWorkerCrash('Simulation worker stopped.');
   };
   const promise=new Promise((resolve,reject)=>{
     const finish=(fn,val)=>{
@@ -2946,6 +2947,7 @@ async function runScanPes() {
     if(sculptState){sculptState.inFlight=false;sculptState.pending=false;sculptState.pendingNewDrag=false;sculptState.dragging=false;}
     for(const fn of probeListeners)fn({gpu:false,transient:true});
     failAnalyzeWaiters('Analysis worker stopped.');
+    labTools.onWorkerCrash('Simulation worker stopped.');
   };
   try{
     const result=await new Promise((resolve,reject)=>{
@@ -3613,6 +3615,7 @@ async function openDesignAuditWithText(text, filename, { openModal = false, auto
 }
 
 async function runAuditRelaxComplex() {
+  await abortPausedRunIfNeeded();
   if (!activeDesignAudit) { flash('Open a biomolecular design first.'); return; }
   if (working) { flash('Wait for the active calculation to finish first.'); return; }
   if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
@@ -3682,6 +3685,7 @@ async function runAuditRelaxComplex() {
 }
 
 async function runAuditSolvateAndIons() {
+  await abortPausedRunIfNeeded();
   if (!activeDesignAudit) { flash('Open a biomolecular design first.'); return; }
   if (working) { flash('Wait for the active calculation to finish first.'); return; }
   if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
@@ -3801,6 +3805,7 @@ async function runAuditSolvateAndIons() {
 }
 
 async function runAuditLigandStrain() {
+  await abortPausedRunIfNeeded();
   if (!activeDesignAudit?.primaryLigand) { flash('No bound ligand detected in this design.'); return; }
   if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
   const ligStruct = {
@@ -3817,6 +3822,7 @@ async function runAuditLigandStrain() {
 }
 
 async function runAuditPocketBinding() {
+  await abortPausedRunIfNeeded();
   if (!activeDesignAudit?.fragmentSplit) { flash('No protein–ligand interface found for binding energy.'); return; }
   if (working) { flash('Wait for the active calculation to finish first.'); return; }
   if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
@@ -3919,7 +3925,8 @@ async function runAuditPocketBinding() {
   }
 }
 
-function loadDesignForStabilityMd() {
+async function loadDesignForStabilityMd() {
+  await abortPausedRunIfNeeded();
   if (!activeDesignAudit) return;
   if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
   const solv = activeDesignAudit.solvatedStructure;
@@ -3945,6 +3952,7 @@ function loadDesignForStabilityMd() {
 }
 
 async function selectRfd4PresetById(presetId, { openModal = false } = {}) {
+  await abortPausedRunIfNeeded();
   const { loadRfd4Preset } = await loadRfd4();
   const preset = await loadRfd4Preset(presetId);
   await openDesignAuditWithText(preset.text, preset.filename, {
@@ -4046,6 +4054,7 @@ async function sourceCoordinates(entry) {
   sourceFrames.set(entry.xyz_file,frames);return frames;
 }
 byId('starting-frame').onchange=async event=>{
+  await abortPausedRunIfNeeded();
   const frame=Number(event.target.value),entry=molecule,config=settings();
   lock(true);
   try{
@@ -4088,7 +4097,7 @@ byId('setup').oninput=event=>{
       const m=byId('multiplicity').valueAsNumber;
       const q=Number.isInteger(byId('charge').valueAsNumber)?byId('charge').valueAsNumber:(molecule.charge??0);
       const defM=defaultMultiplicity(molecule.elements,q);
-      if(Number.isInteger(m) && m>=1 && m<=11 && ((m-defM)&1)===0) pushLiveParams({multiplicity:m});
+      if(Number.isInteger(m) && m>=1 && m<=11 && m-1<=electronCount(molecule.elements,q) && ((m-defM)&1)===0) pushLiveParams({multiplicity:m});
       return;
     }
   }
@@ -4268,6 +4277,7 @@ byId('import-tab-traj').onclick = () => { setImportTab('trajectory'); byId('traj
 byId('importer').addEventListener('close', () => trajectoryRequest?.abort());
 byId('trajectory-pane').onsubmit=async event=>{
   event.preventDefault();
+  await abortPausedRunIfNeeded();
   const file=byId('trajectory-file').files[0], button=byId('analyze-file');
   if(!file||trajectoryRequest)return;
   const controller=new AbortController();trajectoryRequest=controller;
@@ -4703,24 +4713,9 @@ async function refreshRepoFacts(){
 
 // ---- Live MD Controls (Temperature, Ghost Reference ΔRMSD, Conditional Spin) ------------------
 let activeMdRunId = null;
-let liveLabUserToggled = null;
 let liveLabPinnedCoords = null;
 let liveLabBase = { temperature: 300, multiplicity: 1 };
 let liveLabParams = { temperature: 300, multiplicity: 1 };
-const SPIN_NAMES = { 1: 'Singlet', 2: 'Doublet', 3: 'Triplet', 4: 'Quartet', 5: 'Quintet', 6: 'Sextet', 7: 'Septet', 8: 'Octet' };
-const OPEN_SHELL_METALS = new Set([
-  'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu',
-  'Y', 'Zr', 'Nb', 'Mo', 'Tc', 'Ru', 'Rh', 'Pd', 'Ag',
-  'La', 'Ce', 'Pr', 'Nd', 'Pm', 'Sm', 'Eu', 'Gd', 'Tb', 'Dy', 'Ho', 'Er', 'Tm', 'Yb', 'Lu',
-  'Hf', 'Ta', 'W', 'Re', 'Os', 'Ir', 'Pt', 'Au',
-]);
-
-function hasOpenShellSpinStates(mol, charge, mult) {
-  if (!mol?.elements?.length || isPeriodic(mol) || runParts(mol)) return false;
-  const base = defaultMultiplicity(mol.elements, charge);
-  if (base > 1 || (mol.multiplicity ?? 1) > 1 || (mult ?? 1) > 1) return true;
-  return mol.elements.some(el => OPEN_SHELL_METALS.has(el));
-}
 
 function hasNonDefaultLiveParams() {
   return liveLabParams.temperature !== liveLabBase.temperature
@@ -5096,6 +5091,7 @@ byId('reel-start').onclick = async () => {
 // ---- Quantum GPU Speedometer (?bench=1) -------------------------------------------------------
 let benchRunning = false;
 let benchCancelRunId = null;
+let benchCancelRequested = false;
 let benchLastReport = null;
 
 function renderBenchRows(bench, systems, stateMap) {
@@ -5206,6 +5202,7 @@ async function runBenchmarkGauntlet() {
   if (benchRunning || working) return;
   const bench = await loadBench();
   benchRunning = true;
+  benchCancelRequested = false;
   benchLastReport = null;
   const errEl = byId('bench-error');
   errEl.hidden = true;
@@ -5228,13 +5225,14 @@ async function runBenchmarkGauntlet() {
   try {
     const worker = getBrowserWorker();
     for (const sys of bench.BENCHMARK_SYSTEMS) {
-      if (cancelled) break;
+      if (cancelled || benchCancelRequested) { cancelled = true; break; }
       const item = exampleItems.find(e => e.id === sys.id);
       if (!item) throw new Error(`Benchmark structure "${sys.id}" is missing from catalog.`);
       stateMap.set(sys.id, { status: 'running', detail: 'Loading & compiling WebGPU kernels…' });
       renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
 
       const full = item.structure_file ? { ...item, ...await request(item.structure_file) } : item;
+      if (cancelled || benchCancelRequested) { cancelled = true; break; }
       loadMolecule(full, { task: 'md', model: 'so3lr-tauri-m' }, { preselect: false, preview: false });
       cancelPendingSnapshotProbe();
 
@@ -5345,6 +5343,7 @@ async function runBenchmarkGauntlet() {
   } finally {
     benchRunning = false;
     benchCancelRunId = null;
+    benchCancelRequested = false;
     activeBenchHandler = null;
     byId('bench-run').disabled = false;
     byId('bench-run').replaceChildren(glyph('play'), node('span', benchLastReport ? 'Re-run' : 'Run benchmark'));
@@ -5355,11 +5354,13 @@ async function runBenchmarkGauntlet() {
 byId('open-bench').onclick = () => openBenchmarkDialog(false);
 byId('bench-run').onclick = runBenchmarkGauntlet;
 byId('bench-stop').onclick = () => {
+  benchCancelRequested = true;
   if (benchCancelRunId != null && browserWorker) {
     browserWorker.postMessage({ control: 'cancel', runId: benchCancelRunId });
   }
 };
 byId('bench-dialog').addEventListener('close', () => {
+  if (benchRunning) benchCancelRequested = true;
   if (benchCancelRunId != null && browserWorker) {
     browserWorker.postMessage({ control: 'cancel', runId: benchCancelRunId });
   }

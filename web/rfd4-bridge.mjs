@@ -1,5 +1,7 @@
 // RFD4-Proteina / AlphaFold 3 / Boltz-2 Design Physics Auditor & Cross-App Handoff Bridge.
-// Supports ?cif_url=..., #cif=<gzip-base64>, local .cif/.pdb drops, and the built-in sample preset.
+// Supports ?cif_url=..., #cif=<gzip-base64>, local .cif/.pdb drops, and bundled presets.
+// Bundled sample structures (rfd4-pte-design.cif, rfd4-2kl8.cif) are adapted from
+// https://github.com/sokrypton/rfd4-proteina-webgpu (MIT License).
 import {
   parseBiomolFile,
   protonateBiomol,
@@ -120,7 +122,7 @@ export async function loadRfd4Preset(presetId = 'pte-design') {
   return {
     ...preset,
     text,
-    source: 'Bundled web.rfd4-proteina.org preset',
+    source: 'Bundled RFD4-Proteina preset (sokrypton/rfd4-proteina-webgpu, MIT)',
   };
 }
 

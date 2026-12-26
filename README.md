@@ -64,6 +64,8 @@ The core molecular inputs include aspirin imported from the SMILES `CC(=O)Oc1ccc
 
 The browser SMILES builder uses OpenChemLib 9.25.1 (BSD-3-Clause), bundled with its licence in `web/vendor/openchemlib/`; `resources.json` keeps only its `cod/` and `forcefield/` entries. [OpenChemLib](https://github.com/cheminfo/openchemlib-js)
 
+The bundled RFD4-Proteina design presets (`web/paper-data/rfd4-pte-design.cif` and `web/paper-data/rfd4-2kl8.cif`) come from Sergey Ovchinnikov's MIT-licensed [rfd4-proteina-webgpu](https://github.com/sokrypton/rfd4-proteina-webgpu) project ([web.rfd4-proteina.org](https://web.rfd4-proteina.org/)).
+
 Kabylda and coauthors released the Tauri paper data under CC BY 4.0. The examples include representative geometries for larger benchmark collections. The catalog identifies the selected archive members and frames. Additional upstream attributions are listed in the coverage notes. The header and favicon use the orbital mark from the SO3LR documentation. [Zenodo release](https://doi.org/10.5281/zenodo.22920714) · [Molecular benchmark catalog](web/paper-catalog.json) · [Coverage and upstream credits](benchmarks/paper-examples.md) · [SO3LR documentation](https://so3lr.github.io/)
 
 The model is pinned to SO3LR 0.2.0 at commit `e13d51b094bd7e2e7b8a4758aacdbafea9e82819`. Upstream code is MIT-licensed. The Tauri model weights are licensed under CC BY-NC 4.0. [SO3LR source](https://github.com/general-molecular-simulations/so3lr/tree/e13d51b094bd7e2e7b8a4758aacdbafea9e82819) · [Upstream notices](https://github.com/general-molecular-simulations/so3lr/blob/e13d51b094bd7e2e7b8a4758aacdbafea9e82819/NOTICES.md) · [SO3LR Tauri paper and supporting information](https://arxiv.org/html/2611.06237v1)

@@ -1089,7 +1089,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const setSpinMultiplicity = (mult) => {
     if (pbc) return false;
     const m = Math.round(Number(mult));
-    if (!Number.isInteger(m) || m < 1 || m > 11 || ((totalElectrons - (m - 1)) & 1) !== 0) return false;
+    if (!Number.isInteger(m) || m < 1 || m > 11 || m - 1 > totalElectrons || ((totalElectrons - (m - 1)) & 1) !== 0) return false;
     if (m === curMultiplicity) return true;
     curMultiplicity = m;
     x0 = embedTable(model, zu, counts, charge, m - 1);

@@ -26,7 +26,8 @@ async function main() {
     await page.locator('#scrub').waitFor({ state: 'visible' });
     assert.equal(await page.locator('#trajectory-name').textContent(), 'Saved 500 ps trajectory');
     assert.equal(await page.locator('#action').textContent(), 'Run dynamics');
-    await page.getByRole('button', { name: 'Open trajectory' }).click();
+    await page.click('#open-file-btn');
+    await page.click('#import-tab-traj');
     const importer = page.getByRole('dialog', { name: 'Open trajectory' });
     assert.ok(await importer.getByRole('link', { name: 'Local service setup' }).isVisible());
     assert.ok(await importer.locator('#trajectory-pane').isVisible());
@@ -166,7 +167,7 @@ async function main() {
     assert.equal(await page.locator('#scrub').getAttribute('max'), '3');
     assert.ok(await page.getByText('Secondary structure over time', { exact: true }).isVisible());
 
-    await page.getByRole('button', { name: 'Open XYZ' }).click();
+    await page.click('#open-file-btn');
     await page
       .locator('#coordinates')
       .fill('3\nStretched water\nO 0 0 0\nH 1.18 0 0\nH -0.24 0.927 0');
@@ -185,10 +186,9 @@ async function main() {
     assert.ok(energies.length > 1 && energies.at(-1) < energies[0]);
     assert.match(xyz, /model=so3lr-tauri-s/);
     assert.match(xyz, /optimizer="LBFGS"/);
-    await page.getByRole('button', { name: 'Build from SMILES' }).click();
-    await page.locator('#smiles-text').fill('C[NH3+]');
-    await page.click('#build-smiles');
-    await page.locator('#importer').waitFor({ state: 'hidden' });
+    await page.locator('#omnibox-input').fill('C[NH3+]');
+    await page.locator('#omnibox-input').press('Enter');
+    await page.waitForFunction(() => document.querySelector('#charge')?.value === '1');
     assert.equal(await page.locator('#charge').inputValue(), '1');
     await page.selectOption('#method', 'md');
     await page.locator('#md-steps').fill('10000');
@@ -234,7 +234,7 @@ async function main() {
     assert.ok(Math.abs(cosine) > Math.cos(3 * Math.PI / 180), 'Final inter-ring torsion within 3° of planar');
 
     // Track C: single-point energy on CH3 radical (multiplicity=2) and client-side trajectory import.
-    await page.getByRole('button', { name: 'Open XYZ' }).click();
+    await page.click('#open-file-btn');
     await page.locator('#coordinates').fill('4\nCH3 radical\nC 0 0 0\nH 1.08 0 0\nH -0.54 0.935 0\nH -0.54 -0.935 0');
     await page.click('#read-paste');
     await page.locator('#importer').waitFor({ state: 'hidden' });
@@ -247,7 +247,8 @@ async function main() {
     assert.match(await page.locator('#measurements').textContent(), /Potential energy/);
     assert.ok(await page.locator('#viewport-player').isHidden());
 
-    await page.getByRole('button', { name: 'Open trajectory' }).click();
+    await page.click('#open-file-btn');
+    await page.click('#import-tab-traj');
     const trajDialog = page.getByRole('dialog', { name: 'Open trajectory' });
     const sampleTraj = [
       '3',
