@@ -1,8 +1,6 @@
 // 1D Potential Energy Surface (PES) / Torsion scans (distance, angle, dihedral) with warm-started
 // constrained L-BFGS, plus fast damped neural sculpting for outside-MD interactive dragging.
 import { symbols, covalentRadii, isCovalentBond, validateMultiplicity } from './atomic-data.mjs';
-import { atomLimits, validate } from './chemistry.mjs';
-import { createForceEvaluator } from './browser-force.mjs';
 
 export const EV_TO_KCAL_MOL = 23.06054783061903;
 const DEG = 180 / Math.PI;
@@ -34,15 +32,20 @@ function maxNorm(x) {
   return m;
 }
 
-const yieldMacrotask =
-  typeof MessageChannel === 'function'
-    ? (() => {
-        const ch = new MessageChannel();
-        const queue = [];
-        ch.port1.onmessage = () => { queue.shift()?.(); };
-        return () => new Promise((r) => { queue.push(r); ch.port2.postMessage(0); });
-      })()
-    : () => new Promise((r) => setTimeout(r, 0));
+let macrotaskYield = null;
+function yieldMacrotask() {
+  if (!macrotaskYield) {
+    if (typeof MessageChannel === 'function') {
+      const ch = new MessageChannel();
+      const queue = [];
+      ch.port1.onmessage = () => { queue.shift()?.(); };
+      macrotaskYield = () => new Promise((r) => { queue.push(r); ch.port2.postMessage(0); });
+    } else {
+      macrotaskYield = () => new Promise((r) => setTimeout(r, 0));
+    }
+  }
+  return macrotaskYield();
+}
 
 // Covalent bond graph using the exact Cordero radii & bond thresholds of atomic-data.mjs / renderer.mjs.
 export function buildAdjacency(elements, coords) {
@@ -85,6 +88,137 @@ export function partitionSubtree(adj, fromAtom, blockedAtom) {
     }
   }
   return { members: queue, visited, hitsBlocked };
+}
+
+function adjacencyFromLinks(n, links) {
+  if (!Array.isArray(links)) return null;
+  let isAdjList = links.length === n;
+  if (isAdjList) {
+    for (let u = 0; u < n; u++) {
+      const row = links[u];
+      if (!Array.isArray(row)) { isAdjList = false; break; }
+      for (const v of row) {
+        if (!Number.isInteger(v) || v < 0 || v >= n || v === u || !links[v]?.includes(u)) {
+          isAdjList = false;
+          break;
+        }
+      }
+      if (!isAdjList) break;
+    }
+  }
+  if (isAdjList) return links;
+  const adj = Array.from({ length: n }, () => []);
+  for (const edge of links) {
+    if (!Array.isArray(edge) || edge.length < 2) continue;
+    const u = edge[0], v = edge[1];
+    if (!Number.isInteger(u) || !Number.isInteger(v) || u === v || u < 0 || v < 0 || u >= n || v >= n) continue;
+    if (!adj[u].includes(v)) adj[u].push(v);
+    if (!adj[v].includes(u)) adj[v].push(u);
+  }
+  return adj;
+}
+
+// Pick a canonical, scannable (non-ring) central rotatable 4-atom dihedral `[i, j, k, l]`
+// for an isolated small/medium molecule (4 <= N <= 100), or `null` if none exists.
+export function findDefaultDihedral(elements, coords, links = null) {
+  if (!Array.isArray(elements) || !Array.isArray(coords)) return null;
+  const n = elements.length;
+  if (n < 4 || n > 100 || coords.length !== n) return null;
+
+  let heavyCount = 0;
+  for (let a = 0; a < n; a++) {
+    if (elements[a] !== 'H') heavyCount++;
+  }
+  if (heavyCount < 2) return null;
+
+  const adj = links ? adjacencyFromLinks(n, links) : buildAdjacency(elements, coords);
+  if (!adj) return null;
+
+  const heavyDeg = adj.map((nbrs) => {
+    let c = 0;
+    for (const a of nbrs) if (elements[a] !== 'H') c++;
+    return c;
+  });
+
+  const isNearCollinear = (a, center, other) => {
+    const pa = coords[a], pc = coords[center], po = coords[other];
+    const ux = pa[0] - pc[0], uy = pa[1] - pc[1], uz = pa[2] - pc[2];
+    const vx = po[0] - pc[0], vy = po[1] - pc[1], vz = po[2] - pc[2];
+    const ru = Math.hypot(ux, uy, uz), rv = Math.hypot(vx, vy, vz);
+    if (!(ru > 1e-6) || !(rv > 1e-6)) return true;
+    const cosTheta = (ux * vx + uy * vy + uz * vz) / (ru * rv);
+    return Math.abs(cosTheta) > 0.966; // reject < 15° or > 165° (singular dihedral)
+  };
+
+  const pickNeighbor = (center, blocked) => {
+    let best = -1;
+    let bestScore = null;
+    for (const a of adj[center]) {
+      if (a === blocked || isNearCollinear(a, center, blocked)) continue;
+      const isHeavy = elements[a] !== 'H' ? 1 : 0;
+      const sub = isHeavy ? partitionSubtree(adj, a, center) : null;
+      const branch = isHeavy ? (sub.hitsBlocked ? n : sub.visited.size) : 0;
+      const hDeg = isHeavy ? heavyDeg[a] : 0;
+      const score = [isHeavy, branch, hDeg, -a];
+      if (!bestScore || compareTuples(score, bestScore) > 0) {
+        best = a;
+        bestScore = score;
+      }
+    }
+    return best >= 0 ? best : null;
+  };
+
+  let bestAtoms = null;
+  let bestBondScore = null;
+
+  for (let j = 0; j < n; j++) {
+    if (elements[j] === 'H' || adj[j].length < 2) continue;
+    for (const k of adj[j]) {
+      if (k <= j || elements[k] === 'H' || adj[k].length < 2) continue;
+
+      // Skip likely double/triple bonds (short distance between low-coordination atoms).
+      const pj = coords[j], pk = coords[k];
+      const d = Math.hypot(pj[0] - pk[0], pj[1] - pk[1], pj[2] - pk[2]);
+      const rSum = (covalentRadii[elements[j]] ?? 0.88) + (covalentRadii[elements[k]] ?? 0.88);
+      if (d < 0.90 * rSum && adj[j].length <= 3 && adj[k].length <= 3) continue;
+
+      const partK = partitionSubtree(adj, k, j);
+      if (partK.hitsBlocked) continue;
+      const partJ = partitionSubtree(adj, j, k);
+      if (partJ.hitsBlocked) continue;
+
+      let heavyJ = 0, heavyK = 0;
+      for (const a of partJ.members) if (elements[a] !== 'H') heavyJ++;
+      for (const a of partK.members) if (elements[a] !== 'H') heavyK++;
+      const minHeavy = Math.min(heavyJ, heavyK);
+
+      // For molecules with >= 4 heavy atoms, require a true conformational heavy-atom torsion
+      // (both sides >= 2 heavy atoms), avoiding terminal -NH2/-CH3/-OH stubs on rigid aromatics.
+      if (heavyCount >= 4 && minHeavy < 2) continue;
+
+      const i = pickNeighbor(j, k);
+      const l = pickNeighbor(k, j);
+      if (i == null || l == null) continue;
+      if (i === l || partK.visited.has(i) || !partK.visited.has(l)) continue;
+
+      const minSide = Math.min(partJ.visited.size, partK.visited.size);
+      const bothHeavyEnds = elements[i] !== 'H' && elements[l] !== 'H' ? 1 : 0;
+      const bondScore = [minSide, minHeavy, bothHeavyEnds, -j, -k];
+      if (!bestBondScore || compareTuples(bondScore, bestBondScore) > 0) {
+        bestBondScore = bondScore;
+        bestAtoms = [i, j, k, l];
+      }
+    }
+  }
+
+  return bestAtoms;
+}
+
+function compareTuples(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
 }
 
 // Wrap angle difference into (-pi, pi].
@@ -414,6 +548,10 @@ export async function runPesScan(structure, config, onProgress, control) {
   if (structure.cell || structure.periodic || structure.pbc?.some(Boolean)) {
     throw Error('1D PES scans support isolated gas-phase molecules (non-periodic).');
   }
+  const [{ atomLimits, validate }, { createForceEvaluator }] = await Promise.all([
+    import('./chemistry.mjs'),
+    import('./browser-force.mjs'),
+  ]);
   validate({ ...structure, charge: config.charge }, atomLimits.gpu);
   validateMultiplicity(structure.elements, config.charge, config.multiplicity ?? 1, false);
 

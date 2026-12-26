@@ -123,12 +123,17 @@ nav button:hover,.references a:hover,footer a:hover,.execution-note button:hover
 .pick-scan-btn{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:5px;border:1px solid #9e4615;background:#ae4e18;color:#fffaf7;font:620 .71rem var(--type);line-height:1.25;white-space:nowrap}
 .pick-scan-btn .glyph{width:13px;height:13px}
 .pick-scan-btn:hover:enabled{background:#934012}
+.pick-dismiss{display:grid;place-items:center;width:20px;height:20px;margin:-2px -3px -2px 0;padding:0;border-radius:4px;color:#66707f}
+.pick-dismiss .glyph{width:12px;height:12px}
+.pick-dismiss:hover:enabled{background:#edf0f5;color:#1f242d}
 .viewfield.dark .pick-scan-tools{border-left-color:#384152}
 .viewfield.dark .pick-mode-toggle{background:#12161e;border-color:#343d4c}
 .viewfield.dark .pick-mode-btn{color:#a4aebf}
 .viewfield.dark .pick-mode-btn[aria-pressed="true"]{background:#2a3140;color:#ffd099}
 .viewfield.dark .pick-scan-btn{border-color:#c66a2b;background:#bf591f;color:#fff}
 .viewfield.dark .pick-scan-btn:hover:enabled{background:#d46829}
+.viewfield.dark .pick-dismiss{color:#9ca6b8}
+.viewfield.dark .pick-dismiss:hover:enabled{background:#2a3140;color:#fff}
 .viewer.expanded{position:fixed;inset:0;z-index:8;border-radius:0}.viewer.expanded .viewfield{min-height:0}body.focus-mode{overflow:hidden}
 .settings,.result{background:#fff;border:1px solid var(--line)}
 .settings{padding:17px 20px;display:flex;flex-direction:column}

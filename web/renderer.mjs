@@ -3491,15 +3491,17 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     draw();
   }
   function clearMeasure() {
-    if (!measured.length) return;
+    if (!measured.length && picked == null) return;
     measured = [];
+    picked = null;
     onMeasure?.(null);
+    onSelect?.(null);
     draw();
   }
   function setMeasure(atoms) {
     const clean = Array.isArray(atoms) ? atoms.filter((i) => Number.isInteger(i) && i >= 0 && i < sketch.length) : [];
     measured = clean.slice(0, 4);
-    picked = measured.at(-1) ?? null;
+    picked = measured.length === 1 ? measured[0] : null;
     onMeasure?.(computeMeasurement());
     draw();
   }
@@ -3725,7 +3727,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
         if (measured.length) { measured = []; onMeasure?.(null); }
         picked = found;
         onSelect?.(picked); draw();
-      } else if (e.key === 'Escape' && measured.length) {
+      } else if (e.key === 'Escape' && (measured.length || picked != null)) {
         e.stopPropagation();
         clearMeasure();
       } else if (e.key === 'Home') reset();

@@ -6,6 +6,7 @@ import {alignedView} from './alignment.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
 import {decodedBytes} from './download.mjs';
+import {findDefaultDihedral} from './pes-scan.mjs';
 
 // Match chemistry.mjs atomLimits inline so initial boot does not pull chemistry.mjs.
 const atomLimits = { browser: 256, gpu: 10000 };
@@ -1532,6 +1533,28 @@ function canScanPes(structure) {
   const atoms = atomCount(structure);
   return atoms >= 2 && (atoms <= atomLimits.browser || (atoms <= atomLimits.gpu && gpuUsable === true));
 }
+function defaultMeasureFor(entry) {
+  if (!entry || !Array.isArray(entry.elements) || !Array.isArray(entry.coordinates)) return null;
+  const n = entry.elements.length;
+  if (n < 4 || n > 100 || entry.coordinates.length !== n) return null;
+  if (isPeriodic(entry) || entry.recording || runParts(entry) || entry.calculation_allowed === false) return null;
+  if (currentResidues >= MIN_CARTOON_RESIDUES || focusIndices || !canScanPes(entry)) return null;
+  if (Array.isArray(entry.default_measure) && entry.default_measure.length >= 2 && entry.default_measure.length <= 4) {
+    const clean = entry.default_measure.filter(i => Number.isInteger(i) && i >= 0 && i < n);
+    if (clean.length === entry.default_measure.length && new Set(clean).size === clean.length) return clean;
+  }
+  return findDefaultDihedral(entry.elements, entry.coordinates);
+}
+function makePickDismiss() {
+  const btn = node('button', undefined, 'pick-dismiss');
+  btn.type = 'button';
+  btn.disabled = working;
+  btn.setAttribute('aria-label', 'Clear selection');
+  btn.title = 'Clear selection (Esc)';
+  btn.append(glyph('x'));
+  btn.onclick = e => { e.stopPropagation(); scene.clearMeasure(); };
+  return btn;
+}
 function describeAtom(phys = null) {
   const popup=byId('atom-pick');
   if(!molecule || (selectedAtom==null && !(currentMeasure?.atoms?.length>=2))){
@@ -1548,6 +1571,7 @@ function describeAtom(phys = null) {
       lastAtomPickSig=sig;
       lastAtomPickText=text;
       const textSpan=node('span',text,'pick-text');
+      textSpan.title='Shift+click 2–4 atoms to measure or scan another coordinate (Esc or click canvas to clear)';
       const parts=[textSpan];
       if(trackable){
         const trackBtn=node('button','Track','atom-pick-track');
@@ -1580,6 +1604,7 @@ function describeAtom(phys = null) {
         tools.append(toggle,scanBtn);
         parts.push(tools);
       }
+      parts.push(makePickDismiss());
       popup.replaceChildren(...parts);
     }else if(text!==lastAtomPickText){
       lastAtomPickText=text;
@@ -1599,10 +1624,11 @@ function describeAtom(phys = null) {
   if(Number.isFinite(a0))bits.push('α/α⁰ = '+a0.toFixed(2));
   if(f)bits.push('|F| = '+Math.hypot(f[0],f[1],f[2]).toFixed(3)+' eV/Å');
   const text=bits.length?(sym+' '+(selectedAtom+1)+' · '+bits.join(' · ')):(elementName(sym)+' '+(selectedAtom+1));
-  if(text!==lastAtomPickText || lastAtomPickSig!=='atom'){
-    lastAtomPickSig='atom';
+  const sig='atom|'+working;
+  if(text!==lastAtomPickText || lastAtomPickSig!==sig){
+    lastAtomPickSig=sig;
     lastAtomPickText=text;
-    popup.textContent=text;
+    popup.replaceChildren(node('span',text,'pick-text'),makePickDismiss());
   }
 }
 function haltPlayback() {
@@ -1713,7 +1739,7 @@ function displayStructure(entry,fresh=false){
   selectedAtom=null;currentMeasure=null;describeAtom();
 }
 byId('structure-scope').onchange=()=>{displayStructure(molecule);if(shown)changeFrame(+byId('scrub').value,true,'immediate');else{applyResolvedPhysics({redraw:true});scheduleSnapshotProbe({immediate:true});}};
-function loadMolecule(entry,config) {
+function loadMolecule(entry,config,{preselect=true}={}) {
   resetSculptState({ notifyWorker: true });
   const prevMol=molecule;
   molecule=entry; clearOutput(false); showCollaboratorNote(''); byId('share-note').value=''; lastSecondaryLegendKey='';
@@ -1787,6 +1813,10 @@ function loadMolecule(entry,config) {
   displayStructure(entry,true);
   updateAction();
   applyResolvedPhysics({redraw:true});
+  if(preselect){
+    const defAtoms=defaultMeasureFor(entry);
+    if(defAtoms)scene.setMeasure(defAtoms);
+  }
   scheduleSnapshotProbe({immediate:true});
   showSnapshotPreview(entry);
 }
@@ -1846,7 +1876,7 @@ async function recording(structure){
   const pending=structure.recording.endsWith('.gz')?loadRecording(structure.recording):request(structure.recording);
   // a newly opened structure shows while its recording downloads
   const early=molecule!==structure;
-  if(early){loadMolecule(structure);byId('replay-peptide').textContent='Loading the recording…';}
+  if(early){loadMolecule(structure,undefined,{preselect:false});byId('replay-peptide').textContent='Loading the recording…';}
   let saved;
   try{saved=await pending;}catch(error){if(early)clearOutput();throw error;}
   if(!saved)throw Error('The recorded calculation could not be loaded.');
@@ -1855,7 +1885,7 @@ async function recording(structure){
   // loading again would reset the view, so only when the recording asks for other settings
   const live=liveConfig(entry);
   if(!early || (live.model && live.model!==document.querySelector('input[name=potential]:checked')?.value) || (live.temperature!==undefined && live.temperature!==+byId('md-temp').value))
-    loadMolecule(structure,live);
+    loadMolecule(structure,live,{preselect:false});
   addResult(entry,0);
 }
 async function buildFromSmiles(smiles,signal) {
@@ -2078,6 +2108,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   if(r.analysis?._v===3)smoothShown(entry).catch(()=>{});
   else enrichShown(entry).catch(()=>smoothShown(entry).catch(()=>{}));
   changeFrame(initialFrame);
+  if(r.scan?.atoms?.length>=2)scene.setMeasure(r.scan.atoms);
   updateContinue();
 }
 function lock(active) {
@@ -2610,8 +2641,13 @@ function expand(open) {
 byId('expand').onclick=()=>expand(!byId('viewer').classList.contains('expanded'));
 byId('view-analysis').onclick=()=>expand(false);
 document.addEventListener('keydown',e=>{
-  if(e.key==='Escape' && !document.querySelector('dialog[open]') && byId('viewer').classList.contains('expanded')){
-    expand(false);return;
+  if(e.key==='Escape' && !document.querySelector('dialog[open]')){
+    if(byId('viewer').classList.contains('expanded')){
+      expand(false);return;
+    }
+    if(!working && !e.target?.closest?.('input,select,textarea') && (currentMeasure?.atoms?.length || selectedAtom!=null)){
+      scene.clearMeasure();return;
+    }
   }
   if(e.key===' ' && !e.ctrlKey && !e.metaKey && !e.altKey
       && !document.querySelector('dialog[open]') && !byId('viewport-player').hidden
@@ -2631,7 +2667,7 @@ byId('runs').onclick=()=>{
   if(!journal.length)entries.append(node('p','Open an example or run a calculation to start your history.','empty'));
   for(const entry of journal){
     const b=node('button',undefined,'entry');b.append(node('strong',entry.structure.name+(entry.structure.conformer_count>1?' · geometry '+(entry.structure.source_frame??1):'')),node('span',[taskLabel[entry.config.task],resultModel(entry.config),entry.provenance].filter(Boolean).join(' · ')));
-    b.onclick=()=>{byId('journal').close();loadMolecule(entry.structure,liveConfig(entry));openResult(entry);};entries.append(b);
+    b.onclick=()=>{byId('journal').close();loadMolecule(entry.structure,liveConfig(entry),{preselect:false});openResult(entry);};entries.append(b);
   }
   byId('journal').showModal();
 };
@@ -2679,7 +2715,7 @@ byId('trajectory-pane').onsubmit=async event=>{
       if(controller.signal.aborted)return;
     }
     const config={task:result.task??'trajectory',model:result.model,charge:structure.charge,multiplicity:structure.multiplicity??1,temperature:result.md?.temperature,timestep:result.md?.timestep,seed:result.md?.seed};
-    loadMolecule(structure);const entry={structure,result,config,provenance:'Imported coordinates'};
+    loadMolecule(structure,undefined,{preselect:false});const entry={structure,result,config,provenance:'Imported coordinates'};
     addResult(entry);byId('trajectory-import').close();
     byId('trajectory-file').value='';byId('frame-spacing').value='';
     byId('trajectory-analysis').scrollIntoView({block:'nearest',behavior:scrollBehavior()});
@@ -2982,7 +3018,7 @@ async function restoreSharedDoc(doc) {
   const structureOnly = entry.config?.task === 'structure'
     && (entry.result?.frames?.length ?? 0) <= 1
     && !Number.isFinite(entry.result?.energy);
-  loadMolecule(entry.structure, structureOnly ? undefined : liveConfig(entry));
+  loadMolecule(entry.structure, structureOnly ? undefined : liveConfig(entry), { preselect: structureOnly });
   startupExplicitStyle = null;
   const colorPicker = byId('color-mode');
   colorPicker.value = [...colorPicker.options].some(o => o.value === vColor && !o.disabled) ? vColor : 'auto';
@@ -3180,7 +3216,7 @@ async function initialize(){
       finally{lock(false);}
     });
     if(shouldReconnect){
-      loadMolecule(job.structure,job.config);lock(true);byId('action').textContent='Calculating…';
+      loadMolecule(job.structure,job.config,{preselect:false});lock(true);byId('action').textContent='Calculating…';
       try{await monitor(job);}catch(e){showError(e);}
       finally{lock(false);}
     }else if(!molecule){await selectExample(preset,{scroll:false});}
