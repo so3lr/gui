@@ -11,7 +11,7 @@
 // needs are made from it here, in float64: the radial filters', layer 0's scores and the long range's
 // electrostatic pair function.
 import {
-  attnOffsets, pairFwdWGSL, pairBwdWGSL, rowBwdWGSL, pairForceWGSL,
+  forDevice, attnOffsets, pairFwdWGSL, pairBwdWGSL, rowBwdWGSL, pairForceWGSL,
   postBwdWGSL, postFwdWGSL,
   lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
   postOffsets, saveOffsets, subgroupCheckWGSL, rowsWGSL,
@@ -165,7 +165,7 @@ function pipelineSet(device, specs, { tag = '', optional = null } = {}) {
 let devicePromise = null;
 
 async function compile(device, code, label) {
-  const module = device.createShaderModule({ code, label });
+  const module = device.createShaderModule({ code: forDevice(code, device.so3lrSubgroups), label });
   try {
     return await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' }, label });
   } catch (err) {
@@ -228,23 +228,21 @@ async function readParts(device, parts) {
   return bytes;
 }
 
-// The adapter, if it serves the kernels: subgroups of 32 laid out as consecutive invocations, ten
-// storage buffers per stage, enough workgroup memory. Else null with the reason.
+// The device, if it serves the kernels (hardware, ten storage buffers per stage, enough workgroup memory);
+// else it throws the reason. so3lrSubgroups: it has subgroups of 32 laid out as consecutive invocations;
+// the kernels do without them otherwise (as in Safari).
 export function webgpuDevice() {
   devicePromise ??= (async () => {
     if (typeof navigator === 'undefined' || !navigator.gpu) throw Error('WebGPU is not available.');
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw Error('No WebGPU adapter.');
-    if (!adapter.features.has('subgroups')) throw Error('The GPU has no WebGPU subgroups.');
-    const info = adapter.info;
-    if (info?.subgroupMinSize && info?.subgroupMaxSize && (info.subgroupMinSize > 32 || info.subgroupMaxSize < 32))
-      throw Error('The GPU does not support 32-lane subgroups.');
-    const lim = adapter.limits;
+    const info = adapter.info ?? {}, lim = adapter.limits;
+    if (info.isFallbackAdapter ?? adapter.isFallbackAdapter) throw Error('WebGPU runs in software here.');   // slower than the CPU engine
+    const subgroups = options.subgroups && adapter.features.has('subgroups') && !(info.subgroupMinSize > 32 || info.subgroupMaxSize < 32);
     if (lim.maxStorageBuffersPerShaderStage < 10) throw Error('Too few storage buffers per shader stage.');
     const wantF16 = adapter.features.has('shader-f16') && 'Float16Array' in globalThis;
-    if (lim.maxComputeWorkgroupStorageSize < (wantF16 ? 16384 : 24576)) throw Error('Too little workgroup memory.');
     const device = await adapter.requestDevice({
-      requiredFeatures: wantF16 ? ['subgroups', 'shader-f16'] : ['subgroups'],
+      requiredFeatures: [...(subgroups ? ['subgroups'] : []), ...(wantF16 ? ['shader-f16'] : [])],
       requiredLimits: {
         maxStorageBuffersPerShaderStage: 10,
         maxComputeWorkgroupStorageSize: lim.maxComputeWorkgroupStorageSize,
@@ -252,17 +250,19 @@ export function webgpuDevice() {
         maxBufferSize: lim.maxBufferSize,
       },
     });
-    device.so3lrF16 = device.features.has('shader-f16');
-    // check every workgroup size the kernels use (32, 64, 128, 256), eight workgroups each
-    const sizes = [32, 64, 128, 256];
-    let totalThreads = 0;
-    const offsets = sizes.map((size) => { const at = totalThreads; totalThreads += 8 * size; return at; });
-    const bytes = 4 * totalThreads, out = zeros(device, totalThreads);
-    const pipes = await Promise.all(sizes.map((size) => compile(device, subgroupCheckWGSL(size), 'subgroup check ' + size)));
-    submitSteps(device, pipes.map((pipe, k) => step(device, pipe, [{ buffer: out, offset: 4 * offsets[k], size: 4 * 8 * sizes[k] }], [8])));
-    const flags = new Uint32Array(await readParts(device, [[out, 0, bytes]]));
-    out.destroy();
-    if (flags.some((v) => v)) throw Error('The GPU lays out subgroups other than the kernels assume.');
+    device.so3lrF16 = wantF16; device.so3lrSubgroups = false;
+    if (subgroups) try {   // check every workgroup size the kernels use, eight workgroups each
+      const sizes = [32, 64, 128, 256], first = (k) => 256 * (2 ** k - 1), out = zeros(device, first(4));
+      const pipes = await Promise.all(sizes.map((size) => compile(device, subgroupCheckWGSL(size), 'subgroup check ' + size)));
+      submitSteps(device, pipes.map((pipe, k) => step(device, pipe, [{ buffer: out, offset: 4 * first(k), size: 4 * 8 * sizes[k] }], [8])));
+      device.so3lrSubgroups = !new Uint32Array(await readParts(device, [[out, 0, 4 * first(4)]])).some((v) => v);
+      out.destroy();
+    } catch { /* a check that does not compile: no subgroups */ }
+    // the kernels' most, and what the sums take without subgroups
+    if (lim.maxComputeWorkgroupStorageSize < (wantF16 ? 16384 : 24576) + (device.so3lrSubgroups ? 0 : 6144)) {
+      device.destroy();
+      throw Error('Too little workgroup memory.');
+    }
     // work the GPU refuses (a buffer it has no memory for) is left out, and what is read back is wrong
     // (of a model's buffers too: the next system loads it again and frees the abandoned ones once idle)
     device.so3lrStale = [];
@@ -288,7 +288,8 @@ const models = new Map();
 // widening when they outgrow it). pairTables: layer 0 by element pairs (up to 16 elements, 15 with Tauri L
 // in float32, 64 MB of tables; false: by the other layers' kernels, a check). f16: weights and features in
 // memory as f16, and the pairs' filters computed in it, when shader-f16 is available (false: pure f32).
-export const options = { mdRows: 0, pairTables: true, f16: true };
+// subgroups: used where the device has them (false, before the device opens: a check of the kernels without).
+export const options = { mdRows: 0, pairTables: true, f16: true, subgroups: true };
 
 export function loadWebGPUModel(key) {
   const ck = key + (options.f16 ? ':16' : ':32');

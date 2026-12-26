@@ -136,7 +136,7 @@ export function repartitionHydrogenMasses(z, x, mass, targetH = 3.024, cell = nu
 }
 
 export async function simulate(structure, config, onFrame, control) {
-  validate({ ...structure, charge: config.charge }, atomLimits.gpu);
+  validate({ ...structure, charge: config.charge }, config.engine === 'kernels' ? atomLimits.browser : atomLimits.gpu);
   validateMultiplicity(structure.elements, config.charge, config.multiplicity ?? 1, Boolean(structure.cell));
   const z = structure.elements.map((el) => symbols.indexOf(el));
   const x = Float64Array.from(structure.coordinates.flat());
@@ -147,21 +147,13 @@ export async function simulate(structure, config, onFrame, control) {
   const isNpt = config.task === 'md' && Boolean(structure.cell) && String(config.ensemble || 'nvt').toLowerCase() === 'npt';
   const targetPressureBar = Number.isFinite(Number(config.pressure)) ? Number(config.pressure) : 1.0;
   let currentCell = structure.cell ?? null;
-  const forces = createForceEvaluator(config.model, z, config.charge, {
+  const evaluate = createForceEvaluator(config.model, z, config.charge, {
     engine: config.engine,
     multiplicity: config.multiplicity,
     cell: currentCell,
     barostat: isNpt,
     task: config.task,
   });
-  // over 256 atoms (or with a periodic cell) only the WebGPU engine serves: stop if it cannot
-  const evaluate = async (positions) => {
-    const out = await forces(positions);
-    if ((z.length > atomLimits.browser || structure.cell) && out.engine !== 'webgpu')
-      throw Error('Periodic cells and structures over 256 atoms run on this device’s GPU (WebGPU).');
-    return out;
-  };
-  evaluate.free = forces.free;
   const result = {
     frames: [],
     frame_steps: [],
@@ -317,7 +309,7 @@ export async function simulate(structure, config, onFrame, control) {
     // on WebGPU the whole run stays on the GPU (webgpu-force.mjs md), reading back only the frames
     // kept; should it stop, the steps go on here from the last frame
     let from = 0;
-    const gpu = state.engine === 'webgpu' && config.gpuLoop !== false && config.steps > 0 ? await forces.webgpu() : null;
+    const gpu = state.engine === 'webgpu' && config.gpuLoop !== false && config.steps > 0 ? await evaluate.webgpu() : null;
     await checkpoint(0);
     basePausedMs = control ? control.pausedMs() : 0;
     stepStart = performance.now();
@@ -384,7 +376,7 @@ export async function simulate(structure, config, onFrame, control) {
     basePausedMs = control ? control.pausedMs() : 0;
     stepStart = performance.now();
     const gpu = state.engine === 'webgpu' && config.gpuLoop !== false && config.steps > 0 && maxNorm(state.forces) > config.fmax
-      ? await forces.webgpu() : null;
+      ? await evaluate.webgpu() : null;
     let doneOnGpu = false;
     if (gpu?.optimize) {
       try {
