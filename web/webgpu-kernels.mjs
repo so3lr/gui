@@ -1641,7 +1641,7 @@ export function sculptBiasWGSL() {
 struct SculptU {
   atoms: vec4u,
   params: vec4f,
-  target: vec4f,
+  goal: vec4f,
   anc0: vec4f,
   anc1: vec4f,
   anc2: vec4f,
@@ -1663,8 +1663,8 @@ fn add_spring(idx: u32, dst: vec3f, k: f32, fmax: f32) {
 @compute @workgroup_size(1)
 fn main() {
   if (ST[1] != 0u) { return; }
-  add_spring(SU.atoms.x, SU.target.xyz, SU.params.x, SU.params.y);
-  let na = u32(SU.target.w);
+  add_spring(SU.atoms.x, SU.goal.xyz, SU.params.x, SU.params.y);
+  let na = u32(SU.goal.w);
   if (na > 0u && SU.atoms.y != SU.atoms.x) { add_spring(SU.atoms.y, SU.anc0.xyz, SU.params.z, SU.params.w); }
   if (na > 1u && SU.atoms.z != SU.atoms.x) { add_spring(SU.atoms.z, SU.anc1.xyz, SU.params.z, SU.params.w); }
   if (na > 2u && SU.atoms.w != SU.atoms.x) { add_spring(SU.atoms.w, SU.anc2.xyz, SU.params.z, SU.params.w); }
