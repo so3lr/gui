@@ -270,6 +270,7 @@
     "default_ensemble": "nvt",
     "default_dt": 0.5,
     "default_steps": 4000,
+    "default_protons": true,
     "periodic": true,
     "cell": [
       [17.114, 0.0, 0.0],

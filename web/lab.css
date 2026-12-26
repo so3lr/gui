@@ -99,8 +99,8 @@ nav button:hover,.references a:hover,footer a:hover,.execution-note button:hover
 .scope-picker select{background:#fff;border:1px solid #cfd5df;border-radius:4px;color:var(--main);padding:3px 4px}
 .foot-toggle,#dipole-control{display:inline-flex;align-items:center;gap:5px;color:#4a525e;font:.73rem var(--mono);cursor:pointer}
 .foot-toggle input,#dipole-control input{accent-color:#ae4e18;cursor:pointer}
-#h-toggle-control,#hbond-control,#forces-control,#dipole-control{margin-left:auto}
-#h-toggle-control:not([hidden])~#hbond-control,#h-toggle-control:not([hidden])~#forces-control,#h-toggle-control:not([hidden])~#dipole-control,#hbond-control:not([hidden])~#forces-control,#hbond-control:not([hidden])~#dipole-control,#forces-control:not([hidden])~#dipole-control{margin-left:0}
+#h-toggle-control,#hbond-control,#proton-control,#forces-control,#dipole-control{margin-left:auto}
+#h-toggle-control:not([hidden])~#hbond-control,#h-toggle-control:not([hidden])~#proton-control,#h-toggle-control:not([hidden])~#forces-control,#h-toggle-control:not([hidden])~#dipole-control,#hbond-control:not([hidden])~#proton-control,#hbond-control:not([hidden])~#forces-control,#hbond-control:not([hidden])~#dipole-control,#proton-control:not([hidden])~#forces-control,#proton-control:not([hidden])~#dipole-control,#forces-control:not([hidden])~#dipole-control{margin-left:0}
 .color-legend{display:inline-flex;align-items:center;gap:7px;padding:3px 9px;border:1px solid #dfe3ea;border-radius:999px;background:#f7f8fb;color:#3d4450;font:.71rem var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
 .color-legend-title{color:#5e6674;font-weight:600}
 .color-legend-bar{position:relative;display:inline-block;width:86px;height:8px;border-radius:999px;box-shadow:inset 0 0 0 1px #151b251c}

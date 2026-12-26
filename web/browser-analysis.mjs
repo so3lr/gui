@@ -1,6 +1,7 @@
 import { alignedView } from './alignment.mjs';
 import { covalentRadii, isCovalentBond, masses, symbols } from './atomic-data.mjs';
 import { lattice } from './cell.mjs';
+import { analyzeProtons } from './protons.mjs';
 import { assignSecondarySeries, covalentNeighbors, findBackbone, loadDssp } from './secondary.mjs';
 
 const MASS_O = 15.999;
@@ -2031,12 +2032,14 @@ export async function analyzeFrames(structure, frames, options = {}) {
         prodStart: water.production_start_frame ?? 0,
       });
       const bond_events = detectBondEvents(structure, frames, { times_fs: options.times_fs, boxes });
+      const protons = analyzeProtons(structure.elements, frames, { times_fs: options.times_fs, cells: options.cells, cell: structure.cell });
       return {
         _v: 3,
         heavy_atom_count: heavy.length,
         water,
         ...(hbonds ? { hbonds } : {}),
         ...(bond_events ? { bond_events } : {}),
+        ...(protons ? { protons } : {}),
       };
     }
 
@@ -2098,6 +2101,7 @@ export async function analyzeFrames(structure, frames, options = {}) {
       prevFrac = curFrac;
       displacement.push(Math.sqrt(squared / heavy.length));
     }
+    const protons = analyzeProtons(structure.elements, frames, { times_fs: options.times_fs, cells: options.cells, cell: structure.cell });
     return {
       ...(existing ?? {}),
       _v: 3,
@@ -2105,6 +2109,7 @@ export async function analyzeFrames(structure, frames, options = {}) {
       ...(general_periodic ? { general_periodic } : {}),
       ...(hbonds ? { hbonds } : {}),
       ...(bond_events ? { bond_events } : {}),
+      ...(protons ? { protons } : {}),
       displacement,
       heavy_atom_count: heavy.length,
     };
@@ -2133,6 +2138,7 @@ export async function analyzeFrames(structure, frames, options = {}) {
     ? new Set(bond_events.events.filter((ev) => ev.elements.includes('H')).map((ev) => ev.frame))
     : null;
   const hbonds = analyzeHBonds(structure, frames, { times_fs: options.times_fs, protein, chainLabels, reactiveHFrames });
+  const protons = analyzeProtons(structure.elements, frames, { times_fs: options.times_fs });
 
   return {
     ...(existing ?? {}),
@@ -2140,6 +2146,7 @@ export async function analyzeFrames(structure, frames, options = {}) {
     ...atlas,
     ...(hbonds ? { hbonds } : {}),
     ...(bond_events ? { bond_events } : {}),
+    ...(protons ? { protons } : {}),
     ...(rmsd ? { rmsd } : {}),
     heavy_atom_count: heavy.length,
   };
