@@ -241,9 +241,56 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
     const pickPep = p => p?.fractions ? {
       ...p,
       fractions: Object.fromEntries(Object.entries(p.fractions).map(([c, v]) => [c, pick(v)])),
+      ...(Array.isArray(p.codes) && p.codes.length === F ? { codes: pick(p.codes) } : {}),
     } : p;
     if (a.peptide) a.peptide = pickPep(a.peptide);
     if (a.peptides) a.peptides = a.peptides.map(pickPep);
+    if (a.ramachandran?.chains?.length && a.ramachandran.frames === F) {
+      a.ramachandran = {
+        ...a.ramachandran,
+        frames: idx.length,
+        chains: a.ramachandran.chains.map(ch => {
+          const M = ch.residues.length;
+          const phi = [], psi = [];
+          for (const f of idx) for (let k = 0; k < M; k++) {
+            phi.push(ch.phi[f * M + k]); psi.push(ch.psi[f * M + k]);
+          }
+          return { ...ch, phi, psi };
+        }),
+      };
+    }
+    if (a.hbonds?.count?.length === F) {
+      a.hbonds = {
+        ...a.hbonds,
+        count: pick(a.hbonds.count),
+        ...(a.hbonds.by_kind ? {
+          by_kind: {
+            i4: pick(a.hbonds.by_kind.i4),
+            i3: pick(a.hbonds.by_kind.i3),
+            other: pick(a.hbonds.by_kind.other),
+          },
+        } : {}),
+      };
+    }
+    if (a.bond_events?.events?.length) {
+      const mapFrame = orig => {
+        let best = 0, bestD = Infinity;
+        for (let p = 0; p < idx.length; p++) { const d = Math.abs(idx[p] - orig); if (d < bestD) { bestD = d; best = p; } }
+        return best;
+      };
+      a.bond_events = { ...a.bond_events, events: a.bond_events.events.map(ev => ({ ...ev, frame: mapFrame(ev.frame) })) };
+    }
+    if (a.general_periodic?.density?.series_g_cm3?.length === F) {
+      const origProd = a.general_periodic.production_start_frame ?? 0;
+      let mappedProd = 0;
+      for (let p = 0; p < idx.length; p++) if (idx[p] >= origProd) { mappedProd = p; break; }
+      a.general_periodic = {
+        ...a.general_periodic,
+        total_frames: idx.length,
+        production_start_frame: mappedProd,
+        density: { ...a.general_periodic.density, series_g_cm3: pick(a.general_periodic.density.series_g_cm3) },
+      };
+    }
     if (a.water?.density?.series_g_cm3?.length === F) {
       const origProd = a.water.production_start_frame ?? 0;
       let mappedProd = 0;
@@ -403,8 +450,8 @@ function loadViewerBundleSources() {
     js: [
       `const __atomic = (() => {\n${stripModuleSyntax(atomSrc)}\nreturn { symbols, masses, elementNames, elementName, elementHex, covalentRadii, vdwRadii, isCovalentBond };\n})();`,
       `const __cell = (() => {\n${stripModuleSyntax(cellSrc)}\nreturn { lattice, cellGeometry };\n})();`,
-      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
-      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, chainColor }, { elementHex, covalentRadii, vdwRadii, isCovalentBond }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors, LARGE_ATOM_LIMIT };\n})(__cell, __secondary, __atomic);`,
+      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, mobilityColor, MOBILITY_STOPS, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
+      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, mobilityColor, chainColor }, { elementHex, covalentRadii, vdwRadii, isCovalentBond }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors, LARGE_ATOM_LIMIT };\n})(__cell, __secondary, __atomic);`,
       `const __alignment = (() => {\n${stripModuleSyntax(alignSrc)}\nreturn { alignedView };\n})();`,
       `const __analysis = (({ secondaryClasses: classes }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary);`,
       `const __glyphs = (() => {\n${stripModuleSyntax(glyphSrc)}\nreturn { glyph, mountGlyphs };\n})();`,
@@ -493,6 +540,9 @@ button{cursor:pointer}
 .viewfield.dark .shading,.viewfield.dark .view-pill,.viewfield.dark .camera,.viewfield.dark .atom-pick{background:rgba(24,28,36,.92);border-color:#353d4b;color:#eef1f6}
 .viewfield.dark .camera button:hover{background:#28303d}
 .elements i.rainbow-bar{width:18px;height:7px;border-radius:99px;background:linear-gradient(90deg,#4040ff,#40ffff,#40ff40,#ffff40,#ff4040)}
+.elements i.rmsf-bar{width:22px;height:7px;border-radius:99px;background:linear-gradient(90deg,#2563ab,#5298ce,#ced4da,#eb8658,#cc2e24)}
+.foot-toggle{display:inline-flex;align-items:center;gap:5px;color:#4a525e;font:.75rem var(--mono);cursor:pointer;margin-left:auto}
+.foot-toggle input{accent-color:#ae4e18;cursor:pointer}
 .view-heading{position:absolute;inset:14px 16px auto;z-index:2;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;pointer-events:none}
 .view-heading h1{margin:0;font-size:1.35rem;line-height:1.18;letter-spacing:-.03em;color:#1b2028}
 .formula-line{margin-top:3px;font:.8rem var(--mono);color:#5c636f;display:flex;gap:7px;flex-wrap:wrap}
@@ -550,7 +600,7 @@ ${safeCss}
         <div><h1 id="structure-title">${escapeHtml(s.name)}</h1><div class="formula-line" id="molecular-info"></div></div>
         <div class="view-options">
           <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="cartoon">Cartoon</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
-          <label class="selectbox shading"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="element">Element</option></select><em data-glyph="down"></em></label>
+          <label class="selectbox shading"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="rmsf" disabled>Mobility (RMSF)</option><option value="element">Element</option></select><em data-glyph="down"></em></label>
           <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false"><em data-glyph="pencil"></em><span>Draw</span></button>
         </div>
       </div>
@@ -566,6 +616,7 @@ ${safeCss}
       <div id="elements" class="elements"></div>
       <div id="secondary" class="elements secondary" hidden></div>
       <span id="cell-info" hidden></span>
+      <label id="hbond-control" class="foot-toggle" hidden><input id="hbond-toggle" type="checkbox"><span id="hbond-label">H-bonds</span></label>
     </div>
     <div class="player" id="player" hidden>
       <div class="player-top"><span id="trajectory-name">Saved trajectory</span><span id="frame-count"></span></div>
@@ -641,6 +692,10 @@ const scene = createScene(byId('structure'), {
     p.hidden = false;
     p.textContent = m.atoms.map(i => s.elements[i] + (i + 1)).join('–') + ' · ' + m.text;
   },
+  onHBonds: count => {
+    const lbl = byId('hbond-label');
+    if (lbl) lbl.textContent = byId('hbond-toggle')?.checked && count > 0 ? 'H-bonds · ' + count : 'H-bonds';
+  },
   onDrawDone: () => byId('draw-sketch').setAttribute('aria-pressed', 'false'),
   insets: () => {
     const c = byId('structure').getBoundingClientRect(), box = el => el ? el.getBoundingClientRect() : { bottom: c.top, top: c.bottom, left: c.right };
@@ -651,14 +706,26 @@ const scene = createScene(byId('structure'), {
 });
 
 const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given', coil: s.cartoon_coil });
+const rmsfInfo = r.analysis?.rmsf;
+const hasRmsf = Boolean(rmsfInfo?.per_residue_flat?.length && loaded.residues === rmsfInfo.per_residue_flat.length);
+if (hasRmsf) scene.setResidueMobility(rmsfInfo.per_residue_flat, [rmsfInfo.min_A, rmsfInfo.max_A]);
 const mode = byId('mode'), colorMode = byId('color-mode'), large = s.elements.length > LARGE_ATOM_LIMIT;
 for (const opt of mode.options) opt.disabled = ribbonOnlyModes.has(opt.value) ? loaded.residues < MIN_CARTOON_RESIDUES : (opt.value === 'tube' ? (large && loaded.residues < MIN_CARTOON_RESIDUES) : (large && opt.value !== 'points'));
-for (const opt of colorMode.options) if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < MIN_CARTOON_RESIDUES;
+for (const opt of colorMode.options) {
+  if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < MIN_CARTOON_RESIDUES;
+  else if (opt.value === 'rmsf') opt.disabled = !hasRmsf;
+}
+if (scene.hasHBondPotential()) {
+  byId('hbond-control').hidden = false;
+  byId('hbond-toggle').checked = Boolean(view.hbonds);
+  scene.setShowHBonds(Boolean(view.hbonds));
+  byId('hbond-toggle').onchange = () => scene.setShowHBonds(byId('hbond-toggle').checked);
+}
 byId('draw-sketch').disabled = large && loaded.residues < MIN_CARTOON_RESIDUES;
 const vStyle = view.style;
 if (vStyle && [...mode.options].some(o => o.value === vStyle && !o.disabled)) mode.value = vStyle;
 else mode.value = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : (large ? 'points' : 'illustrative');
-const vColor = ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto'}[view.color] ?? view.color);
+const vColor = ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto',mobility:'rmsf'}[view.color] ?? view.color);
 if (vColor && [...colorMode.options].some(o => o.value === vColor && !o.disabled)) colorMode.value = vColor;
 
 // a legend entry: a swatch (a colour, or a class for the rainbow), its text and a count
@@ -696,6 +763,10 @@ function renderSecondaryLegend(codes) {
     if (cVal === 'chain' && loaded.chains > 1) {
       for (let i = 0; i < Math.min(loaded.chains, 6); i++) items.push(legendItem('Chain ' + String.fromCharCode(65 + i), {color: chainColor(i)}));
     } else if (cVal === 'rainbow') items.push(legendItem('N → C', {className: 'rainbow-bar'}));
+    else if (cVal === 'rmsf' && hasRmsf) {
+      const [rLo, rHi] = rmsfInfo.max_A > rmsfInfo.min_A ? [rmsfInfo.min_A, rmsfInfo.max_A] : [0, Math.max(0.5, rmsfInfo.max_A)];
+      items.push(legendItem('RMSF ' + rLo.toFixed(2) + '–' + rHi.toFixed(2) + ' Å', {className: 'rmsf-bar'}));
+    }
     for (const k of listed) items.push(legendItem(secondaryClasses[k].name, {count: counts[k] ?? 0}));
   }
   host.replaceChildren(...items);
@@ -710,9 +781,20 @@ function applyStyle() {
   scene.style(mode.value);
   const isBackbone = (ribbonOnlyModes.has(mode.value) || (mode.value === 'tube' && loaded.residues >= MIN_CARTOON_RESIDUES)) && loaded.residues >= MIN_CARTOON_RESIDUES;
   const elHost = byId('elements');
-  const shownSyms = [...new Set(s.elements)].sort().filter(sym => !isBackbone || loaded.otherElements?.has(sym));
-  elHost.replaceChildren(...shownSyms.map(sym => legendItem(sym, {color: tint(sym)})));
-  elHost.hidden = !shownSyms.length;
+  if (colorMode.value === 'rmsf' && hasRmsf) {
+    if (!isBackbone) {
+      const [rLo, rHi] = rmsfInfo.max_A > rmsfInfo.min_A ? [rmsfInfo.min_A, rmsfInfo.max_A] : [0, Math.max(0.5, rmsfInfo.max_A)];
+      elHost.replaceChildren(legendItem('RMSF ' + rLo.toFixed(2) + '–' + rHi.toFixed(2) + ' Å', {className: 'rmsf-bar'}));
+      elHost.hidden = false;
+    } else {
+      elHost.replaceChildren();
+      elHost.hidden = true;
+    }
+  } else {
+    const shownSyms = [...new Set(s.elements)].sort().filter(sym => !isBackbone || loaded.otherElements?.has(sym));
+    elHost.replaceChildren(...shownSyms.map(sym => legendItem(sym, {color: tint(sym)})));
+    elHost.hidden = !shownSyms.length;
+  }
   renderSecondaryLegend(lastCodes);
 }
 mode.onchange = applyStyle;
@@ -736,6 +818,12 @@ const frameCoords = i => stabilize ? alignedView(frames[i], frames[0], s.element
 
 const analysis = createAnalysis(byId('trajectory-analysis'), {
   onFrame: i => { stopPlay(); showFrame(i); },
+  onColorMode: val => {
+    const opt = [...colorMode.options].find(o => o.value === val && !o.disabled);
+    if (opt) { colorMode.value = val; applyStyle(); }
+  },
+  onHighlightHBond: pair => scene.setHighlightedHBond(pair),
+  onSelectPair: atoms => scene.setMeasuredAtoms(atoms),
 });
 analysis.load(r);
 if (frames.length > 1) {
