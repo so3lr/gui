@@ -20,7 +20,7 @@ export function lattice(cell) {
 }
 
 // A boundary bond is displayed up to each crossed face on the two sides of the cell.
-export function cellGeometry(cell,coords,elements,bondRadius,drawBonds) {
+export function cellGeometry(cell,coords,elements,bondRadius,drawBonds,bondCheck=null) {
   const {corners,reciprocal}=lattice(cell);
   const [a,b,c]=cell;
   const a0=a[0],a1=a[1],a2=a[2], b0=b[0],b1=b[1],b2=b[2], c0=c[0],c1=c[1],c2=c[2];
@@ -42,13 +42,12 @@ export function cellGeometry(cell,coords,elements,bondRadius,drawBonds) {
   const radii=new Float64Array(n);
   let maxR=0;
   for(let i=0;i<n;i++){const r=bondRadius(elements[i]); radii[i]=r; if(r>maxR)maxR=r;}
-  const distance=2.38*maxR, invD=1/distance;
+  const distance=Math.max(2.38*maxR,elements.includes('F')?1.55:(elements.includes('H')?0.90:0)), invD=1/(distance||1);
   const fm0=distance*Math.hypot(r00,r01,r02);
   const fm1=distance*Math.hypot(r10,r11,r12);
   const fm2=distance*Math.hypot(r20,r21,r22);
 
-  // Collect all in-cell and periodic-image entries into flat arrays, then index with a zero-string
-  // integer-hashed cell-linked list.
+  // Collect all in-cell and periodic-image entries into flat arrays, then index with a cell-linked list.
   const eJ=[], eShifted=[], eFx=[], eFy=[], eFz=[], ePx=[], ePy=[], ePz=[];
   let minBx=Infinity, minBy=Infinity, minBz=Infinity, maxBx=-Infinity, maxBy=-Infinity, maxBz=-Infinity;
   const addEntry=(j,shifted,fx,fy,fz,px,py,pz)=>{
@@ -62,18 +61,12 @@ export function cellGeometry(cell,coords,elements,bondRadius,drawBonds) {
   };
   for(let j=0;j<n;j++){
     const fx=scaledX[j], fy=scaledY[j], fz=scaledZ[j], p=points[j];
-    const sx0=0, sx1=fx<fm0?1:(1-fx<fm0?-1:0), sx2=fx<fm0&&1-fx<fm0?-1:0;
-    const sy0=0, sy1=fy<fm1?1:(1-fy<fm1?-1:0), sy2=fy<fm1&&1-fy<fm1?-1:0;
-    const sz0=0, sz1=fz<fm2?1:(1-fz<fm2?-1:0), sz2=fz<fm2&&1-fz<fm2?-1:0;
-    const xs=sx2?[sx0,sx1,sx2]:(sx1?[sx0,sx1]:[sx0]);
-    const ys=sy2?[sy0,sy1,sy2]:(sy1?[sy0,sy1]:[sy0]);
-    const zs=sz2?[sz0,sz1,sz2]:(sz1?[sz0,sz1]:[sz0]);
-    for(let xi=0;xi<xs.length;xi++){
-      const sx=xs[xi];
-      for(let yi=0;yi<ys.length;yi++){
-        const sy=ys[yi];
-        for(let zi=0;zi<zs.length;zi++){
-          const sz=zs[zi];
+    const xLo=Math.max(-4,Math.ceil(-fm0-fx)), xHi=Math.min(4,Math.floor(1+fm0-fx));
+    const yLo=Math.max(-4,Math.ceil(-fm1-fy)), yHi=Math.min(4,Math.floor(1+fm1-fy));
+    const zLo=Math.max(-4,Math.ceil(-fm2-fz)), zHi=Math.min(4,Math.floor(1+fm2-fz));
+    for(let sx=xLo;sx<=xHi;sx++){
+      for(let sy=yLo;sy<=yHi;sy++){
+        for(let sz=zLo;sz<=zHi;sz++){
           if(sx===0&&sy===0&&sz===0){
             addEntry(j,false,fx,fy,fz,p[0],p[1],p[2]);
           }else{
@@ -97,25 +90,25 @@ export function cellGeometry(cell,coords,elements,bondRadius,drawBonds) {
       const cid=(bx*ny+by)*nz+bz;
       next[e]=head[cid]; head[cid]=e;
     }else{
-      const key=((bx+32768)*65536+(by+32768))*65536+(bz+32768);
+      const key=`${bx},${by},${bz}`;
       next[e]=sparse.get(key)??-1; sparse.set(key,e);
     }
   }
   for(let i=0;i<n;i++){
-    const p=points[i], px=p[0], py=p[1], pz=p[2], fx=scaledX[i], fy=scaledY[i], fz=scaledZ[i], ri=radii[i];
+    const p=points[i], px=p[0], py=p[1], pz=p[2], fx=scaledX[i], fy=scaledY[i], fz=scaledZ[i], ri=radii[i], eli=elements[i];
     const bx=Math.floor(px*invD)-minBx, by=Math.floor(py*invD)-minBy, bz=Math.floor(pz*invD)-minBz;
     const u0=dense?Math.max(0,bx-1):bx-1, u1=dense?Math.min(nx-1,bx+1):bx+1;
     const v0=dense?Math.max(0,by-1):by-1, v1=dense?Math.min(ny-1,by+1):by+1;
     const w0=dense?Math.max(0,bz-1):bz-1, w1=dense?Math.min(nz-1,bz+1):bz+1;
     for(let u=u0;u<=u1;u++)for(let v=v0;v<=v1;v++)for(let w=w0;w<=w1;w++){
-      let e=dense?head[(u*ny+v)*nz+w]:(sparse.get(((u+32768)*65536+(v+32768))*65536+(w+32768))??-1);
+      let e=dense?head[(u*ny+v)*nz+w]:(sparse.get(`${u},${v},${w}`)??-1);
       for(;e!==-1;e=next[e]){
         const shifted=eShifted[e], j=eJ[e];
         if(!shifted&&j>=i)continue;
         const ex=ePx[e], ey=ePy[e], ez=ePz[e];
         const dx=px-ex, dy=py-ey, dz=pz-ez, d2=dx*dx+dy*dy+dz*dz;
-        const cut=1.19*(ri+radii[j]);
-        if(d2<0.0625||d2>cut*cut)continue;
+        if(bondCheck){if(!bondCheck(eli,elements[j],d2,ri,radii[j]))continue;}
+        else{const cut=1.19*(ri+radii[j]); if(d2<0.0625||d2>cut*cut)continue;}
         if(!shifted){links.push([i,j]);continue;}
         let end=1;
         const dfx=eFx[e]-fx, dfy=eFy[e]-fy, dfz=eFz[e]-fz;
@@ -124,8 +117,8 @@ export function cellGeometry(cell,coords,elements,bondRadius,drawBonds) {
         if(eFz[e]<0)end=Math.min(end,-fz/dfz); if(eFz[e]>1)end=Math.min(end,(1-fz)/dfz);
         const t1=Math.min(end,.5), ox=ex-px, oy=ey-py, oz=ez-pz;
         const mid=[px+t1*ox, py+t1*oy, pz+t1*oz];
-        outside.push([p,mid,i]);
-        if(end>.5)outside.push([mid,[px+end*ox, py+end*oy, pz+end*oz],j]);
+        outside.push([p,mid,i,j]);
+        if(end>.5)outside.push([mid,[px+end*ox, py+end*oy, pz+end*oz],j,i]);
       }
     }
   }

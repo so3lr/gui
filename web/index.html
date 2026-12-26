@@ -11,6 +11,7 @@
 <link rel="icon" href="so3lr-mark.png" type="image/png">
 <link rel="preload" href="dm-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="modulepreload" href="workbench.mjs">
+<link rel="modulepreload" href="atomic-data.mjs">
 <link rel="modulepreload" href="renderer.mjs">
 <link rel="modulepreload" href="secondary.mjs">
 <link rel="modulepreload" href="analysis.mjs">
@@ -41,6 +42,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <button id="open-xyz" type="button" aria-haspopup="dialog">Open XYZ</button>
         <button id="open-smiles" type="button" aria-haspopup="dialog">Build from SMILES</button>
         <button id="open-trajectory" type="button" aria-haspopup="dialog">Open trajectory</button>
+        <button id="share-structure" type="button" aria-haspopup="dialog" title="Share interactive HTML report, link, or notebook embed"><em data-glyph="share"></em>Share</button>
       </div>
       <div class="viewfield">
         <div class="view-heading"><div><h1 id="structure-title" aria-live="polite">Ala15, Ala15-LysH⁺ and LysH⁺-Ala15</h1><div class="formula-line" id="molecular-info"></div><p id="view-status" hidden></p></div>
@@ -50,10 +52,10 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
             <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false" title="Hand-drawn build-up: pencil sketch, watercolour wash, then ink"><em data-glyph="pencil"></em><span>Draw</span></button>
           </div>
         </div>
-        <canvas id="structure" tabindex="0" aria-label="Interactive molecule. Drag to rotate, scroll to zoom, and click an atom to inspect it. With the viewer focused, use the bracket keys to select the previous or next atom."></canvas>
+        <canvas id="structure" tabindex="0" aria-label="Interactive molecule. Drag or use arrow keys to rotate, Shift-drag or right-drag to pan, scroll or press plus and minus to zoom, Home to reset, click an atom to inspect, and Shift-click 2 to 4 atoms to measure distance, angle, or dihedral."></canvas>
         <div class="atom-pick" id="atom-pick" role="status" hidden></div>
         <div class="camera">
-          <button title="Zoom out" aria-label="Zoom out" id="smaller"><em data-glyph="minus"></em></button><button title="Zoom in" aria-label="Zoom in" id="larger"><em data-glyph="plus"></em></button><b></b><button title="Reset camera" aria-label="Reset camera" id="reset"><em data-glyph="fit"></em></button><button title="Expand viewer" aria-label="Expand viewer" id="expand"><em data-glyph="fullscreen"></em></button>
+          <button title="Zoom out" aria-label="Zoom out" id="smaller" type="button"><em data-glyph="minus"></em></button><button title="Zoom in" aria-label="Zoom in" id="larger" type="button"><em data-glyph="plus"></em></button><b></b><button title="Reset camera" aria-label="Reset camera" id="reset" type="button"><em data-glyph="fit"></em></button><button title="Save PNG snapshot" aria-label="Save PNG snapshot" id="snapshot-png" type="button"><em data-glyph="camera"></em></button><button title="Expand viewer" aria-label="Expand viewer" id="expand" type="button" aria-pressed="false"><em data-glyph="fullscreen"></em></button>
         </div>
       </div>
       <div class="view-foot">
@@ -61,6 +63,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <div id="secondary" class="elements secondary" aria-label="Secondary structure (DSSP)" title="Secondary structure of this frame (DSSP)" hidden></div>
         <label class="scope-picker" id="scope-control" hidden>Show <select id="structure-scope"><option value="solute">Solute</option><option value="cell">Full cell</option></select></label>
         <span id="cell-info" hidden></span>
+        <label id="h-toggle-control" class="foot-toggle" hidden><input id="h-toggle" type="checkbox" checked><span>Show H</span></label>
         <label id="dipole-control" hidden><input id="dipole-toggle" type="checkbox"><span id="dipole-label">Dipole</span></label>
       </div>
       <div class="source-bar" id="source-bar" hidden>
@@ -85,7 +88,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
       <div class="card-heading"><h2 id="setup-title">Run a calculation</h2></div><p id="example-description" hidden></p>
       <form id="setup">
         <label class="field-title" for="method">Calculation type</label>
-        <div class="selectbox white"><em data-glyph="wave"></em><select id="method"><option value="md" selected>Molecular dynamics</option><option value="relax">Geometry optimization</option></select><em data-glyph="down"></em></div>
+        <div class="selectbox white"><em data-glyph="wave"></em><select id="method"><option value="md" selected>Molecular dynamics</option><option value="relax">Geometry optimization</option><option value="energy">Single-point energy</option></select><em data-glyph="down"></em></div>
         
         <div class="extra calculation-inputs">
           <label data-method="relax" hidden>Force tolerance (eV/Å)<input id="force-limit" type="number" value="0.01" min="0.001" max="1" step="any" required></label>
@@ -94,6 +97,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
           <label data-method="md">Time step (fs)<input id="md-dt" type="number" min="0.05" max="1.5" step="any" value="1.0" required></label>
           <label data-method="md">MD steps<input id="md-steps" type="number" min="1" max="1000000" step="1" value="10000" required></label>
           <label>Total charge (e)<input id="charge" type="number" step="1" min="-10" max="10" value="0" required></label>
+          <label id="multiplicity-field">Spin multiplicity<input id="multiplicity" type="number" step="1" min="1" max="11" value="1" required></label>
           <label id="ensemble-field" hidden>Ensemble<select id="md-ensemble"><option value="nvt" selected>NVT (fixed cell)</option><option value="npt">NPT (isobaric)</option></select></label>
           <label id="pressure-field" hidden>Pressure (bar)<input id="md-pressure" type="number" min="-1000" max="50000" step="any" value="1.0" required></label>
         </div>
@@ -114,7 +118,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
           <button id="action" class="action" type="submit" disabled><em data-glyph="play"></em><span>Loading structure</span></button>
           <div id="continue-row" class="continue-row" hidden><button id="continue-run" class="action continue" type="button" title="From this run’s last frame and velocities, with its model, charge, temperature and time step"><em data-glyph="play"></em><span>Continue this run</span></button><div class="selectbox continue-length"><select id="continue-length" aria-label="Continue for" title="How much longer to run"><option value="10" selected>+10 ps</option><option value="50">+50 ps</option><option value="100">+100 ps</option><option value="200">+200 ps</option><option value="500">+500 ps</option></select><em data-glyph="down"></em></div></div>
           <div id="part-actions" class="part-actions" hidden><p id="part-note"></p><div id="part-buttons" class="part-buttons"></div></div>
-          <div class="execution-note"><span id="engine-note" role="status"></span><button id="pause-job" type="button" hidden>Pause</button><button id="cancel-job" type="button" hidden>Stop run</button><button id="python" type="button" title="A Python script with this structure and these settings" hidden><em data-glyph="code"></em>Download code</button></div>
+          <div class="execution-note"><span id="engine-note"></span><button id="pause-job" type="button" hidden>Pause</button><button id="cancel-job" type="button" hidden>Stop run</button><button id="python" type="button" title="A Python script with this structure and these settings" hidden><em data-glyph="code"></em>Download code</button></div>
           <a id="local-guide" href="https://github.com/so3lr/gui#start-the-workbench" hidden>Start the local service</a>
           <p id="job-error" role="alert" hidden></p>
         </div>
@@ -128,7 +132,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   </section>
   <footer><img src="so3lr-wordmark.png" alt="SO3LR" width="264" height="68" loading="lazy"><a href="browser-engine/NOTICE.txt" target="_blank" rel="noopener">Model license</a><a href="https://arxiv.org/abs/2611.06237" target="_blank" rel="noopener">Model paper<em data-glyph="external"></em></a></footer>
 </main>
-<dialog id="importer" aria-labelledby="import-title"><div class="dialog-head"><h2 id="import-title">Open XYZ</h2><button class="close" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
+<dialog id="importer" aria-labelledby="import-title"><div class="dialog-head"><h2 id="import-title">Open XYZ</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
   <form id="smiles-pane" hidden>
     <label class="field-title" for="smiles-text">SMILES string</label><input class="smiles-input" id="smiles-text" type="text" placeholder="CCO" spellcheck="false" autocapitalize="off" autocomplete="off" required>
     <p class="input-help" id="smiles-help">Build a 3D starting geometry with explicit hydrogens. Use @ or @@ to specify a chiral center.</p>
@@ -137,18 +141,18 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   <div id="xyz-pane"><p class="input-help">Open one gas-phase structure with coordinates in ångströms.</p>
     <label class="filezone" id="filezone"><em data-glyph="import"></em><strong>Choose an XYZ file</strong><span>or drag it here · 2–10,000 atoms</span><input id="input-file" type="file" accept=".xyz,text/plain"></label>
     <label class="field-title" for="coordinates">Or paste XYZ text</label><textarea id="coordinates" spellcheck="false" rows="5" placeholder="3&#10;Water&#10;O 0.000 0.000 0.000&#10;H 0.958 0.000 0.000&#10;H -0.240 0.927 0.000"></textarea>
-    <p class="err" id="file-error" role="alert"></p><button class="action" id="read-paste">Load molecule</button>
+    <p class="err" id="file-error" role="alert"></p><button class="action" type="button" id="read-paste">Load molecule</button>
   </div>
 
 </dialog>
 <dialog id="journal" aria-labelledby="journal-title">
-  <div class="dialog-head"><h2 id="journal-title">Run history</h2><button class="close" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div><div id="entries"></div>
+  <div class="dialog-head"><h2 id="journal-title">Run history</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div><div id="entries"></div>
 </dialog>
 <dialog id="trajectory-import" aria-labelledby="trajectory-import-title">
-  <div class="dialog-head"><h2 id="trajectory-import-title">Open trajectory</h2><button class="close" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
-  <p id="trajectory-checking" class="input-help" role="status">Checking for the local SO3LR service…</p>
-  <p id="trajectory-local-note" class="input-help" hidden>To open an XYZ or extended XYZ trajectory, start the local SO3LR service. <a href="https://github.com/so3lr/gui#start-the-workbench">Local setup instructions</a></p>
-  <form id="trajectory-pane" hidden>
+  <div class="dialog-head"><h2 id="trajectory-import-title">Open trajectory</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
+  <p id="trajectory-checking" class="input-help" role="status" hidden>Checking for the local SO3LR service…</p>
+  <p id="trajectory-local-note" class="input-help" hidden>Analyzed directly in your browser (XYZ &amp; extended XYZ). <a href="https://github.com/so3lr/gui#start-the-workbench">Local service setup</a></p>
+  <form id="trajectory-pane">
     <label class="field-title" for="trajectory-file">Trajectory file</label>
     <input id="trajectory-file" type="file" accept=".xyz,.extxyz,text/plain" required>
     <p class="input-help">Open a trajectory with a fixed atom order. Periodic extended XYZ files must include the lattice in every frame.</p>
@@ -159,7 +163,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   </form>
 </dialog>
 <dialog id="share-dialog" aria-labelledby="share-title">
-  <div class="dialog-head"><h2 id="share-title">Share simulation &amp; report</h2><button class="close" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
+  <div class="dialog-head"><h2 id="share-title">Share simulation &amp; report</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
   <p class="input-help">Package this structure, visual style, trajectory, and analysis plots as an immutable interactive artifact or shareable link.</p>
   <label class="field-title" for="share-note">Collaborator note (optional)</label>
   <textarea id="share-note" rows="3" maxlength="600" placeholder="Add context or observations to highlight in the shared view…"></textarea>
@@ -173,5 +177,6 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   <p id="share-hint" class="input-help share-hint" role="status"></p>
 </dialog>
 <div id="notice" role="status" hidden></div>
+<div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
 <script type="module" src="workbench.mjs"></script>
 </body></html>
