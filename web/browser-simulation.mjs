@@ -483,6 +483,7 @@ export async function simulate(structure, config, onFrame, control) {
         times_fs: result.times_fs,
         cells: result.cells,
         temperature_K: config.temperature,
+        temperatures: result.temperatures,
       }).catch((error) => (console.warn('SO3LR: no analysis (' + error.message + ').'), {}));   // (the frames stay)
   return result;
 }

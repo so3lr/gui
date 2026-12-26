@@ -73,6 +73,35 @@ export function rainbowColor(t) {
   return rainbowTable[Math.round(u * (RAINBOW_BINS - 1))];
 }
 
+// Perceptually balanced cool-to-warm RMSF mobility ramp (rigid blue -> neutral slate -> flexible coral/red),
+// legible on both white paper and dark backdrops, pre-quantized to 128 bins for sprite reuse.
+const MOBILITY_RGB_STOPS = [
+  [0.00, 37, 99, 171],
+  [0.25, 82, 152, 206],
+  [0.50, 204, 210, 218],
+  [0.75, 235, 134, 88],
+  [1.00, 204, 46, 36],
+];
+export const MOBILITY_STOPS = MOBILITY_RGB_STOPS.map(([t, r, g, b]) => [t, '#' + toHex2(r) + toHex2(g) + toHex2(b)]);
+const mobilityTable = Array.from({length: RAINBOW_BINS}, (_, i) => {
+  const u = i / (RAINBOW_BINS - 1);
+  let s0 = MOBILITY_RGB_STOPS[0], s1 = MOBILITY_RGB_STOPS.at(-1);
+  for (let k = 0; k < MOBILITY_RGB_STOPS.length - 1; k++) {
+    if (u >= MOBILITY_RGB_STOPS[k][0] && u <= MOBILITY_RGB_STOPS[k + 1][0]) {
+      s0 = MOBILITY_RGB_STOPS[k]; s1 = MOBILITY_RGB_STOPS[k + 1]; break;
+    }
+  }
+  const f = s1[0] > s0[0] ? (u - s0[0]) / (s1[0] - s0[0]) : 0;
+  const r = Math.round(s0[1] + (s1[1] - s0[1]) * f);
+  const g = Math.round(s0[2] + (s1[2] - s0[2]) * f);
+  const b = Math.round(s0[3] + (s1[3] - s0[3]) * f);
+  return '#' + toHex2(r) + toHex2(g) + toHex2(b);
+});
+export function mobilityColor(t) {
+  const u = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+  return mobilityTable[Math.round(u * (RAINBOW_BINS - 1))];
+}
+
 // Exact py2Dmol pymolColors lightened by LIGHTEN_FACTOR = 0.25.
 const pymolColors = [
   '#33ff33', '#00ffff', '#ff33cc', '#ffff00', '#ff9999', '#e5e5e5', '#7f7fff', '#ff7f00',
@@ -160,7 +189,7 @@ export function findBackbone(elements, links) {
     const residues = [];
     for (let r = start; r && !seen.has(r); r = next(r)) { seen.add(r); residues.push(r); }
     const cyclic = residues.length >= 3 && next(residues.at(-1)) === residues[0];
-    if (residues.length >= 3) chains.push({residues, head: null, tail: null, cyclic});
+    if (residues.length >= 3) chains.push({residues, head: null, tail: null, headC: null, tailN: null, cyclic});
   }
   if (!chains.length) return null;
 
@@ -184,12 +213,13 @@ export function findBackbone(elements, links) {
       const first = chain.residues[0], last = chain.residues.at(-1);
       const head = adj[first.n].find(a => carbonyl(a) && a !== first.ca && !byC.has(a));
       const tail = adj[last.c].find(a => is(a, 'N') && !byN.has(a));
-      for (const [end, through, key] of [[head, first.n, 'head'], [tail, last.c, 'tail']]) {
+      for (const [end, through, key, bondKey] of [[head, first.n, 'head', 'headC'], [tail, last.c, 'tail', 'tailN']]) {
         if (end === undefined) continue;
         const cap = flood(end, [through], 16, true);
         if (!cap) continue;
         cap.forEach(a => { role[a] = 1; });
         chain[key] = cap.find(a => a !== end && is(a, 'C')) ?? end;
+        chain[bondKey] = end;
       }
     }
     for (const r of chain.residues) {

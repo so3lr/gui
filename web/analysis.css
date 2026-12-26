@@ -5,10 +5,11 @@
 .pa-heading{justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:5px 12px}
 .pa-heading h3{font:620 1rem/1.35 var(--type);letter-spacing:-.025em}
 .pa-head-right{gap:8px;flex-wrap:wrap}
-.pa-current{font:.79rem var(--mono);color:#3e4756}
+.pa-current{font:.79rem var(--mono);color:#3e4756;font-variant-numeric:tabular-nums}
 .pa-actions{display:inline-flex;align-items:center;gap:4px}
 .pa-export-btn{padding:2px 6px;border:1px solid #d5dae2;border-radius:4px;background:#fff;color:#4a5362;font:550 .68rem var(--mono);line-height:1.35;cursor:pointer}
 .pa-export-btn:hover{border-color:#9ea7b4;color:#202226;background:#f4f6f9}
+.pa-export-btn[aria-pressed="true"]{border-color:#c66a2b;background:#fff3e8;color:#9a4312}
 .pa-sub,.pa-note,.pa-axis-caption{color:var(--soft);font-size:.8rem;line-height:1.45}
 .pa-ref{color:#2f5d8a;text-decoration:none;border-bottom:1px dotted rgba(47,93,138,.45);white-space:nowrap}
 .pa-ref:hover{color:#1b3e63;border-bottom-style:solid}
@@ -43,7 +44,7 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-marker{stroke:#606a7a;stroke-width:1;stroke-dasharray:3 3;pointer-events:none}
 .pa-group+.pa-group{margin-top:12px}
 .pa-plots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-.pa-population+.pa-plots,.pa-plots+.pa-plots{margin-top:12px}
+.pa-population+.pa-plots,.pa-plots+.pa-plots,.pa-group+.pa-plots,.pa-plots+.pa-group{margin-top:12px}
 .pa-plots .pa-group{margin:0}
 .pa-section-label{margin:16px 2px 8px;font:600 .73rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.055em;color:var(--soft)}
 .pa-scalar{margin-top:12px}
@@ -72,5 +73,52 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-frag-metric small{display:block;font-size:.73rem;color:var(--soft)}
 .pa-frag-metric strong{display:block;margin-top:2px;font:600 .95rem var(--mono);color:#1f242d}
 .pa-frag-metric span{display:block;margin-top:2px;font:.71rem var(--mono);color:#596170}
-@media(max-width:780px){.pa-plots{grid-template-columns:1fr}}
+
+/* Ramachandran (phi, psi) map */
+.pa-rama-card{display:flex;flex-direction:column}
+.pa-rama-controls{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:7px 0 4px}
+.pa-pill{padding:2px 8px;border:1px solid #d5dae2;border-radius:99px;background:#fff;color:#4a5362;font:560 .72rem var(--type);cursor:pointer}
+.pa-pill:hover{border-color:#9ea7b4;color:#202226}
+.pa-pill[aria-pressed="true"]{border-color:#ae4e18;background:#fff3e8;color:#9a4312}
+.pa-rama-wrap{position:relative;width:100%;display:flex;justify-content:center;margin-top:6px}
+.pa-rama-canvas{display:block;max-width:100%;height:auto;cursor:crosshair;border-radius:4px}
+
+/* Generalized periodic pair selector */
+.pa-pair-select{height:24px;padding:0 6px;border:1px solid #cdd3dc;border-radius:4px;background:#fff;color:#242a34;font:560 .75rem var(--mono);cursor:pointer}
+.pa-pair-select:hover{border-color:#939ba7}
+
+/* Persistent H-bonds list */
+.pa-hbond-list{margin-top:10px;padding-top:9px;border-top:1px solid #e7ebf0}
+.pa-hbond-list-head{font:600 .72rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.045em;color:var(--soft);margin-bottom:6px;display:flex;justify-content:space-between;gap:8px}
+.pa-hbond-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:5px}
+.pa-hbond-row{display:flex;align-items:center;gap:6px;padding:4px 7px;border:1px solid #dce1e8;border-radius:5px;background:#fafbfd;font:.73rem var(--mono);color:#2d3440;text-align:left;cursor:pointer;min-width:0}
+.pa-hbond-row:hover{border-color:#9ea7b4;background:#f2f5f9}
+.pa-hbond-row[aria-pressed="true"]{border-color:#d97706;background:#fffbeb;color:#78350f;box-shadow:0 0 0 1px rgba(217,119,6,.25)}
+.pa-hb-dot{width:8px;height:8px;border-radius:99px;flex:none}
+.pa-hb-label{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pa-hb-tag{font-size:.66rem;padding:1px 4px;border-radius:3px;background:#edf1f6;color:#4a5568;flex:none}
+.pa-hb-occ{font-weight:600;color:#394352;flex:none}
+.pa-hb-bar{width:28px;height:4px;border-radius:99px;background:#e2e6ed;overflow:hidden;flex:none}
+.pa-hb-bar>span{display:block;height:100%;border-radius:99px}
+
+/* Shift-click CV trace + marginal histogram */
+.pa-cv-section{margin-top:12px}
+.pa-cv-body{display:grid;grid-template-columns:minmax(0,1fr) 114px;gap:6px;align-items:stretch;margin-top:10px}
+.pa-cv-hist{display:block;width:100%;height:auto;overflow:visible}
+.pa-cv-hist text{fill:#59606b;font:10px var(--mono)}
+
+/* Reactive Bond Events */
+.pa-bond-events{border-color:#e5c8b6;background:#fffdfb}
+.pa-bond-list{display:flex;flex-direction:column;gap:4px;margin-top:9px;max-height:210px;overflow-y:auto}
+.pa-bond-row{display:flex;align-items:center;gap:8px;padding:5px 9px;border:1px solid #e4e7ee;border-radius:5px;background:#fff;font:.76rem var(--mono);color:#262c36;text-align:left;cursor:pointer}
+.pa-bond-row:hover{border-color:#b88c6b;background:#fff8f2}
+.pa-bond-row.is-active{border-color:#ae4e18;background:#fff3e8}
+.pa-bond-time{color:#596170;min-width:78px}
+.pa-bond-pair{font-weight:620;color:#1e232c}
+.pa-bond-badge{padding:1px 6px;border-radius:99px;font-size:.68rem;font-weight:620;text-transform:uppercase;letter-spacing:.03em}
+.pa-bond-badge.broke{background:#fde8e4;color:#a82e1c}
+.pa-bond-badge.formed{background:#dff5ea;color:#186a44}
+.pa-bond-dist{margin-left:auto;color:#626b7a}
+
+@media(max-width:780px){.pa-plots{grid-template-columns:1fr}.pa-cv-body{grid-template-columns:1fr}.pa-cv-hist{max-height:110px}}
 @media(max-width:650px){.pa-group{padding:12px 10px}.pa-heading h3{font-size:.93rem}.pa-legend-item{font-size:.77rem}.pa-sub{font-size:.77rem}}

@@ -1,4 +1,4 @@
-import {secondaryClasses as classes} from './secondary.mjs';
+import {secondaryClasses as classes, chainColor} from './secondary.mjs';
 const svgNS = 'http://www.w3.org/2000/svg';
 
 // Ambient liquid water X-ray diffraction g_OO(r) at 295 K (APS sector 11-ID-C, Q_max = 20.8 Å^-1),
@@ -22,6 +22,21 @@ const SKINNER_2013_GOO = {
     0.9779,
   ],
 };
+
+// Lovell / Richardson Top500 general-case Ramachandran favored & allowed contours (deg)
+const RAMA_ALLOWED = [
+  [[-118,-8],[-92,10],[-54,8],[-38,-18],[-42,-58],[-68,-72],[-114,-58],[-128,-32]],
+  [[-176,174],[-48,172],[-42,114],[-78,100],[-144,96],[-176,112]],
+  [[34,74],[78,72],[90,34],[72,8],[38,12],[30,44]],
+];
+const RAMA_FAVORED = [
+  { label: 'αR', lx: -108, ly: -58, pts: [[-82,-12],[-56,-14],[-46,-32],[-52,-52],[-70,-56],[-94,-42],[-96,-24]] },
+  { label: 'β',  lx: -134, ly: 136, pts: [[-162,158],[-120,162],[-104,142],[-108,116],[-132,110],[-158,126]] },
+  { label: 'PPII', lx: -72, ly: 142, pts: [[-92,162],[-58,158],[-52,134],[-62,118],[-84,122],[-96,144]] },
+  { label: 'αL', lx: 58, ly: 40, pts: [[44,58],[66,58],[74,38],[64,20],[46,24],[40,42]] },
+];
+
+const SERIES_PALETTE = ['#c95715', '#2879b3', '#2e8b67', '#8e5ab0', '#a77a18', '#ac5878', '#25868c', '#516da1'];
 
 function element(tag,cls,text) {
   const el=document.createElement(tag);
@@ -48,7 +63,7 @@ function vector(tag,attributes,text) {
   if(text!==undefined)el.textContent=text;
   return el;
 }
-function numeric(value,digits=3) {return Number(value.toFixed(digits)).toString();}
+function numeric(value,digits=3) {return Number.isFinite(value)?Number(value.toFixed(digits)).toString():'—';}
 const KCAL_PER_EV = 23.06054783061903;
 function signed(value, digits = 4) {
   if (!Number.isFinite(value)) return '—';
@@ -158,8 +173,9 @@ function serializeSvg(svg) {
   return '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
 }
 
-function exportButtons(slug, getCsv, getSvg) {
+function exportButtons(slug, getCsv, getSvg, extra = []) {
   const wrap = element('span', 'pa-actions');
+  for (const el of extra) if (el) wrap.append(el);
   if (getCsv) {
     const csvBtn = element('button', 'pa-export-btn', 'CSV');
     csvBtn.type = 'button';
@@ -195,6 +211,19 @@ function legendItem(label, {color,mark='pa-swatch',badge,title}, onToggle) {
     button.setAttribute('aria-pressed',String(visible));onToggle(visible);
   };
   return button;
+}
+
+function niceTimeTicks(axis, lo, hi, px, start, end, width) {
+  const fallbackTicks = width < 330 ? [lo, (lo + hi) / 2, hi] : [lo, lo + (hi - lo) * 0.25, (lo + hi) / 2, lo + (hi - lo) * 0.75, hi];
+  if (axis.unit && hi > lo) {
+    const divs = width < 330 ? 2 : 4;
+    const nice = niceScale(lo, hi, { divs, minSpan: 1e-6 }).ticks.filter((v) => v >= lo - 1e-9 && v <= hi + 1e-9);
+    let ticks = nice.length >= 2 ? nice : fallbackTicks;
+    if (px(ticks[0]) - start > 34) ticks = [lo, ...ticks];
+    if (end - px(ticks.at(-1)) > 34) ticks = [...ticks, hi];
+    return ticks;
+  }
+  return axis.unit ? fallbackTicks : [...new Set(fallbackTicks.map(Math.round))];
 }
 
 function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,step=false,small=false}) {
@@ -240,17 +269,7 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
       const guide=vector('line',{x1:start,y1:py(reference),x2:end,y2:py(reference),class:'pa-reference'});
       guide.append(vector('title',{},'Target '+numeric(reference)));svg.append(guide);
     }
-    const fallbackTicks = width < 330 ? [lo, (lo + hi) / 2, hi] : [lo, lo + (hi - lo) * 0.25, (lo + hi) / 2, lo + (hi - lo) * 0.75, hi];
-    let ticks;
-    if (axis.unit && hi > lo) {
-      const divs = width < 330 ? 2 : 4;
-      const nice = niceScale(lo, hi, { divs, minSpan: 1e-6 }).ticks.filter((v) => v >= lo - 1e-9 && v <= hi + 1e-9);
-      ticks = nice.length >= 2 ? nice : fallbackTicks;
-      if (px(ticks[0]) - start > 34) ticks = [lo, ...ticks];
-      if (end - px(ticks.at(-1)) > 34) ticks = [...ticks, hi];
-    } else {
-      ticks = axis.unit ? fallbackTicks : [...new Set(fallbackTicks.map(Math.round))];
-    }
+    const ticks = niceTimeTicks(axis, lo, hi, px, start, end, width);
     for(const v of ticks){
       const pos=px(v),align=Math.abs(pos-start)<3?'start':Math.abs(pos-end)<3?'end':'middle';
       svg.append(vector('text',{x:pos,y:bottom+18,'text-anchor':align},numeric(v)));
@@ -296,12 +315,14 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
   };
   const dispose = observeWidth(host, render);
   render();
-  return {move,render,svg,dispose};
+  return {move,render,svg,dispose,height,top,bottom};
 }
 
-// A curve against a quantity other than time, read by hovering or keyboard arrows; with guides and a shaded fit window.
+// A curve against a quantity other than time, with optional secondary right Y-axis (for running CN n(r)),
+// discrete point markers, shaded fit window, and hover/keyboard cursor inspection.
 function curveChart(host, {
-  xRange, xTicks, yRange, yTicks, xLabel, yLabel = '', shadeX = null, series, hGuides = [], vGuides = [], onHover,
+  xRange, xTicks, yRange, yTicks, y2Range = null, y2Ticks = null, y2Color = '#476c8a', y2Label = '',
+  xLabel, yLabel = '', shadeX = null, series, hGuides = [], vGuides = [], onHover, height = 204,
 }) {
   const [lo, hi] = xRange;
   const svg = vector('svg', {
@@ -312,15 +333,18 @@ function curveChart(host, {
   });
   host.append(svg);
   let width = 0, end = 0, hoverLine = null, hoverDots = [], kbX = null;
-  const height = 204, top = 12, bottom = height - 38;
+  const top = 12, bottom = height - 38;
   const fmtY = (t) => Number(t.toPrecision(6)).toString();
   const start = Math.max(32, Math.max(...yTicks.map((t) => fmtY(t).length)) * 7.3 + 11);
   const px = (v) => start + ((v - lo) / (hi - lo || 1)) * (end - start);
   const py = (v) => bottom - ((v - yRange[0]) / (yRange[1] - yRange[0] || 1)) * (bottom - top);
+  const py2 = (v) => y2Range ? bottom - ((v - y2Range[0]) / (y2Range[1] - y2Range[0] || 1)) * (bottom - top) : py(v);
 
   function render() {
     width = Math.max(160, Math.floor(host.clientWidth));
-    end = width - 12;
+    const hasActiveY2 = Boolean(y2Range && y2Ticks?.length && series.some((s) => s.axis === 'y2' && s.visible !== false));
+    const rightPad = hasActiveY2 ? Math.max(32, Math.max(...y2Ticks.map((t) => fmtY(t).length)) * 7.1 + 12) : 12;
+    end = width - rightPad;
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
     svg.replaceChildren();
     hoverDots = [];
@@ -352,10 +376,19 @@ function curveChart(host, {
         vector('text', { x: start - 6, y: y + 4, 'text-anchor': 'end' }, fmtY(tick)),
       );
     }
+    if (hasActiveY2) {
+      svg.append(vector('line', { x1: end, y1: top, x2: end, y2: bottom, stroke: '#d6dbe2', 'stroke-width': 1 }));
+      for (const tick of y2Ticks) {
+        const y = py2(tick);
+        svg.append(vector('text', { x: end + 6, y: y + 4, 'text-anchor': 'start', fill: y2Color }, fmtY(tick)));
+      }
+    }
     for (const g of hGuides) {
-      if (g.y < yRange[0] || g.y > yRange[1]) continue;
+      const yFn = g.axis === 'y2' ? py2 : py;
+      const rng = g.axis === 'y2' && y2Range ? y2Range : yRange;
+      if (g.y < rng[0] || g.y > rng[1]) continue;
       const line = vector('line', {
-        x1: start, y1: py(g.y), x2: end, y2: py(g.y),
+        x1: start, y1: yFn(g.y), x2: end, y2: yFn(g.y),
         stroke: g.color ?? '#8b93a1', 'stroke-width': 1.1, 'stroke-dasharray': g.dash ?? '3 3', opacity: 0.85,
       });
       if (g.label) line.append(vector('title', {}, g.label));
@@ -381,28 +414,49 @@ function curveChart(host, {
       const align = Math.abs(pos - start) < 3 ? 'start' : Math.abs(pos - end) < 3 ? 'end' : 'middle';
       svg.append(vector('text', { x: pos, y: bottom + 18, 'text-anchor': align }, numeric(v, 2)));
     }
+    const axisDesc = [xLabel, yLabel, hasActiveY2 && y2Label ? `right: ${y2Label}` : ''].filter(Boolean).join(' · ');
     svg.append(vector('text', {
       x: (start + end) / 2, y: height - 2, 'text-anchor': 'middle', class: 'pa-axis-title',
-    }, yLabel ? `${xLabel} · ${yLabel}` : xLabel));
+    }, axisDesc));
 
     const plotLayer = vector('g', { 'clip-path': `url(#${clipId})` });
     svg.append(plotLayer);
 
     for (const s of series.filter((item) => item.visible !== false)) {
-      let d = '', open = false;
+      const yFn = s.axis === 'y2' ? py2 : py;
+      let d = '', open = false, firstX = null, lastX = null;
       for (let i = 0; i < s.x.length; i++) {
         const xv = s.x[i], yv = s.y[i];
         if (!Number.isFinite(xv) || !Number.isFinite(yv)) { open = false; continue; }
-        d += `${open ? 'L' : 'M'}${numeric(px(xv), 2)},${numeric(py(yv), 2)}`;
+        const cx = px(xv), cy = yFn(yv);
+        if (firstX === null) firstX = cx;
+        lastX = cx;
+        d += `${open ? 'L' : 'M'}${numeric(cx, 2)},${numeric(cy, 2)}`;
         open = true;
       }
       if (!d) continue;
+      if (s.area && firstX !== null && lastX !== null) {
+        plotLayer.append(vector('path', {
+          d: `${d}L${numeric(lastX, 2)},${numeric(bottom, 2)}L${numeric(firstX, 2)},${numeric(bottom, 2)}Z`,
+          fill: s.color, 'fill-opacity': 0.11, stroke: 'none',
+        }));
+      }
       const attrs = {
         d, stroke: s.color, fill: 'none', 'stroke-width': s.width ?? 1.85,
         'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke',
       };
       if (s.dash) attrs['stroke-dasharray'] = s.dash;
       plotLayer.append(vector('path', attrs));
+      if (s.markers) {
+        for (let i = 0; i < s.x.length; i++) {
+          const xv = s.x[i], yv = s.y[i];
+          if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+          plotLayer.append(vector('circle', {
+            cx: numeric(px(xv), 2), cy: numeric(yFn(yv), 2), r: s.x.length <= 24 ? 3.1 : 2.1,
+            fill: s.color, stroke: '#fff', 'stroke-width': 0.9,
+          }));
+        }
+      }
     }
 
     hoverLine = vector('line', { y1: top, y2: bottom, class: 'pa-marker', visibility: 'hidden' });
@@ -425,9 +479,11 @@ function curveChart(host, {
     const sampled = {};
     for (const [dot, s] of hoverDots) {
       const yVal = sampleAt(s.x, s.y, clamped);
-      if (Number.isFinite(yVal) && yVal >= yRange[0] && yVal <= yRange[1]) {
+      const rng = s.axis === 'y2' && y2Range ? y2Range : yRange;
+      const yFn = s.axis === 'y2' ? py2 : py;
+      if (Number.isFinite(yVal) && yVal >= rng[0] && yVal <= rng[1]) {
         dot.setAttribute('cx', cx);
-        dot.setAttribute('cy', py(yVal));
+        dot.setAttribute('cy', yFn(yVal));
         dot.setAttribute('visibility', 'visible');
         sampled[s.key ?? s.label] = yVal;
       } else {
@@ -470,63 +526,613 @@ function curveChart(host, {
   return { move() {}, render, svg, dispose };
 }
 
-export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
-  host.hidden=true;
-  let graphs=[],data,peptides=[],axis,n,activeIndex=0;
-  let readouts=[],frameCallbacks=[];
+// Smooth closed midpoint-quadratic spline path helper for Ramachandran contours.
+function traceClosedContour(ctx, pts, toX, toY) {
+  const m = pts.length;
+  if (m < 3) return;
+  ctx.beginPath();
+  const last = pts[m - 1], first = pts[0];
+  ctx.moveTo((toX(last[0]) + toX(first[0])) * 0.5, (toY(last[1]) + toY(first[1])) * 0.5);
+  for (let i = 0; i < m; i++) {
+    const cur = pts[i], nxt = pts[(i + 1) % m];
+    const cx = toX(cur[0]), cy = toY(cur[1]);
+    const mx = (cx + toX(nxt[0])) * 0.5, my = (cy + toY(nxt[1])) * 0.5;
+    ctx.quadraticCurveTo(cx, cy, mx, my);
+  }
+  ctx.closePath();
+}
+
+// Interactive 2D HiDPI <canvas> Ramachandran (phi, psi) map with Lovell/Richardson contours,
+// smoothed 2D trajectory density cloud, and crisp live current-frame markers.
+function ramachandranPlot(host, { rama, dsspPeptides, onHover }) {
+  const wrap = element('div', 'pa-rama-wrap');
+  const cv = element('canvas', 'pa-rama-canvas');
+  wrap.append(cv);
+  host.append(wrap);
+
+  let activeChain = -1; // -1 = all chains, or specific chain index
+  let frameIdx = 0;
+  let cssSize = 270;
+  const padL = 38, padR = 14, padT = 12, padB = 34;
+  let bgCv = null, hoveredPt = null;
+  let liveDots = []; // [{ x, y, phi, psi, resNum, chainLabel, dsspCode, color }]
+
+  const plotSide = () => Math.max(120, cssSize - Math.max(padL + padR, padT + padB));
+  const toX = (phi) => padL + ((phi + 180) / 360) * plotSide();
+  const toY = (psi) => padT + ((180 - psi) / 360) * plotSide();
+  const fromX = (x) => ((x - padL) / plotSide()) * 360 - 180;
+  const fromY = (y) => 180 - ((y - padT) / plotSide()) * 360;
+
+  function activeChains() {
+    if (activeChain >= 0 && activeChain < rama.chains.length) return [rama.chains[activeChain]];
+    return rama.chains;
+  }
+
+  function renderBackground() {
+    const avail = Math.max(200, Math.floor(host.clientWidth));
+    cssSize = Math.min(316, Math.max(220, avail - 4));
+    const side = plotSide();
+    const w = padL + side + padR, h = padT + side + padB;
+    const dpr = Math.min(3, window.devicePixelRatio || 1);
+    cv.style.width = w + 'px';
+    cv.style.height = h + 'px';
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+
+    bgCv ??= document.createElement('canvas');
+    bgCv.width = cv.width;
+    bgCv.height = cv.height;
+    const ctx = bgCv.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    // Plot interior background
+    ctx.fillStyle = '#fafbfd';
+    ctx.fillRect(padL, padT, side, side);
+
+    // 1. Lovell / Richardson allowed & favored contours
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, side, side);
+    ctx.clip();
+
+    for (const pts of RAMA_ALLOWED) {
+      traceClosedContour(ctx, pts, toX, toY);
+      ctx.fillStyle = 'rgba(135, 162, 191, 0.13)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(115, 142, 172, 0.34)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    for (const reg of RAMA_FAVORED) {
+      traceClosedContour(ctx, reg.pts, toX, toY);
+      ctx.fillStyle = 'rgba(78, 121, 167, 0.14)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(72, 110, 152, 0.50)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+    }
+
+    // 2. Smoothed 72x72 (5° x 5°) trajectory density cloud
+    const G = 72;
+    const raw = new Float32Array(G * G);
+    let totalPts = 0;
+    for (const ch of activeChains()) {
+      const ph = ch.phi, ps = ch.psi;
+      for (let i = 0; i < ph.length; i++) {
+        const a = ph[i], b = ps[i];
+        if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+        const gx = Math.min(G - 1, Math.max(0, Math.floor(((a + 180) / 360) * G)));
+        const gy = Math.min(G - 1, Math.max(0, Math.floor(((180 - b) / 360) * G)));
+        raw[gy * G + gx] += 1;
+        totalPts++;
+      }
+    }
+    if (totalPts > 0) {
+      const sm = new Float32Array(G * G);
+      let maxVal = 0;
+      const kern = [1, 2, 1, 2, 4, 2, 1, 2, 1];
+      for (let y = 0; y < G; y++) for (let x = 0; x < G; x++) {
+        let acc = 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const nx = (x + dx + G) % G, ny = (y + dy + G) % G;
+          acc += raw[ny * G + nx] * kern[(dy + 1) * 3 + (dx + 1)];
+        }
+        sm[y * G + x] = acc;
+        if (acc > maxVal) maxVal = acc;
+      }
+      if (maxVal > 0) {
+        const cell = side / G;
+        const denom = Math.log1p(maxVal);
+        for (let y = 0; y < G; y++) for (let x = 0; x < G; x++) {
+          const v = sm[y * G + x];
+          if (v <= 0) continue;
+          const t = Math.log1p(v) / denom;
+          if (t < 0.08) continue;
+          // Soft teal-blue to warm amber density wash
+          const r = Math.round(35 + t * 175);
+          const g = Math.round(115 - t * 25);
+          const b = Math.round(160 - t * 125);
+          ctx.fillStyle = `rgba(${r},${g},${b},${(0.10 + 0.44 * t).toFixed(3)})`;
+          ctx.fillRect(padL + x * cell, padT + y * cell, cell + 0.5, cell + 0.5);
+        }
+      }
+    }
+
+    // 3. Grid lines & zero crosshairs
+    const gridVals = [-90, 0, 90];
+    for (const v of gridVals) {
+      ctx.strokeStyle = v === 0 ? 'rgba(100,112,130,0.42)' : 'rgba(180,188,200,0.45)';
+      ctx.lineWidth = v === 0 ? 1 : 0.8;
+      ctx.setLineDash(v === 0 ? [3, 3] : []);
+      const gx = toX(v), gy = toY(v);
+      ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, padT + side); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + side, gy); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Region labels (subtle)
+    ctx.font = '600 10px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif';
+    ctx.fillStyle = 'rgba(54, 78, 108, 0.78)';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const reg of RAMA_FAVORED) ctx.fillText(reg.label, toX(reg.lx), toY(reg.ly));
+    ctx.restore();
+
+    // Outer border & axis ticks
+    ctx.strokeStyle = '#c9d0db';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL + 0.5, padT + 0.5, side - 1, side - 1);
+
+    ctx.fillStyle = '#59606b';
+    ctx.font = '10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace';
+    const ticks = [-180, -90, 0, 90, 180];
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (const v of ticks) {
+      const x = toX(v);
+      ctx.fillText(String(v), x, padT + side + 5);
+    }
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const v of ticks) {
+      const y = toY(v);
+      ctx.fillText(String(v), padL - 6, y);
+    }
+
+    ctx.fillStyle = '#4a515d';
+    ctx.font = '11.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('φ (°)', padL + side / 2, h - 2);
+    ctx.save();
+    ctx.translate(11, padT + side / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textBaseline = 'top';
+    ctx.fillText('ψ (°)', 0, 0);
+    ctx.restore();
+  }
+
+  function paintFrame() {
+    if (!bgCv) return;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return;
+    const dpr = Math.min(3, window.devicePixelRatio || 1);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.drawImage(bgCv, 0, 0);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const side = plotSide();
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, side, side);
+    ctx.clip();
+
+    liveDots = [];
+    const list = activeChains();
+    for (let ci = 0; ci < list.length; ci++) {
+      const ch = list[ci];
+      const M = ch.residues.length;
+      const fClamped = Math.max(0, Math.min(rama.frames - 1, frameIdx));
+      const off = fClamped * M;
+      const dsspPep = ch.dssp_chain_index != null ? dsspPeptides?.[ch.dssp_chain_index] : null;
+      const rowCodes = dsspPep?.codes?.[fClamped] ?? null;
+
+      for (let k = 0; k < M; k++) {
+        const ph = ch.phi[off + k], ps = ch.psi[off + k];
+        if (!Number.isFinite(ph) || !Number.isFinite(ps)) continue;
+        const resNum = ch.residues[k];
+        const code = rowCodes ? rowCodes[resNum - 1] : null;
+        const color = code
+          ? (classes[code]?.color ?? '#686b70')
+          : list.length > 1
+            ? SERIES_PALETTE[ci % SERIES_PALETTE.length]
+            : SERIES_PALETTE[k % SERIES_PALETTE.length];
+        const x = toX(ph), y = toY(ps);
+        liveDots.push({ x, y, phi: ph, psi: ps, resNum, chainLabel: ch.label, code, color });
+      }
+    }
+
+    const rDot = liveDots.length > 30 ? 3.5 : 4.6;
+    for (const pt of liveDots) {
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, rDot, 0, Math.PI * 2);
+      ctx.fillStyle = pt.color;
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.35;
+      ctx.stroke();
+    }
+    if (hoveredPt) {
+      ctx.beginPath();
+      ctx.arc(hoveredPt.x, hoveredPt.y, rDot + 3.0, 0, Math.PI * 2);
+      ctx.strokeStyle = '#1b2028';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function render() {
+    renderBackground();
+    paintFrame();
+  }
+  function move(i) {
+    frameIdx = i;
+    hoveredPt = null;
+    paintFrame();
+  }
+  function setChain(idx) {
+    activeChain = idx;
+    hoveredPt = null;
+    render();
+  }
+
+  cv.onpointermove = (e) => {
+    const rect = cv.getBoundingClientRect();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const side = plotSide();
+    if (x < padL || x > padL + side || y < padT || y > padT + side) {
+      if (hoveredPt) { hoveredPt = null; paintFrame(); }
+      onHover?.(null);
+      return;
+    }
+    let best = null, bestD2 = 15 * 15;
+    for (const pt of liveDots) {
+      const d2 = (pt.x - x) ** 2 + (pt.y - y) ** 2;
+      if (d2 < bestD2) { bestD2 = d2; best = pt; }
+    }
+    if (best !== hoveredPt) { hoveredPt = best; paintFrame(); }
+    if (best) onHover?.({ marker: best });
+    else onHover?.({ phi: fromX(x), psi: fromY(y) });
+  };
+  cv.onpointerleave = () => {
+    if (hoveredPt) { hoveredPt = null; paintFrame(); }
+    onHover?.(null);
+  };
+
+  const dispose = observeWidth(host, render);
+  render();
+  return { move, render, setChain, dispose };
+}
+
+// Vertically aligned marginal horizontal histogram SVG paired alongside a CV trace chart.
+function marginalHistogram(host, { values, yRange, color, height = 154, top = 12, bottom = 116 }) {
+  const svg = vector('svg', { class: 'pa-cv-hist', 'aria-hidden': 'true' });
+  host.append(svg);
+  const nBins = 22;
+  const lo = yRange[0], hi = yRange[1], span = hi - lo || 1;
+  const counts = new Int32Array(nBins);
+  let maxC = 0;
+  for (const v of values) {
+    if (!Number.isFinite(v)) continue;
+    const b = Math.min(nBins - 1, Math.max(0, Math.floor(((v - lo) / span) * nBins)));
+    counts[b]++;
+    if (counts[b] > maxC) maxC = counts[b];
+  }
+  const py = (v) => bottom - ((v - lo) / span) * (bottom - top);
+  let markerLine = null, index = 0;
+
+  function render() {
+    const w = Math.max(84, Math.floor(host.clientWidth) || 110);
+    const left = 6, right = w - 6, barW = Math.max(10, right - left);
+    svg.setAttribute('viewBox', `0 0 ${w} ${height}`);
+    svg.replaceChildren();
+    svg.append(vector('line', { x1: left, y1: top, x2: left, y2: bottom, stroke: '#d6dbe2', 'stroke-width': 1 }));
+    const binH = (bottom - top) / nBins;
+    for (let b = 0; b < nBins; b++) {
+      if (!counts[b]) continue;
+      const bw = (counts[b] / Math.max(1, maxC)) * barW;
+      const y = bottom - (b + 1) * binH;
+      svg.append(vector('rect', {
+        x: left + 1, y: numeric(y + 0.5, 2), width: numeric(Math.max(1.5, bw), 2), height: numeric(Math.max(1, binH - 1), 2),
+        fill: color, 'fill-opacity': 0.55, rx: 1.5,
+      }));
+    }
+    svg.append(vector('text', { x: left + barW / 2, y: bottom + 18, 'text-anchor': 'middle' }, 'Dist.'));
+    markerLine = vector('line', {
+      x1: left, x2: right, stroke: '#1b2028', 'stroke-width': 1.5, 'stroke-dasharray': '3 2',
+    });
+    svg.append(markerLine);
+    move(index);
+  }
+  function move(i) {
+    index = i;
+    if (!markerLine) return;
+    const y = values[i];
+    if (Number.isFinite(y)) {
+      const cy = py(y);
+      markerLine.setAttribute('y1', cy);
+      markerLine.setAttribute('y2', cy);
+      markerLine.setAttribute('visibility', 'visible');
+    } else {
+      markerLine.setAttribute('visibility', 'hidden');
+    }
+  }
+  const dispose = observeWidth(host, render);
+  render();
+  return { move, render, svg, dispose };
+}
+
+export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMode, onHighlightHBond, onSelectPair } = {}) {
+  host.hidden = true;
+  let graphs = [], data, peptides = [], axis, n, activeIndex = 0;
+  let readouts = [], frameCallbacks = [];
+  let trackedCvs = [];
+  let cvHost = null;
+  let activeHBondKey = null;
+  let bondEventRows = [];
 
   function clear() {
-    graphs.forEach(graph=>graph.dispose());
-    graphs=[];readouts=[];frameCallbacks=[];data=null;peptides=[];activeIndex=0;
-    host.replaceChildren();host.hidden=true;
+    graphs.forEach((graph) => graph.dispose());
+    graphs = []; readouts = []; frameCallbacks = []; data = null; peptides = []; activeIndex = 0;
+    trackedCvs = []; cvHost = null; activeHBondKey = null; bondEventRows = [];
+    host.replaceChildren();
+    host.hidden = true;
   }
+
   function go(i) {
-    if(!data || !Number.isInteger(i) || i<0 || i>=n)return;
-    frame(i);onFrame?.(i);
+    if (!data || !Number.isInteger(i) || i < 0 || i >= n) return;
+    frame(i);
+    onFrame?.(i);
   }
+
   function frame(i) {
-    if(!data || !Number.isInteger(i)||i<0||i>=n)return;
-    activeIndex=i;
-    for(const {output,values,unit,digits} of readouts)output.textContent=numeric(values[i],digits)+' '+unit;
-    for(const fn of frameCallbacks)fn(i);
-    for(const graph of graphs)graph.move(i);
+    if (!data || !Number.isInteger(i) || i < 0 || i >= n) return;
+    activeIndex = i;
+    for (const { output, values, unit, digits } of readouts) {
+      output.textContent = numeric(values[i], digits) + (unit ? ' ' + unit : '');
+    }
+    for (const fn of frameCallbacks) fn(i);
+    for (const graph of graphs) graph.move(i);
+    for (const { row, frame: evFrame } of bondEventRows) {
+      row.classList.toggle('is-active', evFrame === i);
+    }
   }
-  function populations(result,peptide) {
-    const section=element('div','pa-group pa-population');
-    const head=element('div','pa-heading');
-    const title=peptide.label??(n>1?'Secondary structure over time':'Secondary structure');
-    head.append(element('h3','',title));
-    section.append(head);host.append(section);
-    if(n>1){
-      const span=result.recording?.production_duration_fs??(result.times_fs?.at(-1)-result.times_fs?.[0]);
-      const period=Number.isFinite(span) && span>0?formatTime(span):'the trajectory';
-      section.append(element('p','pa-sub',(peptide.label?'Secondary structure over time · ':'')+'Percentages averaged across '+period));
+
+  function populations(result, peptide) {
+    const section = element('div', 'pa-group pa-population');
+    const head = element('div', 'pa-heading');
+    const title = peptide.label ?? (n > 1 ? 'Secondary structure over time' : 'Secondary structure');
+    head.append(element('h3', '', title));
+    section.append(head);
+    host.append(section);
+    if (n > 1) {
+      const span = result.recording?.production_duration_fs ?? (result.times_fs?.at(-1) - result.times_fs?.[0]);
+      const period = Number.isFinite(span) && span > 0 ? formatTime(span) : 'the trajectory';
+      section.append(element('p', 'pa-sub', (peptide.label ? 'Secondary structure over time · ' : '') + 'Percentages averaged across ' + period));
     }
-    const fractionSeries=[];
+    const fractionSeries = [];
     let populationGraph;
-    const legend=element('div','pa-legend');section.append(legend);
-    for(const [code,type] of Object.entries(classes)){
-      const values=peptide.fractions[code];
-      if(!['H','G','T','C'].includes(code)&&!values.some(v=>v>0))continue;
-      const series={code,name:type.name,values,color:type.color,visible:true};fractionSeries.push(series);
-      const percent=values.reduce((sum,value)=>sum+value,0)/values.length*100;
-      const badge=percent>0 && percent<0.05?'<0.1%':numeric(percent,1)+'%';
-      legend.append(legendItem(type.name,{color:type.color,badge,title:'Toggle '+type.name},
-        n>1&&(visible=>{series.visible=visible;populationGraph.render();})));
+    const legend = element('div', 'pa-legend');
+    section.append(legend);
+    for (const [code, type] of Object.entries(classes)) {
+      const values = peptide.fractions[code];
+      if (!['H', 'G', 'T', 'C'].includes(code) && !values.some((v) => v > 0)) continue;
+      const series = { code, name: type.name, values, color: type.color, visible: true };
+      fractionSeries.push(series);
+      const percent = (values.reduce((sum, value) => sum + value, 0) / values.length) * 100;
+      const badge = percent > 0 && percent < 0.05 ? '<0.1%' : numeric(percent, 1) + '%';
+      legend.append(legendItem(type.name, { color: type.color, badge, title: 'Toggle ' + type.name },
+        n > 1 && ((visible) => { series.visible = visible; populationGraph.render(); })));
     }
-    if(n>1){
-      section.append(element('div','pa-axis-caption','Fraction of residues'));
-      const surface=element('div','pa-surface');section.append(surface);
-      populationGraph=chart(surface,{axis,yRange:[0,1],yTicks:[0,.25,.5,.75,1],series:fractionSeries,
-        name:'Secondary structure population',onFrame:go,step:true});
+    if (n > 1) {
+      section.append(element('div', 'pa-axis-caption', 'Fraction of residues'));
+      const surface = element('div', 'pa-surface');
+      section.append(surface);
+      populationGraph = chart(surface, {
+        axis, yRange: [0, 1], yTicks: [0, 0.25, 0.5, 0.75, 1], series: fractionSeries,
+        name: 'Secondary structure population', onFrame: go, step: true,
+      });
       graphs.push(populationGraph);
       head.append(exportButtons(slugify(title), () => {
-        const hdr = [axis.label + (axis.unit ? ' (' + axis.unit + ')' : ''), ...fractionSeries.map(s => s.code + '_' + s.name)];
-        return [hdr.join(','), ...axis.x.map((x, i) => [x, ...fractionSeries.map(s => s.values[i])].join(','))].join('\n') + '\n';
+        const hdr = [axis.label + (axis.unit ? ' (' + axis.unit + ')' : ''), ...fractionSeries.map((s) => s.code + '_' + s.name)];
+        return [hdr.join(','), ...axis.x.map((x, i) => [x, ...fractionSeries.map((s) => s.values[i])].join(','))].join('\n') + '\n';
       }, () => populationGraph?.svg));
-      if(fractionSeries.every(s=>s.values.every(value=>value===s.values[0]))){
-        section.append(element('p','pa-note','The populations stay constant across all '+n+' saved frames.'));
+      if (fractionSeries.every((s) => s.values.every((value) => value === s.values[0]))) {
+        section.append(element('p', 'pa-note', 'The populations stay constant across all ' + n + ' saved frames.'));
       }
+    }
+  }
+
+  function peptideAtlasRow(rmsf, rama) {
+    const cards = [];
+
+    // 1. Per-Residue Cα RMSF card + 3D Mobility color button
+    if (rmsf?.chains?.length) {
+      const group = element('section', 'pa-group');
+      const head = element('div', 'pa-heading');
+      const chains = rmsf.chains;
+      const defaultReadout = chains.length === 1
+        ? `Mean ${chains[0].mean_A.toFixed(2)} Å · Peak Res ${chains[0].max_residue} (${chains[0].max_A.toFixed(2)} Å)`
+        : `Range ${rmsf.min_A.toFixed(2)}–${rmsf.max_A.toFixed(2)} Å`;
+      const readout = element('output', 'pa-current', defaultReadout);
+      const headRight = element('div', 'pa-head-right');
+      let rmsfGraph = null;
+      const colorBtn = onColorMode ? element('button', 'pa-export-btn', '3D Mobility') : null;
+      if (colorBtn) {
+        colorBtn.type = 'button';
+        colorBtn.title = 'Color the 3D structure by per-residue Cα RMSF';
+        colorBtn.onclick = () => onColorMode('rmsf');
+      }
+      headRight.append(readout, exportButtons('ca-rmsf', () => {
+        const maxR = Math.max(...chains.map((c) => c.values.length));
+        const hdr = ['residue', ...chains.map((c, idx) => slugify(c.label || 'chain-' + (idx + 1)) + '_rmsf_A')];
+        const rows = [hdr.join(',')];
+        for (let r = 0; r < maxR; r++) {
+          rows.push([r + 1, ...chains.map((c) => c.values[r] ?? '')].join(','));
+        }
+        return rows.join('\n') + '\n';
+      }, () => rmsfGraph?.svg, [colorBtn]));
+      head.append(element('h3', '', 'Per-residue Cα RMSF'), headRight);
+      group.append(
+        head,
+        element('p', 'pa-sub', '2-pass Kabsch-aligned per chain · backbone flexibility (Å)'),
+      );
+
+      const rmsfSeries = chains.map((c, idx) => ({
+        key: 'c' + idx,
+        label: c.label ?? (chains.length > 1 ? `Chain ${String.fromCharCode(65 + idx)}` : 'Cα RMSF'),
+        shortLabel: (c.label ?? `Chain ${String.fromCharCode(65 + idx)}`).split('·')[0].trim(),
+        badge: `${c.mean_A.toFixed(2)} Å`,
+        x: Array.from({ length: c.values.length }, (_, i) => i + 1),
+        y: c.values,
+        color: chains.length === 1 ? '#2879b3' : SERIES_PALETTE[idx % SERIES_PALETTE.length],
+        width: 2.0,
+        markers: true,
+        area: chains.length === 1,
+        visible: true,
+      }));
+
+      if (chains.length > 1) {
+        const legend = element('div', 'pa-legend pa-compact-legend');
+        for (const s of rmsfSeries) {
+          legend.append(legendItem(s.shortLabel, { color: s.color, badge: s.badge, title: 'Toggle ' + s.label },
+            (visible) => { s.visible = visible; rmsfGraph.render(); }));
+        }
+        group.append(legend);
+      }
+
+      const maxR = Math.max(...chains.map((c) => c.values.length));
+      const maxVal = Math.max(0.2, rmsf.max_A * 1.12);
+      const { range: yRange, ticks: yTicks } = niceScale(0, maxVal, { zero: true, divs: 4, minSpan: 0.1 });
+      const xStep = maxR <= 8 ? 1 : maxR <= 20 ? 3 : Math.ceil(maxR / 6);
+      const xTicks = [1];
+      for (let r = 1 + xStep; r < maxR; r += xStep) xTicks.push(r);
+      if (xTicks.at(-1) !== maxR) xTicks.push(maxR);
+
+      const surface = element('div', 'pa-surface pa-scalar');
+      group.append(surface);
+      rmsfGraph = curveChart(surface, {
+        xRange: [1, Math.max(2, maxR)],
+        xTicks,
+        yRange,
+        yTicks,
+        height: 256,
+        xLabel: 'Residue index',
+        yLabel: 'Cα RMSF (Å)',
+        series: rmsfSeries,
+        onHover: (rVal) => {
+          if (rVal === null) { readout.textContent = defaultReadout; return; }
+          const rIdx = Math.max(0, Math.min(maxR - 1, Math.round(rVal) - 1));
+          const bits = [`Res ${rIdx + 1}`];
+          for (const s of rmsfSeries) {
+            if (s.visible === false || s.y[rIdx] === undefined) continue;
+            bits.push(chains.length > 1 ? `${s.shortLabel} ${s.y[rIdx].toFixed(2)} Å` : `${s.y[rIdx].toFixed(2)} Å`);
+          }
+          readout.textContent = bits.join(' · ');
+        },
+      });
+      graphs.push(rmsfGraph);
+      cards.push(group);
+    }
+
+    // 2. Ramachandran (phi, psi) Map card
+    if (rama?.chains?.length) {
+      const group = element('section', 'pa-group pa-rama-card');
+      const head = element('div', 'pa-heading');
+      const basinSummary = (list) => {
+        const tot = list.reduce((s, c) => s + c.residues.length, 0) || 1;
+        const avg = (k) => (list.reduce((s, c) => s + (c.basins?.[k] ?? 0) * c.residues.length, 0) / tot) * 100;
+        return `αR ${avg('alpha_R').toFixed(1)}% · β ${avg('beta').toFixed(1)}% · PPII ${avg('ppii').toFixed(1)}% · αL ${avg('alpha_L').toFixed(1)}%`;
+      };
+      let defaultText = basinSummary(rama.chains);
+      const readout = element('output', 'pa-current', defaultText);
+      const headRight = element('div', 'pa-head-right');
+      headRight.append(readout, exportButtons('ramachandran', () => {
+        const rows = ['frame,time_or_step,chain,residue,phi_deg,psi_deg'];
+        rama.chains.forEach((ch, ci) => {
+          const cName = ch.label || `Chain_${ci + 1}`;
+          const M = ch.residues.length;
+          for (let f = 0; f < rama.frames; f++) {
+            const tVal = axis?.x?.[f] ?? f;
+            const off = f * M;
+            for (let k = 0; k < M; k++) {
+              rows.push(`${f + 1},${tVal},"${cName.replace(/"/g, '""')}",${ch.residues[k]},${ch.phi[off + k]},${ch.psi[off + k]}`);
+            }
+          }
+        });
+        return rows.join('\n') + '\n';
+      }, null));
+      head.append(element('h3', '', 'Ramachandran (φ, ψ)'), headRight);
+      const totalRes = rama.chains.reduce((s, c) => s + c.residues.length, 0);
+      group.append(
+        head,
+        element('p', 'pa-sub', `${totalRes} dihedral pairs · Lovell/Richardson contours · live frame markers (●)`),
+      );
+
+      let ramaGraph = null;
+      if (rama.chains.length > 1) {
+        const bar = element('div', 'pa-rama-controls');
+        const pills = [];
+        const addPill = (label, idx) => {
+          const btn = element('button', 'pa-pill', label);
+          btn.type = 'button';
+          btn.setAttribute('aria-pressed', String(idx === -1));
+          btn.onclick = () => {
+            for (const p of pills) p.setAttribute('aria-pressed', 'false');
+            btn.setAttribute('aria-pressed', 'true');
+            defaultText = basinSummary(idx === -1 ? rama.chains : [rama.chains[idx]]);
+            readout.textContent = defaultText;
+            ramaGraph?.setChain(idx);
+          };
+          pills.push(btn);
+          bar.append(btn);
+        };
+        addPill('All', -1);
+        rama.chains.forEach((ch, idx) => addPill((ch.label || `Chain ${String.fromCharCode(65 + idx)}`).split('·')[0].trim(), idx));
+        group.append(bar);
+      }
+
+      const surface = element('div', 'pa-surface');
+      group.append(surface);
+      ramaGraph = ramachandranPlot(surface, {
+        rama,
+        dsspPeptides: peptides,
+        onHover: (info) => {
+          if (!info) { readout.textContent = defaultText; return; }
+          if (info.marker) {
+            const m = info.marker;
+            const pfx = rama.chains.length > 1 && m.chainLabel ? m.chainLabel.split('·')[0].trim() + ' ' : '';
+            const ss = m.code ? ` · ${classes[m.code]?.name ?? m.code}` : '';
+            readout.textContent = `${pfx}Res ${m.resNum} · φ ${m.phi.toFixed(1)}°, ψ ${m.psi.toFixed(1)}°${ss}`;
+          } else {
+            readout.textContent = `φ ${info.phi.toFixed(0)}°, ψ ${info.psi.toFixed(0)}°`;
+          }
+        },
+      });
+      graphs.push(ramaGraph);
+      cards.push(group);
+    }
+
+    if (cards.length) {
+      const grid = element('div', cards.length > 1 ? 'pa-plots' : 'pa-atlas-single');
+      grid.append(...cards);
+      host.append(grid);
     }
   }
 
@@ -553,7 +1159,7 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
 
     const topCards = [];
 
-    // 1. Half-Width Intermolecular Partial RDF Card (1.2–5.0 Å): g_OO, g_OH, g_HH + Skinner 2013 X-ray g_OO
+    // 1. Half-Width Intermolecular Partial RDF Card (1.2–5.0 Å) + Running CN n_OO(r)
     if (rdf?.r?.length) {
       const section = element('section', 'pa-group pa-water-rdf');
       const head = element('div', 'pa-heading');
@@ -565,8 +1171,12 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
       const readout = element('output', 'pa-current', defaultReadout);
       const headRight = element('div', 'pa-head-right');
       let rdfGraph = null;
+      const hasNOO = Array.isArray(rdf.n_OO) && rdf.n_OO.length === rdf.r.length;
       headRight.append(readout, exportButtons('water-rdf', () => (
-        'r_A,g_OO,g_OH,g_HH\n' + rdf.r.map((rv, i) => `${rv},${rdf.g_OO[i]},${rdf.g_OH[i]},${rdf.g_HH[i]}`).join('\n') + '\n'
+        (hasNOO ? 'r_A,g_OO,g_OH,g_HH,n_OO\n' : 'r_A,g_OO,g_OH,g_HH\n')
+        + rdf.r.map((rv, i) => hasNOO
+          ? `${rv},${rdf.g_OO[i]},${rdf.g_OH[i]},${rdf.g_HH[i]},${rdf.n_OO[i]}`
+          : `${rv},${rdf.g_OO[i]},${rdf.g_OH[i]},${rdf.g_HH[i]}`).join('\n') + '\n'
       ), () => rdfGraph?.svg));
       head.append(element('h3', '', 'Intermolecular g(r)'), headRight);
       section.append(
@@ -580,13 +1190,14 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
       );
 
       const rMax = Math.min(5.0, Math.ceil(rdf.r.at(-1) * 10) / 10);
-      const rSub = [], gOOSub = [], gOHSub = [], gHHSub = [];
+      const rSub = [], gOOSub = [], gOHSub = [], gHHSub = [], nOOSub = [];
       for (let i = 0; i < rdf.r.length; i++) {
         if (rdf.r[i] <= rMax + 1e-6) {
           rSub.push(rdf.r[i]);
           gOOSub.push(rdf.g_OO[i]);
           gOHSub.push(rdf.g_OH[i]);
           gHHSub.push(rdf.g_HH[i]);
+          if (hasNOO) nOOSub.push(rdf.n_OO[i]);
         }
       }
       const expR = [], expG = [];
@@ -600,6 +1211,10 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
         { key: 'exp_OO', label: 'Exp (295 K)', badge: '2.58 @ 2.80Å', x: expR, y: expG, color: '#5f6775', dash: '5 3.5', width: 1.65, visible: ambientT },
         { key: 'g_OH', label: 'O–H', badge: `${rdf.oh_peak_g.toFixed(2)} @ ${rdf.oh_peak_r.toFixed(2)}Å`, x: rSub, y: gOHSub, color: '#2879b3', width: 1.85, visible: true },
         { key: 'g_HH', label: 'H–H', badge: `${rdf.hh_peak_g.toFixed(2)} @ ${rdf.hh_peak_r.toFixed(2)}Å`, x: rSub, y: gHHSub, color: '#2e8b67', width: 1.8, visible: true },
+        ...(hasNOO ? [{
+          key: 'n_OO', label: 'n_OO(r)', badge: `CN ${rdf.oo_cn.toFixed(2)}`,
+          x: rSub, y: nOOSub, color: '#6b4f8c', dash: '2.5 2.5', width: 1.65, axis: 'y2', visible: true,
+        }] : []),
       ];
 
       const legend = element('div', 'pa-legend pa-compact-legend');
@@ -614,6 +1229,8 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
 
       const topG = Math.max(2.65, ...gOOSub, ...gOHSub, ...gHHSub);
       const { range: yRange, ticks: yTicks } = niceScale(0, topG * 1.06, { zero: true, divs: 4, minSpan: 1 });
+      const topN = hasNOO ? Math.max(4, ...nOOSub) : 10;
+      const y2 = hasNOO ? niceScale(0, topN * 1.04, { zero: true, divs: 4, minSpan: 2 }) : null;
       const cleanXTicks = [];
       for (let x = 1.5; x <= rMax + 1e-6; x += 0.5) cleanXTicks.push(Number(x.toFixed(1)));
 
@@ -624,6 +1241,10 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
         xTicks: cleanXTicks,
         yRange,
         yTicks,
+        y2Range: y2?.range ?? null,
+        y2Ticks: y2?.ticks ?? null,
+        y2Color: '#6b4f8c',
+        y2Label: hasNOO ? 'n_OO(r)' : '',
         xLabel: 'Pair distance r (Å)',
         yLabel: 'g(r)',
         series: rdfSeries,
@@ -633,6 +1254,7 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
           if (rVal === null) { readout.textContent = defaultReadout; return; }
           const parts = [`r = ${rVal.toFixed(2)} Å`];
           if (vals.g_OO !== undefined) parts.push(`O–O ${vals.g_OO.toFixed(2)}`);
+          if (vals.n_OO !== undefined) parts.push(`n_OO ${vals.n_OO.toFixed(2)}`);
           if (vals.exp_OO !== undefined) parts.push(`Exp ${vals.exp_OO.toFixed(2)}`);
           if (vals.g_OH !== undefined) parts.push(`O–H ${vals.g_OH.toFixed(2)}`);
           if (vals.g_HH !== undefined) parts.push(`H–H ${vals.g_HH.toFixed(2)}`);
@@ -643,7 +1265,7 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
       topCards.push(section);
     }
 
-    // 2. Half-Width Single-Panel Self-Diffusion Card (Linear Einstein Fit + Linearity R² / α & Equilibration Discard)
+    // 2. Half-Width Single-Panel Self-Diffusion Card
     if (msd?.tau_ps?.length >= 4) {
       const group = element('section', 'pa-group pa-water-msd');
       const head = element('div', 'pa-heading');
@@ -1198,6 +1820,374 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
     return true;
   }
 
+  // Generalized condensed-phase cards for ANY non-water periodic trajectory:
+  // selectable partial RDF g_{ab}(r) + exact running CN n_{ab}(r), plus species-resolved MSD & diffusion.
+  function generalPeriodicAnalysis(gp) {
+    const cards = [];
+
+    // 1. Partial RDF g_{ab}(r) + Running CN n_{ab}(r)
+    if (gp.rdf?.pairs?.length) {
+      const { r, pairs } = gp.rdf;
+      const section = element('section', 'pa-group');
+      const head = element('div', 'pa-heading');
+      const leftHead = element('div', 'pa-head-right');
+      leftHead.append(element('h3', '', 'Partial RDF & CN'));
+      const pairSelect = element('select', 'pa-pair-select');
+      pairSelect.setAttribute('aria-label', 'Element pair for partial RDF');
+      pairs.forEach((p, idx) => pairSelect.append(new Option(p.key, String(idx))));
+      leftHead.append(pairSelect);
+
+      const readout = element('output', 'pa-current', '');
+      const headRight = element('div', 'pa-head-right');
+      let rdfGraph = null;
+      let curIdx = 0;
+      headRight.append(readout, exportButtons('partial-rdf', () => {
+        const p = pairs[curIdx];
+        const hasBA = Boolean(p.cn_ba);
+        const hdr = hasBA ? `r_A,g_${p.a}_${p.b},n_${p.a}_to_${p.b},n_${p.b}_to_${p.a}` : `r_A,g_${p.a}_${p.b},n_${p.a}_to_${p.b}`;
+        return [hdr, ...r.map((rv, i) => hasBA ? `${rv},${p.g[i]},${p.cn_ab[i]},${p.cn_ba[i]}` : `${rv},${p.g[i]},${p.cn_ab[i]}`)].join('\n') + '\n';
+      }, () => rdfGraph?.svg));
+      head.append(leftHead, headRight);
+
+      const sub = element('p', 'pa-sub', `${gp.atom_count} atoms · ρ = ${gp.density.mean_g_cm3.toFixed(3)} g/cm³ (L = ${gp.box_L_A.toFixed(2)} Å) · ${gp.rdf.frames_analyzed} frames`);
+      const legend = element('div', 'pa-legend pa-compact-legend');
+      const surface = element('div', 'pa-surface pa-scalar');
+      section.append(head, sub, legend, surface);
+
+      const renderPair = (idx) => {
+        curIdx = idx;
+        if (rdfGraph) {
+          rdfGraph.dispose();
+          const pos = graphs.indexOf(rdfGraph);
+          if (pos >= 0) graphs.splice(pos, 1);
+          rdfGraph = null;
+        }
+        surface.replaceChildren();
+        legend.replaceChildren();
+        const p = pairs[idx];
+        const peakTxt = p.peak_r != null ? `Peak ${p.peak_g.toFixed(2)} @ ${p.peak_r.toFixed(2)} Å` : 'No clear peak';
+        const minTxt = p.min_r != null ? `Min ${p.min_r.toFixed(2)} Å` : '';
+        const cnTxt = p.cn_first != null ? `CN(${p.a}→${p.b}) = ${p.cn_first.toFixed(2)}` : '';
+        const defaultTxt = [peakTxt, minTxt, cnTxt].filter(Boolean).join(' · ');
+        readout.textContent = defaultTxt;
+
+        const rMax = Math.min(8.0, Math.ceil(r.at(-1) * 10) / 10);
+        const series = [
+          { key: 'g', label: `g(${p.key})`, badge: p.peak_r != null ? `${p.peak_g.toFixed(2)} @ ${p.peak_r.toFixed(2)}Å` : undefined, x: r, y: p.g, color: '#c95715', width: 2.0, visible: true },
+          { key: 'cn_ab', label: `n(${p.a}→${p.b})`, badge: p.cn_first != null ? `CN ${p.cn_first.toFixed(2)}` : undefined, x: r, y: p.cn_ab, color: '#2879b3', dash: '3 2.5', width: 1.75, axis: 'y2', visible: true },
+        ];
+        if (p.cn_ba) {
+          series.push({
+            key: 'cn_ba', label: `n(${p.b}→${p.a})`, badge: p.cn_first_ba != null ? `CN ${p.cn_first_ba.toFixed(2)}` : undefined,
+            x: r, y: p.cn_ba, color: '#2e8b67', dash: '3 2.5', width: 1.6, axis: 'y2', visible: false,
+          });
+        }
+        for (const s of series) {
+          const btn = legendItem(s.label, {
+            color: s.color, mark: s.dash ? 'pa-swatch pa-swatch-dashed' : 'pa-swatch', badge: s.badge, title: 'Toggle ' + s.label,
+          }, (visible) => { s.visible = visible; rdfGraph.render(); });
+          if (!s.visible) btn.setAttribute('aria-pressed', 'false');
+          legend.append(btn);
+        }
+        const topG = Math.max(2.0, ...p.g);
+        const { range: yRange, ticks: yTicks } = niceScale(0, topG * 1.08, { zero: true, divs: 4, minSpan: 1 });
+        const topCN = Math.max(2, ...p.cn_ab, ...(p.cn_ba ?? []));
+        const y2 = niceScale(0, topCN * 1.05, { zero: true, divs: 4, minSpan: 1 });
+        rdfGraph = curveChart(surface, {
+          xRange: [0.5, rMax],
+          yRange,
+          yTicks,
+          y2Range: y2.range,
+          y2Ticks: y2.ticks,
+          y2Color: '#2879b3',
+          y2Label: 'n(r)',
+          xLabel: 'Pair distance r (Å)',
+          yLabel: `g(${p.key})`,
+          series,
+          hGuides: [{ y: 1.0, label: 'Ideal-gas limit g(r) = 1' }],
+          vGuides: p.min_r != null ? [{ x: p.min_r, dash: '2 3', color: '#9aa3b0', label: `1st shell min ${p.min_r.toFixed(2)} Å` }] : [],
+          onHover: (rVal, vals) => {
+            if (rVal === null) { readout.textContent = defaultTxt; return; }
+            const parts = [`r = ${rVal.toFixed(2)} Å`];
+            if (vals.g !== undefined) parts.push(`g = ${vals.g.toFixed(2)}`);
+            if (vals.cn_ab !== undefined) parts.push(`n(${p.a}→${p.b}) = ${vals.cn_ab.toFixed(2)}`);
+            if (vals.cn_ba !== undefined) parts.push(`n(${p.b}→${p.a}) = ${vals.cn_ba.toFixed(2)}`);
+            readout.textContent = parts.join(' · ');
+          },
+        });
+        graphs.push(rdfGraph);
+      };
+      pairSelect.onchange = () => renderPair(+pairSelect.value);
+      renderPair(0);
+      cards.push(section);
+    }
+
+    // 2. Species-Resolved MSD_a(tau) & Diffusion D_a (with caged suppression for alpha < 0.25)
+    if (gp.msd?.species?.length) {
+      const group = element('section', 'pa-group');
+      const head = element('div', 'pa-heading');
+      const spList = gp.msd.species;
+      const diffusive = spList.filter((s) => !s.caged && Number.isFinite(s.D_1e5_cm2_s));
+      const defaultTxt = diffusive.length
+        ? diffusive.slice(0, 2).map((s) => `D(${s.element}) = ${s.D_1e5_cm2_s.toFixed(2)}×10⁻⁵`).join(' · ')
+        : 'Caged / crystalline (α < 0.25 · D suppressed)';
+      const out = element('output', 'pa-current', defaultTxt);
+      const headRight = element('div', 'pa-head-right');
+      let msdGraph = null;
+      headRight.append(out, exportButtons('species-msd', () => {
+        const taus = spList[0].tau_ps;
+        const hdr = ['tau_ps', ...spList.map((s) => 'msd_' + s.element + '_A2')];
+        return [hdr.join(','), ...taus.map((t, i) => [t, ...spList.map((s) => s.msd_A2[i] ?? '')].join(','))].join('\n') + '\n';
+      }, () => msdGraph?.svg));
+      head.append(element('h3', '', 'Species-resolved MSD(τ)'), headRight);
+      const eqNote = gp.msd.equilibration_discarded_ps > 0
+        ? `First ${formatTime(gp.msd.equilibration_discarded_ps * 1000)} equilibration discarded · `
+        : '';
+      group.append(
+        head,
+        element('p', 'pa-sub', `${eqNote}Unwrapped COM-corrected atomic MSD per element · D suppressed if α < 0.25`),
+      );
+
+      const msdSeries = spList.map((sp, idx) => ({
+        key: sp.element,
+        label: sp.element,
+        badge: sp.caged
+          ? `caged (α=${sp.alpha != null ? sp.alpha.toFixed(2) : '—'})`
+          : `D=${sp.D_1e5_cm2_s.toFixed(2)}×10⁻⁵`,
+        x: sp.tau_ps,
+        y: sp.msd_A2,
+        color: SERIES_PALETTE[idx % SERIES_PALETTE.length],
+        width: 2.0,
+        visible: true,
+      }));
+      const legend = element('div', 'pa-legend pa-compact-legend');
+      for (const s of msdSeries) {
+        legend.append(legendItem(s.label, { color: s.color, badge: s.badge, title: 'Toggle ' + s.label },
+          (visible) => { s.visible = visible; msdGraph.render(); }));
+      }
+      group.append(legend);
+
+      const tauEnd = Math.max(...spList.map((s) => s.tau_ps.at(-1)));
+      const maxY = Math.max(0.05, ...spList.flatMap((s) => s.msd_A2));
+      const { range: yRange, ticks: yTicks } = niceScale(0, maxY * 1.12, { zero: true, divs: 4, minSpan: 0.02 });
+      const firstSp = spList[0];
+      const shadeBand = { x0: firstSp.fit_start_ps, x1: firstSp.fit_end_ps, color: '#1f6f8b', opacity: 0.08, visible: true };
+      const surface = element('div', 'pa-surface pa-scalar');
+      group.append(surface);
+      msdGraph = curveChart(surface, {
+        xRange: [0, tauEnd],
+        yRange,
+        yTicks,
+        xLabel: 'Lag time τ (ps)',
+        yLabel: 'MSD (Å²)',
+        shadeX: shadeBand,
+        series: msdSeries,
+        onHover: (tau, vals) => {
+          if (tau === null) { out.textContent = defaultTxt; return; }
+          const bits = [`τ = ${tau.toFixed(tauEnd >= 100 ? 0 : 2)} ps`];
+          for (const s of msdSeries) if (vals[s.key] !== undefined) bits.push(`${s.key} ${vals[s.key].toFixed(2)} Å²`);
+          out.textContent = bits.join(' · ');
+        },
+      });
+      graphs.push(msdGraph);
+      cards.push(group);
+    }
+
+    if (cards.length) {
+      const grid = element('div', cards.length > 1 ? 'pa-plots pa-water-top' : 'pa-atlas-single');
+      grid.append(...cards);
+      host.append(grid);
+    }
+  }
+
+  // H-Bond Count N_HB(t), Top Persistent H-Bonds (clickable to highlight in 3D),
+  // and Water Intermittent H-Bond Lifetime C_HB(tau) / tau_HB.
+  function hbondAnalysis(hbonds, isWater) {
+    if (!hbonds) return;
+    if (isWater && n < 2) return; // Snapshot preview already shows H-bonds/H2O in RDF header
+    const cards = [];
+
+    const hasTrace = n >= 2 && hbonds.count?.length === n;
+    const hasPersistent = Array.isArray(hbonds.persistent) && hbonds.persistent.length > 0;
+    if (hasTrace || hasPersistent) {
+      const group = element('section', 'pa-group');
+      const head = element('div', 'pa-heading');
+      const readout = element('output', 'pa-current', `${hbonds.mean.toFixed(1)} avg`);
+      if (hasTrace) readouts.push({ output: readout, values: hbonds.count, unit: 'H-bonds', digits: 0 });
+      const headRight = element('div', 'pa-head-right');
+      let hbGraph = null;
+      headRight.append(readout, exportButtons('hbonds', () => {
+        if (hasTrace) {
+          const bk = hbonds.by_kind;
+          const hdr = bk
+            ? [axis.label + (axis.unit ? ' (' + axis.unit + ')' : ''), 'N_HB_total', 'alpha_i4', 'helix310_i3', 'other']
+            : [axis.label + (axis.unit ? ' (' + axis.unit + ')' : ''), 'N_HB'];
+          return [hdr.join(','), ...axis.x.map((x, i) => bk
+            ? [x, hbonds.count[i], bk.i4[i], bk.i3[i], bk.other[i]].join(',')
+            : [x, hbonds.count[i]].join(','))].join('\n') + '\n';
+        }
+        return 'pair,kind,occupancy,mean_r_DA_A\n' + hbonds.persistent.map((p) => `"${p.label}",${p.kind},${p.occupancy},${p.mean_r_DA}`).join('\n') + '\n';
+      }, hasTrace ? () => hbGraph?.svg : null));
+      head.append(element('h3', '', hasTrace ? 'H-bond network · N_HB(t)' : 'H-bond network'), headRight);
+      group.append(
+        head,
+        element('p', 'pa-sub', `Mean ${hbonds.mean.toFixed(1)} ± ${hbonds.std.toFixed(1)} · Range ${hbonds.min}–${hbonds.max} · r_DA ≤ 3.5 Å, ∠(H–D···A) ≤ 30°`),
+      );
+
+      if (hasTrace) {
+        const series = [{ name: 'Total', values: hbonds.count, color: '#0f8a8c', visible: true }];
+        if (hbonds.by_kind) {
+          const { i4, i3, other } = hbonds.by_kind;
+          if (i4.some((v) => v > 0)) series.push({ name: 'α-helix (i→i+4)', values: i4, color: '#c95715', visible: true });
+          if (i3.some((v) => v > 0)) series.push({ name: '3₁₀-helix (i→i+3)', values: i3, color: '#2879b3', visible: true });
+          if (other.some((v) => v > 0)) series.push({ name: 'Other', values: other, color: '#686b70', visible: false });
+          const legend = element('div', 'pa-legend pa-compact-legend');
+          for (const s of series) {
+            const btn = legendItem(s.name, { color: s.color, title: 'Toggle ' + s.name },
+              (visible) => { s.visible = visible; hbGraph.render(); });
+            if (!s.visible) btn.setAttribute('aria-pressed', 'false');
+            legend.append(btn);
+          }
+          group.append(legend);
+        }
+        const surface = element('div', 'pa-surface pa-scalar');
+        group.append(surface);
+        const { range, ticks } = niceScale(0, Math.max(2, hbonds.max * 1.1), { zero: true, divs: 4, minSpan: 1 });
+        hbGraph = chart(surface, {
+          axis, yRange: range, yTicks: ticks, series,
+          name: 'H-bond count', onFrame: go, small: true,
+        });
+        graphs.push(hbGraph);
+      }
+
+      if (hasPersistent) {
+        const listWrap = element('div', 'pa-hbond-list');
+        const listHead = element('div', 'pa-hbond-list-head');
+        listHead.append(element('span', '', 'Top persistent H-bonds'), element('span', '', onHighlightHBond ? 'Click to highlight in 3D' : ''));
+        const grid = element('div', 'pa-hbond-grid');
+        const rowBtns = [];
+        const kindColor = (k) => k === 'i→i+4' ? '#c95715' : k === 'i→i+3' ? '#2879b3' : '#0f8a8c';
+        for (const p of hbonds.persistent) {
+          const key = `${p.donor}-${p.acceptor}`;
+          const btn = element('button', 'pa-hbond-row');
+          btn.type = 'button';
+          btn.setAttribute('aria-pressed', String(activeHBondKey === key));
+          btn.title = `${p.label} · ${(p.occupancy * 100).toFixed(1)}% occupancy · ⟨r_DA⟩ = ${p.mean_r_DA.toFixed(2)} Å`;
+          const dot = element('i', 'pa-hb-dot');
+          dot.style.background = kindColor(p.kind);
+          const lbl = element('span', 'pa-hb-label', p.label);
+          const bar = element('span', 'pa-hb-bar');
+          const fill = element('span');
+          fill.style.width = Math.round(p.occupancy * 100) + '%';
+          fill.style.background = kindColor(p.kind);
+          bar.append(fill);
+          const occ = element('span', 'pa-hb-occ', Math.round(p.occupancy * 100) + '%');
+          btn.append(dot, lbl);
+          if (p.kind === 'i→i+4' || p.kind === 'i→i+3') btn.append(element('span', 'pa-hb-tag', p.kind));
+          btn.append(bar, occ);
+          btn.onclick = () => {
+            const next = activeHBondKey === key ? null : key;
+            activeHBondKey = next;
+            for (const [k2, b2] of rowBtns) b2.setAttribute('aria-pressed', String(k2 === next));
+            onHighlightHBond?.(next ? [p.donor, p.acceptor] : null, next ? p : null);
+          };
+          rowBtns.push([key, btn]);
+          grid.append(btn);
+        }
+        listWrap.append(listHead, grid);
+        group.append(listWrap);
+      }
+      cards.push(group);
+    }
+
+    // Water intermittent H-bond lifetime C_HB(tau)
+    if (hbonds.lifetime?.tau_ps?.length >= 4) {
+      const lt = hbonds.lifetime;
+      const group = element('section', 'pa-group');
+      const head = element('div', 'pa-heading');
+      const tauTxt = Number.isFinite(lt.tau_hb_ps)
+        ? `τ_HB ${lt.extrapolated ? '≈ ' : '= '}${lt.tau_hb_ps.toFixed(2)} ps`
+        : 'Decay curve';
+      const out = element('output', 'pa-current', tauTxt);
+      const headRight = element('div', 'pa-head-right');
+      let ltGraph = null;
+      headRight.append(out, exportButtons('hbond-lifetime', () => (
+        'tau_ps,C_HB\n' + lt.tau_ps.map((t, i) => `${t},${lt.c_hb[i]}`).join('\n') + '\n'
+      ), () => ltGraph?.svg));
+      head.append(element('h3', '', 'H-bond lifetime · C_HB(τ)'), headRight);
+      group.append(
+        head,
+        subtitle(
+          'Intermittent H-bond autocorrelation ⟨h(0)h(τ)⟩ / ⟨h⟩ · ',
+          refLink('Luzar & Chandler 1996', 'https://doi.org/10.1038/379055a0', 'Hydrogen-bond kinetics in liquid water, Nature 379, 55 (1996)'),
+        ),
+      );
+      const surface = element('div', 'pa-surface pa-scalar');
+      group.append(surface);
+      const tauEnd = lt.tau_ps.at(-1);
+      ltGraph = curveChart(surface, {
+        xRange: [0, tauEnd],
+        yRange: [0, 1],
+        yTicks: [0, 0.25, 0.5, 0.75, 1.0],
+        xLabel: 'Lag time τ (ps)',
+        yLabel: 'C_HB(τ)',
+        hGuides: [{ y: Math.exp(-1), dash: '4 3', color: '#c95715', label: '1/e = 0.368 relaxation threshold' }],
+        vGuides: Number.isFinite(lt.tau_1e_ps) ? [{ x: lt.tau_1e_ps, dash: '3 3', color: '#c95715', label: `τ_1/e = ${lt.tau_1e_ps.toFixed(2)} ps` }] : [],
+        series: [{ key: 'c_hb', label: 'C_HB(τ)', x: lt.tau_ps, y: lt.c_hb, color: '#0f8a8c', width: 2.1, area: true, visible: true }],
+        onHover: (tau, vals) => {
+          if (tau === null) { out.textContent = tauTxt; return; }
+          out.textContent = `τ = ${tau.toFixed(2)} ps` + (vals.c_hb !== undefined ? ` · C_HB = ${vals.c_hb.toFixed(3)}` : '');
+        },
+      });
+      graphs.push(ltGraph);
+      cards.push(group);
+    }
+
+    if (cards.length) {
+      const wrap = element('div', cards.length > 1 ? 'pa-plots' : 'pa-atlas-single');
+      wrap.append(...cards);
+      host.append(wrap);
+    }
+  }
+
+  // Reactive Bond Events card (completely silent when no events occur!)
+  function bondEventsCard(be) {
+    if (!be?.events?.length) return;
+    const group = element('section', 'pa-group pa-bond-events');
+    const head = element('div', 'pa-heading');
+    const summary = `${be.total_events} event${be.total_events === 1 ? '' : 's'} · ${be.broken_count} broke · ${be.formed_count} formed`;
+    const headRight = element('div', 'pa-head-right');
+    headRight.append(element('output', 'pa-current', summary), exportButtons('bond-events', () => (
+      'frame,time_fs,event,pair,atom_i,atom_j,distance_A\n'
+      + be.events.map((ev) => `${ev.frame + 1},${ev.time_fs ?? ''},${ev.type},${ev.label},${ev.atoms[0] + 1},${ev.atoms[1] + 1},${ev.distance_A}`).join('\n') + '\n'
+    ), null));
+    head.append(element('h3', '', 'Bond events'), headRight);
+    group.append(
+      head,
+      element('p', 'pa-sub', 'Hysteretic covalent connectivity changes (break > 1.35(rᵢ+rⱼ), form < 1.15(rᵢ+rⱼ), ≥ 2 frames) · click to jump & inspect'),
+    );
+    const list = element('div', 'pa-bond-list');
+    for (const ev of be.events) {
+      const row = element('button', 'pa-bond-row');
+      row.type = 'button';
+      const tStr = Number.isFinite(ev.time_fs) ? `t = ${formatTime(ev.time_fs)}` : `Frame ${ev.frame + 1}`;
+      row.append(
+        element('span', 'pa-bond-time', tStr),
+        element('span', 'pa-bond-pair', ev.label),
+        element('span', 'pa-bond-badge ' + ev.type, ev.type),
+        element('span', 'pa-bond-dist', `${ev.distance_A.toFixed(2)} Å`),
+      );
+      row.onclick = () => {
+        go(ev.frame);
+        onSelectPair?.(ev.atoms);
+      };
+      bondEventRows.push({ row, frame: ev.frame });
+      list.append(row);
+    }
+    group.append(list);
+    host.append(group);
+  }
+
   function scalarGraph(grid,{name,values,unit,color,caption,captionRef,digits=3,zero=false,reference,eqEnd}) {
     if(n<2 || values?.length!==n || !values.every(Number.isFinite))return;
     const group=element('section','pa-group'),head=element('div','pa-heading');
@@ -1219,59 +2209,217 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
     graphs.push(g);
   }
 
-  function load(result) {
-    clear();data=result?.analysis??{};n=result?.frames?.length||0;
-    if(!n){data=null;return;}
-    const candidate=data.peptide;
-    const fits=p=>Object.keys(classes).every(code=>p?.fractions?.[code]?.length===n);
-    peptides=(candidate?.residue_count??candidate?.residues?.length)>=3 && fits(candidate)?[candidate]:(data.peptides??[]).filter(fits);
-    const water=data.water;
-    const vols=cellVolumes(result);
-    const varyingVolumes=!water && vols?.length===n && Math.max(...vols)-Math.min(...vols)>1e-4;
-    axis=timeAxis(result,n);
-    const eqFs = water?.equilibration_duration_fs ?? ((water?.msd?.equilibration_discarded_ps ?? 0) * 1000);
-    const waterEqEnd = water && axis.unit && eqFs > 0 && result.times_fs?.length === n
+  function mountCvCard(cv) {
+    if (!cvHost) {
+      cvHost = element('div', 'pa-cv-section');
+      host.append(cvHost);
+    }
+    const existing = cvHost.querySelector(`[data-cv-id="${CSS.escape(cv.id)}"]`);
+    if (existing) {
+      existing.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
+    const group = element('section', 'pa-group pa-cv-card');
+    group.dataset.cvId = cv.id;
+    const head = element('div', 'pa-heading');
+    const kindTitle = cv.kind === 'distance' ? 'Distance' : cv.kind === 'angle' ? 'Angle' : 'Dihedral';
+    const title = `${kindTitle} · ${cv.label}`;
+    const output = element('output', 'pa-current', numeric(cv.values[activeIndex], cv.kind === 'distance' ? 3 : 1) + ' ' + cv.unit);
+    const readoutEntry = { output, values: cv.values, unit: cv.unit, digits: cv.kind === 'distance' ? 3 : 1 };
+    readouts.push(readoutEntry);
+
+    const removeBtn = element('button', 'pa-export-btn', '×');
+    removeBtn.type = 'button';
+    removeBtn.title = 'Remove tracked coordinate';
+    removeBtn.setAttribute('aria-label', 'Remove ' + title);
+
+    const headRight = element('div', 'pa-head-right');
+    let traceGraph = null, histGraph = null;
+    headRight.append(output, exportButtons(slugify('cv-' + cv.label), () => (
+      `${axis.label}${axis.unit ? ' (' + axis.unit + ')' : ''},${title} (${cv.unit})\n`
+      + axis.x.map((x, i) => `${x},${cv.values[i]}`).join('\n') + '\n'
+    ), () => traceGraph?.svg, [removeBtn]));
+    head.append(element('h3', '', title), headRight);
+
+    // Summary stats (circular mean/std for dihedrals)
+    let statsText = '';
+    const finite = cv.values.filter(Number.isFinite);
+    if (finite.length) {
+      const minV = Math.min(...finite), maxV = Math.max(...finite);
+      if (cv.kind === 'dihedral') {
+        let sSin = 0, sCos = 0;
+        for (const d of finite) { const r = (d * Math.PI) / 180; sSin += Math.sin(r); sCos += Math.cos(r); }
+        const meanDeg = (Math.atan2(sSin / finite.length, sCos / finite.length) * 180) / Math.PI;
+        const R = Math.hypot(sSin, sCos) / finite.length;
+        const circStd = (Math.sqrt(Math.max(0, -2 * Math.log(Math.max(1e-6, R)))) * 180) / Math.PI;
+        statsText = `Circular mean ${meanDeg.toFixed(1)}° ± ${circStd.toFixed(1)}° · Range [${minV.toFixed(1)}°, ${maxV.toFixed(1)}°]`;
+      } else {
+        const mean = finite.reduce((a, b) => a + b, 0) / finite.length;
+        const sd = Math.sqrt(finite.reduce((a, b) => a + (b - mean) ** 2, 0) / finite.length);
+        const dig = cv.kind === 'distance' ? 2 : 1;
+        statsText = `Mean ${mean.toFixed(dig)} ± ${sd.toFixed(dig)} ${cv.unit} · Range [${minV.toFixed(dig)}, ${maxV.toFixed(dig)} ${cv.unit}]`;
+      }
+    }
+    group.append(head, element('p', 'pa-sub', statsText + ' · Shift-click tracked CV'));
+
+    const body = element('div', 'pa-cv-body');
+    const traceHost = element('div', 'pa-surface');
+    const histHost = element('div', 'pa-surface');
+    body.append(traceHost, histHost);
+    group.append(body);
+    cvHost.append(group);
+
+    const color = cv.kind === 'distance' ? '#b45309' : cv.kind === 'angle' ? '#2879b3' : '#795d98';
+    const minV = Math.min(...finite), maxV = Math.max(...finite);
+    const { range, ticks } = cv.kind === 'dihedral'
+      ? { range: [-180, 180], ticks: [-180, -90, 0, 90, 180] }
+      : niceScale(minV, maxV, { zero: false, divs: 4, minSpan: cv.kind === 'distance' ? 0.05 : 2 });
+
+    traceGraph = chart(traceHost, {
+      axis, yRange: range, yTicks: ticks, series: [{ values: cv.values, color }],
+      name: title, onFrame: go, small: true,
+    });
+    histGraph = marginalHistogram(histHost, {
+      values: cv.values, yRange: range, color,
+      height: traceGraph.height, top: traceGraph.top, bottom: traceGraph.bottom,
+    });
+    traceGraph.move(activeIndex);
+    histGraph.move(activeIndex);
+    graphs.push(traceGraph, histGraph);
+
+    removeBtn.onclick = () => {
+      traceGraph.dispose();
+      histGraph.dispose();
+      graphs = graphs.filter((g) => g !== traceGraph && g !== histGraph);
+      readouts = readouts.filter((r) => r !== readoutEntry);
+      trackedCvs = trackedCvs.filter((c) => c.id !== cv.id);
+      group.remove();
+      if (cvHost && !cvHost.children.length) { cvHost.remove(); cvHost = null; }
+    };
+    return group;
+  }
+
+  function addCvTrace(cv) {
+    if (!cv || !Array.isArray(cv.values) || cv.values.length !== n || n < 2) return null;
+    host.hidden = false;
+    if (!trackedCvs.some((c) => c.id === cv.id)) trackedCvs.push(cv);
+    const el = mountCvCard(cv);
+    el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    return el;
+  }
+
+  function load(result, { preserveCvs = false } = {}) {
+    const savedCvs = preserveCvs ? trackedCvs.slice() : [];
+    const savedHBond = preserveCvs ? activeHBondKey : null;
+    const savedIdx = preserveCvs ? activeIndex : null;
+    clear();
+    data = result?.analysis ?? {};
+    n = result?.frames?.length || 0;
+    if (!n) { data = null; return; }
+    activeHBondKey = savedHBond;
+
+    const candidate = data.peptide;
+    const fits = (p) => Object.keys(classes).every((code) => p?.fractions?.[code]?.length === n);
+    peptides = (candidate?.residue_count ?? candidate?.residues?.length) >= 3 && fits(candidate)
+      ? [candidate]
+      : (data.peptides ?? []).filter(fits);
+    const water = data.water;
+    const gp = data.general_periodic;
+    const rmsf = data.rmsf;
+    const rama = data.ramachandran;
+    const hbonds = data.hbonds;
+    const bondEvents = data.bond_events;
+
+    const vols = cellVolumes(result);
+    const varyingVolumes = !water && !gp?.density?.is_npt && vols?.length === n && Math.max(...vols) - Math.min(...vols) > 1e-4;
+    axis = timeAxis(result, n);
+    const eqFs = water?.equilibration_duration_fs
+      ?? gp?.equilibration_duration_fs
+      ?? ((water?.msd?.equilibration_discarded_ps ?? gp?.msd?.equilibration_discarded_ps ?? 0) * 1000);
+    const condEqEnd = (water || gp) && axis.unit && eqFs > 0 && result.times_fs?.length === n
       ? (result.times_fs[0] + eqFs) / axis.scale
       : undefined;
-    const plots=[
+
+    const waterKappaStr = Number.isFinite(water?.density?.kappa_T_inv_GPa)
+      ? ` · κ_T = ${water.density.kappa_T_inv_GPa.toFixed(2)} GPa⁻¹ (exp 0.45)`
+      : '';
+    const gpKappaStr = Number.isFinite(gp?.density?.kappa_T_inv_GPa)
+      ? ` · κ_T = ${gp.density.kappa_T_inv_GPa.toFixed(2)} GPa⁻¹`
+      : '';
+
+    const plots = [
       ...(water?.density?.is_npt ? [
-        {name:'Mass density ρ',values:water.density.series_g_cm3,unit:'g/cm³',color:'#32769a',digits:4,
-         caption:`g/cm³ · Mean ${water.density.mean_g_cm3.toFixed(3)} ± ${water.density.std_g_cm3.toFixed(3)} g/cm³ (${water.density.deviation_pct>=0?'+':''}${water.density.deviation_pct.toFixed(1)}%) · Target ${water.density.exp_g_cm3.toFixed(3)} g/cm³${Number.isFinite(water.density.exp_T_K)?` (${Math.round(water.density.exp_T_K)} K)`:''}`,
-         captionRef:{label:'Wagner & Pruß 2002',href:'https://doi.org/10.1063/1.1461829',title:'The IAPWS Formulation 1995 for the Thermodynamic Properties of Ordinary Water Substance, J. Phys. Chem. Ref. Data 31, 387 (2002)'},
-         reference:water.density.exp_g_cm3,eqEnd:waterEqEnd},
+        {
+          name: 'Mass density ρ', values: water.density.series_g_cm3, unit: 'g/cm³', color: '#32769a', digits: 4,
+          caption: `g/cm³ · Mean ${water.density.mean_g_cm3.toFixed(3)} ± ${water.density.std_g_cm3.toFixed(3)} g/cm³ (${water.density.deviation_pct >= 0 ? '+' : ''}${water.density.deviation_pct.toFixed(1)}%)${waterKappaStr} · Target ${water.density.exp_g_cm3.toFixed(3)} g/cm³${Number.isFinite(water.density.exp_T_K) ? ` (${Math.round(water.density.exp_T_K)} K)` : ''}`,
+          captionRef: { label: 'Wagner & Pruß 2002', href: 'https://doi.org/10.1063/1.1461829', title: 'The IAPWS Formulation 1995 for the Thermodynamic Properties of Ordinary Water Substance, J. Phys. Chem. Ref. Data 31, 387 (2002)' },
+          reference: water.density.exp_g_cm3, eqEnd: condEqEnd,
+        },
       ] : []),
-      {name:'Pressure',values:result.pressures_bar,unit:'bar',color:'#b45309',digits:1,
-       reference:Number.isFinite(result.md?.pressure_bar)?result.md.pressure_bar:undefined,
-       caption:'bar · Instantaneous virial pressure'+(Number.isFinite(result.md?.pressure_bar)?' · Target '+result.md.pressure_bar+' bar':''),eqEnd:waterEqEnd},
-      {name:'Heavy-atom RMSD',values:!result.cells && !result.cell && data.heavy_atom_count?data.rmsd:null,unit:'Å',color:'#516da1',
-       caption:'Å · Aligned to frame 1 · '+data.heavy_atom_count+' heavy atoms',zero:true},
-      {name:'Diffusive displacement',values:!water?data.displacement:null,unit:'Å',color:'#3c7a89',
-       caption:'Å · Root-mean-square unwrapped displacement from frame 1 · '+data.heavy_atom_count+' heavy atoms',zero:true},
-      {name:'Unit cell volume',values:varyingVolumes?vols:null,unit:'Å³',color:'#32769a',caption:'Å³ · Volume of the periodic cell'},
-      {name:'Potential energy',values:result.energies,unit:'eV',color:'#795d98',caption:'eV · Potential energy of the structure',eqEnd:waterEqEnd},
-      {name:'Kinetic energy',values:result.kinetic_energies,unit:'eV',color:classes.H.color,caption:'eV · Sum over all atoms',eqEnd:waterEqEnd},
-      {name:'Temperature',values:result.temperatures,unit:'K',color:classes.G.color,digits:1,reference:Number.isFinite(result.md?.temperature)?result.md.temperature:undefined,
-       caption:'K · Instantaneous kinetic temperature'+(Number.isFinite(result.md?.temperature)?' · Target '+result.md.temperature+' K':''),eqEnd:waterEqEnd},
+      ...(!water && gp?.density?.is_npt ? [
+        {
+          name: 'Mass density ρ', values: gp.density.series_g_cm3, unit: 'g/cm³', color: '#32769a', digits: 4,
+          caption: `g/cm³ · Mean ${gp.density.mean_g_cm3.toFixed(3)} ± ${gp.density.std_g_cm3.toFixed(3)} g/cm³${gpKappaStr}`,
+          eqEnd: condEqEnd,
+        },
+      ] : []),
+      {
+        name: 'Pressure', values: result.pressures_bar, unit: 'bar', color: '#b45309', digits: 1,
+        reference: Number.isFinite(result.md?.pressure_bar) ? result.md.pressure_bar : undefined,
+        caption: 'bar · Instantaneous virial pressure' + (Number.isFinite(result.md?.pressure_bar) ? ' · Target ' + result.md.pressure_bar + ' bar' : ''), eqEnd: condEqEnd,
+      },
+      {
+        name: 'Heavy-atom RMSD', values: !result.cells && !result.cell && data.heavy_atom_count ? data.rmsd : null, unit: 'Å', color: '#516da1',
+        caption: 'Å · Aligned to frame 1 · ' + data.heavy_atom_count + ' heavy atoms', zero: true,
+      },
+      {
+        name: 'Diffusive displacement', values: !water && !gp?.msd ? data.displacement : null, unit: 'Å', color: '#3c7a89',
+        caption: 'Å · Root-mean-square unwrapped displacement from frame 1 · ' + data.heavy_atom_count + ' heavy atoms', zero: true,
+      },
+      { name: 'Unit cell volume', values: varyingVolumes ? vols : null, unit: 'Å³', color: '#32769a', caption: 'Å³ · Volume of the periodic cell' },
+      { name: 'Potential energy', values: result.energies, unit: 'eV', color: '#795d98', caption: 'eV · Potential energy of the structure', eqEnd: condEqEnd },
+      { name: 'Kinetic energy', values: result.kinetic_energies, unit: 'eV', color: classes.H.color, caption: 'eV · Sum over all atoms', eqEnd: condEqEnd },
+      {
+        name: 'Temperature', values: result.temperatures, unit: 'K', color: classes.G.color, digits: 1, reference: Number.isFinite(result.md?.temperature) ? result.md.temperature : undefined,
+        caption: 'K · Instantaneous kinetic temperature' + (Number.isFinite(result.md?.temperature) ? ' · Target ' + result.md.temperature + ' K' : ''), eqEnd: condEqEnd,
+      },
     ];
-    const hasScalars = n >= 2 && plots.some(p=>p.values?.length===n && p.values.every(Number.isFinite));
-    const hasDecomp = Boolean(result.energy_components && DECOMP_TERMS.every(t => result.energy_components[t.key]?.length === n && result.energy_components[t.key].every(Number.isFinite)));
+    const hasScalars = n >= 2 && plots.some((p) => p.values?.length === n && p.values.every(Number.isFinite));
+    const hasDecomp = Boolean(result.energy_components && DECOMP_TERMS.every((t) => result.energy_components[t.key]?.length === n && result.energy_components[t.key].every(Number.isFinite)));
     const hasFragments = Boolean(result.fragments?.components?.length >= 2 && onFragmentInteraction);
-    if(!peptides.length && !water && !hasScalars && !hasDecomp && !hasFragments){data=null;return;}
-    host.hidden=false;
-    for(const peptide of peptides)populations(result,peptide);
-    if(water)waterAnalysis(result,water);
-    if(hasDecomp || hasFragments){
+    const hasAtlas = Boolean(rmsf?.chains?.length || rama?.chains?.length);
+    const hasHB = Boolean(hbonds && (!water || n >= 2));
+    const hasBE = Boolean(bondEvents?.events?.length);
+    if (!peptides.length && !hasAtlas && !water && !gp && !hasDecomp && !hasFragments && !hasHB && !hasBE && !hasScalars && !savedCvs.length) {
+      data = null;
+      return;
+    }
+
+    host.hidden = false;
+    if (hasBE) bondEventsCard(bondEvents);
+    for (const peptide of peptides) populations(result, peptide);
+    if (hasAtlas) peptideAtlasRow(rmsf, rama);
+    if (water) waterAnalysis(result, water);
+    if (gp) generalPeriodicAnalysis(gp);
+    if (hasDecomp || hasFragments) {
       const physicsParent = (hasDecomp && hasFragments) ? element('div', 'pa-plots pa-physics-top') : host;
       if (physicsParent !== host) host.append(physicsParent);
       if (hasDecomp) energyDecompositionCard(physicsParent, result);
       if (hasFragments) fragmentInteractionCard(physicsParent, result);
     }
-    if(hasScalars){
-      if(water)host.append(element('div','pa-section-label','Trajectory time series · click or drag to scrub frames'));
-      const grid=element('div','pa-plots');host.append(grid);
-      for(const plot of plots)scalarGraph(grid,plot);
+    if (hasHB) hbondAnalysis(hbonds, Boolean(water));
+    if (hasScalars) {
+      if (water || gp) host.append(element('div', 'pa-section-label', 'Trajectory time series · click or drag to scrub frames'));
+      const grid = element('div', 'pa-plots');
+      host.append(grid);
+      for (const plot of plots) scalarGraph(grid, plot);
     }
-    frame(n-1);
+    if (savedCvs.length) {
+      trackedCvs = savedCvs.filter((c) => c.values?.length === n);
+      for (const cv of trackedCvs) mountCvCard(cv);
+    }
+    frame(savedIdx != null ? Math.min(savedIdx, n - 1) : n - 1);
   }
-  return {load,frame,clear};
+
+  return { load, frame, clear, addCvTrace };
 }

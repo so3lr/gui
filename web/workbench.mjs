@@ -1,7 +1,7 @@
 import {createScene,tint,neighbors,LARGE_ATOM_LIMIT,CHARGE_STOPS,HIRSHFELD_STOPS,FORCE_STOPS} from './renderer.mjs';
 import {defaultMultiplicity,elementName,symbols,validateMultiplicity} from './atomic-data.mjs';
 import {lattice} from './cell.mjs';
-import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,chainColor,smoothSecondary,loadDssp} from './secondary.mjs';
+import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,chainColor,MOBILITY_STOPS,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
@@ -138,6 +138,10 @@ const scene = createScene(byId('structure'),{
     describeAtom();
   },
   onSecondary:showSecondary,
+  onHBonds(count){
+    const lbl=byId('hbond-label');
+    if(lbl)lbl.textContent=byId('hbond-toggle')?.checked && count>0?'H-bonds · '+count:'H-bonds';
+  },
   onDrawDone(){byId('draw-sketch').setAttribute('aria-pressed','false');},
   // the heading (title, formula, display options) and the camera buttons lie over the canvas edges
   insets(){
@@ -698,8 +702,29 @@ function renderColorLegend(phys = resolveActivePhysics()) {
   const legend = byId('color-legend');
   const color = byId('color-mode').value;
   const isPhysicsColor = PHYSICS_COLOR_MODES.has(color);
+  const rmsfInfo = color === 'rmsf' ? shown?.result?.analysis?.rmsf : null;
+  const hasRmsf = Boolean(rmsfInfo?.per_residue_flat?.length && currentResidues === rmsfInfo.per_residue_flat.length);
   const wantForces = byId('forces-toggle').checked;
   legend.classList.remove('loading', 'error');
+
+  if (color === 'rmsf' && hasRmsf) {
+    const lo = rmsfInfo.min_A, hi = rmsfInfo.max_A;
+    const [rLo, rHi] = hi > lo ? [lo, hi] : [0, Math.max(0.5, hi)];
+    legend.hidden = false;
+    const bar = node('i', undefined, 'color-legend-bar');
+    bar.style.background = rampCss(MOBILITY_STOPS);
+    legend.replaceChildren(
+      node('span', 'RMSF', 'color-legend-title'),
+      node('span', rLo.toFixed(2)),
+      bar,
+      node('span', rHi.toFixed(2) + ' Å'),
+    );
+    if (wantForces && snapshotProbeLoading) {
+      legend.classList.add('loading');
+      legend.append(node('i', undefined, 'color-legend-dot'));
+    }
+    return;
+  }
 
   if (!isPhysicsColor && !wantForces) {
     legend.hidden = true;
@@ -794,9 +819,9 @@ function syncPhysicsControls(frameIdx = activeFrameIndex(), phys = null) {
     scene.setShowForces(false);
   }
   renderColorLegend(activePhys);
-  const isPhysics = PHYSICS_COLOR_MODES.has(picker.value);
+  const hidesElements = PHYSICS_COLOR_MODES.has(picker.value) || picker.value === 'rmsf';
   const key = [...byId('elements').children];
-  if (isPhysics) byId('elements').hidden = true;
+  if (hidesElements) byId('elements').hidden = true;
   else byId('elements').hidden = key.every(span => span.style.display === 'none');
 }
 function showStyle(){
@@ -805,22 +830,106 @@ function showStyle(){
   scene.setColorMode(color);
   scene.style(style);
   const isBackbone=backboneModes.has(style) && currentResidues>=MIN_CARTOON_RESIDUES;
-  const isPhysics=PHYSICS_COLOR_MODES.has(color);
+  const hidesElements=PHYSICS_COLOR_MODES.has(color) || color==='rmsf';
   byId('secondary').hidden=!isBackbone;
   if(lastSecondaryCodes)showSecondary(lastSecondaryCodes);
   // Backbone styles draw no protein atoms: their element key lists only the other atoms' elements.
   const key=[...byId('elements').children];
   for(const span of key)span.style.display=isBackbone&&!otherElements?.has(span.dataset.symbol)?'none':'';
-  byId('elements').hidden=isPhysics || key.every(span=>span.style.display==='none');
+  byId('elements').hidden=hidesElements || key.every(span=>span.style.display==='none');
   const hasVisibleH = key.some(span => span.dataset.symbol === 'H' && span.style.display !== 'none');
   byId('h-toggle-control').hidden = !hasVisibleH;
   renderColorLegend();
 }
 
 const analysis=createAnalysis(byId('trajectory-analysis'),{
-  onFrame(index){if(shown){haltPlayback();changeFrame(index);}},
+  onFrame(index){if(shown){haltPlayback();changeFrame(index,true,'debounce');}},
   onFragmentInteraction(opts){return runFragmentInteraction(opts);},
+  onColorMode(val){
+    const picker=byId('color-mode');
+    const opt=[...picker.options].find(o=>o.value===val && !o.disabled);
+    if(!opt)return;
+    picker.value=val;
+    showStyle();
+    byId('viewer').scrollIntoView({block:'nearest',behavior:scrollBehavior()});
+  },
+  onHighlightHBond(pair){
+    if(!pair){scene.setHighlightedHBond(null);return;}
+    const mapped=focusIndices?pair.map(i=>focusIndices.indexOf(i)):pair;
+    if(mapped.some(i=>i<0))return;
+    scene.setHighlightedHBond(mapped);
+  },
+  onSelectPair(atoms){
+    if(!atoms?.length)return;
+    const mapped=focusIndices?atoms.map(i=>focusIndices.indexOf(i)):atoms;
+    if(mapped.some(i=>i<0))return;
+    scene.setMeasuredAtoms(mapped);
+  },
 });
+
+function syncMobility(analysisObj) {
+  const rmsf=analysisObj?.rmsf;
+  const hasRmsf=Boolean(rmsf?.per_residue_flat?.length && currentResidues===rmsf.per_residue_flat.length);
+  const picker=byId('color-mode');
+  const rmsfOpt=[...picker.options].find(o=>o.value==='rmsf');
+  if(rmsfOpt)rmsfOpt.disabled=!hasRmsf;
+  scene.setResidueMobility(hasRmsf?rmsf.per_residue_flat:null, hasRmsf?[rmsf.min_A,rmsf.max_A]:null);
+  if(!hasRmsf && picker.value==='rmsf'){picker.value='auto';showStyle();}
+  else if(picker.value==='rmsf')renderColorLegend();
+}
+
+function computeCvSeries(frames, cells, defaultCell, atoms) {
+  const F=frames.length, k=atoms.length;
+  const values=new Array(F);
+  const mic=(lat,a,b)=>{
+    const d=[b[0]-a[0],b[1]-a[1],b[2]-a[2]];
+    if(!lat)return d;
+    return lat.cart(lat.fractions(d).map(u=>u-Math.round(u)));
+  };
+  let cachedCell=null, cachedLat=null;
+  const getLat=c=>{
+    if(!c)return null;
+    if(c===cachedCell)return cachedLat;
+    cachedCell=c;
+    try{cachedLat=lattice(c);}catch{cachedLat=null;}
+    return cachedLat;
+  };
+  for(let f=0;f<F;f++){
+    const fr=frames[f], lat=getLat(cells?.[f]??defaultCell);
+    if(k===2){
+      const v=mic(lat,fr[atoms[0]],fr[atoms[1]]);
+      values[f]=Math.hypot(v[0],v[1],v[2]);
+    }else if(k===3){
+      const u=mic(lat,fr[atoms[1]],fr[atoms[0]]), v=mic(lat,fr[atoms[1]],fr[atoms[2]]);
+      const lu=Math.hypot(u[0],u[1],u[2])||1, lv=Math.hypot(v[0],v[1],v[2])||1;
+      const cos=(u[0]*v[0]+u[1]*v[1]+u[2]*v[2])/(lu*lv);
+      values[f]=(Math.acos(Math.max(-1,Math.min(1,cos)))*180)/Math.PI;
+    }else if(k===4){
+      const b0=mic(lat,fr[atoms[1]],fr[atoms[0]]), b1Raw=mic(lat,fr[atoms[1]],fr[atoms[2]]), b2=mic(lat,fr[atoms[2]],fr[atoms[3]]);
+      const l1=Math.hypot(b1Raw[0],b1Raw[1],b1Raw[2])||1;
+      const b1=[b1Raw[0]/l1,b1Raw[1]/l1,b1Raw[2]/l1];
+      const d0=b0[0]*b1[0]+b0[1]*b1[1]+b0[2]*b1[2], d2=b2[0]*b1[0]+b2[1]*b1[1]+b2[2]*b1[2];
+      const vx=b0[0]-d0*b1[0], vy=b0[1]-d0*b1[1], vz=b0[2]-d0*b1[2];
+      const wx=b2[0]-d2*b1[0], wy=b2[1]-d2*b1[1], wz=b2[2]-d2*b1[2];
+      const cx=b1[1]*vz-b1[2]*vy, cy=b1[2]*vx-b1[0]*vz, cz=b1[0]*vy-b1[1]*vx;
+      values[f]=(Math.atan2(cx*wx+cy*wy+cz*wz,vx*wx+vy*wy+vz*wz)*180)/Math.PI;
+    }
+  }
+  return values;
+}
+
+function trackMeasuredCv() {
+  if(!shown || !molecule || !(currentMeasure?.atoms?.length>=2) || !(shown.result?.frames?.length>1))return;
+  const atoms=[...currentMeasure.atoms];
+  const label=atoms.map(i=>molecule.elements[i]+(i+1)).join('–');
+  const values=computeCvSeries(shown.result.frames, shown.result.cells, molecule.cell, atoms);
+  const cv={id:currentMeasure.kind+':'+atoms.join('-'), atoms, label, kind:currentMeasure.kind, unit:currentMeasure.unit, values};
+  const card=analysis.addCvTrace(cv);
+  if(card){
+    byId('result').hidden=false;
+    byId('view-analysis').hidden=false;
+  }
+}
 
 function settings() {
   const task=byId('method').value;
@@ -1169,7 +1278,7 @@ async function joinRuns(a,b,structure) {
   const elapsed_s=(a.timing?.elapsed_s??0)+(b.timing?.elapsed_s??0), steps=(a.timing?.steps??0)+(b.timing?.steps??0);
   const atoms=structure.elements.length;
   if(elapsed_s>0)r.timing={elapsed_s,steps,atoms,s_per_atom_step:steps>0?elapsed_s/(atoms*steps):null};
-  r.analysis=await analyzeOffThread(structure,r.frames,{times_fs:r.times_fs,cells:r.cells,temperature_K:r.md?.temperature}).catch(()=>({}));
+  r.analysis=await analyzeOffThread(structure,r.frames,{times_fs:r.times_fs,cells:r.cells,temperature_K:r.md?.temperature,temperatures:r.temperatures}).catch(()=>({}));
   return r;
 }
 function runParts(structure) {
@@ -1194,6 +1303,7 @@ function describeAtom(phys = null) {
     popup.hidden=true; lastAtomPickText=''; return;
   }
   popup.hidden=false;
+  const trackable=Boolean(currentMeasure?.atoms?.length>=2 && shown?.result?.frames?.length>1);
   let text;
   if(currentMeasure?.atoms?.length>=2){
     const label=currentMeasure.atoms.map(i=>molecule.elements[i]+(i+1)).join('–');
@@ -1210,7 +1320,24 @@ function describeAtom(phys = null) {
     if(f)bits.push('|F| = '+Math.hypot(f[0],f[1],f[2]).toFixed(3)+' eV/Å');
     text=bits.length?(sym+' '+(selectedAtom+1)+' · '+bits.join(' · ')):(elementName(sym)+' '+(selectedAtom+1));
   }
-  if(text!==lastAtomPickText){popup.textContent=text;lastAtomPickText=text;}
+  const hasBtn=Boolean(popup.querySelector('.atom-pick-track'));
+  if(trackable){
+    if(!hasBtn){
+      const span=node('span',text,'atom-pick-text');
+      const btn=node('button','Track','atom-pick-track');
+      btn.type='button';
+      btn.title='Plot this coordinate across all trajectory frames';
+      btn.onclick=trackMeasuredCv;
+      popup.replaceChildren(span,btn);
+      lastAtomPickText=text;
+    }else if(text!==lastAtomPickText){
+      popup.querySelector('.atom-pick-text').textContent=text;
+      lastAtomPickText=text;
+    }
+  }else if(hasBtn || text!==lastAtomPickText){
+    popup.textContent=text;
+    lastAtomPickText=text;
+  }
 }
 function haltPlayback() {
   cancelAnimationFrame(playback); playback=0;
@@ -1227,7 +1354,7 @@ function playButton(action) {
 function clearOutput(syncControls = true) {
   haltPlayback();
   cancelPendingSnapshotProbe();
-  shown=null; shownPhysicsScale=null; selectedAtom=null; currentMeasure=null; lastAtomPickText=''; sceneHasDipole=false; analysis.clear();updateContinue();
+  shown=null; shownPhysicsScale=null; selectedAtom=null; currentMeasure=null; lastAtomPickText=''; sceneHasDipole=false; analysis.clear(); syncMobility(null); scene.setHighlightedHBond(null); updateContinue();
   scene.setPhysics(null, false);
   byId('view-status').hidden=true;
   byId('run-input-note').hidden=true;
@@ -1285,7 +1412,10 @@ function displayStructure(entry,fresh=false){
   // above LARGE_ATOM_LIMIT atoms only points and the backbone cartoons/tube draw quickly enough; cartoons need >= 10 residues
   for(const option of mode.options)option.disabled=ribbonOnlyModes.has(option.value)?residues<MIN_CARTOON_RESIDUES:(option.value==='tube'?(large && residues<MIN_CARTOON_RESIDUES):(large && option.value!=='points'));
   const colorPicker=byId('color-mode');
-  for(const option of colorPicker.options)if(['pymol','jmol'].includes(option.value))option.disabled=residues<MIN_CARTOON_RESIDUES;
+  for(const option of colorPicker.options){
+    if(['pymol','jmol'].includes(option.value))option.disabled=residues<MIN_CARTOON_RESIDUES;
+    else if(option.value==='rmsf')option.disabled=!(shown?.result?.analysis?.rmsf?.per_residue_flat?.length && residues===shown.result.analysis.rmsf.per_residue_flat.length);
+  }
   if(colorPicker.selectedOptions[0]?.disabled)colorPicker.value='auto';
   if(startupExplicitStyle && [...mode.options].some(o=>o.value===startupExplicitStyle && !o.disabled)){
     mode.value=startupExplicitStyle;
@@ -1303,6 +1433,16 @@ function displayStructure(entry,fresh=false){
   }));
   if(fresh){byId('h-toggle').checked=true;scene.setShowHydrogens(true);}
   else scene.setShowHydrogens(byId('h-toggle').checked);
+  const canHBond=scene.hasHBondPotential();
+  byId('hbond-control').hidden=!canHBond;
+  if(fresh || !canHBond){
+    byId('hbond-toggle').checked=false;
+    byId('hbond-label').textContent='H-bonds';
+    scene.setShowHBonds(false);
+  }else{
+    scene.setShowHBonds(byId('hbond-toggle').checked);
+  }
+  if(shown?.result?.analysis)syncMobility(shown.result.analysis);
   showStyle();
   selectedAtom=null;currentMeasure=null;describeAtom();
 }
@@ -1386,9 +1526,9 @@ function loadMolecule(entry,config) {
 async function showSnapshotPreview(entry){
   if(shown || entry?.recording || !entry?.cell || !entry?.coordinates?.length)return;
   const analysisOut=await analyzeOffThread(entry,[entry.coordinates],{temperature_K:+byId('md-temp').value||300}).catch(()=>null);
-  const water=analysisOut?.water;
-  if(shown || molecule!==entry || !water)return;
-  analysis.load({frames:[entry.coordinates],cell:entry.cell,analysis:{water},snapshot_preview:true});
+  const hasPeriodic=Boolean(analysisOut?.water || analysisOut?.general_periodic);
+  if(shown || molecule!==entry || !hasPeriodic)return;
+  analysis.load({frames:[entry.coordinates],cell:entry.cell,analysis:analysisOut,snapshot_preview:true});
   if(!byId('trajectory-analysis').hidden){
     byId('result').hidden=false;
     byId('result-heading').hidden=true;
@@ -1396,11 +1536,39 @@ async function showSnapshotPreview(entry){
     byId('share-single').hidden=true;
   }
 }
-// the liquid's analysis for a periodic result that came without it (null for anything but water)
+// Enrich results that arrived without Prototype 3 analysis fields (e.g. pre-baked recordings or local-service runs).
 async function addWater(structure,result,temperature_K){
-  if(result.analysis?.water || !(structure.cell || result.cells?.length) || !result.frames?.length)return;
-  const analysisOut=await analyzeOffThread(structure,result.frames,{times_fs:result.times_fs,cells:result.cells,temperature_K}).catch(()=>null);
-  if(analysisOut?.water)result.analysis={...result.analysis,water:analysisOut.water};
+  if(result.analysis?._v===3 || !result.frames?.length)return;
+  const analysisOut=await analyzeOffThread(structure,result.frames,{
+    times_fs:result.times_fs,cells:result.cells,temperature_K,temperatures:result.temperatures,existing:result.analysis,
+  }).catch(()=>null);
+  if(analysisOut && Object.keys(analysisOut).length)result.analysis=analysisOut;
+}
+async function enrichShown(entry){
+  const r=entry.result;
+  if(!r?.frames?.length || r.analysis?._v===3)return;
+  if(r.frames.length<2 && !(entry.structure.cell || r.cells?.length))return;
+  const enriched=await analyzeOffThread(entry.structure,r.frames,{
+    times_fs:r.times_fs,cells:r.cells,temperature_K:r.md?.temperature??entry.config?.temperature,
+    temperatures:r.temperatures,existing:r.analysis,
+  }).catch(()=>null);
+  if(!enriched || shown!==entry)return;
+  r.analysis=enriched;
+  syncMobility(enriched);
+  // Seed smoothed cartoon DSSP codes from enriched peptide codes when available (avoids running WASM twice).
+  if(!calm && r.frames.length>=3){
+    const peps=enriched.peptides?.length?enriched.peptides:(enriched.peptide?[enriched.peptide]:[]);
+    const totRes=peps.reduce((s,p)=>s+(p.residue_count??0),0);
+    if(peps.length && totRes===currentResidues && peps.every(p=>p.codes?.length===r.frames.length)){
+      const joined=Array.from({length:r.frames.length},(_,f)=>peps.map(p=>p.codes[f]).join(''));
+      calm={entry,codes:smoothSecondary(joined)};
+    }
+  }
+  const cur=+byId('scrub').value;
+  analysis.load(r,{preserveCvs:true});
+  analysis.frame(cur);
+  byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
+  if(calm?.entry===entry)changeFrame(cur,true,'none');
 }
 function liveConfig(entry){
   if(entry.result.recording?.production_duration_fs || entry.config.steps>1000000)
@@ -1596,9 +1764,9 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   const metrics=[];
   if(Number.isFinite(r.energy))metrics.push(metric(c.task==='energy'?'Potential energy':'Final potential energy',r.energy.toFixed(5)+' eV'));
   if(!recorded && c.task==='md' && Number.isFinite(r.temperatures?.at(-1)))metrics.push(metric('Final temperature',r.temperatures.at(-1).toFixed(1)+' K'));
-  if(!recorded && r.analysis?.water?.density?.is_npt){
-    const wd=r.analysis.water.density;
-    metrics.push(metric('Mean NPT density',wd.mean_g_cm3.toFixed(3)+' ± '+wd.std_g_cm3.toFixed(3)+' g/cm³'));
+  const nptDensity=r.analysis?.water?.density?.is_npt?r.analysis.water.density:(r.analysis?.general_periodic?.density?.is_npt?r.analysis.general_periodic.density:null);
+  if(!recorded && nptDensity){
+    metrics.push(metric('Mean NPT density',nptDensity.mean_g_cm3.toFixed(3)+' ± '+nptDensity.std_g_cm3.toFixed(3)+' g/cm³'));
   }
   if(['energy','relax'].includes(c.task) && r.forces?.length)metrics.push(metric('Maximum atomic force',Math.max(...r.forces.map(v=>Math.hypot(...v))).toFixed(4)+' eV/Å'));
   if(!recorded && r.times_fs?.length)metrics.push(metric('Simulated time',formatTime(r.recording?.production_duration_fs??(r.times_fs.at(-1)-r.times_fs[0]))));
@@ -1625,11 +1793,13 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   shownPhysicsScale=computeResultPhysicsScale(r);
   const fragCoords=r.frames?.[initialFrame]??entry.structure.coordinates;
   r.fragments=detectFragments(entry.structure,fragCoords,c.charge??entry.structure.charge??0,r.partial_charges?.[initialFrame]);
+  syncMobility(r.analysis);
   analysis.load(r);
   // one zoom for the whole trajectory: the view fits every frame as it will be drawn
   if(multi)scene.cover(r.frames.map((_,i)=>frameView(r,i).positions));
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
-  smoothShown(entry).catch(()=>{});
+  if(r.analysis?._v===3)smoothShown(entry).catch(()=>{});
+  else enrichShown(entry).catch(()=>smoothShown(entry).catch(()=>{}));
   changeFrame(initialFrame);
   updateContinue();
 }
@@ -1971,6 +2141,7 @@ byId('forces-toggle').onchange=()=>{
   scheduleSnapshotProbe({immediate:true});
 };
 byId('h-toggle').onchange=()=>{scene.setShowHydrogens(byId('h-toggle').checked);};
+byId('hbond-toggle').onchange=()=>{scene.setShowHBonds(byId('hbond-toggle').checked);};
 byId('snapshot-png').onclick=async()=>{
   if(!molecule)return;
   try{
@@ -2087,7 +2258,7 @@ byId('trajectory-pane').onsubmit=async event=>{
       ({structure,result}=parsed);
       try{
         result.analysis=await analyzeOffThread(structure,result.frames,{
-          times_fs:result.times_fs,cells:result.cells,temperature_K:result.md?.temperature,
+          times_fs:result.times_fs,cells:result.cells,temperature_K:result.md?.temperature,temperatures:result.temperatures,
         },controller.signal);
       }catch(err){
         if(err?.name==='AbortError')throw err;
@@ -2289,6 +2460,7 @@ async function currentShareContext() {
     paper: paperOverride,
     frame: shown ? +byId('scrub').value : 0,
     dipole: byId('dipole-toggle').checked,
+    hbonds: byId('hbond-toggle').checked,
   };
   const metrics = shown
     ? Array.from(byId('measurements').children, el => [
@@ -2388,7 +2560,7 @@ async function restoreSharedDoc(doc) {
   };
   const temperature = entry.result.md?.temperature ?? entry.config?.temperature;
   if (!entry.result.analysis && entry.result.frames?.length > 1) {
-    try { entry.result.analysis = await (await loadBrowserAnalysis()).analyzeFrames(entry.structure, entry.result.frames, { times_fs: entry.result.times_fs, cells: entry.result.cells, temperature_K: temperature }); } catch {}
+    try { entry.result.analysis = await (await loadBrowserAnalysis()).analyzeFrames(entry.structure, entry.result.frames, { times_fs: entry.result.times_fs, cells: entry.result.cells, temperature_K: temperature, temperatures: entry.result.temperatures }); } catch {}
   } else await addWater(entry.structure, entry.result, temperature);
   const structureOnly = entry.config?.task === 'structure'
     && (entry.result?.frames?.length ?? 0) <= 1
@@ -2406,7 +2578,10 @@ async function restoreSharedDoc(doc) {
       ? Math.max(0, Math.min(entry.result.frames.length - 1, v.frame))
       : entry.result.frames.length - 1;
     addResult(entry, initialFrame);
-    if (PHYSICS_COLOR_MODES.has(vColor) && [...colorPicker.options].some(o => o.value === vColor && !o.disabled)) {
+    if (vColor === 'rmsf' && [...colorPicker.options].some(o => o.value === 'rmsf' && !o.disabled)) {
+      colorPicker.value = 'rmsf';
+      showStyle();
+    } else if (PHYSICS_COLOR_MODES.has(vColor) && [...colorPicker.options].some(o => o.value === vColor && !o.disabled)) {
       colorPicker.value = vColor;
       showStyle();
       applyResolvedPhysics({ redraw: true });
@@ -2416,9 +2591,19 @@ async function restoreSharedDoc(doc) {
       byId('dipole-toggle').checked = true;
       changeFrame(initialFrame, true, 'none');
     }
-  } else if (PHYSICS_COLOR_MODES.has(colorPicker.value)) {
-    applyResolvedPhysics({ redraw: true });
-    scheduleSnapshotProbe({ immediate: true });
+    if (v.hbonds && byId('hbond-control') && !byId('hbond-control').hidden) {
+      byId('hbond-toggle').checked = true;
+      scene.setShowHBonds(true);
+    }
+  } else {
+    if (PHYSICS_COLOR_MODES.has(colorPicker.value)) {
+      applyResolvedPhysics({ redraw: true });
+      scheduleSnapshotProbe({ immediate: true });
+    }
+    if (v.hbonds && byId('hbond-control') && !byId('hbond-control').hidden) {
+      byId('hbond-toggle').checked = true;
+      scene.setShowHBonds(true);
+    }
   }
   showCollaboratorNote(doc.note);
   if (doc.note) byId('share-note').value = doc.note;

@@ -1,5 +1,5 @@
 import {cellGeometry,lattice} from './cell.mjs';
-import {findBackbone,assignSecondary,assignSecondarySeries,loadDssp,cartoonClass,cartoonColor,ssePalettes,rainbowColor,chainColor} from './secondary.mjs';
+import {findBackbone,assignSecondary,assignSecondarySeries,loadDssp,cartoonClass,cartoonColor,ssePalettes,rainbowColor,mobilityColor,chainColor} from './secondary.mjs';
 import {elementHex,covalentRadii,vdwRadii,isCovalentBond} from './atomic-data.mjs';
 
 export const LARGE_ATOM_LIMIT = 3000;
@@ -1357,7 +1357,7 @@ function computeTubeShadows(segs, order) {
   return {shadows, tints};
 }
 
-export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,interactive=true,insets=null}={}) {
+export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onDrawDone,interactive=true,insets=null}={}) {
   const ctx = canvas.getContext('2d', {alpha: true});
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
   let picked=null, hover=null, measured=[], mode='richardson', colorMode='auto', paper=true, showHydrogens=true, showForces=false, factor=1, panX=0, panY=0, disposed=false, dots=[];
@@ -1372,6 +1372,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
   let protein=null, pureProtein=false, cartoonGuides=null, covered=null, linksDirty=false, topology=[], codes=null;
   let cartoonCache=null, cartoonCacheKey='', tubes=null, fresh=false;
   let chainLayout = {chainOf:new Int32Array(0), chainT:new Float32Array(0), drawU:new Float32Array(0), chainCount:0};
+  let mobilityValues=null, mobilityRange=[0,1], atomMobility=null;
+  let showHBonds=false, hbondsCache=[], hbondsDirty=true, highlightedHBond=null, bbAtomMap=null;
   let given=null, fog=null;
   let offCv=null, grainCv=null, grainPat=null, grainPatTile=null, grainPatW=0, grainPatH=0, lastOffRect=null;
   let drawAnim=null, drawRaf=0;
@@ -1447,6 +1449,15 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
         return forceHex(maxF);
       }
     }
+    if (eff === 'rmsf' && mobilityValues && protein) {
+      let off = resIdx;
+      for (let c = 0; c < chainIdx; c++) off += protein.chains[c].residues.length;
+      const val = mobilityValues[off];
+      if (Number.isFinite(val)) {
+        const [lo, hi] = mobilityRange;
+        return mobilityColor((val - lo) / Math.max(1e-6, hi - lo));
+      }
+    }
     if (eff === 'rainbow') return rainbowColor(resCount > 1 ? resIdx / (resCount - 1) : 0.5);
     if (eff === 'chain') return chainColor(chainIdx);
     if (eff === 'element') return elementHex.C;
@@ -1463,6 +1474,10 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     if (colorMode === 'force' && physics.forces?.length === elements.length && physics.forces[i]) {
       const f = physics.forces[i];
       return forceHex(len3(f[0], f[1], f[2]));
+    }
+    if (colorMode === 'rmsf' && atomMobility && Number.isFinite(atomMobility[i])) {
+      const [lo, hi] = mobilityRange;
+      return mobilityColor((atomMobility[i] - lo) / Math.max(1e-6, hi - lo));
     }
     if (colorMode === 'element' || colorMode === 'auto' || colorMode === 'so3lr') return tint(el);
     if (colorMode === 'rainbow') return rainbowColor(chainLayout.chainT[i] ?? 0);
@@ -1584,7 +1599,253 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
         span = extend(span ?? extend(null, boundPoints(reference), focal), bp, focal);
       }
     }
-    fresh = true; cartoonCache = null; tubes = null;
+    fresh = true; cartoonCache = null; tubes = null; hbondsDirty = true;
+  }
+
+  // Geometric H-bond detector on current frame coordinates (MIC-aware under PBC):
+  // D, A in {N, O, F, S}, r_DH <= 1.25 Å, r_DA <= 3.5 Å, angle(H-D...A) <= 30 deg.
+  const HBOND_ELS = new Set(['N', 'O', 'F', 'S']);
+  const HB_R_DA2 = 3.5 * 3.5, HB_R_MIN2 = 1.85 * 1.85, HB_R_DH2 = 1.25 * 1.25, HB_R_HA2 = 1.15 * 1.15;
+  const HB_COS30 = Math.cos(Math.PI / 6);
+
+  function ensureHBonds() {
+    if (!hbondsDirty) return hbondsCache;
+    hbondsDirty = false;
+    hbondsCache = [];
+    if ((!showHBonds && !highlightedHBond) || !sketch.length) return hbondsCache;
+    if (!showHBonds) return hbondsCache;
+    const n = elements.length;
+    const da = [], hs = [];
+    for (let i = 0; i < n; i++) {
+      if (HBOND_ELS.has(elements[i])) da.push(i);
+      else if (elements[i] === 'H') hs.push(i);
+    }
+    if (da.length < 2 || !hs.length) { onHBonds?.(0); return hbondsCache; }
+    let lat = null;
+    if (cell) { try { lat = lattice(cell); } catch {} }
+    const vec = (p, q) => {
+      const dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
+      if (!lat) return [dx, dy, dz];
+      const f = lat.fractions([dx, dy, dz]);
+      return lat.cart([f[0] - Math.round(f[0]), f[1] - Math.round(f[1]), f[2] - Math.round(f[2])]);
+    };
+
+    // Map bonded H atoms to each donor in da
+    const donorHs = Array.from({length: da.length}, () => []);
+    if (da.length * hs.length <= 24000 || lat) {
+      for (let a = 0; a < da.length; a++) {
+        const p = sketch[da[a]];
+        for (let hi = 0; hi < hs.length; hi++) {
+          const h = hs[hi], v = vec(p, sketch[h]);
+          const d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+          if (d2 <= HB_R_DH2 && d2 > 0.25) donorHs[a].push([h, v, 1 / Math.sqrt(d2)]);
+        }
+      }
+    } else {
+      const cellS = 1.35, invS = 1 / cellS, hGrid = new Map();
+      for (const h of hs) {
+        const q = sketch[h], k = `${Math.floor(q[0] * invS)},${Math.floor(q[1] * invS)},${Math.floor(q[2] * invS)}`;
+        let b = hGrid.get(k); if (!b) { b = []; hGrid.set(k, b); } b.push(h);
+      }
+      for (let a = 0; a < da.length; a++) {
+        const p = sketch[da[a]], gx = Math.floor(p[0] * invS), gy = Math.floor(p[1] * invS), gz = Math.floor(p[2] * invS);
+        for (let ux = gx - 1; ux <= gx + 1; ux++) for (let uy = gy - 1; uy <= gy + 1; uy++) for (let uz = gz - 1; uz <= gz + 1; uz++) {
+          const b = hGrid.get(`${ux},${uy},${uz}`); if (!b) continue;
+          for (const h of b) {
+            const q = sketch[h], dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= HB_R_DH2 && d2 > 0.25) donorHs[a].push([h, [dx, dy, dz], 1 / Math.sqrt(d2)]);
+          }
+        }
+      }
+    }
+
+    const classify = (dAtom, aAtom) => {
+      if (!bbAtomMap) return 'other';
+      const dB = bbAtomMap.get(dAtom), aB = bbAtomMap.get(aAtom);
+      if (dB && aB && dB.kind === 'N' && aB.kind === 'O' && dB.chainIdx === aB.chainIdx) {
+        const delta = dB.resIdx - aB.resIdx;
+        if (delta === 4) return 'i4';
+        if (delta === 3) return 'i3';
+      }
+      return 'other';
+    };
+
+    const checkPair = (ai, bi, dx, dy, dz, d2) => {
+      if (d2 > HB_R_DA2 || d2 <= HB_R_MIN2) return;
+      const dist = Math.sqrt(d2), invD = 1 / dist;
+      const testDir = (di, accIdx, vx, vy, vz) => {
+        const list = donorHs[di];
+        for (let k = 0; k < list.length; k++) {
+          const [hAtom, vh, invH] = list[k];
+          const cosA = (vh[0] * vx + vh[1] * vy + vh[2] * vz) * invD * invH;
+          if (cosA < HB_COS30) continue;
+          const hax = vx - vh[0], hay = vy - vh[1], haz = vz - vh[2];
+          if (hax * hax + hay * hay + haz * haz <= HB_R_HA2) continue;
+          const dAtom = da[di], aAtom = da[accIdx];
+          hbondsCache.push({d: dAtom, h: hAtom, a: aAtom, dist, kind: classify(dAtom, aAtom)});
+          break;
+        }
+      };
+      testDir(ai, bi, dx, dy, dz);
+      testDir(bi, ai, -dx, -dy, -dz);
+    };
+
+    if (da.length <= 260) {
+      for (let i = 0; i < da.length - 1; i++) {
+        const p = sketch[da[i]];
+        for (let j = i + 1; j < da.length; j++) {
+          const v = vec(p, sketch[da[j]]);
+          checkPair(i, j, v[0], v[1], v[2], v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        }
+      }
+    } else if (!lat) {
+      const invC = 1 / 3.55, grid = new Map();
+      for (let i = 0; i < da.length; i++) {
+        const p = sketch[da[i]], k = `${Math.floor(p[0] * invC)},${Math.floor(p[1] * invC)},${Math.floor(p[2] * invC)}`;
+        let b = grid.get(k); if (!b) { b = []; grid.set(k, b); } b.push(i);
+      }
+      for (let i = 0; i < da.length; i++) {
+        const p = sketch[da[i]], gx = Math.floor(p[0] * invC), gy = Math.floor(p[1] * invC), gz = Math.floor(p[2] * invC);
+        for (let ux = gx - 1; ux <= gx + 1; ux++) for (let uy = gy - 1; uy <= gy + 1; uy++) for (let uz = gz - 1; uz <= gz + 1; uz++) {
+          const b = grid.get(`${ux},${uy},${uz}`); if (!b) continue;
+          for (const j of b) {
+            if (j <= i) continue;
+            const q = sketch[da[j]], dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
+            checkPair(i, j, dx, dy, dz, dx * dx + dy * dy + dz * dz);
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < da.length - 1; i++) {
+        const p = sketch[da[i]];
+        for (let j = i + 1; j < da.length; j++) {
+          const v = vec(p, sketch[da[j]]);
+          checkPair(i, j, v[0], v[1], v[2], v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        }
+      }
+    }
+    onHBonds?.(hbondsCache.length);
+    return hbondsCache;
+  }
+
+  // Project H-bonds (plus optional highlighted donor-acceptor pair) into depth-sortable 2D segments,
+  // clipping periodic boundary-crossing H-bonds neatly at the unit cell faces.
+  function buildHBondSegments(project, dark) {
+    if (!showHBonds && !highlightedHBond) return [];
+    const list = ensureHBonds();
+    let lat = null;
+    if (cell) { try { lat = lattice(cell); } catch {} }
+    const colorOf = (kind, hl) => {
+      if (hl) return dark ? '#fbbf24' : '#d97706';
+      if (kind === 'i4') return dark ? '#f5924c' : '#c95715';
+      if (kind === 'i3') return dark ? '#60b4f5' : '#2879b3';
+      return dark ? '#4fd1c5' : '#0f8a8c';
+    };
+    const out = [];
+    const pushSeg = (pA, pB, color, width, dash, anchorsA, anchorsB, highlighted, distText) => {
+      const a = project(pA), b = project(pB);
+      if (!a || !b) return;
+      const zMid = (a[2] + b[2]) * 0.5;
+      out.push({
+        kind: 'hbond', a, b, z: zMid, depth: zMid, color, width, dash,
+        anchorsA, anchorsB, highlighted, distText, u: 0.5,
+      });
+    };
+    const emitPair = (fromIdx, toIdx, kind, highlighted, distText, softBroken = false) => {
+      const p1 = sketch[fromIdx], p2 = sketch[toIdx];
+      if (!p1 || !p2) return;
+      const col = colorOf(kind, highlighted);
+      const w = highlighted ? 2.6 : 1.75;
+      const dash = softBroken ? [2.5, 4] : highlighted ? [5.5, 3.5] : [4.2, 3.6];
+      const anc1 = !shown(fromIdx), anc2 = !shown(toIdx);
+      if (!lat) {
+        pushSeg(p1, p2, col, w, dash, anc1, anc2, highlighted, distText);
+        return;
+      }
+      const raw = minus(p2, p1);
+      const v = micVec(p1, p2);
+      const diff2 = (raw[0] - v[0]) ** 2 + (raw[1] - v[1]) ** 2 + (raw[2] - v[2]) ** 2;
+      if (diff2 < 0.01) {
+        pushSeg(p1, p2, col, w, dash, anc1, anc2, highlighted, distText);
+        return;
+      }
+      // Crosses periodic face: clip both half-rays against [0,1]^3 in fractional space
+      const clipRay = (start, delta, ancStart) => {
+        const f0 = lat.fractions(plus(start, origin));
+        const df = lat.fractions(delta);
+        let tEnd = 1;
+        for (let k = 0; k < 3; k++) {
+          const fk = f0[k], d = df[k];
+          if (fk + d < 0 && d < -1e-9) tEnd = Math.min(tEnd, -fk / d);
+          if (fk + d > 1 && d > 1e-9) tEnd = Math.min(tEnd, (1 - fk) / d);
+        }
+        if (tEnd > 0.05) {
+          const endPt = [start[0] + tEnd * delta[0], start[1] + tEnd * delta[1], start[2] + tEnd * delta[2]];
+          pushSeg(start, endPt, col, w, dash, ancStart, false, highlighted, tEnd > 0.45 ? distText : null);
+        }
+      };
+      clipRay(p1, v, anc1);
+      clipRay(p2, [-v[0], -v[1], -v[2]], anc2);
+    };
+
+    const hl = highlightedHBond;
+    let hlMatched = false;
+    for (const hb of list) {
+      const isHl = Boolean(hl && ((hb.d === hl[0] && hb.a === hl[1]) || (hb.d === hl[1] && hb.a === hl[0])));
+      if (isHl) hlMatched = true;
+      const useH = shown(hb.h) && shown(hb.a);
+      emitPair(useH ? hb.h : hb.d, hb.a, hb.kind, isHl, isHl ? hb.dist.toFixed(2) + ' Å' : null);
+    }
+    if (hl && !hlMatched && hl[0] >= 0 && hl[0] < sketch.length && hl[1] >= 0 && hl[1] < sketch.length) {
+      const d = len3(...micVec(sketch[hl[0]], sketch[hl[1]]));
+      emitPair(hl[0], hl[1], 'other', true, d.toFixed(2) + ' Å', d > 3.5);
+    }
+    return out;
+  }
+
+  function drawHBondSegment(targetCtx, hb, dark) {
+    const {a, b, color, width, dash, anchorsA, anchorsB, highlighted, distText} = hb;
+    targetCtx.save();
+    targetCtx.lineCap = 'round';
+    targetCtx.setLineDash(dash);
+    // Crisp subtle halo so dashed H-bonds read clearly over colored ribbons and dark canvases
+    targetCtx.strokeStyle = dark ? 'rgba(0,0,0,0.68)' : 'rgba(255,255,255,0.82)';
+    targetCtx.lineWidth = width + 2.0;
+    targetCtx.beginPath(); targetCtx.moveTo(a[0], a[1]); targetCtx.lineTo(b[0], b[1]); targetCtx.stroke();
+    targetCtx.strokeStyle = color;
+    targetCtx.lineWidth = width;
+    targetCtx.beginPath(); targetCtx.moveTo(a[0], a[1]); targetCtx.lineTo(b[0], b[1]); targetCtx.stroke();
+    targetCtx.setLineDash([]);
+    if (anchorsA || anchorsB || highlighted) {
+      const rDot = highlighted ? 3.2 : 2.1;
+      targetCtx.fillStyle = color;
+      targetCtx.strokeStyle = dark ? '#11151c' : '#ffffff';
+      targetCtx.lineWidth = 1.0;
+      if (anchorsA || highlighted) {
+        targetCtx.beginPath(); targetCtx.arc(a[0], a[1], rDot, 0, Math.PI * 2); targetCtx.fill(); targetCtx.stroke();
+      }
+      if (anchorsB || highlighted) {
+        targetCtx.beginPath(); targetCtx.arc(b[0], b[1], rDot, 0, Math.PI * 2); targetCtx.fill(); targetCtx.stroke();
+      }
+    }
+    if (highlighted && distText) {
+      const mx = (a[0] + b[0]) * 0.5, my = (a[1] + b[1]) * 0.5;
+      targetCtx.font = '600 11px "SFMono-Regular",Consolas,monospace';
+      const tw = targetCtx.measureText(distText).width;
+      const bw = tw + 10, bh = 18;
+      targetCtx.fillStyle = dark ? 'rgba(20,24,32,0.92)' : 'rgba(255,255,255,0.95)';
+      targetCtx.strokeStyle = color;
+      targetCtx.lineWidth = 1.2;
+      targetCtx.beginPath();
+      if (targetCtx.roundRect) targetCtx.roundRect(mx - bw / 2, my - bh / 2, bw, bh, 4);
+      else targetCtx.rect(mx - bw / 2, my - bh / 2, bw, bh);
+      targetCtx.fill(); targetCtx.stroke();
+      targetCtx.fillStyle = dark ? '#fef3c7' : '#7c2d12';
+      targetCtx.textAlign = 'center'; targetCtx.textBaseline = 'middle';
+      targetCtx.fillText(distText, mx, my + 0.5);
+    }
+    targetCtx.restore();
   }
 
   function backdrop(darkLook) {
@@ -1685,9 +1946,10 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     const owner = canvas.ownerDocument;
     const forceArrows = buildForceArrows(project);
     if (styleName === 'points' || (elements.length > LARGE_ATOM_LIMIT && !isBackboneDrawn())) {
-      const ordered = [...dots.filter(Boolean), ...forceArrows].sort((a, b) => (a.z ?? a.depth) - (b.z ?? b.depth));
+      const ordered = [...dots.filter(Boolean), ...forceArrows, ...buildHBondSegments(project, dark)].sort((a, b) => (a.z ?? a.depth) - (b.z ?? b.depth));
       for (const d of ordered) {
         if (d.kind === 'arrow') { drawForceArrow(ctx, d, dark); continue; }
+        if (d.kind === 'hbond') { drawHBondSegment(ctx, d, dark); continue; }
         const r = Math.max(1.1, d.r);
         ctx.drawImage(fogged(owner, atomColor(d.i), classicFade(d.z), fog, r > 6 ? 64 : 24), d.x - r, d.y - r, 2 * r, 2 * r);
       }
@@ -1696,7 +1958,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       }
     } else if (!isPy2d) {
       // Classic SO3LR 3D cartoon and all-atom modes (cartoon, ball, sticks, space, wire).
-      const items = [...dots.filter(Boolean), ...forceArrows];
+      const items = [...dots.filter(Boolean), ...forceArrows, ...buildHBondSegments(project, dark)];
       const bonds = styleName === 'cartoon' && elements.length > LARGE_ATOM_LIMIT ? topology : links;
       if (styleName !== 'space') for (const [i, j] of bonds) {
         const a = dots[i], b = dots[j];
@@ -1761,6 +2023,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       ctx.lineJoin = 'round';
       for (const item of items) {
         if (item.kind === 'arrow') { drawForceArrow(ctx, item, dark); continue; }
+        if (item.kind === 'hbond') { drawHBondSegment(ctx, item, dark); continue; }
         if (item.poly) {
           const q = item.poly;
           ctx.beginPath(); ctx.moveTo(q[0], q[1]);
@@ -1787,7 +2050,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     } else if (lookKey === 'tube') {
       // Exact py2Dmol Tube painter (src/core/mol.js _paintTubeSegments + src/parts/shadow.js).
       if (protein) ensureSecondary();
-      paintPy2dTube(ctx, w, h, size, focal, projectCam, dark);
+      paintPy2dTube(ctx, w, h, size, focal, project, projectCam, dark);
       if (forceArrows.length) {
         forceArrows.sort((a, b) => a.z - b.z);
         for (const a of forceArrows) drawForceArrow(ctx, a, dark);
@@ -1864,7 +2127,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
 
   // Exact py2Dmol Tube painter: CA-CA (and ligand half-bond) segments with 3D ambient-occlusion
   // shadows, white depth-separation tints, and 0.7x gap-filler outlines at lineWidth + 3.0 px.
-  function paintPy2dTube(targetCtx, w, h, size, focal, projectCam, dark) {
+  function paintPy2dTube(targetCtx, w, h, size, focal, project, projectCam, dark) {
     const segs = [];
     // from A to B in camera space (behind the eye: nothing); `more` holds colour, joints and place
     const add = (A, B, type, more) => {
@@ -1942,9 +2205,14 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     const sketchFront = anim ? anim.sketch : 1;
     const washFront = anim ? anim.wash : 1;
     const sketchCss = dark ? SKETCH_ON_BLACK : SKETCH_ON_WHITE;
+    const hbSegs = !anim ? buildHBondSegments(project, dark).sort((a, b) => a.z - b.z) : [];
+    let hbCur = 0;
 
     for (let k = 0; k < order.length; k++) {
       const idx = order[k], s = segs[idx];
+      while (hbCur < hbSegs.length && hbSegs[hbCur].z <= s.mz) {
+        drawHBondSegment(targetCtx, hbSegs[hbCur++], dark);
+      }
       if (anim && s.u > sketchFront) continue;
       const x1 = s.pA[0], y1 = s.pA[1], x2 = s.pB[0], y2 = s.pB[1];
       const avgPe = (s.pA[3] + s.pB[3]) * 0.5;
@@ -2009,6 +2277,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
         targetCtx.restore();
       }
     }
+    while (hbCur < hbSegs.length) drawHBondSegment(targetCtx, hbSegs[hbCur++], dark);
 
     for (const i of [picked, hover]) {
       if (i == null || !dots[i]) continue;
@@ -2200,7 +2469,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
       }
     }
 
-    // 3. Sort primitives back-to-front by centroid z.
+    // 3. Collect H-bond segments and sort all primitives back-to-front by centroid z.
+    if (!anim) for (const hb of buildHBondSegments(project, dark)) prims.push(hb);
     prims.sort((a, b) => a.z - b.z);
     pCtx.lineJoin = 'round';
 
@@ -2274,6 +2544,10 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
 
       if (g.kind === 'arrow') {
         if (!anim) drawForceArrow(pCtx, g, dark);
+        continue;
+      }
+      if (g.kind === 'hbond') {
+        drawHBondSegment(pCtx, g, dark);
         continue;
       }
 
@@ -2660,6 +2934,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
           const y0 = Math.min(g.y0, g.y1) - 14, y1 = Math.max(g.y0, g.y1) + 14;
           if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1;
           if (y0 < minY) minY = y0; if (y1 > maxY) maxY = y1;
+        } else if (g.kind === 'hbond') {
+          const padH = 28;
+          const x0 = Math.min(g.a[0], g.b[0]) - padH, x1 = Math.max(g.a[0], g.b[0]) + padH;
+          const y0 = Math.min(g.a[1], g.b[1]) - padH, y1 = Math.max(g.a[1], g.b[1]) + padH;
+          if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1;
+          if (y0 < minY) minY = y0; if (y1 > maxY) maxY = y1;
         } else if (g.kind === 'rib') {
           for (const arr of [g.Lp, g.Lm, g.Rp, g.Rm]) {
             if (!arr) continue;
@@ -2843,6 +3123,18 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     protein = cell ? null : findBackbone(elements, topology);
     residueAtomGroups = buildResidueAtomGroups(protein, topology, elements.length);
     physics = { charges: null, hirshfeld: null, forces: null, scale: null };
+    bbAtomMap = null;
+    if (protein) {
+      bbAtomMap = new Map();
+      protein.chains.forEach((chain, chainIdx) => {
+        chain.residues.forEach((r, resIdx) => {
+          bbAtomMap.set(r.n, {chainIdx, resIdx, kind: 'N'});
+          bbAtomMap.set(r.o, {chainIdx, resIdx, kind: 'O'});
+        });
+      });
+    }
+    mobilityValues = null; mobilityRange = [0, 1]; atomMobility = null;
+    highlightedHBond = null; hbondsCache = []; hbondsDirty = true;
     cartoonGuides = protein ? [
       ...protein.chains.flatMap(c => [c.head, ...c.residues.map(r => r.ca), c.tail].filter(i => i != null)),
       ...elements.map((_,i) => i).filter(i => protein.role[i] === 0),
@@ -2888,7 +3180,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     draw();
   }
   function setColorMode(next) {
-    if (!['auto','so3lr','pymol','jmol','rainbow','chain','element','charge','hirshfeld','force'].includes(next)) return;
+    if (!['auto','so3lr','pymol','jmol','rainbow','chain','element','charge','hirshfeld','force','rmsf'].includes(next)) return;
     colorMode = next;
     cartoonCache = null; tubes = null;
     draw();
@@ -2910,6 +3202,70 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     if (showForces === want) return;
     showForces = want;
     draw();
+  }
+  function setResidueMobility(values, range = null) {
+    if (!Array.isArray(values) || !values.length) {
+      mobilityValues = null; atomMobility = null; mobilityRange = [0, 1];
+      cartoonCache = null; tubes = null; draw(); return;
+    }
+    mobilityValues = Float64Array.from(values);
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < mobilityValues.length; i++) {
+      const v = mobilityValues[i];
+      if (Number.isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    }
+    if (Array.isArray(range) && range.length === 2 && range[1] > range[0]) {
+      mobilityRange = [range[0], range[1]];
+    } else if (Number.isFinite(lo) && Number.isFinite(hi)) {
+      mobilityRange = hi - lo > 0.04 ? [lo, hi] : [0, Math.max(0.5, hi)];
+    } else {
+      mobilityRange = [0, 1];
+    }
+    atomMobility = new Float64Array(elements.length).fill(NaN);
+    if (residueAtomGroups) {
+      let off = 0;
+      for (const cg of residueAtomGroups) {
+        for (const atoms of cg) {
+          const val = mobilityValues[off++];
+          if (!Number.isFinite(val)) continue;
+          for (const a of atoms) atomMobility[a] = val;
+        }
+      }
+    }
+    cartoonCache = null; tubes = null;
+    draw();
+  }
+  function setShowHBonds(next) {
+    const want = Boolean(next);
+    if (showHBonds === want) return;
+    showHBonds = want;
+    hbondsDirty = true;
+    if (!showHBonds) onHBonds?.(0);
+    draw();
+  }
+  function setHighlightedHBond(pair) {
+    highlightedHBond = Array.isArray(pair) && pair.length === 2 ? [pair[0], pair[1]] : null;
+    hbondsDirty = true;
+    draw();
+  }
+  function setMeasuredAtoms(indices) {
+    const valid = Array.isArray(indices)
+      ? indices.filter(i => Number.isInteger(i) && i >= 0 && i < elements.length)
+      : [];
+    measured = valid.slice(0, 4);
+    picked = measured.at(-1) ?? null;
+    onMeasure?.(computeMeasurement());
+    onSelect?.(picked);
+    draw();
+  }
+  function hasHBondPotential() {
+    let hasH = false, daCount = 0;
+    for (let i = 0; i < elements.length; i++) {
+      if (elements[i] === 'H') hasH = true;
+      else if (HBOND_ELS.has(elements[i])) daCount++;
+      if (hasH && daCount >= 2) return true;
+    }
+    return false;
   }
   function setPaper(nextPaper) {
     const want = Boolean(nextPaper);
@@ -3112,5 +3468,5 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     disposed = true; resize.disconnect(); events.abort(); dots = []; offCv = null; grainCv = null;
     occPool.length = 0; occGrid = [];
   }
-  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setShowForces,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
+  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
 }
