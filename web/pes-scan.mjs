@@ -3,6 +3,7 @@
 import { symbols, covalentRadii, isCovalentBond, validateMultiplicity } from './atomic-data.mjs';
 
 export const EV_TO_KCAL_MOL = 23.06054783061903;
+const E_ANG_TO_DEBYE = 4.803204712570263;
 const DEG = 180 / Math.PI;
 const RAD = Math.PI / 180;
 const BACKENDS = {
@@ -384,9 +385,17 @@ async function constrainedLbfgs(evaluate, x, addBias, {
   let totalF = Float64Array.from(state.forces);
   addBias?.(x, totalF);
   let fmaxVal = maxNorm(totalF);
-  if (maxSteps <= 0 || fmaxVal <= fmax) {
-    return { energy: state.energy, forces: state.forces, totalFmax: fmaxVal, evals, converged: fmaxVal <= fmax };
-  }
+  const pack = () => ({
+    energy: state.energy,
+    forces: state.forces,
+    partial_charges: state.partial_charges ?? null,
+    hirshfeld_ratios: state.hirshfeld_ratios ?? null,
+    energy_components: state.energy_components ?? null,
+    totalFmax: fmaxVal,
+    evals,
+    converged: fmaxVal <= fmax,
+  });
+  if (maxSteps <= 0 || fmaxVal <= fmax) return pack();
 
   const history = [];
   let prevF = null;
@@ -461,7 +470,7 @@ async function constrainedLbfgs(evaluate, x, addBias, {
     if (fmaxVal <= fmax) break;
   }
 
-  return { energy: state.energy, forces: state.forces, totalFmax: fmaxVal, evals, converged: fmaxVal <= fmax };
+  return pack();
 }
 
 // Fast damped neural sculpting step outside MD: pulls `atom` smoothly toward `target` while
@@ -552,8 +561,9 @@ export async function runPesScan(structure, config, onProgress, control) {
     import('./chemistry.mjs'),
     import('./browser-force.mjs'),
   ]);
-  validate({ ...structure, charge: config.charge }, atomLimits.gpu);
-  validateMultiplicity(structure.elements, config.charge, config.multiplicity ?? 1, false);
+  const charge = config.charge ?? structure.charge ?? 0;
+  validate({ ...structure, charge }, atomLimits.gpu);
+  validateMultiplicity(structure.elements, charge, config.multiplicity ?? 1, false);
 
   const atoms = config.atoms;
   if (!Array.isArray(atoms) || atoms.length < 2 || atoms.length > 4) {
@@ -720,7 +730,7 @@ export async function runPesScan(structure, config, onProgress, control) {
   }
 
   const z = elements.map((el) => symbols.indexOf(el));
-  const forces = createForceEvaluator(config.model, z, config.charge, {
+  const forces = createForceEvaluator(config.model, z, charge, {
     engine: config.engine,
     multiplicity: config.multiplicity,
     task: 'energy',
@@ -760,6 +770,9 @@ export async function runPesScan(structure, config, onProgress, control) {
   const slotX = new Array(points);
   const slotE = new Float64Array(points);
   const slotF = new Array(points);
+  const slotQ = new Array(points);
+  const slotA0 = new Array(points);
+  const slotEc = new Array(points);
   const slotActual = new Float64Array(points);
   let totalEvals = 0;
   let convergedCount = 0;
@@ -789,6 +802,9 @@ export async function runPesScan(structure, config, onProgress, control) {
       slotX[idx] = x;
       slotE[idx] = out.energy;
       slotF[idx] = out.forces;
+      slotQ[idx] = out.partial_charges ? Array.from(out.partial_charges) : null;
+      slotA0[idx] = out.hirshfeld_ratios ? Array.from(out.hirshfeld_ratios) : null;
+      slotEc[idx] = out.energy_components ?? null;
       slotActual[idx] = measureActual(x);
       totalEvals += out.evals;
       if (out.converged) convergedCount++;
@@ -814,7 +830,18 @@ export async function runPesScan(structure, config, onProgress, control) {
   const actualValues = Array.from(slotActual);
   const energiesEv = Array.from(slotE);
   const frames = slotX.map((x) => triples(x));
-  const forcesList = slotF;
+  const frameForces = slotF.map((f) => triples(f));
+  const hasQ = slotQ.every(Boolean);
+  const hasA0 = slotA0.every(Boolean);
+  const hasEc = slotEc.every(Boolean);
+  const partialCharges = hasQ ? [...slotQ] : null;
+  const hirshfeldRatios = hasA0 ? [...slotA0] : null;
+  const energyComponents = hasEc ? {
+    short: slotEc.map((e) => e.short),
+    zbl: slotEc.map((e) => e.zbl),
+    elec: slotEc.map((e) => e.elec),
+    disp: slotEc.map((e) => e.disp),
+  } : null;
 
   // Close 0° → 360° periodic dihedral scan cleanly by duplicating frame 0 at 360°.
   if (closePeriodic) {
@@ -822,8 +849,26 @@ export async function runPesScan(structure, config, onProgress, control) {
     actualValues.push(actualValues[0] < 180 ? actualValues[0] + 360 : actualValues[0]);
     energiesEv.push(energiesEv[0]);
     frames.push(frames[0].map((p) => [...p]));
-    forcesList.push(forcesList[0]);
+    frameForces.push(frameForces[0]);
+    if (partialCharges) partialCharges.push(partialCharges[0]);
+    if (hirshfeldRatios) hirshfeldRatios.push(hirshfeldRatios[0]);
+    if (energyComponents) {
+      for (const ck of ['short', 'zbl', 'elec', 'disp']) energyComponents[ck].push(energyComponents[ck][0]);
+    }
   }
+
+  const dipolesDebye = partialCharges && charge === 0
+    ? frames.map((pts, fi) => {
+        const q = partialCharges[fi];
+        let dx = 0, dy = 0, dz = 0;
+        for (let i = 0; i < q.length; i++) {
+          dx += q[i] * pts[i][0];
+          dy += q[i] * pts[i][1];
+          dz += q[i] * pts[i][2];
+        }
+        return [dx * E_ANG_TO_DEBYE, dy * E_ANG_TO_DEBYE, dz * E_ANG_TO_DEBYE];
+      })
+    : null;
 
   let minIndex = 0, maxIndex = 0;
   for (let m = 1; m < energiesEv.length; m++) {
@@ -841,7 +886,12 @@ export async function runPesScan(structure, config, onProgress, control) {
     energies: energiesEv,
     coordinates: frames[minIndex],
     energy: energiesEv[minIndex],
-    forces: triples(forcesList[minIndex]),
+    forces: frameForces[minIndex],
+    frame_forces: frameForces,
+    ...(partialCharges ? { partial_charges: partialCharges } : {}),
+    ...(hirshfeldRatios ? { hirshfeld_ratios: hirshfeldRatios } : {}),
+    ...(energyComponents ? { energy_components: energyComponents } : {}),
+    ...(dipolesDebye ? { dipoles_debye: dipolesDebye } : {}),
     model: config.model,
     precision: 'float32',
     force_backend: BACKENDS[usedEngine] ?? BACKENDS.kernels,

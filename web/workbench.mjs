@@ -380,14 +380,16 @@ function computeResultPhysicsScale(result) {
     forceFrames: result.frame_forces?.length ? result.frame_forces : (result.forces?.length ? [result.forces] : null),
   });
 }
+const isSculptedActive = () => Boolean(sculptState?.dirty && sculptState.molecule === molecule);
 function resolveActivePhysics(frameIdx = activeFrameIndex()) {
   if (!molecule) return null;
-  const r = shown?.result;
+  const sculpted = isSculptedActive();
+  const r = sculpted ? null : shown?.result;
   const coords = r?.frames?.[frameIdx] ?? molecule.coordinates;
   if (!coords?.length) return null;
   const cell = r?.cells?.[frameIdx] ?? r?.cell ?? molecule.cell ?? null;
-  const { model, charge, multiplicity } = snapshotProbeParams(molecule, shown);
-  const rCfg = shown?.config;
+  const { model, charge, multiplicity } = snapshotProbeParams(molecule, sculpted ? null : shown);
+  const rCfg = sculpted ? null : shown?.config;
   const rCharge = rCfg?.charge ?? molecule.charge ?? 0;
   const rMult = molecule.cell ? 1 : (rCfg?.multiplicity ?? molecule.multiplicity ?? defaultMultiplicity(molecule.elements, rCharge));
   const resMatches = Boolean(r) && (!rCfg?.model || rCfg.model === model) && rCharge === charge && rMult === multiplicity;
@@ -395,7 +397,7 @@ function resolveActivePhysics(frameIdx = activeFrameIndex()) {
   const resHirshfeld = resMatches ? (r?.hirshfeld_ratios?.[frameIdx] ?? null) : null;
   const resForces = resMatches ? (frameForces(r, frameIdx) ?? null) : null;
   const resDipole = resMatches ? (r?.dipoles_debye?.[frameIdx] ?? null) : null;
-  const eKey = entryKeyFor(molecule, shown);
+  const eKey = entryKeyFor(molecule, sculpted ? null : shown);
   const key = [
     eKey,
     frameIdx,
@@ -442,7 +444,7 @@ function resolveActivePhysics(frameIdx = activeFrameIndex()) {
   };
 }
 function needsSnapshotProbe(phys = resolveActivePhysics()) {
-  if (!molecule || !phys || activeRunHandler || activeJob || working) return false;
+  if (!molecule || !phys || activeRunHandler || activeJob || working || sculptState?.dragging) return false;
   const color = byId('color-mode').value;
   const wantForces = byId('forces-toggle').checked;
   const needCharge = color === 'charge' && !phys.exactCharges;
@@ -466,15 +468,16 @@ function cancelPendingSnapshotProbe() {
 function applyResolvedPhysics({ redraw = true, updateDipole = false } = {}) {
   if (!molecule) return;
   const frameIdx = activeFrameIndex();
+  const useShown = Boolean(shown && !isSculptedActive());
   const phys = resolveActivePhysics(frameIdx);
   const vector = phys?.dipole ?? null;
   byId('dipole-control').hidden = !vector;
   byId('dipole-label').textContent = vector ? 'Dipole · ' + Math.hypot(...vector).toFixed(2) + ' D' : 'Dipole';
   const wantDipole = Boolean(vector && byId('dipole-toggle').checked);
-  const view = shown
+  const view = useShown
     ? frameView(shown.result, frameIdx, phys)
     : drawn(molecule, molecule.coordinates, molecule.cell, molecule.coordinates, vector, false, phys?.forces);
-  const needPos = (!shown || !playback) && (updateDipole || wantDipole !== sceneHasDipole || (wantDipole && redraw));
+  const needPos = (!useShown || !playback) && (updateDipole || wantDipole !== sceneHasDipole || (wantDipole && redraw));
   scene.setPhysics({
     charges: sliceVisible(phys?.charges),
     hirshfeld: sliceVisible(phys?.hirshfeld),
@@ -482,10 +485,10 @@ function applyResolvedPhysics({ redraw = true, updateDipole = false } = {}) {
     scale: phys?.scale,
   }, redraw && !needPos);
   if (needPos && redraw) {
-    const classes = shown && calm?.entry === shown ? calm.codes[frameIdx] : null;
+    const classes = useShown && calm?.entry === shown ? calm.codes[frameIdx] : null;
     const shownDipole = wantDipole ? view.vector : null;
     sceneHasDipole = Boolean(shownDipole);
-    scene.positions(view.positions, shownDipole, focusIndices ? null : (shown ? view.cell : molecule.cell), classes);
+    scene.positions(view.positions, shownDipole, focusIndices ? null : (useShown ? view.cell : molecule.cell), classes);
   }
   syncPhysicsControls(frameIdx, phys);
   describeAtom(phys);
@@ -1113,6 +1116,7 @@ function probeGPU() {
     if(!working)configureMethod();
     updateAction();
     syncPhysicsControls();
+    describeAtom();
   });
 }
 // Loading a model and compiling the GPU programs for a system of this size takes a second or more: the
@@ -1238,6 +1242,7 @@ async function continueRun() {
     precision:'float32',engine:browserForces,analysis:false,start:{velocities:r.velocities,stride:r.md.frame_stride,step:r.frame_steps.at(-1)}};
   const startCell=r.cells?.at(-1)??r.cell??molecule.cell;
   const runStruct=startCell && startCell!==molecule.cell?{...molecule,cell:startCell}:molecule;
+  resetSculptState({notifyWorker:false});
   clearOutput();displayStructure(molecule);lock(true);
   scene.positions(drawn(molecule,r.coordinates,startCell).positions,null,focusIndices?null:startCell);
   try{
@@ -1395,7 +1400,8 @@ function flushSculpt(newDrag = false, immediate = false) {
       atom: sculptState.atom,
       target: sculptState.target,
       ...(newDrag ? { startCoords: sculptState.coords } : {}),
-      ...(isFirst ? { baseCoords: sculptState.baseCoords, resetBase: true } : {}),
+      ...(isFirst || newDrag ? { baseCoords: sculptState.baseCoords } : {}),
+      ...(isFirst ? { resetBase: true } : {}),
       newDrag,
       steps: 6,
     },
@@ -1403,6 +1409,8 @@ function flushSculpt(newDrag = false, immediate = false) {
 }
 function handleSculptResult(data) {
   if (!sculptState || !molecule || working || liveMdPull) return;
+  if ((data.reqId ?? 0) < (sculptState.sessionStartReqId ?? 0)) return;
+  sculptState.completedReqId = Math.max(sculptState.completedReqId ?? 0, data.reqId ?? 0);
   if (data.error) {
     flash('Sculpt failed: ' + data.error);
     scene.cancelTug(false);
@@ -1410,7 +1418,6 @@ function handleSculptResult(data) {
     return;
   }
   if (!data.coordinates || data.coordinates.length !== molecule.elements.length) return;
-  sculptState.completedReqId = Math.max(sculptState.completedReqId ?? 0, data.reqId ?? 0);
   sculptState.coords = data.coordinates;
   sculptState.baseEnergy = data.baseEnergy;
   sculptState.lastDeltaKcal = data.delta_kcal_mol;
@@ -1436,6 +1443,7 @@ function resetSculptState({ notifyWorker = false } = {}) {
 }
 function handlePullStart(viewIdx, worldTarget, atomWorld) {
   if (!molecule) return;
+  if (scene.isDrawing()) scene.stopDraw(true);
   // 1. Live browser MD Steered Pulling ("Molecular Tweezers")
   if (liveMdPull) {
     const simAtom = focusIndices?.[viewIdx] ?? viewIdx;
@@ -1462,6 +1470,9 @@ function handlePullStart(viewIdx, worldTarget, atomWorld) {
   }
   if (playback) haltPlayback();
   cancelPendingSnapshotProbe();
+  if (PHYSICS_COLOR_MODES.has(byId('color-mode').value) || byId('forces-toggle').checked) {
+    scene.setPhysics(null, false);
+  }
   if (!sculptState || sculptState.molecule !== molecule) {
     const startFrame = shown?.result?.frames?.length
       ? frameView(shown.result, +byId('scrub').value).positions.map((p) => [...p])
@@ -1479,6 +1490,7 @@ function handlePullStart(viewIdx, worldTarget, atomWorld) {
       atom: viewIdx,
       target: worldTarget,
       lastSentAt: 0,
+      sessionStartReqId: sculptReqSeq + 1,
       latestReqId: 0,
       completedReqId: 0,
     };
@@ -1625,10 +1637,15 @@ function describeAtom(phys = null) {
   if(f)bits.push('|F| = '+Math.hypot(f[0],f[1],f[2]).toFixed(3)+' eV/Å');
   const text=bits.length?(sym+' '+(selectedAtom+1)+' · '+bits.join(' · ')):(elementName(sym)+' '+(selectedAtom+1));
   const sig='atom|'+working;
-  if(text!==lastAtomPickText || lastAtomPickSig!==sig){
+  if(lastAtomPickSig!==sig){
     lastAtomPickSig=sig;
     lastAtomPickText=text;
     popup.replaceChildren(node('span',text,'pick-text'),makePickDismiss());
+  }else if(text!==lastAtomPickText){
+    lastAtomPickText=text;
+    const span=popup.querySelector('.pick-text');
+    if(span)span.textContent=text;
+    else popup.replaceChildren(node('span',text,'pick-text'),makePickDismiss());
   }
 }
 function haltPlayback() {
@@ -1815,7 +1832,7 @@ function loadMolecule(entry,config,{preselect=true}={}) {
   applyResolvedPhysics({redraw:true});
   if(preselect){
     const defAtoms=defaultMeasureFor(entry);
-    if(defAtoms)scene.setMeasure(defAtoms);
+    if(defAtoms)scene.setMeasuredAtoms(defAtoms);
   }
   scheduleSnapshotProbe({immediate:true});
   showSnapshotPreview(entry);
@@ -1843,7 +1860,7 @@ async function addWater(structure,result,temperature_K){
 }
 async function enrichShown(entry){
   const r=entry.result;
-  if(!r?.frames?.length || r.analysis?._v===3)return;
+  if(!r?.frames?.length || r.scan || r.analysis?._v===3)return;
   if(r.frames.length<2 && !(entry.structure.cell || r.cells?.length))return;
   const enriched=await analyzeOffThread(entry.structure,r.frames,{
     times_fs:r.times_fs,cells:r.cells,temperature_K:r.md?.temperature??entry.config?.temperature,
@@ -1985,6 +2002,11 @@ function frameView(data,index,phys=null) {
   return {...drawn(molecule,data.frames[index],cell,data.frames[0],dipole,align,forces),cell};
 }
 function changeFrame(index, drawScene = true, probeMode = 'immediate') {
+  if(isSculptedActive()){
+    molecule.coordinates=sculptState.originalCoords.map(p=>[...p]);
+    resetSculptState({notifyWorker:true});
+    byId('view-status').hidden=true;
+  }
   const data=shown.result;
   byId('scrub').value=index;
   const phys=resolveActivePhysics(index);
@@ -2105,10 +2127,11 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   // one zoom for the whole trajectory: the view fits every frame as it will be drawn
   if(multi)scene.cover(r.frames.map((_,i)=>frameView(r,i).positions));
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
-  if(r.analysis?._v===3)smoothShown(entry).catch(()=>{});
+  if(r.scan){}
+  else if(r.analysis?._v===3)smoothShown(entry).catch(()=>{});
   else enrichShown(entry).catch(()=>smoothShown(entry).catch(()=>{}));
   changeFrame(initialFrame);
-  if(r.scan?.atoms?.length>=2)scene.setMeasure(r.scan.atoms);
+  if(r.scan?.atoms?.length>=2)scene.setMeasuredAtoms(r.scan.atoms);
   updateContinue();
 }
 function lock(active) {
@@ -2364,14 +2387,15 @@ async function runScanPes() {
     multiplicity:cfg.multiplicity??1,
     engine:browserForces,
   };
-  const startCoords=shown?.result?.frames?.length
+  const startCoords=(shown?.result?.frames?.length && !isSculptedActive())
     ? shown.result.frames[+byId('scrub').value].map(p=>[...p])
     : molecule.coordinates.map(p=>[...p]);
   const prevShown=shown;
+  resetSculptState({notifyWorker:false});
   clearOutput();
   displayStructure(molecule);
   scene.positions(visiblePositions(molecule,startCoords,molecule.cell));
-  scene.setMeasure(scanAtoms);
+  scene.setMeasuredAtoms(scanAtoms);
   lock(true);
   const worker=getBrowserWorker();
   const runId=++browserRunId;
@@ -2427,19 +2451,19 @@ async function runScanPes() {
     });
     if(!result){
       if(prevShown)openResult(prevShown);
-      else displayStructure(molecule);
-      scene.setMeasure(scanAtoms);
+      else{displayStructure(molecule);applyResolvedPhysics({redraw:true});}
+      scene.setMeasuredAtoms(scanAtoms);
       flash('PES scan cancelled.');
       return;
     }
     addResult({result,structure:molecule,config:scanConfig,provenance:'Browser calculation'},result.scan?.min_index??0);
-    scene.setMeasure(scanAtoms);
+    scene.setMeasuredAtoms(scanAtoms);
     announce(`1D PES scan complete. Barrier height ${result.scan.barrier_kcal_mol.toFixed(2)} kcal/mol.`);
     revealResult();
   }catch(e){
     if(prevShown)openResult(prevShown);
-    else displayStructure(molecule);
-    scene.setMeasure(scanAtoms);
+    else{displayStructure(molecule);applyResolvedPhysics({redraw:true});}
+    scene.setMeasuredAtoms(scanAtoms);
     showError(e);
     flash(e.message);
   }finally{
@@ -2461,6 +2485,7 @@ addEventListener('beforeunload',event=>{if(cancelBrowserRun)event.preventDefault
 async function calculate(event) {
   event.preventDefault();if(working||!molecule||!canCalculate(molecule)||runParts(molecule))return;
   const config=settings();
+  resetSculptState({notifyWorker:false});
   clearOutput();displayStructure(molecule);lock(true);
   try{
     if(config.task==='md')config.seed=Math.floor(Math.random()*101);
@@ -2610,6 +2635,7 @@ byId('reset-geometry').onclick=()=>{
 };
 byId('draw-sketch').onclick=()=>{
   if(scene.isDrawing()){scene.stopDraw(true);return;}
+  scene.cancelTug(true);
   if(playback)haltPlayback();
   const modeSelect=byId('mode');
   if(!drawModes.has(modeSelect.value)){

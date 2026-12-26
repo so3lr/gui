@@ -1558,19 +1558,6 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     const p = turn([camera[0], -camera[1], -camera[2], -camera[3]], [xc, yc, planeZ]);
     return unconvert(p);
   }
-  function unproject(sx, sy, planeWorldPoint) {
-    if (!viewProj || !basis.length || !planeWorldPoint) return null;
-    const planeZ = turn(camera, convert(planeWorldPoint))[2];
-    return unprojectPoint(sx, sy, planeZ);
-  }
-  function projectWorld(worldPoint) {
-    if (!viewProj || !basis.length || !worldPoint) return null;
-    const { ox, oy, size, focal } = viewProj;
-    const [x, y, z] = turn(camera, convert(worldPoint));
-    const pe = focal / Math.max(focal * 0.18, focal - z);
-    const f = size * pe;
-    return [ox + x * f, oy - y * f, z, pe];
-  }
   function stopTugAnim() {
     if (tugRaf) { cancelAnimationFrame(tugRaf); tugRaf = 0; }
   }
@@ -1587,7 +1574,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
   function cancelTug(notify = true) {
     stopTugAnim();
     if (!tugState) return;
+    const pid = tugState.pointerId;
     tugState = null;
+    if (pid != null && canvas.hasPointerCapture?.(pid)) {
+      try { canvas.releasePointerCapture(pid); } catch {}
+    }
+    if (interactive) canvas.style.cursor = tugMode ? 'crosshair' : 'grab';
     if (notify) onPullEnd?.();
     scheduleDraw();
   }
@@ -3452,12 +3444,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
   }
   function setMeasuredAtoms(indices) {
     const valid = Array.isArray(indices)
-      ? indices.filter(i => Number.isInteger(i) && i >= 0 && i < elements.length)
+      ? indices.filter(i => Number.isInteger(i) && i >= 0 && i < sketch.length)
       : [];
     measured = valid.slice(0, 4);
-    picked = measured.at(-1) ?? null;
-    onMeasure?.(computeMeasurement());
+    picked = measured.length === 1 ? measured[0] : null;
     onSelect?.(picked);
+    onMeasure?.(computeMeasurement());
     draw();
   }
   function hasHBondPotential() {
@@ -3496,13 +3488,6 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     picked = null;
     onMeasure?.(null);
     onSelect?.(null);
-    draw();
-  }
-  function setMeasure(atoms) {
-    const clean = Array.isArray(atoms) ? atoms.filter((i) => Number.isInteger(i) && i >= 0 && i < sketch.length) : [];
-    measured = clean.slice(0, 4);
-    picked = measured.length === 1 ? measured[0] : null;
-    onMeasure?.(computeMeasurement());
     draw();
   }
   function setTugMode(enabled) {
@@ -3755,5 +3740,5 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     disposed = true; resize.disconnect(); events.abort(); dots = []; offCv = null; grainCv = null;
     occPool.length = 0; occGrid = [];
   }
-  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,setMeasure,getMeasure:computeMeasurement,setTugMode,setTugLabel,cancelTug,unproject,projectWorld,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
+  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setMeasuredAtoms,setMeasure:setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,setTugMode,setTugLabel,cancelTug,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
 }
