@@ -28,8 +28,20 @@ jobs:
         run: node --test test_chemistry.mjs
       - name: Install Playwright Chromium
         run: |
-          npm init -y
-          npm install --no-save playwright
-          npx playwright install --with-deps chromium
+          mkdir -p /tmp/pw
+          npm --prefix /tmp/pw install --no-save playwright
+          /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
       - name: Run browser tests
-        run: node test_browser.cjs
+        env:
+          NODE_PATH: /tmp/pw/node_modules
+        run: |
+          mkdir -p /tmp/ci-serve
+          ln -s "$PWD/web" /tmp/ci-serve/gui
+          python3 -m http.server 8000 --directory /tmp/ci-serve >/tmp/http.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/gui/index.html >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          node test_browser.cjs

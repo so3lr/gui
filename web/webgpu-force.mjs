@@ -303,7 +303,7 @@ export function loadWebGPUModel(key) {
 async function buildModel(key) {
   const [device, bytes] = await Promise.all([webgpuDevice(), fetchWeights(key)]);
   let W;
-  try { W = parseWeights(bytes); } catch (err) { evictWeights(key); throw err; }
+  try { W = parseWeights(bytes); } catch (err) { await evictWeights(key); throw err; }
   const L = W.num('num_layers'), F = W.num('num_features'), NH = W.num('num_heads');
   const degrees = W.statics.degrees.split(',').map(Number);
   const G = F / NH;
@@ -376,6 +376,7 @@ async function buildModel(key) {
   const dstart = rcLr - W.num('dispersion_damping'), near = useF16 && rcLr > 20;
   const free = farField(device, W, rcLr, near ? { dstart: Math.min(dstart, 17), dcut: 20 } : { dstart });
   const lc = free.constants;
+  const forceApart = !useF16 && F === 256 && device.limits.maxComputeWorkgroupStorageSize < 26112;
   const { pipes, needPipes } = pipelineSet(device, {
     // the pairs' kernels, by pairs in a workgroup, threads that share a sum, and layer
     ...Object.fromEntries([[4, 4], [4, 1], [8, 1]].flatMap(([Q, T]) => spherical.flatMap((_, li) => [
@@ -385,7 +386,7 @@ async function buildModel(key) {
     pairStarts: () => pairStartsWGSL(),
     // the dense layers' kernels, by threads that share a sum and atoms in a tile
     ...Object.fromEntries([[8, 1], [4, 1], [4, 2], [2, 2], [2, 4]].flatMap(([S, A]) => Object.entries({
-      postFwd: () => postFwdWGSL(x, S, A), postFwdTables: () => postFwdWGSL(x, S, A, { tables: true }), postFwdEnd: () => postFwdWGSL(x, S, A, { last: true }), postBwd: () => postBwdWGSL(x, S, A),
+      postFwd: () => postFwdWGSL(x, S, A), postFwdTables: () => postFwdWGSL(x, S, A, { tables: true }), postFwdEnd: () => postFwdWGSL(x, S, A, { last: true }), postBwd: () => postBwdWGSL(x, S, A, false, false, forceApart),
       postBwdEnd: () => postBwdWGSL(x, S, A, true), postBwdLr: () => postBwdWGSL(x, S, A, true, true),
     }).map(([k, make]) => [k + S + 'x' + A, make]))),
     lrPrep: () => lrPrepWGSL(), lrFinish: () => lrFinishWGSL(),
@@ -522,7 +523,7 @@ async function buildModel(key) {
   }
   return {
     pairTable: upload(device, pt),
-    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, Wproj0: projections(0), filters0: filters[0], useF16, gc, free: { ...free, pipes, needPipes },
+    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, Wproj0: projections(0), filters0: filters[0], useF16, forceApart, gc, free: { ...free, pipes, needPipes },
     pbcCache: new Map(),
     heads: { hw: uploadHalf(hw), ht: uploadHalf(ht), bias: hbias },
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
@@ -537,7 +538,7 @@ async function buildModel(key) {
       this.free.table.destroy();
       this.heads.hw.destroy();
       this.heads.ht.destroy();
-      for (const lay of this.layers) { lay.attn.destroy(); lay.pf.destroy(); lay.pt.destroy(); }
+      for (const lay of this.layers) { lay.attn.destroy(); lay.post.destroy(); lay.postT.destroy(); }
       for (const entry of this.pbcCache.values()) entry.table?.destroy();
       this.pbcCache.clear();
     },
@@ -656,7 +657,7 @@ function packPbcState({ cell, inv, vol }, scaleMin, barostat = null) {
   const dtFs = barostat?.timestep_fs ?? 1;
   const tauFs = Math.max(50, barostat?.tau_p_fs ?? 1000);
   f.set([vol, p0, kT, (beta * dtFs) / tauFs], 76);
-  f.set([scaleMin, 1.25, 2.2 * Math.max(...cell.map((v) => Math.hypot(...v))), barostat ? 1.0 : 0.0], 80);
+  f.set([scaleMin, 1.25, 0.0, barostat ? 1.0 : 0.0], 80);
   return f;
 }
 
@@ -727,7 +728,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const [, share, A, Q, T] = [[8000, 1024 / F, 1, 4, 4], [12000, 4, 1, 4, 4], [16000, 4, 1, 4, 1], [36000, 4, 2, 4, 1], [76000, 2, 2, 4, 1],
     [Infinity, 2, 4, 8, 1]].find(([most]) => n * F < most);
   const tile = share + 'x' + A, team = Q + 'x' + T;
-  const rowsApart = share <= A || (!useF16 && F === 256 && device.limits.maxComputeWorkgroupStorageSize < 26112);
+  const rowsApart = share <= A || model.forceApart;
   const task = evalOptions.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
   const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : [])];

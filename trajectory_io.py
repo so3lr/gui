@@ -120,11 +120,16 @@ def analyze_file(payload):
                 value = info.get(field)
                 if value is not None:
                     if field == "seeds":
-                        if isinstance(value, (list, tuple, np.ndarray)):
-                            parsed = tuple(int(x) for x in np.asarray(value).ravel())
-                        else:
-                            parsed = tuple(int(s) for s in str(value).replace(" ", ",").split(",") if s.strip().isdigit())
-                        value = parsed if parsed else None
+                        raw_items = list(np.asarray(value).ravel()) if isinstance(value, (list, tuple, np.ndarray)) else [
+                            s for s in str(value).replace(" ", ",").split(",") if s.strip()
+                        ]
+                        parsed = []
+                        for item in raw_items:
+                            num = finite_scalar(item, "seeds")
+                            if not num.is_integer() or num < 0:
+                                raise ValueError("Invalid seeds in trajectory metadata.")
+                            parsed.append(int(num))
+                        value = tuple(parsed) if parsed else None
                     elif field in ("ensemble", "thermostat", "barostat", "optimizer"):
                         value = str(value)
                     else:

@@ -97,15 +97,26 @@ function normals(seed) {
 export function repartitionHydrogenMasses(z, x, mass, targetH = 3.024, cell = null) {
   const n = z.length, parent = new Int32Array(n).fill(-1), counts = new Int32Array(n);
   const lat = cell ? lattice(cell) : null;
+  const a0 = cell?.[0][0] ?? 0, a1 = cell?.[0][1] ?? 0, a2 = cell?.[0][2] ?? 0;
+  const b0 = cell?.[1][0] ?? 0, b1 = cell?.[1][1] ?? 0, b2 = cell?.[1][2] ?? 0;
+  const c0 = cell?.[2][0] ?? 0, c1 = cell?.[2][1] ?? 0, c2 = cell?.[2][2] ?? 0;
+  const r00 = lat?.reciprocal[0][0] ?? 0, r01 = lat?.reciprocal[0][1] ?? 0, r02 = lat?.reciprocal[0][2] ?? 0;
+  const r10 = lat?.reciprocal[1][0] ?? 0, r11 = lat?.reciprocal[1][1] ?? 0, r12 = lat?.reciprocal[1][2] ?? 0;
+  const r20 = lat?.reciprocal[2][0] ?? 0, r21 = lat?.reciprocal[2][1] ?? 0, r22 = lat?.reciprocal[2][2] ?? 0;
   for (let i = 0; i < n; i++) {
     if (z[i] !== 1) continue;
+    const xi = x[3 * i], yi = x[3 * i + 1], zi = x[3 * i + 2];
     let best = -1, bestR2 = 1.35 * 1.35;
     for (let j = 0; j < n; j++) {
       if (z[j] <= 1) continue;
-      let dx = x[3 * j] - x[3 * i], dy = x[3 * j + 1] - x[3 * i + 1], dz = x[3 * j + 2] - x[3 * i + 2];
+      let dx = x[3 * j] - xi, dy = x[3 * j + 1] - yi, dz = x[3 * j + 2] - zi;
       if (lat) {
-        const shift = lat.cart(lat.fractions([dx, dy, dz]).map(Math.round));
-        dx -= shift[0]; dy -= shift[1]; dz -= shift[2];
+        const s0 = Math.round(dx * r00 + dy * r01 + dz * r02);
+        const s1 = Math.round(dx * r10 + dy * r11 + dz * r12);
+        const s2 = Math.round(dx * r20 + dy * r21 + dz * r22);
+        dx -= s0 * a0 + s1 * b0 + s2 * c0;
+        dy -= s0 * a1 + s1 * b1 + s2 * c1;
+        dz -= s0 * a2 + s1 * b2 + s2 * c2;
       }
       const r2 = dx * dx + dy * dy + dz * dz;
       if (r2 < bestR2) { bestR2 = r2; best = j; }
@@ -408,7 +419,10 @@ export async function simulate(structure, config, onFrame, control) {
   // an engine that fails mid-run hands over to the next one: name both
   if (state.engine !== firstEngine) {
     result.force_backend += ', then ' + backends[state.engine];
-    if (result.md) result.md.force_backend = result.force_backend;
+    if (result.md) {
+      result.md.force_backend = result.force_backend;
+      if (firstEngine === 'webgpu') result.md.engine = 'webgpu-then-wasm';
+    }
   }
   const steps = result.frame_steps.at(-1), { elapsed_s } = kept;
   result.timing = { elapsed_s, steps, atoms: z.length, s_per_atom_step: steps > 0 ? elapsed_s / (z.length * steps) : null };

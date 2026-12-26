@@ -840,7 +840,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
 }
 function lock(active) {
   working=active;
-  document.querySelectorAll('#setup input,#setup button,#setup select,#example,.input-bar button,#runs,#starting-frame,#replay-peptide,#share-result,#save-trajectory,#structure-scope').forEach(el=>el.disabled=active);
+  document.querySelectorAll('#setup input,#setup button,#setup select,#example,.input-bar button,#runs,#starting-frame,#replay-peptide,#share-result,#share-single,#save-trajectory,#structure-scope').forEach(el=>el.disabled=active);
   if(!active){configureMethod();updateAction();}
 }
 const sessionKey='so3lr-lab-active-job';
@@ -930,7 +930,7 @@ function runInBrowser(structure,config,start) {
   byId('engine-note').textContent='Loading SO3LR on this device…';
   // The live view draws the latest frame only, and spends at most a fifth of the time drawing:
   // large structures draw slowly, and drawing competes with the run for the GPU.
-  let latest=null, latestCell=null, queued=false, ended=false, analyzing=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null;
+  let latest=null, latestCell=null, queued=false, ended=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null;
   const keepAwake=()=>{
     if(ended||paused||config.task!=='md'||document.visibilityState!=='visible'||wake)return;
     navigator.wakeLock?.request('screen').then(w=>{
@@ -1015,7 +1015,7 @@ function runInBrowser(structure,config,start) {
         if(data.result){finish(resolve,data.result);return;}
         // its frames follow, once analyzed
         if(data.ended){
-          analyzing=true;cancelling=true;cancel.disabled=pause.disabled=true;byId('engine-note').textContent='Analyzing…';
+          cancelling=true;cancel.disabled=pause.disabled=true;byId('engine-note').textContent='Analyzing…';
           lastStatus={step:data.step};offerDiscard(false);return;
         }
         if(cancelling)return;
@@ -1195,8 +1195,9 @@ byId('trajectory-pane').onsubmit=async event=>{
     const spacing=byId('frame-spacing').valueAsNumber;
     const payload={name:file.name.replace(/\.(ext)?xyz$/i,''),xyz:await file.text(),
       spacing_fs:Number.isFinite(spacing)?spacing:undefined};
-    if(new Blob([JSON.stringify(payload)]).size>56*1024*1024)throw Error('The encoded trajectory exceeds the 56 MiB upload limit.');
-    const data=await post('api/analyze',payload,controller.signal);
+    const body=JSON.stringify(payload);
+    if(new Blob([body]).size>56*1024*1024)throw Error('The encoded trajectory exceeds the 56 MiB upload limit.');
+    const data=await request('api/analyze',{method:'POST',headers:{'Content-Type':'application/json'},body,signal:controller.signal});
     if(controller.signal.aborted)return;
     const {structure,result}=data, config={task:result.task??'trajectory',model:result.model,charge:structure.charge,temperature:result.md?.temperature,timestep:result.md?.timestep,seed:result.md?.seed};
     await addWater(structure,result,result.md?.temperature);
@@ -1422,7 +1423,7 @@ async function sharing(action) {
   try {
     const [context, share] = await Promise.all([currentShareContext(), loadShare()]);
     if (!context || token !== shareSeq) return;
-    const link = () => share.encodeShareUrl({ ...context, baseUrl: share.publicBaseUrl(location.href) });
+    const link = () => share.encodeShareUrl(context);
     const message = await action({ context, share, link });
     if (token === shareSeq) hint.textContent = message;
   } catch (error) {
@@ -1636,16 +1637,14 @@ async function initialize(){
     }
     if(query.get('draw')==='1')byId('draw-sketch').click();
     setupDevices(online,byId('device').value);updateAction();
-    let hashSeq=0;
     window.addEventListener('hashchange',async()=>{
       if(working || !location.hash.startsWith('#share='))return;
-      const token=++hashSeq;
       lock(true);
       try{
         const doc=await (await loadShare()).decodeShareHash(location.hash);
-        if(doc && token===hashSeq)await restoreSharedDoc(doc);
-      }catch(e){if(token===hashSeq)flash(e.message);}
-      finally{if(token===hashSeq)lock(false);}
+        if(doc)await restoreSharedDoc(doc);
+      }catch(e){flash(e.message);}
+      finally{lock(false);}
     });
     if(shouldReconnect){
       loadMolecule(job.structure,job.config);lock(true);byId('action').textContent='Calculating…';

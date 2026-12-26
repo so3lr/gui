@@ -33,9 +33,9 @@ const BACKBONE_STYLES = new Set(['tube','richardson','ribbon','3d','cartoon']);
 
 const PRESET_WIDTH = 3.0;
 const isHelix = c => c === 'H' || c === 'G' || c === 'I';
-const SS_HALF_A = { H: 1.3, G: 1.3, E: 1.1, C: 0.42 };
-const RICH_HALF_A = { H: 0.9667, G: 0.9667, E: 1.1, C: 0.35 };
-const RICH_TH_REL = { H: 0.2, G: 0.2, E: 1.0, C: 1.0 };
+const SS_HALF_A = { H: 1.3, G: 1.3, I: 1.3, E: 1.1, C: 0.42 };
+const RICH_HALF_A = { H: 0.9667, G: 0.9667, I: 0.9667, E: 1.1, C: 0.35 };
+const RICH_TH_REL = { H: 0.2, G: 0.2, I: 0.2, E: 1.0, C: 1.0 };
 const RICH_ARROW_W = 1.5;
 const RICH_ARROW_TIP = 0.06;
 const ARROW_LEN_A = 3.8 * 0.65;

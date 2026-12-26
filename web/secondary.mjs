@@ -245,12 +245,14 @@ export function loadDssp() {
 // Batched DSSP across one or more frames: one string per frame, chain after chain, or null until
 // loadDssp() has resolved. Marking residue 0 of each chain as non-donor prevents MDTraj's
 // ks_assign_hydrogens from orienting chain c > 0's virtual amide H along chain c - 1's C=O.
+// Frames are chunked into <= 2 MiB slabs so dssp.wasm's fixed 16 MiB heap never OOM-aborts.
 export function assignSecondarySeries(protein, frames) {
   if (!runtime || !protein || !frames?.length) return null;
   const flat = [];
   protein.chains.forEach((c, id) => c.residues.forEach((r, idx) => flat.push({ r, id, first: idx === 0 })));
   const m = flat.length, atoms = 4 * m, F = frames.length;
   if (!m) return null;
+  const maxBatch = Math.min(F, Math.max(1, Math.floor((2 * 1024 * 1024) / Math.max(1, 49 * m))));
   const ptrs = [];
   const alloc = (bytes) => {
     const p = runtime._malloc(bytes);
@@ -259,8 +261,8 @@ export function assignSecondarySeries(protein, frames) {
     return p;
   };
   try {
-    const xyz = alloc(F * atoms * 12), nco = alloc(m * 12), ca = alloc(m * 4);
-    const pro = alloc(m * 4), chain = alloc(m * 4), out = alloc(F * m);
+    const xyz = alloc(maxBatch * atoms * 12), nco = alloc(m * 12), ca = alloc(m * 4);
+    const pro = alloc(m * 4), chain = alloc(m * 4), out = alloc(maxBatch * m);
     for (let k = 0; k < m; k++) {
       runtime.HEAP32.set([4 * k, 4 * k + 2, 4 * k + 3], nco / 4 + 3 * k);
       runtime.HEAP32[ca / 4 + k] = 4 * k + 1;
@@ -268,23 +270,26 @@ export function assignSecondarySeries(protein, frames) {
       runtime.HEAP32[chain / 4 + k] = flat[k].id;
     }
     const baseF32 = xyz / 4;
-    for (let f = 0; f < F; f++) {
-      const coords = frames[f], frameOff = baseF32 + f * 3 * atoms;
-      for (let k = 0; k < m; k++) {
-        const { n, ca: caIdx, c, o } = flat[k].r;
-        const ids = [n, caIdx, c, o];
-        for (let j = 0; j < 4; j++) {
-          const p = coords[ids[j]], at = frameOff + 12 * k + 3 * j;
-          runtime.HEAPF32[at] = p[0] * 0.1;
-          runtime.HEAPF32[at + 1] = p[1] * 0.1;
-          runtime.HEAPF32[at + 2] = p[2] * 0.1;
+    const series = new Array(F);
+    for (let start = 0; start < F; start += maxBatch) {
+      const count = Math.min(maxBatch, F - start);
+      for (let f = 0; f < count; f++) {
+        const coords = frames[start + f], frameOff = baseF32 + f * 3 * atoms;
+        for (let k = 0; k < m; k++) {
+          const { n, ca: caIdx, c, o } = flat[k].r;
+          const ids = [n, caIdx, c, o];
+          for (let j = 0; j < 4; j++) {
+            const p = coords[ids[j]], at = frameOff + 12 * k + 3 * j;
+            runtime.HEAPF32[at] = p[0] * 0.1;
+            runtime.HEAPF32[at + 1] = p[1] * 0.1;
+            runtime.HEAPF32[at + 2] = p[2] * 0.1;
+          }
         }
       }
-    }
-    runtime._dssp(xyz, nco, ca, pro, chain, F, atoms, m, out);
-    const series = new Array(F);
-    for (let f = 0; f < F; f++) {
-      series[f] = String.fromCharCode(...runtime.HEAPU8.subarray(out + f * m, out + (f + 1) * m)).replaceAll(' ', 'C');
+      runtime._dssp(xyz, nco, ca, pro, chain, count, atoms, m, out);
+      for (let f = 0; f < count; f++) {
+        series[start + f] = String.fromCharCode(...runtime.HEAPU8.subarray(out + f * m, out + (f + 1) * m)).replaceAll(' ', 'C');
+      }
     }
     return series;
   } finally {

@@ -64,6 +64,14 @@ class TrajectoryAnalysisTest(unittest.TestCase):
         self.assertEqual(rmsd[:2], [0, 0])
         self.assertGreater(rmsd[2], 0.4)
 
+    def test_multichain_peptide_preserves_chain_isolation_and_labels(self):
+        trio = next(item for item in json.loads((Path(__file__).parent / "web" / "molecules.json").read_text()) if item["id"] == "polyala_trio")
+        result = analyze_trajectory(trio["elements"], [trio["coordinates"]])
+        self.assertIsNone(result["peptide"])
+        self.assertIn("peptides", result)
+        self.assertEqual([p["label"] for p in result["peptides"]], ["Chain A", "Chain B", "Chain C"])
+        self.assertEqual([p["residue_count"] for p in result["peptides"]], [15, 16, 16])
+
     def test_nonpeptide_has_no_assignments(self):
         result = analyze_trajectory(["O", "H", "H"], [[[0, 0, 0], [0.96, 0, 0], [-0.25, 0.93, 0]]])
         self.assertIsNone(result["peptide"])

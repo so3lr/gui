@@ -105,28 +105,34 @@ def assign_peptide(elements, frames):
     if not long_chains:
         raise TopologyError(f"Peptide analysis requires a chain of at least {MIN_PEPTIDE_RESIDUES} residues.")
     alphabet = "HGTCBEIS"
-    per_chain = []
-    for idx, chain in enumerate(long_chains):
-        top = md.Topology()
-        mapped = []
+    top = md.Topology()
+    mapped = []
+    for chain in long_chains:
         md_chain = top.add_chain()
         for number, motif in enumerate(chain, 1):
-            # MDTraj uses PRO to exclude a substituted amide N as a hydrogen donor.
-            name = "PRO" if len(heavy[motif[0]]) >= 3 else "RES"
+            # MDTraj uses PRO to exclude a substituted amide N as a hydrogen donor, and marking
+            # residue 1 of each chain as PRO prevents ks_assign_hydrogens from using chain c-1's C=O.
+            name = "PRO" if number == 1 or len(heavy[motif[0]]) >= 3 else "RES"
             residue = top.add_residue(name, md_chain, resSeq=number)
             for atom_name, atom_idx in zip(("N", "CA", "C", "O"), motif):
                 top.add_atom(atom_name, md.element.get_by_symbol(elements[atom_idx]), residue)
                 mapped.append(atom_idx)
-        # MDTraj expects nanometres. Complete backbone residues form the DSSP topology.
-        trajectory = md.Trajectory(np.asarray(frames[:, mapped, :] * 0.1, dtype=np.float32), top)
-        raw = md.compute_dssp(trajectory, simplified=False)
-        codes = np.where(raw == " ", "C", raw)
-        if not np.isin(codes, list(alphabet)).all():
-            raise TopologyError("DSSP could not assign all detected peptide residues.")
-        fractions = {code: (codes == code).mean(axis=1).tolist() for code in alphabet}
-        entry = dict(method="DSSP (MDTraj)", residue_count=top.n_residues, fractions=fractions)
+    # MDTraj expects nanometres. Complete backbone residues form the DSSP topology (preserving inter-chain sheets).
+    trajectory = md.Trajectory(np.asarray(frames[:, mapped, :] * 0.1, dtype=np.float32), top)
+    raw = md.compute_dssp(trajectory, simplified=False)
+    codes = np.where(raw == " ", "C", raw)
+    if not np.isin(codes, list(alphabet)).all():
+        raise TopologyError("DSSP could not assign all detected peptide residues.")
+    per_chain = []
+    offset = 0
+    for idx, chain in enumerate(long_chains):
+        count = len(chain)
+        sub = codes[:, offset:offset + count]
+        offset += count
+        fractions = {code: (sub == code).mean(axis=1).tolist() for code in alphabet}
+        entry = dict(method="DSSP (MDTraj)", residue_count=count, fractions=fractions)
         if len(long_chains) > 1:
-            entry["label"] = f"Chain {chr(65 + idx)}"
+            entry["label"] = f"Chain {chr(65 + idx) if idx < 26 else idx + 1}"
         per_chain.append(entry)
     return per_chain[0] if len(per_chain) == 1 else per_chain
 

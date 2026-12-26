@@ -657,8 +657,8 @@ ${TILE_MAIN(WG, A)}
 // projections' backward: from the next layer's attention, gq1 ... gk2 (GXA) and gev (GEVA), and its
 // post block (G1N). In the last layer (first) the heads': GH [N 4], the energy's cotangents at the
 // four sums (lr: made here, from the long range and the charges), and HT, W1's part for x2 transposed [HP][F] | w2 [2 HP] | its rows for l0 [NH][HP].
-export function postBwdWGSL(d, S, A, first = false, lr = false) {
-  const rows = rowTasks(S, A), apart = rows.parts === 1, { o, sv, WG, place, head, put, times, total, perHead, each, vec } = postTile(d, S, A), G = d.G, ins = first ? d.HP : d.F + d.NH;
+export function postBwdWGSL(d, S, A, first = false, lr = false, forceApart = false) {
+  const rows = rowTasks(S, A), apart = rows.parts === 1 || forceApart, { o, sv, WG, place, head, put, times, total, perHead, each, vec } = postTile(d, S, A), G = d.G, ins = first ? d.HP : d.F + d.NH;
   const inX = first ? denseTile(S, A, 'V4', 'w_x') : denseTile(S, A, '', '', atoms(A), (k) => vec((a) => (apart ? `f32(GXA[i${a} * 5u * F + ${k}])`
     : rows.of((task) => `f32(w_x[(${k}) * ${rows.tasks}u + ${task}])`, a))));
   return head + /* wgsl */ `
@@ -1086,7 +1086,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
     if (t == 0u) {
       var m = 0u;${vir ? '' : ' var allFull = full;'}
       for (var s0 = 0u; s0 < ${SG}u; s0++) { let v = w_mode[s0]; m = max(m, v);${vir ? '' : ' if (v != 1u) { allFull = false; }'} }
-      w_run = ${vir ? 'm' : 'select(m, 1u, m == 1u && allFull)'};
+      w_run = ${vir ? 'm' : 'select(m, 2u, m == 1u && !allFull)'};
     }
     let wgMode = workgroupUniformLoad(&w_run);
     if (wgMode == 3u) ${all}${vir ? '' : ` else if (wgMode == 1u) ${charges(false)} else if (wgMode == 2u) ${charges(true)}`}
@@ -1588,7 +1588,7 @@ const M = 20u; const H0 = 1.0 / 70.0;`, /* wgsl */ `if (t == 0u) { w_at = vec4u(
   workgroupBarrier();
   if (t < M) { let with_q = w_dot[t]; DOTS[t * M + q] = with_q.z; DOTS[(M + t) * M + q] = with_q.w; DOTS[(M + q) * M + t] = with_q.w; }
   if (t == 0u) {   // kept if its curvature clears float32 roundoff; else its slot is given up
-    let good = was.x != 0u && w_dot[q].z > max(1e-12, 1e-6 * sqrt(max(w_s[0] * w_dot[q].w, 0.0)));
+    let good = was.x != 0u && w_dot[q].z > max(1e-12, 1e-6 * sqrt(max(w_s[0], 0.0)) * sqrt(max(w_dot[q].w, 0.0)));
     w_at = vec4u(1u, min(was.y + u32(good), M - u32(!good)), (q + u32(good)) % M, 0u);
     AT = w_at; atomicAdd(&ST[2], 1u);
   }

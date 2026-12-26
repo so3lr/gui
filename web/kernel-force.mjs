@@ -28,7 +28,7 @@ function loadKernelModel(key) {
       const model = module._so3lr_model_load(blob, weights.byteLength, 0);   // 0: float32
       module._free(blob);
       if (!model) {
-        evictWeights(key);
+        await evictWeights(key);
         throw Error('Could not load SO3LR: ' + module.UTF8ToString(module._so3lr_error()));
       }
       return { module, model };

@@ -103,6 +103,17 @@ function sampleAt(xs, ys, x) {
 }
 let clipCounter = 0;
 
+function observeWidth(host, render) {
+  let lastRawWidth = Math.floor(host.clientWidth), raf = 0;
+  const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); }); };
+  const resize = new ResizeObserver((entries) => {
+    const w = Math.floor(entries[0]?.contentRect?.width ?? 0);
+    if (w > 0 && w !== lastRawWidth) { lastRawWidth = w; schedule(); }
+  });
+  resize.observe(host);
+  return () => { resize.disconnect(); if (raf) cancelAnimationFrame(raf); raf = 0; };
+}
+
 // A legend entry; with onToggle, a button that shows and hides what it names.
 function legendItem(label, {color,mark='pa-swatch',badge,title}, onToggle) {
   const button=element(onToggle?'button':'span','pa-legend-item');
@@ -162,16 +173,16 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
       const guide=vector('line',{x1:start,y1:py(reference),x2:end,y2:py(reference),class:'pa-reference'});
       guide.append(vector('title',{},'Target '+numeric(reference)));svg.append(guide);
     }
+    const fallbackTicks = width < 330 ? [lo, (lo + hi) / 2, hi] : [lo, lo + (hi - lo) * 0.25, (lo + hi) / 2, lo + (hi - lo) * 0.75, hi];
     let ticks;
     if (axis.unit && hi > lo) {
       const divs = width < 330 ? 2 : 4;
       const nice = niceScale(lo, hi, { divs, minSpan: 1e-6 }).ticks.filter((v) => v >= lo - 1e-9 && v <= hi + 1e-9);
-      ticks = nice.length >= 2 ? nice : (width < 330 ? [lo, (lo + hi) / 2, hi] : [lo, lo + (hi - lo) * 0.25, (lo + hi) / 2, lo + (hi - lo) * 0.75, hi]);
-      if (Math.abs(ticks[0] - lo) > 0.08 * (hi - lo)) ticks = [lo, ...ticks];
-      if (Math.abs(ticks.at(-1) - hi) > 0.08 * (hi - lo)) ticks = [...ticks, hi];
+      ticks = nice.length >= 2 ? nice : fallbackTicks;
+      if (px(ticks[0]) - start > 34) ticks = [lo, ...ticks];
+      if (end - px(ticks.at(-1)) > 34) ticks = [...ticks, hi];
     } else {
-      ticks = width < 330 ? [lo, (lo + hi) / 2, hi] : [lo, lo + (hi - lo) * 0.25, (lo + hi) / 2, lo + (hi - lo) * 0.75, hi];
-      if (!axis.unit) ticks = [...new Set(ticks.map(Math.round))];
+      ticks = axis.unit ? fallbackTicks : [...new Set(fallbackTicks.map(Math.round))];
     }
     for(const v of ticks){
       const pos=px(v),align=Math.abs(pos-start)<3?'start':Math.abs(pos-end)<3?'end':'middle';
@@ -216,16 +227,9 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
     else return;
     e.preventDefault();onFrame(next);
   };
-  let lastRawWidth=0, raf=0;
-  const scheduleRender=()=>{if(raf)return;raf=requestAnimationFrame(()=>{raf=0;render();});};
-  const resize=new ResizeObserver(entries=>{
-    const w=Math.floor(entries[0]?.contentRect?.width??0);
-    if(w>0 && w!==lastRawWidth){lastRawWidth=w;scheduleRender();}
-  });
-  resize.observe(host);
-  lastRawWidth=Math.floor(host.clientWidth);
+  const dispose = observeWidth(host, render);
   render();
-  return {move,render,dispose:()=>{resize.disconnect();if(raf)cancelAnimationFrame(raf);raf=0;}};
+  return {move,render,dispose};
 }
 
 // A curve against a quantity other than time, read by hovering; with guides and a shaded fit window.
@@ -374,16 +378,9 @@ function curveChart(host, {
     onHover?.(null);
   };
 
-  let lastRawWidth = 0, raf = 0;
-  const scheduleRender = () => { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; render(); }); };
-  const resize = new ResizeObserver((entries) => {
-    const w = Math.floor(entries[0]?.contentRect?.width ?? 0);
-    if (w > 0 && w !== lastRawWidth) { lastRawWidth = w; scheduleRender(); }
-  });
-  resize.observe(host);
-  lastRawWidth = Math.floor(host.clientWidth);
+  const dispose = observeWidth(host, render);
   render();
-  return { move() {}, render, dispose: () => { resize.disconnect(); if (raf) cancelAnimationFrame(raf); raf = 0; } };
+  return { move() {}, render, dispose };
 }
 
 export function createAnalysis(host,{onFrame}={}) {

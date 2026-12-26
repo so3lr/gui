@@ -35,17 +35,20 @@ const cacheable = () =>
 // response headers that change with the file, and the names the cached copy keeps them under
 const TAGS = { ETag: 'X-SO3LR-ETag', 'Last-Modified': 'X-SO3LR-Last-Modified' };
 const inFlightWeights = new Map();
+const evictGen = new Map();
 const weightUrl = (key) => new URL('./browser-engine/so3lr-tauri-' + key + '.bin.gz', import.meta.url);
 
 export function evictWeights(key) {
-  if (!cacheable()) return;
-  caches.open(WEIGHTS_CACHE).then((cache) => cache.delete(weightUrl(key))).catch(() => {});
+  evictGen.set(key, (evictGen.get(key) ?? 0) + 1);
+  if (!cacheable()) return Promise.resolve();
+  return caches.open(WEIGHTS_CACHE).then((cache) => cache.delete(weightUrl(key))).catch(() => {});
 }
 
 // The weights of Tauri S, M or L (key s, m or l), decoded: from the cache, which a copy older than an
 // hour leaves (for the next load) if the file on the server has changed.
 export function fetchWeights(key) {
   if (inFlightWeights.has(key)) return inFlightWeights.get(key);
+  const gen = evictGen.get(key) ?? 0;
   const loading = (async () => {
     const url = weightUrl(key);
     const cache = cacheable() ? await caches.open(WEIGHTS_CACHE).catch(() => null) : null;
@@ -55,7 +58,7 @@ export function fetchWeights(key) {
       const at = Number(cached.headers.get('X-SO3LR-Cached-At'));
       if (at && Date.now() - at > REVALIDATE_MS && navigator.onLine !== false)
         fetch(url, { method: 'HEAD' }).then((now) => {
-          if (!now.ok) return;
+          if (!now.ok || (evictGen.get(key) ?? 0) !== gen) return;
           const changed = ([header, kept]) => {
             const [a, b] = [now.headers.get(header), cached.headers.get(kept)];
             return a && b && a !== b;
@@ -66,22 +69,23 @@ export function fetchWeights(key) {
             const val = now.headers.get(header) || cached.headers.get(kept);
             if (val) headers[kept] = val;
           }
-          return cache.put(url, new Response(bytes.slice(0), { headers }));
+          return cache.put(url, new Response(bytes, { headers }));
         }).catch(() => {});
       return bytes;
     }
     const response = await fetch(url);
     if (!response.ok) throw Error('Could not load the browser model (' + response.status + ').');
     const bytes = await decodedBytes(response);
-    if (cache && bytes.byteLength) {
+    if (cache && bytes.byteLength && (evictGen.get(key) ?? 0) === gen) {
       const headers = { 'Content-Type': 'application/octet-stream', 'X-SO3LR-Cached-At': String(Date.now()) };
       for (const [header, kept] of Object.entries(TAGS))
         if (response.headers.get(header)) headers[kept] = response.headers.get(header);
-      cache.put(url, new Response(bytes.slice(0), { headers })).catch(() => {});
+      cache.put(url, new Response(bytes, { headers })).catch(() => {});
     }
     return bytes;
   })();
   inFlightWeights.set(key, loading);
-  loading.finally(() => inFlightWeights.delete(key));
+  const clear = () => inFlightWeights.delete(key);
+  loading.then(clear, clear);
   return loading;
 }

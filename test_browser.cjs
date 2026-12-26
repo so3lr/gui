@@ -126,7 +126,9 @@ async function main() {
         }
       }
       const { analyzeFrames } = await import('./browser-analysis.mjs');
-      const { peptide } = await analyzeFrames({ id: 'ala15_folded' }, frames);
+      const catalog = await (await fetch('molecules.json')).json();
+      const ala15 = catalog.find(s => s.id === 'ala15_folded');
+      const { peptide } = await analyzeFrames({ id: 'ala15_folded', elements: ala15.elements }, frames);
       return Math.max(
         ...Object.entries(peptide.fractions).flatMap(([code, values]) =>
           values.map((v, i) => Math.abs(result.analysis.peptide.fractions[code][i] - v)),

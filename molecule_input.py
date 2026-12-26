@@ -11,6 +11,16 @@ MAX_ATOMS = 256
 SEED = 20261119
 
 
+def _separate_fragments(coords, parts):
+    shifted = np.array(coords, dtype=float, copy=True)
+    offset = 0.0
+    for part in parts:
+        indices = list(part)
+        shifted[indices, 0] += offset - float(shifted[indices, 0].min())
+        offset = float(shifted[indices, 0].max()) + 3.5
+    return shifted
+
+
 def from_smiles(smiles):
     if not isinstance(smiles, str) or not smiles.strip():
         raise ValueError("Enter a SMILES string, for example CCO for ethanol.")
@@ -50,14 +60,9 @@ def from_smiles(smiles):
     if len(parts) > 1:
         # Separate overlapping embedded fragments BEFORE force-field minimization to avoid clashes.
         conf = molecule.GetConformer()
-        pos = conf.GetPositions()
-        offset = 0.0
-        for part in parts:
-            indices = list(part)
-            shift = offset - float(pos[indices, 0].min())
-            for idx in indices:
-                conf.SetAtomPosition(idx, (float(pos[idx, 0] + shift), float(pos[idx, 1]), float(pos[idx, 2])))
-            offset = float(pos[indices, 0].max()) + shift + 3.5
+        shifted = _separate_fragments(conf.GetPositions(), parts)
+        for idx, xyz in enumerate(shifted):
+            conf.SetAtomPosition(idx, (float(xyz[0]), float(xyz[1]), float(xyz[2])))
 
     method = "ETKDGv3"
     if AllChem.MMFFHasAllMoleculeParams(molecule):
@@ -70,12 +75,7 @@ def from_smiles(smiles):
     coords = molecule.GetConformer().GetPositions()
     source = f"3D conformer generated from {canonical} with RDKit {rdBase.rdkitVersion}, {method}, seed {SEED}."
     if len(parts) > 1:
-        # Ensure disconnected fragments remain separated by 3.5 Å along x after minimization.
-        offset = 0.0
-        for part in parts:
-            indices = list(part)
-            coords[indices, 0] += offset - coords[indices, 0].min()
-            offset = coords[indices, 0].max() + 3.5
+        coords = _separate_fragments(coords, parts)
         source += " Disconnected fragments start 3.5 Å apart along x."
     coords -= coords.mean(axis=0)
     if not np.isfinite(coords).all():

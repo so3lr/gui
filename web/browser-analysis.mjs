@@ -156,7 +156,6 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
   const uniformPrefix = !uniformFull && Fp >= 5 && isUniform(Fp - 1);
   const uniform = uniformFull || uniformPrefix;
   const FpUse = uniformPrefix ? Fp - 1 : Fp;
-  const maxLagPs = FpUse >= 10 ? 0.5 * totalPs : totalPs;
 
   const tauPs = [0];
   const msdA2 = [0];
@@ -194,6 +193,7 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
       msdA2.push(round(acc / (origins * M), 5));
     }
   } else {
+    const maxLagPs = Fp >= 10 ? 0.5 * totalPs : totalPs;
     const nBins = Math.min(60, Fp - 1);
     const bw = maxLagPs / nBins;
     const tauSum = new Float64Array(nBins), msdSum = new Float64Array(nBins), cnt = new Int32Array(nBins);
@@ -502,7 +502,7 @@ async function peptideDssp(structure, frames) {
     return {
       method: 'DSSP (MDTraj)',
       residue_count: count,
-      ...(longChains.length > 1 ? { label: 'Chain ' + String.fromCharCode(65 + idx) } : {}),
+      ...(longChains.length > 1 ? { label: 'Chain ' + (idx < 26 ? String.fromCharCode(65 + idx) : String(idx + 1)) } : {}),
       fractions,
     };
   });
@@ -519,18 +519,33 @@ export async function analyzeFrames(structure, frames, options = {}) {
     const pbc0 = periodic(options.cells?.[0] ?? structure.cell);
     const boxes = frames.map((_, f) => (options.cells?.[f] && periodic(options.cells[f])) || pbc0);
     const unwrapped = heavy.map((i) => [...reference[i]]);
+    let prevFrac = boxes[0] ? heavy.map((i) => boxes[0].fractions(reference[i])) : null;
     const displacement = [0];
     for (let f = 1; f < frames.length; f++) {
-      const prev = frames[f - 1], cur = frames[f], pbc = boxes[f];
+      const prev = frames[f - 1], cur = frames[f], pbc = boxes[f], prevBox = boxes[f - 1];
+      const curFrac = pbc ? heavy.map((i) => pbc.fractions(cur[i])) : null;
+      const midCell = pbc && prevBox ? prevBox.cell.map((row, a) => row.map((v, b) => 0.5 * (v + pbc.cell[a][b]))) : pbc?.cell;
       let squared = 0;
       for (let h = 0; h < heavy.length; h++) {
         const i = heavy[h];
-        const step = pbc ? pbc.image(prev[i], cur[i]) : [cur[i][0] - prev[i][0], cur[i][1] - prev[i][1], cur[i][2] - prev[i][2]];
+        let step;
+        if (curFrac && prevFrac && midCell) {
+          const u0 = curFrac[h][0] - prevFrac[h][0], u1 = curFrac[h][1] - prevFrac[h][1], u2 = curFrac[h][2] - prevFrac[h][2];
+          const w0 = u0 - Math.round(u0), w1 = u1 - Math.round(u1), w2 = u2 - Math.round(u2);
+          step = [
+            w0 * midCell[0][0] + w1 * midCell[1][0] + w2 * midCell[2][0],
+            w0 * midCell[0][1] + w1 * midCell[1][1] + w2 * midCell[2][1],
+            w0 * midCell[0][2] + w1 * midCell[1][2] + w2 * midCell[2][2],
+          ];
+        } else {
+          step = pbc ? pbc.image(prev[i], cur[i]) : [cur[i][0] - prev[i][0], cur[i][1] - prev[i][1], cur[i][2] - prev[i][2]];
+        }
         for (let k = 0; k < 3; k++) {
           unwrapped[h][k] += step[k];
           squared += (unwrapped[h][k] - reference[i][k]) ** 2;
         }
       }
+      prevFrac = curFrac;
       displacement.push(Math.sqrt(squared / heavy.length));
     }
     return { displacement, heavy_atom_count: heavy.length };

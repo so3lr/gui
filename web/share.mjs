@@ -40,7 +40,7 @@ const PUBLIC_WORKBENCH_URL = 'https://so3lr.github.io/gui/';
 export const publicBaseUrl = (href = location.href) => {
   try {
     const u = new URL(href);
-    if (['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) return PUBLIC_WORKBENCH_URL;
+    if (!['http:', 'https:'].includes(u.protocol) || ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) return PUBLIC_WORKBENCH_URL;
     return u.href;
   } catch { return PUBLIC_WORKBENCH_URL; }
 };
@@ -54,7 +54,10 @@ async function readStreamCapped(stream, maxBytes = MAX_DECOMPRESSED_BYTES) {
       const { value, done } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > maxBytes) throw Error('Shared payload exceeds the maximum supported size.');
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw Error('Shared payload exceeds the maximum supported size.');
+      }
       chunks.push(value);
     }
   } finally {
@@ -142,7 +145,7 @@ export function unpackTrajectoryPayload(raw) {
   }
   doc.result.frames = frames;
   if (!doc.result.coordinates && frames.length) doc.result.coordinates = frames[frames.length - 1];
-  if (!doc.structure?.coordinates && frames.length) doc.structure.coordinates = frames[0];
+  if (doc.structure && !doc.structure.coordinates && frames.length) doc.structure.coordinates = frames[0];
   return doc;
 }
 
@@ -315,23 +318,27 @@ function received(doc) {
   if (!doc || typeof doc !== 'object' || !doc.structure || typeof doc.structure !== 'object') {
     throw Error('Shared payload is missing structure data.');
   }
-  const s = compactStructure(doc.structure);
-  if (!Array.isArray(s.elements) || s.elements.length < 2 || s.elements.length > 10000
-      || !s.elements.every(el => typeof el === 'string' && el.length <= 3)) {
+  const rawStruct = doc.structure;
+  if (!Array.isArray(rawStruct.elements) || rawStruct.elements.length < 2 || rawStruct.elements.length > 10000
+      || !rawStruct.elements.every(el => typeof el === 'string' && el.length <= 3)) {
     throw Error('Shared structure has invalid element symbols.');
   }
-  const N = s.elements.length;
+  const N = rawStruct.elements.length;
+  const isNum = v => typeof v === 'number' && Number.isFinite(v);
   const validCoords = arr => Array.isArray(arr) && arr.length === N
-    && arr.every(p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite));
-  if (s.coordinates && !validCoords(s.coordinates)) throw Error('Shared structure has invalid coordinates.');
+    && arr.every(p => Array.isArray(p) && p.length === 3 && p.every(isNum));
+  if (rawStruct.coordinates !== undefined && !validCoords(rawStruct.coordinates)) {
+    throw Error('Shared structure has invalid coordinates.');
+  }
   if (doc.result?.frames && (!Array.isArray(doc.result.frames) || doc.result.frames.length > 5000
       || !doc.result.frames.every(validCoords))) {
     throw Error('Shared trajectory has invalid frame coordinates.');
   }
+  const s = compactStructure(rawStruct);
   if (!s.coordinates && doc.result?.frames?.length) s.coordinates = doc.result.frames[0];
   if (!validCoords(s.coordinates)) throw Error('Shared structure is missing valid coordinates.');
   if (s.cell !== undefined && (!Array.isArray(s.cell) || s.cell.length !== 3
-      || !s.cell.every(r => Array.isArray(r) && r.length === 3 && r.every(Number.isFinite)))) {
+      || !s.cell.every(r => Array.isArray(r) && r.length === 3 && r.every(isNum)))) {
     delete s.cell; delete s.pbc;
   }
   if (s.focus_range !== undefined) {
@@ -651,7 +658,7 @@ function renderSecondaryLegend(codes) {
   if (pal === 'so3lr') {
     for (const k of listed) items.push(legendItem(secondaryClasses[k].name, {color: cartoonColor(k, pal), count: counts[k] ?? 0}));
   } else if (pal) {
-    for (const [k, count] of [['H', (counts.H ?? 0) + (counts.G ?? 0)], ...(counts.E > 0 ? [['E', counts.E]] : []), ['C', counts.C ?? 0]]) {
+    for (const [k, count] of [['H', (counts.H ?? 0) + (counts.G ?? 0) + (counts.I ?? 0)], ...(counts.E > 0 ? [['E', counts.E]] : []), ['C', counts.C ?? 0]]) {
       items.push(legendItem(cartoonLabels[k], {color: cartoonColor(k, pal), count}));
     }
   } else {
