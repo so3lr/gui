@@ -680,6 +680,7 @@ ${safeCss}
       <div id="elements" class="elements"></div>
       <div id="secondary" class="elements secondary" hidden></div>
       <span id="cell-info" hidden></span>
+      <label id="water-control" class="foot-toggle" hidden><input id="water-toggle" type="checkbox" checked><span>Show water</span></label>
       <label id="hbond-control" class="foot-toggle" hidden><input id="hbond-toggle" type="checkbox"><span id="hbond-label">H-bonds</span></label>
       <label id="proton-control" class="foot-toggle" hidden><input id="proton-toggle" type="checkbox"><span id="proton-label">H⁺</span></label>
     </div>
@@ -790,6 +791,13 @@ for (const opt of mode.options) opt.disabled = ribbonOnlyModes.has(opt.value) ? 
 for (const opt of colorMode.options) {
   if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < MIN_CARTOON_RESIDUES;
   else if (opt.value === 'rmsf') opt.disabled = !hasRmsf;
+}
+if (scene.hasSolvatedWater()) {
+  byId('water-control').hidden = false;
+  const initW = typeof view.water === 'boolean' ? view.water : true;
+  byId('water-toggle').checked = initW;
+  scene.setShowWater(initW);
+  byId('water-toggle').onchange = () => scene.setShowWater(byId('water-toggle').checked);
 }
 if (scene.hasHBondPotential()) {
   byId('hbond-control').hidden = false;

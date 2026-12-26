@@ -1459,7 +1459,7 @@ function computeTubeShadows(segs, order) {
 export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onProtons,onDrawDone,onPullStart,onPullMove,onPullEnd,interactive=true,insets=null}={}) {
   const ctx = canvas.getContext('2d', {alpha: true});
   let elements=[], sketch=[], reference=[], links=[], basis=[], origin=[0,0,0];
-  let picked=null, hover=null, measured=[], mode='richardson', colorMode='auto', paper=true, showHydrogens=true, showForces=false, factor=1, panX=0, panY=0, disposed=false, dots=[];
+  let picked=null, hover=null, measured=[], mode='richardson', colorMode='auto', paper=true, showHydrogens=true, showWater=true, showForces=false, factor=1, panX=0, panY=0, disposed=false, dots=[];
   let physics = { charges: null, hirshfeld: null, forces: null, scale: null };
   let residueAtomGroups = null;
   let tugMode=false, tugState=null, tugRaf=0, lastDrawAt=0, viewProj=null;
@@ -1491,7 +1491,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
   const hasCartoon = () => Boolean(protein) && protein.residues >= 10;
   const drawn = () => mode === 'cartoon' ? (hasCartoon() ? 'cartoon' : 'ball') : mode;
   const isBackboneDrawn = () => hasCartoon() && isBackboneMode(mode);
-  const shown = i => (showHydrogens || elements[i] !== 'H') && (!isBackboneDrawn() || protein.role[i] === 0);
+  const isHiddenWater = i => {
+    if (showWater || !protonTopo?.hasWater) return false;
+    if (showProtons && protonState?.atomRole?.length === elements.length) return protonState.atomRole[i] === 1;
+    return ensureSolventRole()?.[i] === 1;
+  };
+  const shown = i => (showHydrogens || elements[i] !== 'H') && !isHiddenWater(i) && (!isBackboneDrawn() || protein.role[i] === 0);
   const radiusAt = i => radius(elements[i], drawn() === 'cartoon' ? 'ball' : (isBackboneDrawn() ? 'illustrative' : drawn()));
   const boundPoints = pts => isBackboneDrawn() && cartoonGuides?.length ? cartoonGuides.map(i => pts[i]) : pts;
   const boundPad = () => drawn() === 'cartoon' && protein
@@ -2134,6 +2139,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     for (const hb of list) {
       const isHl = Boolean(hl && ((hb.d === hl[0] && hb.a === hl[1]) || (hb.d === hl[1] && hb.a === hl[0])));
       if (isHl) hlMatched = true;
+      if (!isHl && (isHiddenWater(hb.d) || isHiddenWater(hb.a))) continue;
       const useH = shown(hb.h) && shown(hb.a);
       const dim = Boolean(!isHl && dimRole && dimRole[hb.d] === 1 && dimRole[hb.a] === 1);
       emitPair(useH ? hb.h : hb.d, hb.a, hb.kind, isHl, isHl ? hb.dist.toFixed(2) + ' Å' : null, false, dim);
@@ -4246,6 +4252,23 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     cartoonCache = null;
     draw();
   }
+  function hasSolvatedWater() {
+    if (!protonTopo?.hasWater) return false;
+    return Boolean(protein || (elements.length - protonTopo.waterO.length * 3 >= 10));
+  }
+  function setShowWater(next) {
+    const want = Boolean(next);
+    if (showWater === want) return;
+    showWater = want;
+    if (!showWater) {
+      if (picked != null && isHiddenWater(picked)) { picked = null; onSelect?.(null); }
+      if (measured.some(i => isHiddenWater(i))) {
+        measured = measured.filter(i => !isHiddenWater(i));
+        onMeasure?.(computeMeasurement());
+      }
+    }
+    draw();
+  }
   function setShowHydrogens(next) {
     const want = Boolean(next);
     if (showHydrogens === want) return;
@@ -4521,5 +4544,5 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     disposed = true; resize.disconnect(); events.abort(); dots = []; offCv = null; grainCv = null;
     occPool.length = 0; occGrid = [];
   }
-  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setShowProtons,setProtonTrajectory,setProtonFrame,resetProtonTracker,hasProtonWater,setMeasuredAtoms,setMeasure:setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,setTugMode,setTugLabel,cancelTug,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
+  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setShowProtons,setProtonTrajectory,setProtonFrame,resetProtonTracker,hasProtonWater,hasSolvatedWater,setShowWater,setMeasuredAtoms,setMeasure:setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,setTugMode,setTugLabel,cancelTug,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
 }

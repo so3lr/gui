@@ -322,7 +322,7 @@
     "charge": 0,
     "source": "Honda et al. (Structure 2004) · PDB 1UAO",
     "source_url": "https://www.rcsb.org/structure/1UAO",
-    "description": "10-residue Chignolin β-hairpin (GYDPETGTWG, q = −2, 4 β-strand residues) neutralized with 2 Na⁺ in 458 explicit periodic waters (1,514 atoms, 25.0 Å cubic box, 1.00 g/cm³). Switch Show to Chignolin to hide solvent.",
+    "description": "10-residue Chignolin β-hairpin (GYDPETGTWG, q = −2, 4 β-strand residues) neutralized with 2 Na⁺ in 458 explicit periodic waters (1,514 atoms, 25.0 Å cubic box, 1.00 g/cm³). Toggle Show water to hide solvent.",
     "structure_file": "paper-data/chignolin-water-1514.json",
     "structure_kind": "Periodic cell",
     "default_task": "md",

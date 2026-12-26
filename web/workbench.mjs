@@ -1826,6 +1826,10 @@ function displayStructure(entry,fresh=false){
   }));
   if(fresh){byId('h-toggle').checked=true;scene.setShowHydrogens(true);}
   else scene.setShowHydrogens(byId('h-toggle').checked);
+  const canWater=scene.hasSolvatedWater();
+  byId('water-control').hidden=!canWater;
+  if(!canWater || fresh){byId('water-toggle').checked=true;scene.setShowWater(true);}
+  else scene.setShowWater(byId('water-toggle').checked);
   const canHBond=scene.hasHBondPotential();
   byId('hbond-control').hidden=!canHBond;
   if(fresh || !canHBond){
@@ -2702,6 +2706,7 @@ byId('forces-toggle').onchange=()=>{
   scheduleSnapshotProbe({immediate:true});
 };
 byId('h-toggle').onchange=()=>{scene.setShowHydrogens(byId('h-toggle').checked);};
+byId('water-toggle').onchange=()=>{scene.setShowWater(byId('water-toggle').checked);};
 byId('hbond-toggle').onchange=()=>{scene.setShowHBonds(byId('hbond-toggle').checked);};
 byId('proton-toggle').onchange=()=>{
   const on=byId('proton-toggle').checked;
@@ -3070,6 +3075,7 @@ async function currentShareContext() {
     dipole: byId('dipole-toggle').checked,
     hbonds: byId('hbond-toggle').checked,
     protons: byId('proton-toggle').checked,
+    water: byId('water-toggle').checked,
   };
   const metrics = shown
     ? Array.from(byId('measurements').children, el => [
@@ -3214,6 +3220,10 @@ async function restoreSharedDoc(doc) {
     byId('proton-toggle').checked = v.protons;
     if (!v.protons) byId('proton-label').textContent = 'H⁺';
     scene.setShowProtons(v.protons);
+  }
+  if (typeof v.water === 'boolean' && byId('water-control') && !byId('water-control').hidden) {
+    byId('water-toggle').checked = v.water;
+    scene.setShowWater(v.water);
   }
   showCollaboratorNote(doc.note);
   if (doc.note) byId('share-note').value = doc.note;
