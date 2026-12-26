@@ -1502,7 +1502,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u3
 // that before the second half kick, where BAOAB samples it at the temperature; after it, it reads 2-3 %
 // low at 1 fs (and an NPT run's pressure over 100 bar). AM per atom: 1/m, sqrt(kT/m), m, its number.
 const MD = (pbc, vars, body) => DD('MU.zero') + (pbc ? PBC_STRUCT : '') + /* wgsl */ `
-struct MD { n: u32, seed: u32, zero: u32, pad: u32, h: f32, decay: f32, ns: f32, inv_m: f32 }
+struct MD { n: u32, seed: u32, zero: u32, tscale: f32, h: f32, decay: f32, ns: f32, inv_m: f32 }
 @group(0) @binding(0) var<uniform> MU: MD;
 @group(0) @binding(4) var<storage, read> FE: array<vec4f>;
 @group(0) @binding(5) var<storage, read> AM: array<vec4f>;
@@ -1540,7 +1540,7 @@ fn gauss3(s: u32, i: u32) -> vec3f {
 }`, /* wgsl */ `var q = vec4f(0.0);
   for (var i = t; i < n; i += 256u) {
     let am = AM[i]; let v = V[i].xyz + (half + MU.h) * FE[i].xyz * am.x;
-    V[i] = vec4f(v, 0.0); p += vec4f(am.z * v, 0.0); q += vec4f(am.z * am.y * gauss3(s, bitcast<u32>(am.w)), 0.0);
+    V[i] = vec4f(v, 0.0); p += vec4f(am.z * v, 0.0); q += vec4f(am.z * am.y * MU.tscale * gauss3(s, bitcast<u32>(am.w)), 0.0);
   }
   ${overThreads(256, ['p', 'vec4f', 'w_p'], ['q', 'vec4f', 'w_q'])}
   let vcm = p.xyz * MU.inv_m; let ncm = q.xyz * MU.inv_m;
@@ -1565,7 +1565,7 @@ fn gauss3(s: u32, i: u32) -> vec3f {
   storageBarrier();
   ${pbc ? `let cell = workgroupUniformLoad(&w_cell); let most = 0.48 * (cell.y * ${fl(rc + skin)} - ${fl(rc)});` : 'let most = SKIN_HALF;'} var dirty = false;
   for (var i = t; i < n; i += 256u) {
-    let am = AM[i]; let noise = MU.ns * (am.y * gauss3(s, bitcast<u32>(am.w)) - ncm);
+    let am = AM[i]; let noise = MU.ns * (am.y * MU.tscale * gauss3(s, bitcast<u32>(am.w)) - ncm);
     var v = V[i].xyz - vcm; var x = POS[i].xyz; var xl = XL[i].xyz;
     for (var c = 0u; c < 3u; c++) {
       var xd = dd_add(vec2f(x[c], xl[c]), vec2f(MU.h * v[c], 0.0));

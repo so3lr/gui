@@ -287,8 +287,8 @@ export async function simulate(structure, config, onFrame, control) {
     }
     const kinetic = () =>
       velocity.reduce((e, v, i) => e + 0.5 * mass[Math.floor(i / 3)] * v * v, 0);
-    function draw(v) {
-      for (let i = 0; i < v.length; i++) v[i] = thermal[Math.floor(i / 3)] * gaussian();
+    function draw(v, tempScale = 1) {
+      for (let i = 0; i < v.length; i++) v[i] = thermal[Math.floor(i / 3)] * tempScale * gaussian();
       removeCOM(v);
     }
     function kick() {
@@ -377,6 +377,7 @@ export async function simulate(structure, config, onFrame, control) {
         result.md.engine = 'webgpu';
         await gpu.md({
           x, v: velocity, mass, thermal, dt, decay, noiseScale, seed: config.seed, from: 0, to: config.steps,
+          temperature: config.temperature,
           barostat: isNpt ? {
             pressure_bar: targetPressureBar,
             temperature_K: config.temperature,
@@ -412,8 +413,12 @@ export async function simulate(structure, config, onFrame, control) {
     }
     if (from < config.steps) applyPullBias(state.forces, x, velocity);
     for (step = from + 1; step <= config.steps; step++) {
+      const lp = control?.getLiveParams?.();
+      const tempScale = Number.isFinite(lp?.temperature) && config.temperature > 0
+        ? Math.sqrt(Math.max(1, Math.min(2000, lp.temperature)) / config.temperature)
+        : 1;
       kick();
-      draw(noise);
+      draw(noise, tempScale);
       for (let i = 0; i < x.length; i++) {
         x[i] += 0.5 * dt * velocity[i];
         velocity[i] = decay * velocity[i] + noiseScale * noise[i];

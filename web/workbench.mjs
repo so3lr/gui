@@ -1,5 +1,5 @@
-import {createScene,tint,neighbors,LARGE_ATOM_LIMIT,CHARGE_STOPS,HIRSHFELD_STOPS,FORCE_STOPS} from './renderer.mjs';
-import {defaultMultiplicity,elementName,symbols,validateMultiplicity} from './atomic-data.mjs';
+import {createScene,tint,neighbors,LARGE_ATOM_LIMIT,CHARGE_STOPS,HIRSHFELD_STOPS,FORCE_STOPS,DELTA_Q_STOPS,FUKUI_STOPS} from './renderer.mjs';
+import {defaultMultiplicity,electronCount,elementName,symbols,validateMultiplicity} from './atomic-data.mjs';
 import {lattice} from './cell.mjs';
 import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,chainColor,MOBILITY_STOPS,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
@@ -7,18 +7,26 @@ import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
 import {decodedBytes} from './download.mjs';
 import {findDefaultDihedral} from './pes-scan.mjs';
+import {createLabTools} from './lab-tools.mjs';
 
 // Match chemistry.mjs atomLimits inline so initial boot does not pull chemistry.mjs.
 const atomLimits = { browser: 256, gpu: 10000 };
 let chemistryMod = null, browserAnalysisMod = null, shareMod = null;
+let omniboxMod = null, reelMod = null, benchMod = null, rfd4Mod = null, protonateMod = null, solvateMod = null;
 const loadChemistry = () => (chemistryMod ??= import('./chemistry.mjs'));
 const loadBrowserAnalysis = () => (browserAnalysisMod ??= import('./browser-analysis.mjs'));
 const loadShare = () => (shareMod ??= import('./share.mjs'));
+const loadOmnibox = () => (omniboxMod ??= import('./omnibox.mjs'));
+const loadReel = () => (reelMod ??= import('./reel-studio.mjs'));
+const loadBench = () => (benchMod ??= import('./benchmark-suite.mjs'));
+const loadRfd4 = () => (rfd4Mod ??= import('./rfd4-bridge.mjs'));
+const loadProtonate = () => (protonateMod ??= import('./protonate.mjs'));
+const loadSolvate = () => (solvateMod ??= import('./solvate.mjs'));
 
 const byId = name => document.getElementById(name);
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const scrollBehavior = () => reducedMotion() ? 'auto' : 'smooth';
-const taskLabel = {energy:'Single-point energy',relax:'Geometry optimization',md:'Molecular dynamics',scan:'1D PES scan',trajectory:'Imported trajectory',structure:'Molecular structure'};
+const taskLabel = {energy:'Single-point energy',relax:'Geometry optimization',md:'Molecular dynamics',scan:'1D PES scan',conformers:'Conformer ensemble',trajectory:'Imported trajectory',structure:'Molecular structure'};
 const EV_A_TO_PN = 1602.176634;
 const TUG_K = 6.0, TUG_FMAX = 18.0, TUG_DAMP = 0.92;
 function announce(text) {
@@ -37,12 +45,13 @@ let molecule, engine = false, working = false, shown = null, shownPhysicsScale =
 const browserForces = new URLSearchParams(location.search).get('engine') === 'kernels' ? 'kernels' : 'webgpu';
 let focusIndices=null;
 // the examples in the menu (a page made of separate peptides runs each on its example's page)
-let exampleItems=[];
+let exampleItems=[], allCatalogItems=[];
 let selectedAtom = null, currentMeasure = null, lastAtomPickText = '', lastAtomPickSig = '', playback = 0, toastTimeout = 0;
-let smilesRequest = null, trajectoryRequest = null, hostStatus = null, engineCheck;
+let trajectoryRequest = null, hostStatus = null, engineCheck;
 let tugEnabled = false, pesRelaxed = true;
 let liveMdPull = null, pullThrottleTimer = 0;
 let sculptState = null, sculptReqSeq = 0;
+let activeDesignAudit = null, showGhostPose0 = true;
 
 function node(name,text,cls) {
   const element = document.createElement(name);
@@ -120,6 +129,12 @@ const ribbonOnlyModes = new Set(['richardson','ribbon','3d','cartoon']);
 const drawModes = new Set(['tube','richardson','ribbon','3d','illustrative']);
 const normalizeColorParam = c => ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto',mobility:'rmsf'}[c] ?? c);
 const initParams = new URLSearchParams(location.search);
+const isEmbedMode = ['1', 'true'].includes(initParams.get('embed'));
+if (isEmbedMode) {
+  document.body.classList.add('embed-mode');
+  const bar = byId('embed-bar');
+  if (bar) bar.hidden = false;
+}
 let paperOverride = initParams.has('paper') ? !['0','false','dark'].includes(initParams.get('paper')) : null;
 const initStyle = initParams.get('style');
 let preferredBackboneStyle = backboneModes.has(initStyle) ? initStyle : 'richardson';
@@ -233,6 +248,8 @@ function syncBackdrop(){
   }
 }
 const PHYSICS_COLOR_MODES = new Set(['charge', 'hirshfeld', 'force']);
+const CUSTOM_LENS_MODES = new Set(['deltaq', 'fukui']);
+let customLensState = null;
 const supportedElements = new Set(symbols.slice(1));
 const SNAPSHOT_PROBE_CACHE_MAX = 64;
 const snapshotProbeCache = new Map();
@@ -728,9 +745,60 @@ function detectFragments(structure, coords, totalCharge = 0, partialCharges = nu
   }
   return { components, defaultGroupA, defaultChargeA, totalCharge };
 }
+function setCustomLens(mode, values, opts = {}) {
+  if (!molecule || !Array.isArray(values) || values.length !== molecule.elements.length) return;
+  let computedMax = 0;
+  for (const v of values) if (Number.isFinite(v)) computedMax = Math.max(computedMax, Math.abs(v));
+  const maxAbs = Number.isFinite(opts.maxAbs) && opts.maxAbs > 0 ? opts.maxAbs : Math.max(0.02, computedMax);
+  customLensState = {
+    mode,
+    values: values.slice(),
+    maxAbs,
+    diverging: opts.diverging !== false,
+    title: opts.title ?? (mode === 'deltaq' ? 'Δq' : 'Δf'),
+    unit: opts.unit ?? 'e',
+    negLabel: opts.negLabel ?? null,
+    posLabel: opts.posLabel ?? null,
+  };
+  const picker = byId('color-mode');
+  for (const opt of picker.options) {
+    if (opt.value === mode) { opt.hidden = false; opt.disabled = false; }
+  }
+  picker.value = mode;
+  scene.setCustomScalar(sliceVisible(values), { maxAbs, diverging: customLensState.diverging }, false);
+  showStyle();
+}
+function clearCustomLens() {
+  customLensState = null;
+  scene.setCustomScalar(null, {}, false);
+  const picker = byId('color-mode');
+  for (const opt of picker.options) {
+    if (CUSTOM_LENS_MODES.has(opt.value)) opt.hidden = true;
+  }
+  if (CUSTOM_LENS_MODES.has(picker.value)) {
+    picker.value = 'auto';
+    showStyle();
+  }
+}
 function renderColorLegend(phys = resolveActivePhysics()) {
   const legend = byId('color-legend');
   const color = byId('color-mode').value;
+  if (CUSTOM_LENS_MODES.has(color) && customLensState?.mode === color) {
+    const cs = customLensState;
+    legend.hidden = false;
+    legend.classList.remove('loading', 'error');
+    const bar = node('i', undefined, 'color-legend-bar' + (cs.diverging ? ' diverging' : ''));
+    bar.style.background = rampCss(cs.diverging ? (color === 'deltaq' ? DELTA_Q_STOPS : FUKUI_STOPS) : FORCE_STOPS);
+    const loTxt = cs.diverging ? '−' + cs.maxAbs.toFixed(3) + (cs.negLabel ? ' (' + cs.negLabel + ')' : '') : '0';
+    const hiTxt = (cs.diverging ? '+' : '') + cs.maxAbs.toFixed(3) + (cs.unit ? ' ' + cs.unit : '') + (cs.posLabel ? ' (' + cs.posLabel + ')' : '');
+    legend.replaceChildren(
+      node('span', cs.title, 'color-legend-title'),
+      node('span', loTxt),
+      bar,
+      node('span', hiTxt),
+    );
+    return;
+  }
   const isPhysicsColor = PHYSICS_COLOR_MODES.has(color);
   const rmsfInfo = color === 'rmsf' ? shown?.result?.analysis?.rmsf : null;
   const hasRmsf = Boolean(rmsfInfo?.per_residue_flat?.length && currentResidues === rmsfInfo.per_residue_flat.length);
@@ -849,7 +917,7 @@ function syncPhysicsControls(frameIdx = activeFrameIndex(), phys = null) {
     scene.setShowForces(false);
   }
   renderColorLegend(activePhys);
-  const hidesElements = PHYSICS_COLOR_MODES.has(picker.value) || picker.value === 'rmsf';
+  const hidesElements = PHYSICS_COLOR_MODES.has(picker.value) || CUSTOM_LENS_MODES.has(picker.value) || picker.value === 'rmsf';
   const key = [...byId('elements').children];
   if (hidesElements) byId('elements').hidden = true;
   else byId('elements').hidden = key.every(span => span.style.display === 'none');
@@ -860,7 +928,7 @@ function showStyle(){
   scene.setColorMode(color);
   scene.style(style);
   const isBackbone=backboneModes.has(style) && currentResidues>=MIN_CARTOON_RESIDUES;
-  const hidesElements=PHYSICS_COLOR_MODES.has(color) || color==='rmsf';
+  const hidesElements=PHYSICS_COLOR_MODES.has(color) || CUSTOM_LENS_MODES.has(color) || color==='rmsf';
   byId('secondary').hidden=!isBackbone;
   if(lastSecondaryCodes)showSecondary(lastSecondaryCodes);
   // Backbone styles draw no protein atoms: their element key lists only the other atoms' elements.
@@ -909,6 +977,100 @@ const analysis=createAnalysis(byId('trajectory-analysis'),{
     changeFrame(frameIdx,true,'debounce');
     byId('viewer').scrollIntoView({block:'nearest',behavior:scrollBehavior()});
   },
+  onGhostToggle(enabled){
+    showGhostPose0=Boolean(enabled);
+    syncGhostOverlay(+byId('scrub').value);
+  },
+  onSelectTautomer(item){
+    if(!item?.elements?.length || !item?.coordinates?.length)return;
+    const savedShown=shown;
+    molecule={
+      ...item.structure,
+      id: item.structure?.id || 'tautomer-item',
+      name: item.label || item.smiles || 'Tautomer',
+      elements: item.elements,
+      coordinates: item.coordinates,
+      charge: item.charge ?? 0,
+      multiplicity: item.multiplicity ?? 1,
+    };
+    byId('structure-title').textContent=molecule.name;
+    byId('molecular-info').replaceChildren(document.createTextNode(prettyFormula(molecule.formula)),node('span','·'),document.createTextNode(molecule.elements.length+' atoms'));
+    displayStructure(molecule,false);
+    scene.setPhysics({
+      charges: item.partial_charges ?? null,
+      hirshfeld: item.hirshfeld_ratios ?? null,
+      forces: item.forces ?? null,
+      scale: shownPhysicsScale,
+    }, true);
+    shown=savedShown;
+  },
+  onFindTs(ev){labTools.launchFromBondEvent(ev);},
+});
+
+function syncGhostOverlay(frameIdx){
+  const conf=shown?.result?.conformers;
+  if(!conf?.poseStrain || !showGhostPose0 || frameIdx===conf.pose0FrameIndex){
+    if(!liveLabPinnedCoords)scene.setGhostPositions(null);
+    return;
+  }
+  const item=conf.items?.[frameIdx];
+  if(item?.ghost_pose0){
+    const rmsd=Number.isFinite(item.rmsd_to_ref)?item.rmsd_to_ref.toFixed(2):'0.00';
+    scene.setGhostPositions(item.ghost_pose0, `Ghost: Pose 0 (RMSD ${rmsd} Å)`);
+  }else if(!liveLabPinnedCoords){
+    scene.setGhostPositions(null);
+  }
+}
+
+const labTools = createLabTools({
+  byId,
+  getMolecule:()=>molecule,
+  getShown:()=>shown,
+  getSettings:()=>settings(),
+  getScene:()=>scene,
+  getWorker:()=>getBrowserWorker(),
+  getBrowserForces:()=>browserForces,
+  isWorking:()=>working,
+  loadMolecule,
+  selectExampleById:async (id, opts = {})=>{
+    const item=allCatalogItems.find(e=>e.id===id)||exampleItems.find(e=>e.id===id);
+    if(!item)return false;
+    await selectExample(item,{replay:false,scroll:false,preserveWorkflow:Boolean(opts.preserveWorkflow)});
+    return true;
+  },
+  selectMethod:(m)=>{
+    const sel=byId('method');
+    if(sel && [...sel.options].some(o=>o.value===m)){
+      sel.value=m;
+      configureMethod();
+      updateAction();
+    }
+  },
+  onWorkflowBusy:(active, opts = {})=>{
+    if(active){
+      lock(true);
+      const { cancel } = runButtons(false);
+      byId('action').textContent = opts.label || 'Running workflow…';
+      byId('engine-note').textContent = opts.label || 'Running workflow…';
+      cancelBrowserRun = () => {
+        cancel.disabled = true;
+        cancel.textContent = 'Stopping…';
+        opts.cancel?.();
+      };
+    }else{
+      byId('cancel-job').hidden = true;
+      cancelBrowserRun = null;
+      lock(false);
+    }
+  },
+  onSidebarChange:()=>updateAction(),
+  setCustomLens,
+  clearCustomLens,
+  flash,
+  download,
+  parseXYZ:async (txt,name)=>(await loadChemistry()).parseXYZ(txt,name),
+  parseTrajectoryXYZ:async (txt,opts)=>(await loadChemistry()).parseTrajectoryXYZ(txt,opts),
+  requestJson:request,
 });
 
 function syncMobility(analysisObj) {
@@ -1015,16 +1177,23 @@ function withinLimits(structure) {
 }
 // One persistent worker serves WebGPU probing, off-thread analysis, and browser runs, so the GPUDevice,
 // compiled pipelines, and model tables stay warm across runs, pauses, and cooperative cancels.
-let browserWorker=null, browserRunId=0, analyzeReqId=0, fragmentReqId=0, activeRunHandler=null, warmed=null;   // warmed: warmUp's, of this worker
+let browserWorker=null, browserRunId=0, analyzeReqId=0, fragmentReqId=0, relaxHReqId=0, relaxDesignReqId=0, activeRunHandler=null, activeBenchHandler=null, warmed=null;   // warmed: warmUp's, of this worker
+let gpuAdapterInfo=null, gpuHasF16=false, gpuHasSubgroups=false;
 const probeListeners=new Set();
 const analyzeWaiters=new Map();
 const fragmentWaiters=new Map();
+const relaxHWaiters=new Map();
+const relaxDesignWaiters=new Map();
 const snapshotProbeWaiters=new Map();
 function failAnalyzeWaiters(reason) {
   for (const { reject } of analyzeWaiters.values()) reject(Error(reason));
   analyzeWaiters.clear();
   for (const { reject } of fragmentWaiters.values()) reject(Error(reason));
   fragmentWaiters.clear();
+  for (const { reject } of relaxHWaiters.values()) reject(Error(reason));
+  relaxHWaiters.clear();
+  for (const { reject } of relaxDesignWaiters.values()) reject(Error(reason));
+  relaxDesignWaiters.clear();
   for (const { reject } of snapshotProbeWaiters.values()) reject(Error(reason));
   snapshotProbeWaiters.clear();
 }
@@ -1067,16 +1236,52 @@ function getBrowserWorker() {
       }
       return;
     }
+    if(data?.relaxHProgress){
+      const waiter=relaxHWaiters.get(data.reqId);
+      waiter?.onProgress?.(data);
+      return;
+    }
+    if(data?.relaxHResult){
+      const waiter=relaxHWaiters.get(data.reqId);
+      if(waiter){
+        relaxHWaiters.delete(data.reqId);
+        if(data.error)waiter.reject(Error(data.error));
+        else waiter.resolve(data.relaxH);
+      }
+      return;
+    }
+    if(data?.relaxDesignProgress){
+      const waiter=relaxDesignWaiters.get(data.reqId);
+      waiter?.onProgress?.(data);
+      return;
+    }
+    if(data?.relaxDesignResult){
+      const waiter=relaxDesignWaiters.get(data.reqId);
+      if(waiter){
+        relaxDesignWaiters.delete(data.reqId);
+        if(data.error)waiter.reject(Error(data.error));
+        else waiter.resolve(data.relaxDesign);
+      }
+      return;
+    }
+    if(data?.benchmarkProgress || data?.benchmarkFrame || data?.benchmarkResult){
+      activeBenchHandler?.onMessage(data);
+      return;
+    }
+    if(labTools.handleWorkerMessage(data))return;
     activeRunHandler?.onMessage(data);
   };
   w.onerror=event=>{
     const h=activeRunHandler;
+    const bh=activeBenchHandler;
     if(browserWorker===w)browserWorker=null;
     w.terminate();
     if(gpuUsable===null)gpuProbe=null;
     if(sculptState){sculptState.inFlight=false;sculptState.pending=false;sculptState.pendingNewDrag=false;sculptState.dragging=false;}
     for(const fn of probeListeners)fn({gpu:false,transient:true});
     failAnalyzeWaiters('Analysis worker stopped.');
+    labTools.onWorkerCrash('Simulation worker stopped.');
+    bh?.onError(event);
     h?.onError(event);
   };
   browserWorker=w;warmed=null;
@@ -1145,7 +1350,12 @@ function probeGPU() {
     getBrowserWorker().postMessage({probe:'gpu'});
   }).then(data=>{
     if(data?.transient){gpuProbe=null;gpuUsable=null;}
-    else gpuUsable=data?.gpu===true;
+    else {
+      gpuUsable=data?.gpu===true;
+      if(data?.adapterInfo)gpuAdapterInfo=data.adapterInfo;
+      if(typeof data?.f16==='boolean')gpuHasF16=data.f16;
+      if(typeof data?.subgroups==='boolean')gpuHasSubgroups=data.subgroups;
+    }
     if(!working)configureMethod();
     updateAction();
     syncPhysicsControls();
@@ -1154,11 +1364,13 @@ function probeGPU() {
 }
 // Loading a model and compiling the GPU programs for a system of this size takes a second or more: the
 // worker starts on it when the run panel is first used, not on landing.
+const isLabWorkflow = m => m === 'ts' || m === 'reactivity' || m === 'mof';
 function warmUp() {
   if(browserForces!=='webgpu' || working || !molecule || !(canCalculate(molecule)||runParts(molecule)))return;
   const target=runParts(molecule)?.[0].item??molecule;
   if(usesLocalService(target))return;
   const {model,task,ensemble}=settings(), {elements,cell}=target;
+  if(task==='conformers' || isLabWorkflow(task))return;
   const key=[model,task,ensemble,elements?.length,cell].join();
   const worker=getBrowserWorker();
   if(key===warmed)return;
@@ -1168,16 +1380,48 @@ function warmUp() {
 for(const type of ['pointerenter','focusin','change'])byId('setup').addEventListener(type,warmUp);
 // Whether the local Python service handles this structure and task (2-256 atoms, isolated or neutral periodic non-MD).
 function usesLocalService(structure, task = byId('method').value) {
+  if(task === 'conformers' || isLabWorkflow(task)) return false;
   return Boolean(engine && withinLimits(structure) && !(isPeriodic(structure) && task === 'md'));
 }
 function onGPU(structure, task = byId('method').value) {
+  if(task === 'conformers' || isLabWorkflow(task)) return false;
   const atoms=atomCount(structure);
   if(usesLocalService(structure, task))return false;
   if(isPeriodic(structure) && (structure.charge??0)!==0)return false;
   return structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.gpu
     && (isPeriodic(structure) || atoms>atomLimits.browser) && gpuUsable===true;
 }
-const canCalculate=(structure, task = byId('method').value)=>usesLocalService(structure, task) || (!engine && withinLimits(structure)) || onGPU(structure, task);
+function isActiveAuditStructure(structure) {
+  return Boolean(
+    activeDesignAudit && (
+      structure === activeDesignAudit.structure
+      || structure === activeDesignAudit.unsolvatedStructure
+      || structure === activeDesignAudit.solvatedStructure
+    )
+  );
+}
+function conformerTargetFor(structure) {
+  if(activeDesignAudit?.primaryLigand && isActiveAuditStructure(structure)) {
+    return activeDesignAudit.primaryLigand.structure;
+  }
+  return structure;
+}
+function canRunConformers(structure) {
+  const mode = byId('conf-mode')?.value || 'pose-strain';
+  if(mode === 'tautomer') return true;
+  if(mode === 'ensemble' && byId('conf-smiles')?.value.trim()) return true;
+  const target = conformerTargetFor(structure);
+  if(!target || isPeriodic(target) || target.calculation_allowed === false) return false;
+  const atoms = atomCount(target);
+  return atoms >= 2 && atoms <= atomLimits.browser;
+}
+function canCalculate(structure, task = byId('method').value) {
+  if(task === 'conformers') return canRunConformers(structure);
+  if(task === 'ts') return (byId('ts-preset')?.value || 'sn2') !== 'custom' || labTools.hasCustomTsReady();
+  if(task === 'reactivity') return true;
+  if(task === 'mof') return gpuUsable !== false;
+  return usesLocalService(structure, task) || (!engine && withinLimits(structure)) || onGPU(structure, task);
+}
 // why a structure over 256 atoms (or a periodic cell) cannot run here
 function largeNote(structure) {
   const atoms=atomCount(structure), periodic=isPeriodic(structure);
@@ -1196,18 +1440,26 @@ function largeNote(structure) {
 function updateAction() {
   if (!molecule || working) return;
   const action=byId('action');
+  const methodVal=byId('method').value;
+  const labWf=isLabWorkflow(methodVal);
+  const confMode=byId('conf-mode')?.value || 'pose-strain';
+  const confBySmiles=methodVal==='conformers' && (confMode==='tautomer' || (confMode==='ensemble' && Boolean(byId('conf-smiles')?.value.trim())));
+  const confTargetsLigand=methodVal==='conformers' && !confBySmiles && Boolean(activeDesignAudit?.primaryLigand && isActiveAuditStructure(molecule));
   // separate peptides side by side (the opening page): check before largeNote()/probeGPU()
   // so landing on the 522-atom trio does not spawn and discard a WebGPU probe worker.
-  const parts=runParts(molecule);
+  const parts=(confBySmiles || labWf) ? null : runParts(molecule);
   byId('part-actions').hidden=!parts;
-  byId('charge').closest('label').hidden=!!parts;
-  byId('multiplicity-field').hidden=!!parts;
+  const hideQMult=Boolean(parts || confBySmiles || confTargetsLigand || labWf);
+  byId('charge-field').hidden=hideQMult;
+  byId('multiplicity-field').hidden=hideQMult;
+  byId('charge').disabled=hideQMult;
+  byId('multiplicity').disabled=hideQMult;
   if(parts){
     action.hidden=action.disabled=true;
     byId('python').hidden=true;
     byId('local-guide').hidden=true;
     updateContinue();
-    const verb=byId('method').value==='md'?'Run dynamics':byId('method').value==='energy'?'Calculate energy':'Optimize';
+    const verb=methodVal==='md'?'Run dynamics':methodVal==='energy'?'Calculate energy':methodVal==='conformers'?'Audit conformers':'Optimize';
     byId('part-note').textContent=verb+' on one peptide’s own page:';
     byId('part-buttons').replaceChildren(...parts.map(({name,item})=>{
       const button=node('button',undefined,'action');
@@ -1219,21 +1471,50 @@ function updateAction() {
     byId('engine-note').textContent=engine?'Runs on the local service.':onGPU(parts[0].item)?'Runs on this device’s GPU.':'Runs on this device.';
     return;
   }
-  const supported=canCalculate(molecule), needsService=!engine && !!molecule.cell && gpuUsable===false;
-  action.hidden=action.disabled=!supported;
-  byId('run-input-note').hidden=!shown || !supported;
-  const methodVal=byId('method').value;
-  const label=methodVal==='md'?'Run dynamics':methodVal==='energy'?'Calculate energy':'Optimize geometry';
-  action.replaceChildren(glyph('play'),node('span',label));
+  if(methodVal==='mof' && gpuUsable===null)probeGPU();
+  const supported=canCalculate(molecule), needsService=!labWf && methodVal!=='conformers' && !engine && !!molecule.cell && gpuUsable===false;
+  action.hidden=false;
+  action.disabled=!supported;
+  byId('run-input-note').hidden=!shown || !supported || methodVal==='conformers' || labWf;
+  let label, icon='play';
+  if(methodVal==='md') label='Run dynamics';
+  else if(methodVal==='energy') label='Calculate energy';
+  else if(methodVal==='relax') label='Optimize geometry';
+  else if(methodVal==='conformers') label=confMode==='tautomer'?'Compare isomers':confMode==='ensemble'?'Search conformers':'Run pose-strain audit';
+  else if(methodVal==='ts') label='Find transition state';
+  else if(methodVal==='reactivity'){
+    const rMode=byId('reactivity-mode')?.value || 'fukui';
+    label=rMode==='mecp'?'Find spin crossing':'Map reactive sites';
+    icon=rMode==='mecp'?'play':'spark';
+  }else if(methodVal==='mof') label='Run gas capture';
+  else label='Calculate';
+  action.replaceChildren(glyph(icon),node('span',label));
   const localServiceActive=usesLocalService(molecule);
-  const showDeviceRows=Boolean(hostStatus?.devices?.some(d=>d.id==='gpu') && (!engine || localServiceActive));
+  const showDeviceRows=!labWf && methodVal!=='conformers' && Boolean(hostStatus?.devices?.some(d=>d.id==='gpu') && (!engine || localServiceActive));
   for(const row of document.querySelectorAll('.device-row'))row.hidden=!showDeviceRows;
-  const scriptSupported=molecule.calculation_allowed!==false && atomCount(molecule)>=2 && atomCount(molecule)<=atomLimits.gpu && (!isPeriodic(molecule) || (molecule.charge??0)===0);
+  const scriptSupported=!labWf && methodVal!=='conformers' && molecule.calculation_allowed!==false && atomCount(molecule)>=2 && atomCount(molecule)<=atomLimits.gpu && (!isPeriodic(molecule) || (molecule.charge??0)===0);
   byId('python').hidden=!scriptSupported;
   byId('local-guide').hidden=!needsService;
-  const large=molecule.calculation_allowed!==false && (atomCount(molecule)>atomLimits.browser || (isPeriodic(molecule) && (!engine || byId('method').value==='md')));
-  byId('engine-note').textContent=!supported?(isPeriodic(molecule) && (molecule.charge??0)!==0?'Periodic calculations require a neutral cell (charge 0).':large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
-    :usesLocalService(molecule)?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
+  if(methodVal==='conformers'){
+    byId('engine-note').textContent=!supported
+      ?(isPeriodic(molecule)?'Choose an isolated molecule (≤ 256 atoms), or switch mode to Tautomers / enter SMILES.':'Conformer audit supports up to 256 atoms — open a design or enter SMILES.')
+      :(gpuUsable===true?'Runs in browser on this device’s GPU.':'Runs in browser on this device.');
+  }else if(methodVal==='ts'){
+    byId('engine-note').textContent=!supported
+      ?'Capture or upload both Reactant and Product first.'
+      :(gpuUsable===true?'Runs in browser on this device’s GPU.':'Runs in browser on this device.');
+  }else if(methodVal==='reactivity'){
+    byId('engine-note').textContent=gpuUsable===true?'Runs in browser on this device’s GPU.':'Runs in browser on this device.';
+  }else if(methodVal==='mof'){
+    byId('engine-note').textContent=gpuUsable===false
+      ?'Periodic MOF adsorption requires a WebGPU-enabled browser.'
+      :(gpuUsable===null?'Checking this device’s GPU…':'Runs periodic Widom on this device’s GPU.');
+  }else{
+    action.hidden=action.disabled=!supported;
+    const large=molecule.calculation_allowed!==false && (atomCount(molecule)>atomLimits.browser || (isPeriodic(molecule) && (!engine || methodVal==='md')));
+    byId('engine-note').textContent=!supported?(isPeriodic(molecule) && (molecule.charge??0)!==0?'Periodic calculations require a neutral cell (charge 0).':large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
+      :usesLocalService(molecule)?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
+  }
   updateContinue();
 }
 // A browser MD run goes on from its last frame and velocities (same model, charge, temperature and
@@ -1717,19 +1998,24 @@ function describeAtom(phys = null) {
   const f=active?.forces?.[selectedAtom];
   const bits=[];
   if(Number.isFinite(q))bits.push('q = '+(q<0?'−':q>0?'+':'')+Math.abs(q).toFixed(3)+' e');
+  if(customLensState && CUSTOM_LENS_MODES.has(byId('color-mode').value)){
+    const cv=customLensState.values?.[selectedAtom];
+    if(Number.isFinite(cv))bits.push(customLensState.title+' = '+(cv<0?'−':cv>0?'+':'')+Math.abs(cv).toFixed(3)+(customLensState.unit?' '+customLensState.unit:''));
+  }
   if(Number.isFinite(a0))bits.push('α/α⁰ = '+a0.toFixed(2));
   if(f)bits.push('|F| = '+Math.hypot(f[0],f[1],f[2]).toFixed(3)+' eV/Å');
   const text=bits.length?(sym+' '+(selectedAtom+1)+' · '+bits.join(' · ')):(elementName(sym)+' '+(selectedAtom+1));
-  const sig='atom|'+working;
+  const sig='atom|'+selectedAtom+'|'+(molecule?.id||'')+'|'+working;
   if(lastAtomPickSig!==sig){
     lastAtomPickSig=sig;
     lastAtomPickText=text;
     popup.replaceChildren(node('span',text,'pick-text'),makePickDismiss());
+    labTools.augmentAtomPick(popup,selectedAtom,molecule);
   }else if(text!==lastAtomPickText){
     lastAtomPickText=text;
     const span=popup.querySelector('.pick-text');
     if(span)span.textContent=text;
-    else popup.replaceChildren(node('span',text,'pick-text'),makePickDismiss());
+    else { popup.replaceChildren(node('span',text,'pick-text'),makePickDismiss()); labTools.augmentAtomPick(popup,selectedAtom,molecule); }
   }
 }
 function haltPlayback() {
@@ -1737,6 +2023,7 @@ function haltPlayback() {
   playbackElectronicFallback=null;
   byId('atom-pick').removeAttribute('aria-live');
   playButton('play');
+  syncEmbedBar();
 }
 function playButton(action) {
   const button=byId('animate');
@@ -1747,7 +2034,7 @@ function playButton(action) {
 function clearOutput(syncControls = true) {
   haltPlayback();
   cancelPendingSnapshotProbe();
-  shown=null; shownPhysicsScale=null; selectedAtom=null; currentMeasure=null; lastAtomPickText=''; lastAtomPickSig=''; sceneHasDipole=false; analysis.clear(); syncMobility(null); scene.setHighlightedHBond(null); scene.resetProtonTracker(); updateContinue();
+  shown=null; shownPhysicsScale=null; selectedAtom=null; currentMeasure=null; lastAtomPickText=''; lastAtomPickSig=''; sceneHasDipole=false; analysis.clear(); syncMobility(null); scene.setHighlightedHBond(null); if(!liveLabPinnedCoords)scene.setGhostPositions(null); scene.resetProtonTracker(); updateContinue();
   scene.setPhysics(null, false);
   byId('view-status').hidden=true;
   byId('run-input-note').hidden=true;
@@ -1766,7 +2053,28 @@ function configureMethod() {
   for (const group of document.querySelectorAll('#setup [data-method]')) {
     const enabled=group.dataset.method===method;
     group.hidden=!enabled;
-    group.querySelectorAll('input').forEach(input=>input.disabled=!enabled);
+    group.querySelectorAll('input,select,textarea').forEach(input=>input.disabled=!enabled);
+  }
+  if (method==='conformers') {
+    const confMode=byId('conf-mode').value;
+    const isTaut=confMode==='tautomer';
+    const isEns=confMode==='ensemble';
+    byId('conf-count-field').hidden=isTaut;
+    byId('conf-count').disabled=isTaut;
+    byId('conf-smiles-wrap').hidden=!isEns;
+    byId('conf-smiles').disabled=!isEns;
+    byId('conf-taut-wrap').hidden=!isTaut;
+    byId('conf-tautomers').disabled=!isTaut;
+    const targetNote=byId('conf-target-note');
+    const smilesVal=isEns ? byId('conf-smiles').value.trim() : '';
+    if (!isTaut && !smilesVal && activeDesignAudit?.primaryLigand && isActiveAuditStructure(molecule)) {
+      const lig=activeDesignAudit.primaryLigand;
+      const ligTitle=ligandDisplayLabel(lig, activeDesignAudit);
+      targetNote.hidden=false;
+      targetNote.textContent=`Audits bound ligand ${ligTitle} (${lig.atoms} atoms, Q = ${lig.charge >= 0 ? '+' : ''}${lig.charge} e).`;
+    } else {
+      targetNote.hidden=true;
+    }
   }
   const showEnsemble=method==='md' && periodic && browserForces==='webgpu' && gpuUsable!==false;
   const isNpt=showEnsemble && byId('md-ensemble').value==='npt';
@@ -1776,6 +2084,7 @@ function configureMethod() {
   byId('md-pressure').disabled=!isNpt;
   const steps=byId('md-steps').valueAsNumber, dt=byId('md-dt').valueAsNumber, duration=steps*dt;
   byId('duration').textContent=Number.isFinite(duration) && duration>0?formatTime(duration):'—';
+  labTools.syncSidebarState();
 }
 function visiblePositions(entry,coords,cell) {
   if(!focusIndices)return coords;
@@ -1861,8 +2170,13 @@ function displayStructure(entry,fresh=false){
   selectedAtom=null;currentMeasure=null;describeAtom();
 }
 byId('structure-scope').onchange=()=>{displayStructure(molecule);if(shown)changeFrame(+byId('scrub').value,true,'immediate');else{applyResolvedPhysics({redraw:true});scheduleSnapshotProbe({immediate:true});}};
-function loadMolecule(entry,config,{preselect=true}={}) {
+function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner=false,preserveWorkflow=false}={}) {
   resetSculptState({ notifyWorker: true });
+  clearCustomLens();
+  if(!keepDesignBanner && !entry?.biomol){
+    activeDesignAudit=null;
+    const b=byId('design-banner'); if(b)b.hidden=true;
+  }
   const prevMol=molecule;
   molecule=entry; clearOutput(false); showCollaboratorNote(''); byId('share-note').value=''; lastSecondaryLegendKey='';
   if(browserWorker && prevMol && prevMol!==entry)browserWorker.postMessage({releaseProbe:true});
@@ -1906,9 +2220,13 @@ function loadMolecule(entry,config,{preselect=true}={}) {
   byId('multiplicity').value=entry.cell?1:(config?.multiplicity??entry.multiplicity??defaultMultiplicity(entry.elements,initCharge));
   const periodicMDAllowed=!entry.cell || !engine || browserForces==='webgpu';
   byId('method').querySelector('[value=md]').disabled=!periodicMDAllowed;
-  // molecular dynamics unless the example or a restored run asks otherwise; other periodic cells optimize
-  const requestedTask=config?.task??entry.default_task??(entry.cell?'relax':'md');
-  byId('method').value=requestedTask==='energy'?'energy':(requestedTask==='md' && periodicMDAllowed?'md':'relax');
+  if(!preserveWorkflow){
+    // molecular dynamics unless the example or a restored run asks otherwise; other periodic cells optimize
+    const requestedTask=config?.task??entry.default_task??(entry.cell?'relax':'md');
+    byId('method').value=requestedTask==='energy'?'energy'
+      :requestedTask==='conformers'?'conformers'
+      :(requestedTask==='md' && periodicMDAllowed?'md':'relax');
+  }
   byId('environment').closest('.property').hidden=!entry.cell;
   const hasScope=Boolean(entry.focus_range||entry.focus_indices);
   byId('scope-control').hidden=!hasScope;
@@ -1939,8 +2257,13 @@ function loadMolecule(entry,config,{preselect=true}={}) {
     const defAtoms=defaultMeasureFor(entry);
     if(defAtoms)scene.setMeasuredAtoms(defAtoms);
   }
-  scheduleSnapshotProbe({immediate:true});
-  showSnapshotPreview(entry);
+  resetLiveLabForMolecule(entry, config);
+  syncEmbedBar();
+  if(preview){
+    scheduleSnapshotProbe({immediate:true});
+    showSnapshotPreview(entry);
+  }
+  labTools.onMoleculeChanged(entry, { preserveWorkflow });
 }
 async function showSnapshotPreview(entry){
   if(shown || entry?.recording || !entry?.cell || !entry?.coordinates?.length)return;
@@ -2016,7 +2339,7 @@ async function buildFromSmiles(smiles,signal) {
   if(!engine)return (await import('./smiles-browser.mjs')).buildInBrowser(smiles);
   return post('api/smiles',{smiles},signal);
 }
-async function selectExample(item,{replay=!!item.recording,scroll=true,play=false,config}={}){
+async function selectExample(item,{replay=!!item.recording,scroll=true,play=false,config,preserveWorkflow=false}={}){
   if(working)return;
   lock(true);
   try{
@@ -2025,7 +2348,7 @@ async function selectExample(item,{replay=!!item.recording,scroll=true,play=fals
       const built=await buildFromSmiles(item.smiles);
       structure={...item,...built,id:item.id,name:item.name};
     }
-    if(replay)await recording(structure);else loadMolecule(structure,config);
+    if(replay)await recording(structure);else loadMolecule(structure,config,{preserveWorkflow});
     if(scroll)byId('viewer').scrollIntoView({block:'start',behavior:scrollBehavior()});
     if(play && shown?.result.frames.length>1 && !document.hidden && !reducedMotion())byId('animate').click();
   }catch(error){flash(error.message);}
@@ -2135,14 +2458,26 @@ function changeFrame(index, drawScene = true, probeMode = 'immediate') {
     scene.positions(view.positions,shownDipole,focusIndices?null:view.cell,classes);
   }
   byId('secondary').title=classes?'Secondary structure (DSSP), smoothed over neighbouring frames for playback':'Secondary structure of this frame (DSSP)';
+  syncGhostOverlay(index);
   analysis.frame(index);
   const step=data.frame_steps?.[index]??index, last=data.frame_steps?.at(-1)??(data.frames.length-1);
   const time=data.times_fs?.[index];
   const scanVal=data.scan?.values?.[index];
+  const confData=data.conformers;
   const frameLabel=shown.config.task==='trajectory'?'Frame '+(index+1)+' / '+data.frames.length:'Step '+step+' / '+last;
-  const label=Number.isFinite(scanVal)
-    ? scanVal.toFixed(data.scan.unit==='Å'?2:1)+data.scan.unit+' · '+(index+1)+' / '+data.frames.length
-    : Number.isFinite(time)?formatFrameTime(time)+' / '+formatTime(data.times_fs.at(-1)):frameLabel;
+  let label;
+  if(confData?.items?.length){
+    if(index===confData.pose0FrameIndex && confData.poseStrain){
+      label=`Pose 0 (input) · ΔE +${confData.poseStrain.deltaE_global_kcal.toFixed(2)} kcal/mol`;
+    }else{
+      const ci=confData.items[index];
+      label=ci?`Conf #${ci.rank} / ${confData.items.length} · ΔE +${ci.rel_kcal_mol.toFixed(2)} kcal/mol`:frameLabel;
+    }
+  }else{
+    label=Number.isFinite(scanVal)
+      ? scanVal.toFixed(data.scan.unit==='Å'?2:1)+data.scan.unit+' · '+(index+1)+' / '+data.frames.length
+      : Number.isFinite(time)?formatFrameTime(time)+' / '+formatTime(data.times_fs.at(-1)):frameLabel;
+  }
   byId('frame-index').textContent=label;
   byId('scrub').setAttribute('aria-valuetext',label);
   describeAtom(phys);
@@ -2191,7 +2526,24 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   provenance.textContent=[entry.provenance,entry.structure.conformer_count>1?'Geometry '+(entry.structure.source_frame??1):'',resultModel(c),multTag,ensembleTag,r.md?.integrator,r.optimizer??r.periodic?.optimizer,sampling].filter(Boolean).join(' · ');
   byId('result-title').textContent=entry.structure.name+' · '+(taskLabel[c.task]??'Calculation');
   const metrics=[];
-  if(r.scan){
+  if(r.conformers?.items?.length){
+    const cf=r.conformers;
+    if(cf.poseStrain){
+      const ps=cf.poseStrain;
+      metrics.push(metric('Global strain (ΔE_global)',`+${ps.deltaE_global_kcal.toFixed(2)} kcal/mol · ${ps.label}`));
+      metrics.push(metric('Local strain (ΔE_local)',`+${ps.deltaE_local_kcal.toFixed(2)} kcal/mol`));
+      metrics.push(metric('Global heavy RMSD',ps.rmsd_global_A.toFixed(2)+' Å'));
+      metrics.push(metric('Unique conformers',`${cf.uniqueCount} (N_eff ${cf.stats.n_eff.toFixed(2)})`));
+    }else if(cf.mode==='tautomer'){
+      metrics.push(metric('Lowest-energy isomer',cf.items[0].label||cf.items[0].smiles||'#1'));
+      metrics.push(metric('Top Boltzmann weight',((cf.stats.weights[0]??1)*100).toFixed(1)+'%'));
+      metrics.push(metric('Isomers compared',String(cf.uniqueCount)));
+    }else{
+      metrics.push(metric('Unique conformers',`${cf.uniqueCount} (N_eff ${cf.stats.n_eff.toFixed(2)})`));
+      metrics.push(metric('Conformational entropy',cf.stats.S_conf_cal_mol_K.toFixed(2)+' cal/mol·K'));
+      metrics.push(metric('Global minimum',cf.items[0].energy.toFixed(5)+' eV'));
+    }
+  }else if(r.scan){
     const sc=r.scan, d=sc.unit==='Å'?2:1;
     metrics.push(metric('Barrier height (ΔE‡)',sc.barrier_kcal_mol.toFixed(2)+' kcal/mol'));
     metrics.push(metric('Global minimum',sc.values[sc.min_index].toFixed(d)+sc.unit+' · '+sc.energies_eV[sc.min_index].toFixed(5)+' eV'));
@@ -2221,38 +2573,45 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   byId('measurements').hidden=!metrics.length;
   byId('viewport-player').hidden=!multi;
   byId('share-single').hidden=multi;
-  byId('trajectory-name').textContent=r.scan?(r.scan.relaxed?'Relaxed ':'Rigid ')+r.scan.label+' scan'
+  byId('trajectory-name').textContent=r.conformers?(r.conformers.poseStrain?'Pose-strain conformer ensemble':r.conformers.mode==='tautomer'?'Tautomer / isomer comparison':'Boltzmann conformer ensemble')
+    :r.scan?(r.scan.relaxed?'Relaxed ':'Rigid ')+r.scan.label+' scan'
     :recorded?'Saved '+formatTime(r.recording.production_duration_fs)+' trajectory':entry.provenance==='Recorded example'?'Saved example trajectory'
     :entry.provenance==='Imported coordinates'?'Imported trajectory':c.task==='md'?'Dynamics trajectory':'Optimization trajectory';
   byId('scrub').max=r.frames.length-1;
   byId('animate').disabled=!multi;
   shownPhysicsScale=computeResultPhysicsScale(r);
   const fragCoords=r.frames?.[initialFrame]??entry.structure.coordinates;
-  r.fragments=detectFragments(entry.structure,fragCoords,c.charge??entry.structure.charge??0,r.partial_charges?.[initialFrame]);
+  if(!r.fragments){
+    r.fragments=detectFragments(entry.structure,fragCoords,c.charge??entry.structure.charge??0,r.partial_charges?.[initialFrame]);
+  }
+  r._structure=entry.structure;
   syncMobility(r.analysis);
   scene.setProtonTrajectory(!focusIndices ? (r.analysis?.protons ?? null) : null, initialFrame);
   analysis.load(r);
   // one zoom for the whole trajectory: the view fits every frame as it will be drawn
   if(multi)scene.cover(r.frames.map((_,i)=>frameView(r,i).positions));
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
-  if(r.scan){}
+  if(r.scan || r.conformers){}
   else if(r.analysis?._v===3)smoothShown(entry).catch(()=>{});
   else enrichShown(entry).catch(()=>smoothShown(entry).catch(()=>{}));
   changeFrame(initialFrame);
   if(r.scan?.atoms?.length>=2)scene.setMeasuredAtoms(r.scan.atoms);
   updateContinue();
+  syncEmbedBar();
 }
 function lock(active) {
   working=active;
   document.body.classList.toggle('working',active);
-  document.querySelectorAll('#setup input,#setup button,#setup select,#example,.input-bar button,#runs,#starting-frame,#replay-peptide,#share-result,#share-single,#share-structure,#save-trajectory,#structure-scope,#reset-geometry').forEach(el=>el.disabled=active);
+  document.querySelectorAll('#setup input,#setup button,#setup select,#setup textarea,#example,.input-bar button,#omnibox-input,.design-banner button,#runs,#open-bench,#starting-frame,#replay-peptide,#share-result,#share-single,#share-structure,#save-trajectory,#structure-scope,#reset-geometry').forEach(el=>el.disabled=active);
   describeAtom();
   if(!active){
     configureMethod();
     updateAction();
+    if(activeDesignAudit)renderDesignBanner(activeDesignAudit);
     syncPhysicsControls();
     scheduleSnapshotProbe({immediate:!playback,playbackMode:Boolean(playback)});
   }
+  syncEmbedBar();
 }
 const sessionKey='so3lr-lab-active-job';
 function remember(job){
@@ -2346,6 +2705,11 @@ function runInBrowser(structure,config,start) {
   let latest=null, latestCell=null, queued=false, ended=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null, firstLiveFrame=true;
   if(config.task==='md'){
     liveMdPull={runId,structure,latestCoords:start??structure.coordinates,latestCell:structure.cell??null,unrotate:null,activeAtom:null,targetWorld:null,targetSim:null,lastSentAt:0};
+    activeMdRunId=runId;
+    liveLabParams.temperature=config.temperature??300;
+    liveLabParams.multiplicity=structure.cell?1:(config.multiplicity??structure.multiplicity??defaultMultiplicity(structure.elements,config.charge??structure.charge??0));
+    if(liveLabPinnedCoords)scene.setGhostPositions(true);
+    syncLiveLabUi(true);
   }
   const keepAwake=()=>{
     if(ended||paused||config.task!=='md'||document.visibilityState!=='visible'||wake)return;
@@ -2394,6 +2758,9 @@ function runInBrowser(structure,config,start) {
       if(liveMdPull.activeAtom!=null && liveMdPull.targetSim){
         const pSim=frame[liveMdPull.activeAtom];
         scene.setTugLabel(formatPullForce(pSim,liveMdPull.targetSim,drawCell));
+      }
+      if(liveLabPinnedCoords){
+        updateLiveRmsd(frame, drawCell);
       }
     }
     if(firstLiveFrame){firstLiveFrame=false;scene.resetProtonTracker();}
@@ -2469,9 +2836,16 @@ function runInBrowser(structure,config,start) {
     activeRunHandler=handler;
     const {id,elements,coordinates,cell,pbc,focus_range}=structure;
     worker.postMessage({runId,structure:{id,elements,coordinates:start??coordinates,...(cell?{cell,pbc}:{}),...(focus_range?{focus_range}:{})},config});
+    if(config.task==='md' && hasNonDefaultLiveParams()){
+      worker.postMessage({control:'liveParams',runId,params:liveLabParams});
+    }
   });
   return promise.finally(()=>{
       ended=true;
+      if(activeMdRunId===runId){
+        activeMdRunId=null;
+        syncLiveLabUi(false);
+      }
       if(liveMdPull?.runId===runId){
         clearTimeout(pullThrottleTimer);
         pullThrottleTimer=0;
@@ -2596,8 +2970,49 @@ function tellStopped({stopped,frame_steps}) {
 // a reload or a closed tab ends a run on this device
 addEventListener('beforeunload',event=>{if(cancelBrowserRun)event.preventDefault();});
 async function calculate(event) {
-  event.preventDefault();if(working||!molecule||!canCalculate(molecule)||runParts(molecule))return;
+  event.preventDefault();if(working||!molecule)return;
   const config=settings();
+  if(isLabWorkflow(config.task)){
+    if(labTools.isRunning())return;
+    byId('job-error').hidden=true;
+    await labTools.runSidebarWorkflow(config.task);
+    return;
+  }
+  if(config.task==='conformers'){
+    const mode=byId('conf-mode').value || 'pose-strain';
+    const nConformers=Number(byId('conf-count').value) || 32;
+    const temperature=Number(byId('conf-temp').value) || 298.15;
+    byId('job-error').hidden=true;
+    if(mode==='tautomer'){
+      const lines=byId('conf-tautomers').value.split(/[\n,]+/).map(s=>s.trim()).filter(Boolean);
+      if(lines.length<2 || lines.length>6){
+        showError(Error('Enter 2 to 6 isomer SMILES strings (one per line).'));
+        return;
+      }
+      await runConformerAudit({ mode: 'tautomer', smilesList: lines, temperature });
+      return;
+    }
+    const smiles=mode==='ensemble' ? byId('conf-smiles').value.trim() : '';
+    const autoLigand=!smiles && activeDesignAudit?.primaryLigand && isActiveAuditStructure(molecule);
+    const target=autoLigand ? { ...activeDesignAudit.primaryLigand.structure } : molecule;
+    if(!smiles && (!target || isPeriodic(target) || atomCount(target)>atomLimits.browser)){
+      showError(Error(isPeriodic(target)
+        ? 'Select an isolated molecule (or enter a SMILES string in Conformer ensemble mode).'
+        : `Current structure exceeds ${atomLimits.browser} atoms. Open a biomolecular design or enter a SMILES string.`));
+      return;
+    }
+    await runConformerAudit({
+      mode,
+      structure: smiles ? null : target,
+      smiles,
+      nConformers,
+      temperature,
+      keepDesignBanner: Boolean(autoLigand || activeDesignAudit),
+    });
+    return;
+  }
+  if(!canCalculate(molecule)||runParts(molecule))return;
+  labTools.closePanel();
   resetSculptState({notifyWorker:false});
   clearOutput();displayStructure(molecule);lock(true);
   try{
@@ -2619,19 +3034,946 @@ async function calculate(event) {
   }catch(e){clearOutput();displayStructure(molecule);showSnapshotPreview(molecule);showError(e);}
   finally{lock(false);}
 }
-async function loadText(text,title) {
-  const {parseXYZ}=await loadChemistry();
-  const item=parseXYZ(text,title);loadMolecule(item);byId('importer').close();flash(item.elements.length+' atoms imported.');
+function isPeriodicCrystalCif(text) {
+  const s = String(text || '');
+  const hasFract = /(?:^|\n)\s*_atom_site_fract_x\b/i.test(s) || /(?:^|\n)\s*_atom_site\.fract_x\b/i.test(s);
+  const hasCell = /(?:^|\n)\s*_cell_length_a\b/i.test(s);
+  const hasMmCartn = /(?:^|\n)\s*_atom_site\.Cartn_x\b/i.test(s) || /(?:^|\n)\s*_atom_site\.label_comp_id\b/i.test(s);
+  return hasCell && hasFract && !hasMmCartn;
+}
+async function loadText(text,title,filename='') {
+  const {detectBiomolFormat}=await loadProtonate();
+  if(!isPeriodicCrystalCif(text) && detectBiomolFormat(text, filename || title)){
+    if(byId('importer').open)byId('importer').close();
+    const ok = await openDesignAuditWithText(text, filename || (title + '.cif'), { openModal: false });
+    if(ok) return;
+  }
+  const {parseUniversalStructure}=await loadOmnibox();
+  const needsOcl = /\.(?:sdf|mol)$/i.test(filename) || (!/\.xyz$/i.test(filename) && /M\s+END|V[23]000/.test(text));
+  const OCL = needsOcl ? await import('./smiles-browser.mjs').then(m => m.loadOpenChemLib()).catch(() => null) : null;
+  const parsed=parseUniversalStructure(text,filename||title,{OCL});
+  if(parsed.kind==='trajectory'){
+    const {structure,result}=parsed;
+    try{
+      result.analysis=await analyzeOffThread(structure,result.frames,{
+        times_fs:result.times_fs,cells:result.cells,temperature_K:result.md?.temperature,temperatures:result.temperatures,
+      });
+    }catch{result.analysis={};}
+    const config={task:result.task??'trajectory',model:result.model,charge:structure.charge,multiplicity:structure.multiplicity??1,temperature:result.md?.temperature,timestep:result.md?.timestep,seed:result.md?.seed};
+    loadMolecule(structure,undefined,{preselect:false});
+    addResult({structure,result,config,provenance:'Imported coordinates'});
+    if(byId('importer').open)byId('importer').close();
+    flash(`Imported ${result.frames.length}-frame trajectory (${structure.elements.length} atoms).`);
+    return;
+  }
+  const item=parsed.structure;
+  loadMolecule(item);
+  if(byId('importer').open)byId('importer').close();
+  flash(item.warning ? `${item.elements.length} atoms imported. ${item.warning}` : `${item.elements.length} atoms imported.`);
 }
 async function handleFile(file) {
   if(!file)return;
   try{
-    if(file.size>2000000)throw Error('Choose a file smaller than 2 MB.');
-    const name=file.name.replace(/\.xyz$/i,'');
-    await loadText(await file.text(),name||'Imported molecule');
-  }catch(e){byId('file-error').textContent=e.message;}
+    if(file.size>24*1024*1024)throw Error('Choose a file smaller than 24 MB.');
+    const name=file.name.replace(/\.(?:extxyz|xyz|sdf|mol|pdb|ent|mmcif|cif|vasp)$/i,'');
+    await loadText(await file.text(),name||'Imported molecule',file.name);
+  }catch(e){
+    byId('file-error').textContent=e.message;
+    if(!byId('importer').open)flash(e.message);
+  }
   finally{byId('input-file').value='';}
 }
+
+// ---- Constrained H-Only & Full-Complex / Solvent GPU Relaxation Worker Helpers ----
+async function runConstrainedHRelax(structure, { model, steps = 20, fmax = 0.05, onProgress = null } = {}) {
+  const worker = getBrowserWorker();
+  const reqId = ++relaxHReqId;
+  return new Promise((resolve, reject) => {
+    relaxHWaiters.set(reqId, { resolve, reject, onProgress });
+    worker.postMessage({
+      relaxH: {
+        reqId,
+        structure: {
+          id: structure.id,
+          elements: structure.elements,
+          coordinates: structure.coordinates,
+          ...(structure.cell ? { cell: structure.cell, pbc: structure.pbc } : {}),
+          charge: structure.charge,
+          multiplicity: structure.multiplicity,
+          biomol: structure.biomol ? { fixedMask: structure.biomol.fixedMask } : null,
+        },
+        config: {
+          model: model || document.querySelector('input[name=potential]:checked')?.value || 'so3lr-tauri-s',
+          engine: browserForces,
+          steps,
+          fmax,
+        },
+      },
+    });
+  });
+}
+
+async function runDesignRelax(structure, {
+  model,
+  constrainedSteps = 0,
+  fixedMask = null,
+  steps = 38,
+  fmax = 0.05,
+  referenceCoords = null,
+  onProgress = null,
+} = {}) {
+  const worker = getBrowserWorker();
+  const reqId = ++relaxDesignReqId;
+  return new Promise((resolve, reject) => {
+    relaxDesignWaiters.set(reqId, { resolve, reject, onProgress });
+    worker.postMessage({
+      relaxDesign: {
+        reqId,
+        structure: {
+          id: structure.id,
+          elements: structure.elements,
+          coordinates: structure.coordinates,
+          ...(structure.cell ? { cell: structure.cell, pbc: structure.pbc } : {}),
+          ...(structure.focus_range ? { focus_range: structure.focus_range } : {}),
+          charge: structure.charge,
+          multiplicity: structure.multiplicity,
+          biomol: structure.biomol ? {
+            fixedMask: structure.biomol.fixedMask,
+            metalCoordinations: structure.biomol.metalCoordinations ?? [],
+          } : null,
+        },
+        config: {
+          model: model || document.querySelector('input[name=potential]:checked')?.value || 'so3lr-tauri-s',
+          engine: browserForces,
+          constrainedSteps,
+          fixedMask,
+          steps,
+          fmax,
+          referenceCoords,
+        },
+      },
+    });
+  });
+}
+
+// ---- Boltzmann Conformer Search / Pose-Strain Audit / Tautomer Comparator ----
+async function runConformerAudit({ mode = 'pose-strain', structure = molecule, smiles = '', smilesList = null, nConformers = 32, temperature = 298.15, keepDesignBanner = false } = {}) {
+  if (working) { flash('Wait for the active calculation to finish first.'); return; }
+  const cfg = settings();
+  const targetStruct = structure ?? molecule;
+  if (mode !== 'tautomer' && !(mode === 'ensemble' && smiles)) {
+    if (!targetStruct?.elements?.length) { flash('Load a structure first.'); return; }
+    if (isPeriodic(targetStruct)) { flash('Conformer search runs on isolated (non-periodic) molecules.'); return; }
+    if (atomCount(targetStruct) > atomLimits.browser) { flash(`Conformer search supports up to ${atomLimits.browser} atoms.`); return; }
+  }
+  const confConfig = {
+    task: 'conformers',
+    mode,
+    model: cfg.model || 'so3lr-tauri-m',
+    engine: browserForces,
+    charge: mode === 'tautomer' || (mode === 'ensemble' && smiles) ? undefined : (structure ? (structure.charge ?? 0) : (Number.isFinite(cfg.charge) ? cfg.charge : (targetStruct.charge ?? 0))),
+    multiplicity: mode === 'tautomer' || (mode === 'ensemble' && smiles) ? undefined : (structure ? (structure.multiplicity ?? 1) : (cfg.multiplicity ?? 1)),
+    nConformers,
+    temperature,
+    ...(smiles ? { smiles } : {}),
+    ...(smilesList ? { smilesList } : {}),
+  };
+  const prevShown = shown;
+  labTools.closePanel();
+  if (structure && structure !== molecule) {
+    loadMolecule(structure, undefined, { preselect: false, keepDesignBanner });
+  } else {
+    resetSculptState({ notifyWorker: false });
+    clearOutput();
+    if (molecule) displayStructure(molecule);
+  }
+  lock(true);
+  const worker = getBrowserWorker();
+  const runId = ++browserRunId;
+  const { cancel } = runButtons(false);
+  byId('action').textContent = mode === 'tautomer' ? 'Comparing isomers…' : 'Searching conformers…';
+  byId('engine-note').textContent = 'Preparing conformer funnel…';
+  announce('Conformer search started.');
+  let ended = false, cancelling = false, cancelTimer = 0;
+  const hardStop = () => {
+    worker.terminate();
+    if (browserWorker === worker) browserWorker = null;
+    if (gpuUsable === null) gpuProbe = null;
+    for (const fn of probeListeners) fn({ gpu: false, transient: true });
+    failAnalyzeWaiters('Analysis worker stopped.');
+    labTools.onWorkerCrash('Simulation worker stopped.');
+  };
+  try {
+    const out = await new Promise((resolve, reject) => {
+      const finish = (fn, val) => { if (activeRunHandler === handler) activeRunHandler = null; ended = true; fn(val); };
+      cancelBrowserRun = () => {
+        if (ended) return;
+        if (cancelling) { hardStop(); finish(resolve, null); return; }
+        cancelling = true; cancel.disabled = true; cancel.textContent = 'Stopping…';
+        byId('engine-note').textContent = 'Stopping conformer search…';
+        worker.postMessage({ control: 'cancel', runId });
+        clearTimeout(cancelTimer);
+        cancelTimer = setTimeout(() => { cancel.disabled = false; cancel.textContent = 'Discard search'; }, 2500);
+      };
+      const handler = {
+        onError(event) { finish(reject, Error(event.message || 'The conformer search worker stopped.')); },
+        onMessage(data) {
+          if (data.runId !== undefined && data.runId !== runId) return;
+          if (data.cancelled) { finish(resolve, null); return; }
+          if (data.error) { finish(reject, Error(data.error)); return; }
+          if (data.confResult) { finish(resolve, data.confResult); return; }
+          if (data.confProgress) {
+            const p = data.confProgress;
+            if (p.positions && molecule && p.positions.length === molecule.elements.length) {
+              scene.positions(visiblePositions(molecule, p.positions, molecule.cell));
+            }
+            const tStr = Number.isFinite(p.elapsedS) ? ' · ' + formatElapsed(p.elapsedS) : '';
+            byId('view-status').hidden = false;
+            byId('view-status').textContent = (p.message || 'Running conformer funnel…') + tStr;
+            byId('engine-note').textContent = (p.message || 'Conformer search…') + tStr;
+          }
+        },
+      };
+      activeRunHandler = handler;
+      const sendStruct = targetStruct ? {
+        id: targetStruct.id,
+        name: targetStruct.name,
+        formula: targetStruct.formula,
+        elements: targetStruct.elements,
+        coordinates: targetStruct.coordinates,
+        ...(targetStruct.bonds ? { bonds: targetStruct.bonds } : {}),
+        charge: targetStruct.charge ?? 0,
+        multiplicity: targetStruct.multiplicity ?? 1,
+      } : null;
+      worker.postMessage({ conformers: { runId, structure: sendStruct, config: confConfig } });
+    });
+    if (!out) {
+      if (prevShown) openResult(prevShown);
+      else if (molecule) { displayStructure(molecule); applyResolvedPhysics({ redraw: true }); }
+      flash('Conformer search cancelled.');
+      return;
+    }
+    if (out.structure && (mode === 'tautomer' || (mode === 'ensemble' && smiles))) {
+      loadMolecule(out.structure, undefined, { preselect: false, keepDesignBanner });
+    }
+    showGhostPose0 = Boolean(out.result.conformers?.poseStrain);
+    addResult({
+      result: out.result,
+      structure: out.structure ?? molecule,
+      config: { ...confConfig, charge: (out.structure ?? molecule).charge ?? 0, multiplicity: (out.structure ?? molecule).multiplicity ?? 1 },
+      provenance: 'Browser calculation',
+    }, 0);
+    const cf = out.result.conformers;
+    if (cf?.poseStrain) {
+      const ps = cf.poseStrain;
+      const dTors = Number.isFinite(ps.deltaE_torsion_kcal) ? ps.deltaE_torsion_kcal : Math.max(0, ps.deltaE_global_kcal - ps.deltaE_local_kcal);
+      announce(`Pose-strain audit complete: ΔE_total +${ps.deltaE_global_kcal.toFixed(2)} kcal/mol (ΔE_local +${ps.deltaE_local_kcal.toFixed(2)}, ΔE_torsion +${dTors.toFixed(2)} kcal/mol).`);
+    } else {
+      announce(`Found ${cf?.uniqueCount ?? 1} unique conformers.`);
+    }
+    revealResult();
+  } catch (e) {
+    if (prevShown) openResult(prevShown);
+    else if (molecule) { displayStructure(molecule); applyResolvedPhysics({ redraw: true }); }
+    showError(e);
+    flash(e.message);
+  } finally {
+    clearTimeout(cancelTimer);
+    cancel.hidden = true;
+    cancelBrowserRun = null;
+    lock(false);
+  }
+}
+
+// ---- RFD4-Proteina / AF3 / Boltz-2 Design Physics Auditor UI ----
+function ligandDisplayLabel(lig, audit = null) {
+  if (!lig) return '';
+  if (audit?.ligandLabel) return `${lig.resName} ${audit.ligandLabel}`;
+  if (lig.resName === 'L:0' && lig.formula === 'C10H14NO6P') return 'L:0 Paraoxon';
+  return lig.resName;
+}
+
+function formatIonSummary(ionReports) {
+  if (!ionReports?.length) return null;
+  const counts = new Map();
+  for (const ion of ionReports) {
+    const q = ion.charge ?? 0;
+    const sup = q === 0 ? '' : (Math.abs(q) > 1 ? String(Math.abs(q)).replace(/./g, (d) => '⁰¹²³⁴⁵⁶⁷⁸⁹'[+d]) : '') + (q > 0 ? '⁺' : '⁻');
+    const key = `${ion.element}${sup}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([k, n]) => (n > 1 ? `${n} ${k}` : k)).join(' + ');
+}
+
+function formatSolvationMeta(solv) {
+  if (!solv) return null;
+  const ionBits = [
+    solv.addedNa > 0 ? `+${solv.addedNa} Na⁺` : null,
+    solv.addedCl > 0 ? `+${solv.addedCl} Cl⁻` : null,
+  ].filter(Boolean).join(' / ');
+  const boxTxt = solv.boxA.map((v) => v.toFixed(1)).join('×') + ' Å';
+  return [
+    `+${solv.addedWaters.toLocaleString()} H₂O`,
+    ionBits || null,
+    boxTxt,
+    `ρ = ${solv.densityGcm3.toFixed(2)} g/cm³`,
+    `Q = ${solv.totalCharge >= 0 ? '+' : ''}${solv.totalCharge} e`,
+  ].filter(Boolean).join(' · ');
+}
+
+function formatMetalDeltaBrief(before, after, maxItems = 3) {
+  if (!before?.length) return '';
+  const items = before.map((mc, idx) => {
+    const d0 = mc.distA;
+    const d1 = after?.[idx]?.distA;
+    const delta = Number.isFinite(d1) ? Math.abs(d1 - d0) : 0;
+    return {
+      text: Number.isFinite(d1)
+        ? `${mc.metalElement}–${mc.ligLabel} ${d0.toFixed(2)}→${d1.toFixed(2)} Å`
+        : `${mc.metalElement}–${mc.ligLabel} ${d0.toFixed(2)} Å`,
+      delta,
+      d0,
+    };
+  });
+  items.sort((a, b) => (b.delta - a.delta) || (a.d0 - b.d0));
+  return items.slice(0, maxItems).map((it) => it.text).join(' · ');
+}
+
+function renderDesignBanner(audit) {
+  const banner = byId('design-banner');
+  if (!banner) return;
+  if (!audit) { banner.hidden = true; return; }
+  const s = audit.summary;
+  const solv = audit.solvatedStructure?.solvation ?? null;
+  const rel = audit.relaxReport;
+  banner.hidden = false;
+  byId('design-banner-title').textContent = s.name;
+  const parts = solv
+    ? [
+        s.chainCount ? `${s.keptResidues} res${audit.isCropped ? ` / ${s.totalResidues}` : ''}` : null,
+        formatIonSummary(s.ionReports),
+        audit.primaryLigand ? ligandDisplayLabel(audit.primaryLigand, audit) : null,
+        formatSolvationMeta(solv),
+      ].filter(Boolean)
+    : [
+        s.chainCount ? `${s.keptResidues} res${audit.isCropped ? ` / ${s.totalResidues}` : ''}` : null,
+        formatIonSummary(s.ionReports),
+        audit.primaryLigand ? ligandDisplayLabel(audit.primaryLigand, audit) : null,
+        s.waterCount ? `${s.waterCount} H₂O` : null,
+        `+${s.addedHCount} H`,
+        `Q = ${s.charge >= 0 ? '+' : ''}${s.charge} e`,
+        rel ? `Fmax ${rel.initialFmax.toFixed(1)}→${rel.finalFmax.toFixed(2)} eV/Å (RMSD ${rel.heavyRmsdA.toFixed(2)} Å)` : null,
+        s.looksLikePlddt && Number.isFinite(s.meanBfactor) && !rel ? `pLDDT ${s.meanBfactor.toFixed(1)}` : null,
+      ].filter(Boolean);
+  byId('design-banner-meta').textContent = parts.join(' · ');
+
+  const relaxBtn = byId('banner-relax-complex');
+  const solvBtn = byId('banner-solvate-ions');
+  const bindBtn = byId('banner-pocket-bind');
+  const strainBtn = byId('banner-audit-strain');
+  const mdBtn = byId('banner-run-md');
+
+  relaxBtn.textContent = audit.isRelaxed ? 'Relaxed ✓' : 'Relax Complex';
+  relaxBtn.className = 'design-pill' + (!audit.isRelaxed && !solv ? ' primary' : audit.isRelaxed ? ' done' : '');
+  relaxBtn.title = audit.isRelaxed && rel
+    ? `Fmax ${rel.initialFmax.toFixed(2)} → ${rel.finalFmax.toFixed(2)} eV/Å · heavy RMSD ${rel.heavyRmsdA.toFixed(2)} Å`
+    : 'Relax RFD4 diffusion noise (L-BFGS) before binding & MD';
+
+  solvBtn.textContent = solv ? 'Solvated ✓' : 'Solvate + Ions';
+  solvBtn.className = 'design-pill' + (audit.isRelaxed && !solv ? ' primary' : solv ? ' done' : '');
+  solvBtn.title = solv
+    ? formatSolvationMeta(solv)
+    : 'Build PCA-aligned periodic water box + neutralizing Na⁺/Cl⁻ ions and relax solvent clashes on GPU';
+
+  bindBtn.hidden = !audit.fragmentSplit;
+  bindBtn.disabled = !audit.fragmentSplit;
+  bindBtn.textContent = 'Binding ΔE';
+  bindBtn.title = audit.isRelaxed
+    ? 'Compute 4-component active-site binding (ΔE_SR, ΔE_elec, ΔE_disp, ΔE_ZBL) on the relaxed pose'
+    : 'Compute 4-component active-site binding (tip: Relax Complex first to heal raw diffusion noise)';
+
+  strainBtn.hidden = !audit.primaryLigand;
+  strainBtn.disabled = !audit.primaryLigand;
+  if (audit.primaryLigand) {
+    strainBtn.textContent = 'Ligand Strain';
+    strainBtn.title = `Decompose ${ligandDisplayLabel(audit.primaryLigand, audit)} strain into diffusion noise (ΔE_local) and torsional strain (ΔE_torsion)`;
+  }
+
+  mdBtn.textContent = solv ? 'Run NPT MD' : 'Run Stability MD';
+  mdBtn.className = 'design-pill' + (solv ? ' primary' : '');
+  mdBtn.title = solv
+    ? 'Run 300 K periodic NPT molecular dynamics in explicit water (Q = 0 e)'
+    : 'Run 300 K MD (tip: click Solvate + Ions first for periodic NPT in explicit water)';
+}
+
+function renderDesignAuditReport(audit, statusMsg = '') {
+  const report = byId('design-audit-report');
+  const grid = byId('design-audit-summary');
+  const statusEl = byId('design-audit-hrelax-status');
+  if (!audit) { report.hidden = true; return; }
+  report.hidden = false;
+  const s = audit.summary;
+  const solv = audit.solvatedStructure?.solvation ?? null;
+  const rel = audit.relaxReport;
+  const statBox = (label, val, detail) => {
+    const d = node('div', undefined, 'audit-stat');
+    d.append(node('small', label), node('strong', val));
+    if (detail) d.append(node('span', detail));
+    return d;
+  };
+  const cb = s.chargeBreakdown;
+  const qDetail = [
+    s.chainCount ? `Prot ${cb.protein >= 0 ? '+' : ''}${cb.protein}` : null,
+    s.ligandCount ? `Lig ${cb.ligands >= 0 ? '+' : ''}${cb.ligands}` : null,
+    s.ionCount ? `Ions ${cb.ions >= 0 ? '+' : ''}${cb.ions}` : null,
+  ].filter(Boolean).join(' · ');
+  const cofactors = [
+    formatIonSummary(s.ionReports),
+    s.waterCount ? `${s.waterCount} H₂O` : null,
+  ].filter(Boolean).join(' · ');
+  const chainDetail = [
+    audit.isCropped ? `Cropped 6.5 Å of ${s.totalResidues}` : 'Full structure',
+    s.internalBreakCount ? `${s.internalBreakCount} break${s.internalBreakCount > 1 ? 's' : ''} neutral` : null,
+    s.disulfideBonds?.length ? `${s.disulfideBonds.length} S–S` : null,
+  ].filter(Boolean).join(' · ');
+  const cards = [
+    statBox('Chains / Residues', `${s.chainCount} · ${s.keptResidues} res`, chainDetail),
+    statBox('Ligands / Cofactors', s.ligandCount ? s.ligandReports.map((l) => `${ligandDisplayLabel(l, audit)} (${l.atoms})`).join(', ') : (cofactors || 'Protein only'), s.ligandCount ? (cofactors || 'No metal/water') : 'No bound ligand'),
+    statBox('Protonation (pH ' + byId('audit-ph').value + ')', `+${s.addedHCount} H added`, `${s.originalHeavyCount} heavy → ${s.totalAtoms} atoms${s.geometryAudit?.minDistA ? ` · min ${s.geometryAudit.minDistA.toFixed(2)} Å` : ''}`),
+    statBox(
+      solv ? 'Solvated Periodic Box' : 'Total Charge Q',
+      solv ? `Q = 0 e · ${(audit.solvatedStructure.elements.length).toLocaleString()} atoms` : `${s.charge >= 0 ? '+' : ''}${s.charge} e (2S+1=${s.multiplicity})`,
+      solv ? formatSolvationMeta(solv) : (qDetail || 'Closed-shell singlet'),
+    ),
+  ];
+  if (rel) {
+    const metalTxt = formatMetalDeltaBrief(rel.metalBefore, rel.metalAfter, 2);
+    cards.push(statBox(
+      'Complex Relaxation',
+      `Fmax ${rel.initialFmax.toFixed(1)} → ${rel.finalFmax.toFixed(2)} eV/Å`,
+      `Heavy RMSD ${rel.heavyRmsdA.toFixed(2)} Å${metalTxt ? ' · ' + metalTxt : ''}`,
+    ));
+  } else if (s.metalCoordinations?.length) {
+    cards.push(statBox(
+      'Metal Coordination',
+      `${s.metalCoordinations.length} donor${s.metalCoordinations.length === 1 ? '' : 's'}`,
+      formatMetalDeltaBrief(s.metalCoordinations, null, 2),
+    ));
+  } else if (s.looksLikePlddt && Number.isFinite(s.meanBfactor)) {
+    cards.push(statBox('Model Confidence', `pLDDT ${s.meanBfactor.toFixed(1)}`, s.format + ' B-factor'));
+  }
+  grid.replaceChildren(...cards);
+  statusEl.textContent = statusMsg || (s.addedHCount > 0 ? 'Hydrogens placed via exact local geometry (pH ' + byId('audit-ph').value + ').' : 'Structure already contained explicit hydrogens.');
+
+  const relaxBtn = byId('audit-relax-complex');
+  const solvBtn = byId('audit-solvate-ions');
+  const strainBtn = byId('audit-ligand-strain');
+  const bindBtn = byId('audit-pocket-bind');
+  const mdBtn = byId('audit-stability-md');
+  relaxBtn.textContent = audit.isRelaxed ? 'Re-relax Complex' : 'Relax Complex';
+  solvBtn.textContent = solv ? 'Re-solvate + Ions' : 'Solvate + Ions';
+  strainBtn.hidden = !audit.primaryLigand;
+  strainBtn.disabled = !audit.primaryLigand;
+  if (audit.primaryLigand) {
+    strainBtn.textContent = `Ligand Strain (${ligandDisplayLabel(audit.primaryLigand, audit)})`;
+  }
+  bindBtn.hidden = !audit.fragmentSplit;
+  bindBtn.disabled = !audit.fragmentSplit;
+  mdBtn.disabled = false;
+  mdBtn.textContent = solv ? 'Run NPT Stability MD' : 'Run Stability MD';
+  renderDesignBanner(audit);
+}
+
+async function openDesignAuditWithText(text, filename, { openModal = false, autoRelax = null, displayName = null, ligandLabel = null } = {}) {
+  const errEl = byId('design-audit-error');
+  errEl.hidden = true;
+  if (openModal && !byId('design-audit-dialog').open) byId('design-audit-dialog').showModal();
+  try {
+    const { prepareDesignAudit } = await loadRfd4();
+    const pH = Number(byId('audit-ph').value) || 7.4;
+    const scopeSel = byId('audit-crop-mode').value;
+    const cropPocket = scopeSel === 'crop' ? true : scopeSel === 'full' ? false : 'auto';
+    const t0 = performance.now();
+    const audit = prepareDesignAudit(text, filename, { pH, cropPocket, displayName });
+    if (ligandLabel) audit.ligandLabel = ligandLabel;
+    const dtMs = performance.now() - t0;
+    activeDesignAudit = audit;
+    loadMolecule(audit.structure, { task: 'md', charge: audit.structure.charge, multiplicity: audit.structure.multiplicity }, { preselect: false, keepDesignBanner: true });
+    renderDesignAuditReport(audit, `Parsed & protonated in ${dtMs.toFixed(1)} ms (+${audit.summary.addedHCount} H, Q = ${audit.summary.charge >= 0 ? '+' : ''}${audit.summary.charge} e).`);
+
+    const wantRelax = autoRelax ?? byId('audit-relax-h').checked;
+    if (wantRelax && audit.structure.elements.length > atomLimits.browser && gpuUsable === null && browserForces === 'webgpu') {
+      probeGPU();
+      await gpuProbe?.catch?.(() => {});
+    }
+    const maxAtoms = gpuUsable === true ? atomLimits.gpu : atomLimits.browser;
+    if (wantRelax && audit.summary.addedHCount > 0 && Math.abs(audit.structure.charge) <= 10 && audit.structure.elements.length <= maxAtoms) {
+      byId('design-audit-hrelax-status').textContent = 'Running constrained H-only SO3LR relaxation (heavy atoms fixed)…';
+      byId('view-status').hidden = false;
+      byId('view-status').textContent = `Protonated (+${audit.summary.addedHCount} H) · relaxing hydrogens…`;
+      try {
+        const hRes = await runConstrainedHRelax(audit.structure, {
+          model: 'so3lr-tauri-s',
+          steps: 18,
+          fmax: 0.06,
+          onProgress: (p) => {
+            const msg = `H-relax step ${p.step}/${p.total} · ΔE = ${p.deltaE_kcal.toFixed(2)} kcal/mol · fmax(H) = ${p.fmaxH.toFixed(3)} eV/Å`;
+            byId('design-audit-hrelax-status').textContent = msg;
+            if (molecule === audit.structure) {
+              byId('view-status').hidden = false;
+              byId('view-status').textContent = msg;
+              if (p.coordinates) scene.positions(visiblePositions(molecule, p.coordinates, molecule.cell));
+            }
+          },
+        });
+        audit.unsolvatedStructure.coordinates = hRes.coordinates;
+        audit.structure.coordinates = hRes.coordinates;
+        if (hRes.partial_charges) audit.solutePartialCharges = hRes.partial_charges;
+        if (audit.primaryLigand?.indices?.length) {
+          audit.primaryLigand.structure.coordinates = audit.primaryLigand.indices.map((idx) => [...hRes.coordinates[idx]]);
+        }
+        if (molecule === audit.structure) {
+          molecule.coordinates = hRes.coordinates;
+          scene.positions(visiblePositions(molecule, hRes.coordinates, molecule.cell));
+          byId('view-status').hidden = true;
+        }
+        audit.hRelaxResult = hRes;
+        const heavyNote = Number.isFinite(hRes.finalFmaxAll) && hRes.finalFmaxAll > 5.0
+          ? ` · Raw heavy-atom Fmax = ${hRes.finalFmaxAll.toFixed(1)} eV/Å (click Relax Complex to heal diffusion noise)`
+          : '';
+        renderDesignAuditReport(
+          audit,
+          `Constrained H-relax done (${hRes.stepsRun} steps in ${formatElapsed(hRes.elapsed_s)}) · fmax(H) = ${hRes.fmaxH.toFixed(3)} eV/Å${heavyNote}.`,
+        );
+      } catch (hErr) {
+        if (molecule === audit.structure) byId('view-status').hidden = true;
+        byId('design-audit-hrelax-status').textContent = `Protonated in ${dtMs.toFixed(1)} ms (H-relax skipped: ${hErr.message}).`;
+      }
+    }
+    flash(`Audited ${audit.summary.name}: +${audit.summary.addedHCount} H, Q = ${audit.summary.charge >= 0 ? '+' : ''}${audit.summary.charge} e.`);
+    return true;
+  } catch (error) {
+    if (openModal) {
+      errEl.hidden = false;
+      errEl.textContent = error.message;
+    }
+    return false;
+  }
+}
+
+async function runAuditRelaxComplex() {
+  if (!activeDesignAudit) { flash('Open a biomolecular design first.'); return; }
+  if (working) { flash('Wait for the active calculation to finish first.'); return; }
+  if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
+  const audit = activeDesignAudit;
+  const target = audit.solvatedStructure ?? audit.unsolvatedStructure;
+  if (target.elements.length > atomLimits.browser && gpuUsable === null && browserForces === 'webgpu') {
+    probeGPU();
+    await gpuProbe?.catch?.(() => {});
+  }
+  const maxAtoms = gpuUsable === true ? atomLimits.gpu : atomLimits.browser;
+  if (target.elements.length > maxAtoms) {
+    flash(`Complex has ${target.elements.length.toLocaleString()} atoms — WebGPU is required above ${atomLimits.browser} atoms.`);
+    return;
+  }
+  if (molecule !== target) {
+    loadMolecule(target, { task: 'relax', charge: target.charge, multiplicity: target.multiplicity }, { preselect: false, keepDesignBanner: true });
+  }
+  lock(true);
+  byId('action').textContent = 'Relaxing complex…';
+  byId('view-status').hidden = false;
+  byId('view-status').textContent = 'Relaxing RFD4 diffusion noise (L-BFGS)…';
+  byId('engine-note').textContent = 'Running GPU L-BFGS relaxation…';
+  try {
+    const model = document.querySelector('input[name=potential]:checked')?.value || 'so3lr-tauri-s';
+    const refCoords = target === audit.unsolvatedStructure ? audit.rawCoordinates : target.coordinates;
+    const res = await runDesignRelax(target, {
+      model,
+      steps: 40,
+      fmax: 0.05,
+      referenceCoords: refCoords,
+      onProgress: (p) => {
+        byId('view-status').textContent = `Relax Complex · Step ${p.step}/${p.total} · ΔE ${p.deltaE_kcal.toFixed(1)} kcal/mol · Fmax ${p.fmax.toFixed(2)} eV/Å`;
+        byId('engine-note').textContent = `Step ${p.step}/${p.total} · Fmax ${p.fmax.toFixed(2)} eV/Å`;
+        if (molecule === target && p.coordinates) {
+          scene.positions(visiblePositions(molecule, p.coordinates, molecule.cell));
+        }
+      },
+    });
+    target.coordinates = res.coordinates;
+    if (target === audit.solvatedStructure) {
+      const nSol = audit.unsolvatedStructure.elements.length;
+      audit.unsolvatedStructure.coordinates = res.coordinates.slice(0, nSol).map((p) => [...p]);
+    } else if (res.partial_charges) {
+      audit.solutePartialCharges = res.partial_charges;
+    }
+    if (audit.primaryLigand?.indices?.length) {
+      audit.primaryLigand.structure.coordinates = audit.primaryLigand.indices.map((idx) => [...audit.unsolvatedStructure.coordinates[idx]]);
+    }
+    audit.isRelaxed = true;
+    audit.relaxReport = res;
+    if (molecule === target) {
+      molecule.coordinates = res.coordinates;
+      scene.positions(visiblePositions(molecule, res.coordinates, molecule.cell));
+    }
+    const metalTxt = formatMetalDeltaBrief(res.metalBefore, res.metalAfter, 3);
+    const summaryLine = `Relaxed in ${res.stepsRun} steps (${formatElapsed(res.elapsed_s)}): Fmax ${res.initialFmax.toFixed(1)} → ${res.finalFmax.toFixed(2)} eV/Å · heavy RMSD ${res.heavyRmsdA.toFixed(2)} Å${metalTxt ? ' · ' + metalTxt : ''}.`;
+    byId('view-status').textContent = summaryLine;
+    renderDesignAuditReport(audit, summaryLine);
+    flash(summaryLine);
+    announce(summaryLine);
+  } catch (e) {
+    showError(e);
+    flash(e.message);
+  } finally {
+    lock(false);
+  }
+}
+
+async function runAuditSolvateAndIons() {
+  if (!activeDesignAudit) { flash('Open a biomolecular design first.'); return; }
+  if (working) { flash('Wait for the active calculation to finish first.'); return; }
+  if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
+  const audit = activeDesignAudit;
+  const unsolv = audit.unsolvatedStructure;
+  const paddingA = Number(byId('audit-solvate-pad')?.value) || 6.5;
+  const saltMolarity = Number(byId('audit-solvate-salt')?.value) || 0;
+  const needsIons = (unsolv.charge ?? 0) !== 0 || saltMolarity > 0;
+
+  lock(true);
+  byId('action').textContent = 'Solvating…';
+  byId('view-status').hidden = false;
+  byId('view-status').textContent = 'Building PCA-aligned water box & counter-ions…';
+  byId('engine-note').textContent = 'Loading equilibrated water box…';
+
+  try {
+    if (gpuUsable === null && browserForces === 'webgpu') {
+      probeGPU();
+      await gpuProbe?.catch?.(() => {});
+    }
+    let partialCharges = audit.solutePartialCharges;
+    if (needsIons && (!partialCharges || partialCharges.length !== unsolv.elements.length)) {
+      const maxAtoms = gpuUsable === true ? atomLimits.gpu : atomLimits.browser;
+      if (Math.abs(unsolv.charge ?? 0) <= 10 && unsolv.elements.length <= maxAtoms) {
+        try {
+          byId('engine-note').textContent = 'Probing SO3LR electrostatic potential for counter-ions…';
+          const probe = await runDesignRelax(unsolv, { model: 'so3lr-tauri-s', steps: 0 });
+          if (probe.partial_charges?.length === unsolv.elements.length) {
+            partialCharges = probe.partial_charges;
+            audit.solutePartialCharges = partialCharges;
+          }
+        } catch {}
+      }
+    }
+
+    const { solvateStructure } = await loadSolvate();
+    const shortLabel = audit.displayName?.length <= 24 ? audit.displayName : (audit.primaryLigand ? 'Active-site complex' : 'Protein');
+    const solvated = await solvateStructure(unsolv, {
+      paddingA,
+      saltMolarity,
+      partialCharges,
+      focusLabel: shortLabel,
+    });
+    audit.solvatedStructure = solvated;
+    audit.structure = solvated;
+
+    loadMolecule(solvated, {
+      task: 'md',
+      ensemble: 'npt',
+      pressure: 1.0,
+      temperature: 300,
+      timestep: 1.0,
+      steps: 5000,
+      charge: 0,
+      multiplicity: 1,
+    }, { preselect: false, keepDesignBanner: true });
+
+    const sInfo = solvated.solvation;
+    const boxSummary = formatSolvationMeta(sInfo);
+    const elecTag = sInfo.electrostaticGuided ? ' (electrostatic-guided ions)' : '';
+    let finalMsg = `Solvated: ${boxSummary}${elecTag}.`;
+
+    if (gpuUsable !== false && solvated.elements.length <= atomLimits.gpu && solvated.charge === 0 && solvated.multiplicity === 1) {
+      try {
+        byId('action').textContent = 'Relaxing solvent…';
+        byId('view-status').hidden = false;
+        byId('view-status').textContent = `Solvated (${boxSummary}) · relaxing solvent & interface on GPU…`;
+        const relRes = await runDesignRelax(solvated, {
+          model: 'so3lr-tauri-s',
+          constrainedSteps: 15,
+          fixedMask: sInfo.soluteHeavyFixedMask,
+          steps: 15,
+          fmax: 0.15,
+          onProgress: (p) => {
+            const phaseTxt = p.phase === 'constrained' ? 'Solvent relax' : 'All-atom polish';
+            byId('view-status').textContent = `${phaseTxt} ${p.step}/${p.total} · Fmax ${p.fmax.toFixed(2)} eV/Å`;
+            byId('engine-note').textContent = `${phaseTxt} ${p.step}/${p.total} · Fmax ${p.fmax.toFixed(2)} eV/Å`;
+            if (molecule === solvated && p.coordinates) {
+              scene.positions(visiblePositions(molecule, p.coordinates, molecule.cell));
+            }
+          },
+        });
+        solvated.coordinates = relRes.coordinates;
+        const nSol = unsolv.elements.length;
+        unsolv.coordinates = relRes.coordinates.slice(0, nSol).map((p) => [...p]);
+        if (audit.primaryLigand?.indices?.length) {
+          audit.primaryLigand.structure.coordinates = audit.primaryLigand.indices.map((idx) => [...unsolv.coordinates[idx]]);
+        }
+        audit.isRelaxed = true;
+        if (!audit.relaxReport) audit.relaxReport = relRes;
+        audit.solvationReport = relRes;
+        if (molecule === solvated) {
+          molecule.coordinates = relRes.coordinates;
+          scene.positions(visiblePositions(molecule, relRes.coordinates, molecule.cell));
+        }
+        finalMsg = `Solvated & relaxed (${relRes.stepsRun} GPU steps in ${formatElapsed(relRes.elapsed_s)}): ${boxSummary} · Fmax ${relRes.initialFmax.toFixed(1)} → ${relRes.finalFmax.toFixed(2)} eV/Å${elecTag}.`;
+      } catch (relErr) {
+        finalMsg = `Solvated: ${boxSummary}${elecTag} (GPU solvent relax skipped: ${relErr.message}).`;
+      }
+    }
+    byId('view-status').hidden = false;
+    byId('view-status').textContent = finalMsg;
+    renderDesignAuditReport(audit, finalMsg);
+    flash(finalMsg);
+    announce(finalMsg);
+  } catch (e) {
+    showError(e);
+    flash(e.message);
+  } finally {
+    lock(false);
+  }
+}
+
+async function runAuditLigandStrain() {
+  if (!activeDesignAudit?.primaryLigand) { flash('No bound ligand detected in this design.'); return; }
+  if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
+  const ligStruct = {
+    ...activeDesignAudit.primaryLigand.structure,
+    coordinates: activeDesignAudit.primaryLigand.structure.coordinates.map((p) => [...p]),
+  };
+  await runConformerAudit({
+    mode: 'pose-strain',
+    structure: ligStruct,
+    nConformers: 24,
+    temperature: 298.15,
+    keepDesignBanner: true,
+  });
+}
+
+async function runAuditPocketBinding() {
+  if (!activeDesignAudit?.fragmentSplit) { flash('No protein–ligand interface found for binding energy.'); return; }
+  if (working) { flash('Wait for the active calculation to finish first.'); return; }
+  if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
+  let audit = activeDesignAudit;
+  const maxAtoms = gpuUsable === true ? atomLimits.gpu : atomLimits.browser;
+  if (!audit.isCropped && (audit.unsolvatedStructure.elements.length > maxAtoms || audit.isLargeComplex)) {
+    const { prepareDesignAudit } = await loadRfd4();
+    audit = prepareDesignAudit(audit.rawText, audit.filename, {
+      pH: Number(byId('audit-ph').value) || 7.4,
+      cropPocket: true,
+      pocketRadiusA: 6.5,
+      displayName: audit.displayName,
+    });
+    if (activeDesignAudit.ligandLabel) audit.ligandLabel = activeDesignAudit.ligandLabel;
+    activeDesignAudit = audit;
+    renderDesignBanner(audit);
+  }
+  const struct = audit.unsolvatedStructure;
+  const split = audit.fragmentSplit;
+  if (!split) { flash('Could not partition ligand and pocket fragments.'); return; }
+  loadMolecule(struct, { task: 'energy', charge: struct.charge, multiplicity: struct.multiplicity }, { preselect: false, keepDesignBanner: true });
+  lock(true);
+  byId('action').textContent = 'Computing ΔE_bind…';
+  byId('engine-note').textContent = 'Evaluating complex + pocket + ligand…';
+  try {
+    const model = document.querySelector('input[name=potential]:checked')?.value || 'so3lr-tauri-m';
+    const spConfig = {
+      task: 'energy',
+      model,
+      charge: struct.charge,
+      multiplicity: struct.multiplicity,
+      precision: 'float32',
+      engine: browserForces,
+    };
+    const spResult = await runInBrowser(struct, spConfig);
+    if (!spResult) { flash('Binding energy cancelled.'); return; }
+    const worker = getBrowserWorker();
+    const reqId = ++fragmentReqId;
+    const ec = spResult.energy_components;
+    const abResult = ec && spResult.partial_charges?.[0]
+      ? {
+          energy: spResult.energies[0],
+          energy_components: { short: ec.short[0], zbl: ec.zbl[0], elec: ec.elec[0], disp: ec.disp[0] },
+          partial_charges: spResult.partial_charges[0],
+        }
+      : null;
+    if (spResult.partial_charges?.[0]) audit.solutePartialCharges = spResult.partial_charges[0];
+    const interaction = await new Promise((resolve, reject) => {
+      fragmentWaiters.set(reqId, { resolve, reject });
+      worker.postMessage({
+        fragmentInteraction: {
+          reqId,
+          model,
+          engine: browserForces,
+          elements: struct.elements,
+          coordinates: struct.coordinates,
+          charge: struct.charge,
+          multiplicity: struct.multiplicity,
+          idxA: split.idxA,
+          idxB: split.idxB,
+          chargeA: split.chargeA,
+          chargeB: split.chargeB,
+          abResult,
+        },
+      });
+    });
+    const ligEls = split.idxA.map((i) => struct.elements[i]);
+    const recEls = split.idxB.map((i) => struct.elements[i]);
+    const ligName = audit.primaryLigand ? ligandDisplayLabel(audit.primaryLigand, audit) : split.ligandName;
+    const siteLabel = audit.isCropped
+      ? '6.5 Å Pocket'
+      : (audit.summary.ionCount ? 'Active site' : 'Protein');
+    spResult.fragments = {
+      components: [
+        { indices: split.idxA, formula: split.ligandName, prettyFormula: ligName, count: ligEls.length },
+        { indices: split.idxB, formula: siteLabel, prettyFormula: siteLabel, count: recEls.length },
+      ],
+      defaultGroupA: [0],
+      defaultChargeA: split.chargeA,
+      totalCharge: struct.charge,
+      initialResult: interaction,
+    };
+    const poseTag = audit.isRelaxed
+      ? 'Active-site binding (relaxed pose)'
+      : 'Active-site binding (raw RFD4 pose — relax complex first for accurate binding)';
+    addResult({ result: spResult, structure: struct, config: spConfig, provenance: poseTag }, 0);
+    const colorPicker = byId('color-mode');
+    if ([...colorPicker.options].some((o) => o.value === 'charge' && !o.disabled)) {
+      colorPicker.value = 'charge';
+      showStyle();
+    }
+    if (!byId('hbond-control').hidden) {
+      byId('hbond-toggle').checked = true;
+      scene.setShowHBonds(true);
+    }
+    const rawWarn = !audit.isRelaxed && interaction.dE_kcal > 0 ? ' (raw diffusion pose — click Relax Complex first!)' : '';
+    flash(`Pocket ΔE_bind = ${interaction.dE_kcal >= 0 ? '+' : '−'}${Math.abs(interaction.dE_kcal).toFixed(2)} kcal/mol${rawWarn}`);
+    revealResult();
+  } catch (e) {
+    showError(e);
+    flash(e.message);
+  } finally {
+    lock(false);
+  }
+}
+
+function loadDesignForStabilityMd() {
+  if (!activeDesignAudit) return;
+  if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
+  const solv = activeDesignAudit.solvatedStructure;
+  if (solv) {
+    loadMolecule(solv, {
+      task: 'md',
+      ensemble: 'npt',
+      pressure: 1.0,
+      temperature: 300,
+      timestep: 1.0,
+      steps: 5000,
+      charge: 0,
+      multiplicity: 1,
+    }, { preselect: false, keepDesignBanner: true });
+    byId('action').focus();
+    flash(`Ready for 300 K NPT MD in explicit water (${solv.elements.length.toLocaleString()} atoms, Q = 0 e)!`);
+    return;
+  }
+  const s = activeDesignAudit.unsolvatedStructure;
+  loadMolecule(s, { task: 'md', temperature: 300, timestep: 1.0, steps: 5000, charge: s.charge, multiplicity: s.multiplicity }, { preselect: false, keepDesignBanner: true });
+  if (!byId('hbond-control').hidden) {
+    byId('hbond-toggle').checked = true;
+    scene.setShowHBonds(true);
+  }
+  byId('action').focus();
+  flash(`Loaded in vacuum (${s.elements.length} atoms, Q = ${s.charge >= 0 ? '+' : ''}${s.charge} e) — tip: click Solvate + Ions first for periodic NPT MD (Q = 0 e).`);
+}
+
+async function selectRfd4PresetById(presetId, { openModal = false } = {}) {
+  const { loadRfd4Preset } = await loadRfd4();
+  const preset = await loadRfd4Preset(presetId);
+  await openDesignAuditWithText(preset.text, preset.filename, {
+    openModal,
+    displayName: preset.displayName,
+    ligandLabel: preset.ligandLabel,
+  });
+}
+
+document.querySelectorAll('[data-rfd4-preset]').forEach((btn) => {
+  btn.onclick = async () => {
+    const presetId = btn.dataset.rfd4Preset;
+    const allBtns = document.querySelectorAll('[data-rfd4-preset]');
+    allBtns.forEach((b) => { b.disabled = true; });
+    try {
+      await selectRfd4PresetById(presetId, { openModal: true });
+    } catch (e) {
+      byId('design-audit-error').hidden = false;
+      byId('design-audit-error').textContent = e.message;
+    } finally {
+      allBtns.forEach((b) => { b.disabled = false; });
+    }
+  };
+});
+const designZone = byId('design-filezone');
+const handleDesignFile = async (file) => {
+  if (!file) return;
+  try {
+    if (file.size > 10_000_000) throw Error('Choose a .cif or .pdb file smaller than 10 MB.');
+    await openDesignAuditWithText(await file.text(), file.name, { openModal: true });
+  } catch (e) {
+    byId('design-audit-error').hidden = false;
+    byId('design-audit-error').textContent = e.message;
+  } finally {
+    byId('design-file-input').value = '';
+  }
+};
+byId('design-file-input').onchange = (e) => handleDesignFile(e.target.files[0]);
+designZone.ondragover = (e) => { e.preventDefault(); designZone.classList.add('dragging'); };
+designZone.ondragleave = () => designZone.classList.remove('dragging');
+designZone.ondrop = (e) => { e.preventDefault(); designZone.classList.remove('dragging'); handleDesignFile(e.dataTransfer.files[0]); };
+for (const id of ['audit-ph', 'audit-crop-mode']) {
+  byId(id).onchange = () => {
+    if (activeDesignAudit?.rawText) {
+      openDesignAuditWithText(activeDesignAudit.rawText, activeDesignAudit.filename, {
+        openModal: true,
+        autoRelax: false,
+        displayName: activeDesignAudit.displayName,
+        ligandLabel: activeDesignAudit.ligandLabel,
+      });
+    }
+  };
+}
+byId('audit-relax-complex').onclick = runAuditRelaxComplex;
+byId('audit-solvate-ions').onclick = runAuditSolvateAndIons;
+byId('audit-ligand-strain').onclick = runAuditLigandStrain;
+byId('audit-pocket-bind').onclick = runAuditPocketBinding;
+byId('audit-stability-md').onclick = loadDesignForStabilityMd;
+byId('banner-relax-complex').onclick = runAuditRelaxComplex;
+byId('banner-solvate-ions').onclick = runAuditSolvateAndIons;
+byId('banner-audit-strain').onclick = runAuditLigandStrain;
+byId('banner-pocket-bind').onclick = runAuditPocketBinding;
+byId('banner-run-md').onclick = loadDesignForStabilityMd;
+byId('banner-reopen-audit').onclick = () => {
+  if (activeDesignAudit) renderDesignAuditReport(activeDesignAudit);
+  byId('design-audit-dialog').showModal();
+};
+document.querySelectorAll('[data-taut-preset]').forEach((btn) => {
+  btn.onclick = () => {
+    byId('conf-tautomers').value = btn.dataset.tautPreset === 'pyridone'
+      ? 'O=c1cccc[nH]1\nOc1ccccn1'
+      : 'CC(=O)CC(=O)C\nCC(=O)C=C(C)O';
+    byId('job-error').hidden = true;
+    configureMethod();
+    updateAction();
+  };
+});
 // The bundled ac.xyz stores positions immediately after the element column.
 // Reference forces and Hirshfeld ratios in the source belong to the original dataset.
 async function sourceCoordinates(entry) {
@@ -2688,11 +4030,28 @@ byId('setup').oninput=event=>{
     }
   }
   byId('job-error').hidden=true;configureMethod();updateAction();
+  if(!activeMdRunId){
+    if(event.target.id==='md-temp' && Number.isFinite(byId('md-temp').valueAsNumber)){
+      liveLabBase.temperature=liveLabParams.temperature=byId('md-temp').valueAsNumber;
+      syncLiveLabUi(false);
+    }else if(event.target.id==='charge' || event.target.id==='multiplicity'){
+      const multVal=byId('multiplicity').valueAsNumber;
+      if(Number.isInteger(multVal) && multVal>=1 && multVal<=11){
+        liveLabBase.multiplicity=liveLabParams.multiplicity=molecule.cell?1:multVal;
+      }
+      syncLiveLabUi(false);
+    }
+  }
   if(!shown && event.target.id==='md-temp')showSnapshotPreview(molecule);
   if(event.target.id==='charge' || event.target.id==='multiplicity')onPhysicsParamChange(false);
 };
 byId('setup').addEventListener('change',event=>{
   if(!molecule)return;
+  if(['method','conf-mode','ts-preset','reactivity-mode','mof-target'].includes(event.target.id)){
+    if(event.target.id==='method')labTools.onMethodChanged(byId('method').value);
+    configureMethod();
+    updateAction();
+  }
   if(event.target.name==='potential' || event.target.id==='charge' || event.target.id==='multiplicity')onPhysicsParamChange(true);
 });
 byId('python').onclick=saveScript;
@@ -2735,11 +4094,13 @@ byId('color-mode').onchange=()=>{
   applyResolvedPhysics({redraw:false});
   showStyle();
   scheduleSnapshotProbe({immediate:true});
+  syncEmbedBar();
 };
 byId('tug-mode').onclick=()=>{
   tugEnabled=!tugEnabled;
   byId('tug-mode').setAttribute('aria-pressed',String(tugEnabled));
   scene.setTugMode(tugEnabled);
+  syncEmbedBar();
   if(tugEnabled && molecule && !working && !liveMdPull && !isPeriodic(molecule) && molecule.calculation_allowed!==false && atomCount(molecule)>=2 && atomCount(molecule)<=atomLimits.browser && !runParts(molecule)){
     const {model,charge,multiplicity}=snapshotProbeParams(molecule,null);
     const warmCoords=shown?.result?.frames?.length && !isSculptedActive()
@@ -2793,7 +4154,7 @@ function expand(open) {
   const label=open?'Collapse viewer':'Expand viewer';
   const btn=byId('expand');
   btn.setAttribute('aria-label',label);btn.title=label;btn.setAttribute('aria-pressed',String(open));
-  for(const el of [byId('top'),document.querySelector('.settings'),byId('result'),byId('shared-note'),document.querySelector('footer')]){
+  for(const el of [byId('top'),document.querySelector('.settings'),byId('lab-panel'),byId('result'),byId('shared-note'),document.querySelector('footer')]){
     if(el)el.inert=open;
   }
   if(wasOpen && !open)btn.focus({preventScroll:true});
@@ -2831,15 +4192,17 @@ byId('runs').onclick=()=>{
   }
   byId('journal').showModal();
 };
-byId('open-trajectory').onclick=()=>{
-  byId('trajectory-error').textContent='';
-  byId('trajectory-file').value='';
-  byId('frame-spacing').value='';
-  byId('trajectory-import').showModal();
-  byId('trajectory-file').focus();
-};
-byId('importer').addEventListener('close',()=>smilesRequest?.abort());
-byId('trajectory-import').addEventListener('close',()=>trajectoryRequest?.abort());
+function setImportTab(tab) {
+  const isTraj = tab === 'trajectory';
+  byId('import-tab-struct').setAttribute('aria-selected', String(!isTraj));
+  byId('import-tab-traj').setAttribute('aria-selected', String(isTraj));
+  byId('xyz-pane').hidden = isTraj;
+  byId('trajectory-tab-pane').hidden = !isTraj;
+  byId('import-title').textContent = isTraj ? 'Open trajectory' : 'Open file';
+}
+byId('import-tab-struct').onclick = () => { setImportTab('structure'); byId('input-file').focus(); };
+byId('import-tab-traj').onclick = () => { setImportTab('trajectory'); byId('trajectory-file').focus(); };
+byId('importer').addEventListener('close', () => trajectoryRequest?.abort());
 byId('trajectory-pane').onsubmit=async event=>{
   event.preventDefault();
   const file=byId('trajectory-file').files[0], button=byId('analyze-file');
@@ -2876,39 +4239,20 @@ byId('trajectory-pane').onsubmit=async event=>{
     }
     const config={task:result.task??'trajectory',model:result.model,charge:structure.charge,multiplicity:structure.multiplicity??1,temperature:result.md?.temperature,timestep:result.md?.timestep,seed:result.md?.seed};
     loadMolecule(structure,undefined,{preselect:false});const entry={structure,result,config,provenance:'Imported coordinates'};
-    addResult(entry);byId('trajectory-import').close();
+    addResult(entry);byId('importer').close();
     byId('trajectory-file').value='';byId('frame-spacing').value='';
     byId('trajectory-analysis').scrollIntoView({block:'nearest',behavior:scrollBehavior()});
   }catch(error){if(error.name!=='AbortError')byId('trajectory-error').textContent=error.message;}
   finally{trajectoryRequest=null;button.disabled=false;button.textContent='Analyze trajectory';}
 };
-function openStructureInput(smiles) {
-  byId('file-error').textContent='';byId('coordinates').value='';byId('smiles-error').textContent='';
-  byId('import-title').textContent=smiles?'Build from SMILES':'Open XYZ';
-  byId('smiles-pane').hidden=!smiles;
-  byId('xyz-pane').hidden=smiles;
+function openStructureInput(tab = 'structure') {
+  byId('file-error').textContent='';byId('coordinates').value='';byId('trajectory-error').textContent='';
+  byId('trajectory-file').value='';byId('frame-spacing').value='';
+  setImportTab(tab);
   byId('importer').showModal();
-  byId(smiles?'smiles-text':'input-file').focus();
+  byId(tab === 'trajectory' ? 'trajectory-file' : 'input-file').focus();
 }
-byId('open-xyz').onclick=()=>openStructureInput(false);
-byId('open-smiles').onclick=()=>openStructureInput(true);
-byId('smiles-pane').onsubmit=async event=>{
-  event.preventDefault();
-  if(smilesRequest)return;
-  const input=byId('smiles-text'),button=byId('build-smiles'),controller=new AbortController();
-  smilesRequest=controller;
-  const smiles=input.value.trim();byId('smiles-error').textContent='';
-  input.disabled=true;button.disabled=true;button.textContent='Building geometry…';
-  try {
-    await new Promise(resolve=>setTimeout(resolve));
-
-    const built=await buildFromSmiles(smiles,controller.signal);
-    if(!controller.signal.aborted && byId('importer').open && !byId('smiles-pane').hidden) {
-      loadMolecule(built);byId('importer').close();flash('Built '+built.elements.length+' atoms · total charge '+built.charge+' e.');
-    }
-  }catch(error){if(error.name!=='AbortError')byId('smiles-error').textContent=error.message;}
-  finally{smilesRequest=null;input.disabled=false;button.disabled=false;button.textContent='Build molecule';}
-};
+byId('open-file-btn').onclick=()=>openStructureInput('structure');
 document.querySelectorAll('[data-dismiss]').forEach(btn=>btn.onclick=()=>btn.closest('dialog').close());
 byId('input-file').onchange=e=>handleFile(e.target.files[0]);
 byId('read-paste').onclick=async()=>{try{await loadText(byId('coordinates').value,'Imported molecule');}catch(e){byId('file-error').textContent=e.message;}};
@@ -2923,11 +4267,15 @@ addEventListener('drop',e=>{
   if(!file)return;
   if(working){flash(cancelBrowserRun||activeJob?'Stop the run to open a file.':'Wait until the structure has loaded.');return;}
   const dialog=document.querySelector('dialog[open]');
-  if(dialog?.id==='trajectory-import'){
+  if(dialog?.id==='importer' && !byId('trajectory-tab-pane').hidden){
     try{const dt=new DataTransfer();dt.items.add(file);byId('trajectory-file').files=dt.files;}catch{}
     return;
   }
-  if(dialog?.id!=='importer'||byId('xyz-pane').hidden){dialog?.close();openStructureInput(false);}
+  if(dialog?.id==='design-audit-dialog'){
+    handleDesignFile(file);
+    return;
+  }
+  if(dialog && dialog.id!=='importer')dialog.close();
   handleFile(file);
 });
 byId('scrub').oninput=e=>{haltPlayback();changeFrame(Number(e.target.value),true,'debounce');};
@@ -3151,11 +4499,21 @@ byId('copy-share-link').onclick = () => sharing(async ({ link }) => {
   flash('Share link copied to clipboard.');
   return `Copied shareable URL (${kilobytes(info.bytes)}${info.subsampled ? `, ${info.keptFrames}/${info.totalFrames} frames` : ''}).`;
 });
+byId('copy-embed-code').onclick = () => sharing(async ({ share, link }) => {
+  const info = await link();
+  await copyText(share.makeEmbedSnippet({ shareUrl: info.url }));
+  flash('Embed <iframe> tag copied to clipboard.');
+  return 'Copied borderless &embed=1 <iframe> tag for docs, blogs, or slides.';
+});
 byId('copy-notebook-code').onclick = () => sharing(async ({ context, share, link }) => {
   await copyText(share.makeNotebookSnippet({ reportFilename: context.reportFilename, shareUrl: (await link()).url }));
   flash('Notebook embed snippet copied.');
   return 'Copied JupyterLab / Marimo Python embed snippet to clipboard.';
 });
+byId('share-open-reel').onclick = () => {
+  byId('share-dialog').close();
+  byId('open-reel').click();
+};
 
 async function restoreSharedDoc(doc) {
   if (!doc?.structure || !doc?.result) return false;
@@ -3280,6 +4638,736 @@ async function refreshRepoFacts(){
   }catch{}
 }
 
+// ---- Live MD Controls (Temperature, Ghost Reference ΔRMSD, Conditional Spin) ------------------
+let activeMdRunId = null;
+let liveLabUserToggled = null;
+let liveLabPinnedCoords = null;
+let liveLabBase = { temperature: 300, multiplicity: 1 };
+let liveLabParams = { temperature: 300, multiplicity: 1 };
+const SPIN_NAMES = { 1: 'Singlet', 2: 'Doublet', 3: 'Triplet', 4: 'Quartet', 5: 'Quintet', 6: 'Sextet', 7: 'Septet', 8: 'Octet' };
+const OPEN_SHELL_METALS = new Set([
+  'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu',
+  'Y', 'Zr', 'Nb', 'Mo', 'Tc', 'Ru', 'Rh', 'Pd', 'Ag',
+  'La', 'Ce', 'Pr', 'Nd', 'Pm', 'Sm', 'Eu', 'Gd', 'Tb', 'Dy', 'Ho', 'Er', 'Tm', 'Yb', 'Lu',
+  'Hf', 'Ta', 'W', 'Re', 'Os', 'Ir', 'Pt', 'Au',
+]);
+
+function hasOpenShellSpinStates(mol, charge, mult) {
+  if (!mol?.elements?.length || isPeriodic(mol) || runParts(mol)) return false;
+  const base = defaultMultiplicity(mol.elements, charge);
+  if (base > 1 || (mol.multiplicity ?? 1) > 1 || (mult ?? 1) > 1) return true;
+  return mol.elements.some(el => OPEN_SHELL_METALS.has(el));
+}
+
+function hasNonDefaultLiveParams() {
+  return liveLabParams.temperature !== liveLabBase.temperature
+    || liveLabParams.multiplicity !== liveLabBase.multiplicity;
+}
+
+function computeDeltaRmsd(coords, refCoords, elements, cell) {
+  if (!coords || !refCoords || coords.length !== refCoords.length || !coords.length) return null;
+  const n = coords.length;
+  const heavy = [];
+  for (let i = 0; i < n; i++) if (elements[i] !== 'H') heavy.push(i);
+  const idx = heavy.length >= 3 ? heavy : Array.from({ length: n }, (_, i) => i);
+  if (cell) {
+    let lat;
+    try { lat = lattice(cell); } catch { lat = null; }
+    let sum2 = 0;
+    for (const i of idx) {
+      let dx = coords[i][0] - refCoords[i][0];
+      let dy = coords[i][1] - refCoords[i][1];
+      let dz = coords[i][2] - refCoords[i][2];
+      if (lat) [dx, dy, dz] = lat.cart(lat.fractions([dx, dy, dz]).map(u => u - Math.round(u)));
+      sum2 += dx * dx + dy * dy + dz * dz;
+    }
+    return Math.sqrt(sum2 / idx.length);
+  }
+  const cA = [0, 0, 0], cB = [0, 0, 0];
+  for (const i of idx) {
+    for (let k = 0; k < 3; k++) { cA[k] += coords[i][k]; cB[k] += refCoords[i][k]; }
+  }
+  for (let k = 0; k < 3; k++) { cA[k] /= idx.length; cB[k] /= idx.length; }
+  let aligned = coords;
+  if (heavy.length >= 3) {
+    try { aligned = alignedView(coords, refCoords, elements).positions; } catch {}
+  }
+  const cAl = [0, 0, 0];
+  for (const i of idx) for (let k = 0; k < 3; k++) cAl[k] += aligned[i][k];
+  for (let k = 0; k < 3; k++) cAl[k] /= idx.length;
+  let sum2 = 0;
+  for (const i of idx) {
+    const dx = (aligned[i][0] - cAl[0]) - (refCoords[i][0] - cB[0]);
+    const dy = (aligned[i][1] - cAl[1]) - (refCoords[i][1] - cB[1]);
+    const dz = (aligned[i][2] - cAl[2]) - (refCoords[i][2] - cB[2]);
+    sum2 += dx * dx + dy * dy + dz * dz;
+  }
+  return Math.sqrt(sum2 / idx.length);
+}
+
+function updateLiveRmsd(coords, cell) {
+  const badge = byId('live-rmsd');
+  if (!badge || !liveLabPinnedCoords || !molecule) return;
+  const val = computeDeltaRmsd(coords, liveLabPinnedCoords, molecule.elements, cell);
+  if (Number.isFinite(val)) {
+    badge.hidden = false;
+    badge.textContent = 'ΔRMSD ' + val.toFixed(2) + ' Å';
+  }
+}
+
+function setLiveGhostPinned(want) {
+  const btn = byId('live-pin-ghost'), badge = byId('live-rmsd');
+  if (!want || !molecule) {
+    liveLabPinnedCoords = null;
+    scene.setGhostPositions(null);
+    if (btn) btn.setAttribute('aria-pressed', 'false');
+    if (badge) badge.hidden = true;
+    return;
+  }
+  const snap = liveMdPull?.latestCoords
+    ?? (shown?.result?.frames?.length ? shown.result.frames[+byId('scrub').value] : null)
+    ?? molecule.coordinates;
+  if (!snap?.length) return;
+  liveLabPinnedCoords = snap.map(p => [p[0], p[1], p[2]]);
+  scene.setGhostPositions(true);
+  if (btn) btn.setAttribute('aria-pressed', 'true');
+  if (badge) { badge.hidden = false; badge.textContent = 'ΔRMSD 0.00 Å'; }
+}
+
+function rebuildLiveSpinButtons() {
+  const card = byId('live-spin-card'), box = byId('live-spin-buttons'), out = byId('live-spin-val');
+  if (!card || !box) return;
+  const q = byId('charge').valueAsNumber;
+  const charge = Number.isInteger(q) ? q : (molecule?.charge ?? 0);
+  if (!hasOpenShellSpinStates(molecule, charge, liveLabParams.multiplicity)) {
+    card.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const electrons = electronCount(molecule.elements, charge);
+  const base = defaultMultiplicity(molecule.elements, charge);
+  const choices = [base, base + 2, base + 4, base + 6].filter(m => m <= 11 && m - 1 <= electrons);
+  if (choices.length < 2) {
+    card.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  card.hidden = false;
+  if (out) out.textContent = `${liveLabParams.multiplicity} (${SPIN_NAMES[liveLabParams.multiplicity] || '2S+1'})`;
+  box.replaceChildren(...choices.map(m => {
+    const b = node('button', `${m} · ${SPIN_NAMES[m] || ''}`.replace(/ · $/, ''));
+    b.type = 'button';
+    b.classList.toggle('active', m === liveLabParams.multiplicity);
+    b.onclick = () => {
+      pushLiveParams({ multiplicity: m });
+      if (!activeMdRunId) {
+        byId('multiplicity').value = m;
+        onPhysicsParamChange(true);
+      }
+      flash(`Spin state set to 2S+1 = ${m} (${SPIN_NAMES[m] || 'multiplicity ' + m}).`);
+    };
+    return b;
+  }));
+}
+
+function syncLiveLabUi(running = activeMdRunId != null) {
+  const panel = byId('live-lab'), toggle = byId('toggle-live-lab'), badge = byId('live-lab-state');
+  if (!panel) return;
+  const show = !isEmbedMode && (liveLabUserToggled === true || (running && liveLabUserToggled !== false));
+  panel.hidden = !show;
+  if (toggle) toggle.setAttribute('aria-expanded', String(show));
+  if (badge) {
+    badge.classList.toggle('running', running);
+    badge.textContent = running ? 'Running' : 'Ready';
+  }
+  byId('live-temp').value = Math.round(liveLabParams.temperature);
+  byId('live-temp-val').textContent = Math.round(liveLabParams.temperature) + ' K';
+
+  panel.querySelectorAll('[data-temp]').forEach(b => b.classList.toggle('active', Math.abs(Number(b.dataset.temp) - liveLabParams.temperature) < 0.5));
+  rebuildLiveSpinButtons();
+}
+
+function resetLiveLabForMolecule(entry, cfg = null) {
+  setLiveGhostPinned(false);
+  const t0 = cfg?.temperature ?? Number(byId('md-temp')?.value) ?? 300;
+  const q0 = cfg?.charge ?? entry?.charge ?? 0;
+  const m0 = entry?.cell ? 1 : (cfg?.multiplicity ?? entry?.multiplicity ?? defaultMultiplicity(entry?.elements, q0));
+  liveLabBase = { temperature: Number.isFinite(t0) ? t0 : 300, multiplicity: m0 };
+  liveLabParams = { temperature: liveLabBase.temperature, multiplicity: m0 };
+  syncLiveLabUi(false);
+}
+
+function pushLiveParams(patch) {
+  if (patch && typeof patch === 'object') {
+    liveLabParams = { ...liveLabParams, ...patch };
+  }
+  syncLiveLabUi(activeMdRunId != null);
+  if (activeMdRunId != null && browserWorker) {
+    browserWorker.postMessage({ control: 'liveParams', runId: activeMdRunId, params: liveLabParams });
+  }
+}
+
+byId('toggle-live-lab').onclick = () => {
+  const currentlyOpen = !byId('live-lab').hidden;
+  liveLabUserToggled = !currentlyOpen;
+  syncLiveLabUi(activeMdRunId != null);
+};
+byId('live-collapse').onclick = () => {
+  liveLabUserToggled = false;
+  syncLiveLabUi(activeMdRunId != null);
+};
+byId('live-pin-ghost').onclick = () => setLiveGhostPinned(!liveLabPinnedCoords);
+byId('live-reset').onclick = () => {
+  pushLiveParams({
+    temperature: liveLabBase.temperature,
+    multiplicity: liveLabBase.multiplicity,
+  });
+  if (!activeMdRunId) {
+    byId('md-temp').value = liveLabBase.temperature;
+    if (!molecule?.cell && Number.isInteger(liveLabBase.multiplicity) && Number(byId('multiplicity').value) !== liveLabBase.multiplicity) {
+      byId('multiplicity').value = liveLabBase.multiplicity;
+      onPhysicsParamChange(true);
+    }
+  }
+  flash('Live MD controls reset to defaults.');
+};
+byId('live-temp').oninput = (e) => {
+  const t = Number(e.target.value);
+  pushLiveParams({ temperature: t });
+  if (!activeMdRunId) byId('md-temp').value = t;
+};
+
+byId('live-lab').addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  if (btn.dataset.temp != null) {
+    const t = Number(btn.dataset.temp);
+    pushLiveParams({ temperature: t });
+    if (!activeMdRunId) byId('md-temp').value = t;
+  }
+});
+
+// ---- Unified Molecule Omnibox & Zero-Chrome Embed ---------------------------------------------
+let omniboxBusy = false;
+async function runOmniboxSearch(rawQuery) {
+  const q = String(rawQuery || '').trim();
+  if (!q || omniboxBusy || working) return;
+  const form = byId('omnibox-form'), input = byId('omnibox-input');
+  omniboxBusy = true;
+  form.classList.add('loading');
+  input.disabled = true;
+  try {
+    const { resolveOmniboxQuery } = await loadOmnibox();
+    const res = await resolveOmniboxQuery(q, {
+      buildFromSmiles,
+      loadOCL: () => import('./smiles-browser.mjs').then(m => m.loadOpenChemLib()),
+      catalogItems: exampleItems,
+    });
+    if (res.kind === 'example') {
+      await selectExample(res.item, { scroll: false });
+      flash(`Opened ${res.item.name}.`);
+    } else if (res.kind === 'structure') {
+      if (res.isPdb && res.rawText) {
+        const { detectBiomolFormat } = await loadProtonate();
+        if (detectBiomolFormat(res.rawText, res.filename)) {
+          const ok = await openDesignAuditWithText(res.rawText, res.filename, {
+            openModal: false,
+            displayName: res.structure?.name || res.filename,
+          });
+          if (ok) return;
+        }
+      }
+      loadMolecule(res.structure);
+      flash(res.structure.warning
+        ? `${res.structure.name} (${res.structure.elements.length} atoms) · ${res.structure.warning}`
+        : `Loaded ${res.structure.name} (${res.structure.elements.length} atoms).`);
+    }
+  } finally {
+    omniboxBusy = false;
+    form.classList.remove('loading');
+    input.disabled = working;
+  }
+}
+
+byId('omnibox-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const q = byId('omnibox-input').value.trim();
+  if (!q) return;
+  try {
+    await runOmniboxSearch(q);
+  } catch (err) {
+    flash(err.message);
+  }
+};
+
+function syncEmbedBar() {
+  if (!isEmbedMode) return;
+  const bar = byId('embed-bar');
+  if (!bar) return;
+  bar.hidden = false;
+  const playBtn = byId('embed-play');
+  const tugBtn = byId('embed-tug');
+  const colorSel = byId('embed-color');
+  const openLink = byId('embed-open');
+
+  if (playBtn) {
+    const hasTraj = Boolean(shown?.result?.frames?.length > 1);
+    const isPlaying = Boolean(playback);
+    const isPausedRun = Boolean(working && toggleBrowserPause && byId('pause-job').textContent === 'Resume');
+    const isRunning = Boolean(working && !isPausedRun);
+    const showPause = isPlaying || isRunning;
+    playBtn.replaceChildren(glyph(showPause ? 'pause' : 'play'), node('span', showPause ? 'Pause' : (hasTraj ? 'Play' : 'Run MD')));
+    playBtn.disabled = !hasTraj && !toggleBrowserPause && (!molecule || !canCalculate(molecule) || Boolean(runParts(molecule)));
+  }
+  if (tugBtn) tugBtn.setAttribute('aria-pressed', String(tugEnabled));
+  if (colorSel) {
+    const src = byId('color-mode');
+    colorSel.replaceChildren(...Array.from(src.options, o => {
+      const opt = new Option(o.textContent, o.value, false, o.value === src.value);
+      opt.disabled = o.disabled;
+      opt.hidden = o.hidden;
+      return opt;
+    }));
+    colorSel.value = src.value;
+  }
+  if (openLink) {
+    const u = new URL(location.href);
+    u.searchParams.delete('embed');
+    openLink.href = u.href;
+  }
+}
+
+byId('embed-play').onclick = () => {
+  if (shown?.result?.frames?.length > 1) { byId('animate').click(); syncEmbedBar(); return; }
+  if (working && toggleBrowserPause) { toggleBrowserPause(); syncEmbedBar(); return; }
+  if (molecule && canCalculate(molecule) && !runParts(molecule)) {
+    byId('method').value = 'md';
+    configureMethod();
+    byId('setup').requestSubmit(byId('action'));
+  }
+};
+byId('embed-tug').onclick = () => byId('tug-mode').click();
+byId('embed-color').onchange = (e) => {
+  byId('color-mode').value = e.target.value;
+  byId('color-mode').onchange();
+};
+
+// ---- 1-Click "Watercolor-to-Quantum" Reel Studio ----------------------------------------------
+let activeLiveReel = null;
+let reelAbort = null;
+
+function selectedReelPreset() {
+  return document.querySelector('input[name=reel-preset]:checked')?.value || 'reveal';
+}
+function selectedReelFormat() {
+  return document.querySelector('input[name=reel-format]:checked')?.value || 'video';
+}
+function syncReelDialogUi() {
+  const hasTraj = Boolean(shown?.result?.frames?.length > 1);
+  const trajRadio = byId('reel-opt-traj')?.querySelector('input');
+  if (trajRadio) {
+    trajRadio.disabled = !hasTraj;
+    if (!hasTraj && trajRadio.checked) {
+      document.querySelector('input[name=reel-preset][value=reveal]').checked = true;
+    }
+  }
+  const preset = selectedReelPreset();
+  byId('reel-sparkline-wrap').hidden = !(preset === 'trajectory' && shown?.result?.energies?.length > 1);
+  const startBtn = byId('reel-start');
+  startBtn.replaceChildren(glyph('reel'), node('span', preset === 'live' ? 'Start live capture' : 'Export reel'));
+}
+for (const el of document.querySelectorAll('input[name=reel-preset],input[name=reel-format]')) {
+  el.onchange = syncReelDialogUi;
+}
+
+byId('open-reel').onclick = async () => {
+  if (activeLiveReel) {
+    const rec = activeLiveReel;
+    activeLiveReel = null;
+    byId('open-reel').classList.remove('recording');
+    byId('open-reel').title = 'Export video or GIF reel';
+    try {
+      flash('Finalizing live reel…');
+      const out = await rec.stop();
+      download((molecule?.id || 'so3lr') + '-live-reel.' + out.ext, out.blob, out.mime);
+      flash(`Live reel downloaded (.${out.ext}).`);
+    } catch (e) {
+      flash('Could not finish live capture: ' + e.message);
+    }
+    return;
+  }
+  if (!molecule) return;
+  byId('reel-error').hidden = true;
+  byId('reel-progress-wrap').hidden = true;
+  byId('reel-cancel').hidden = true;
+  byId('reel-start').disabled = false;
+  syncReelDialogUi();
+  byId('reel-dialog').showModal();
+};
+byId('reel-cancel').onclick = () => reelAbort?.abort();
+byId('reel-dialog').addEventListener('close', () => reelAbort?.abort());
+
+byId('reel-start').onclick = async () => {
+  if (!molecule) return;
+  const preset = selectedReelPreset();
+  const format = selectedReelFormat();
+  const wantPill = byId('reel-watermark').checked;
+  const wantSpark = byId('reel-sparkline').checked;
+  const modelTag = resultModel(settings()) || 'Tauri-M';
+  const pillText = wantPill ? `SO3LR ${modelTag} · ${gpuUsable ? 'WebGPU' : 'Browser'} · so3lr.github.io/gui` : '';
+  const errEl = byId('reel-error');
+  errEl.hidden = true;
+
+  try {
+    const reel = await loadReel();
+    if (preset === 'live') {
+      byId('reel-dialog').close();
+      activeLiveReel = reel.startLiveReelCapture({
+        canvas: byId('structure'),
+        scene,
+        format,
+        pillText,
+        getDark: () => !isPaperActive(),
+        onTick: (sec) => {
+          byId('open-reel').title = `Stop live capture (${sec.toFixed(1)} s)`;
+        },
+      });
+      byId('open-reel').classList.add('recording');
+      flash('Live capture running — run MD, tug atoms, or tune temperature, then click the red Reel icon to save!');
+      return;
+    }
+
+    if (playback) haltPlayback();
+    const ctrl = new AbortController();
+    reelAbort = ctrl;
+    byId('reel-start').disabled = true;
+    byId('reel-cancel').hidden = false;
+    byId('reel-progress-wrap').hidden = false;
+    byId('reel-bar-fill').style.width = '4%';
+    byId('reel-status').textContent = 'Preparing frames…';
+
+    const frameCount = shown?.result?.frames?.length ?? 0;
+    const out = await reel.exportDeterministicReel({
+      preset,
+      format,
+      canvas: byId('structure'),
+      scene,
+      frameCount,
+      setFrame: frameCount > 1 ? (fi) => changeFrame(fi, true, 'none') : null,
+      energies: wantSpark && shown?.result?.energies?.length > 1 ? shown.result.energies : null,
+      ensureDrawStyle: () => {
+        const modeSelect = byId('mode');
+        if (!drawModes.has(modeSelect.value)) {
+          const dst = currentResidues >= MIN_CARTOON_RESIDUES ? 'richardson' : 'illustrative';
+          if ([...modeSelect.options].some(o => o.value === dst && !o.disabled)) {
+            modeSelect.value = dst;
+            showStyle();
+          }
+        }
+      },
+      pillText,
+      dark: !isPaperActive(),
+      signal: ctrl.signal,
+      onProgress: (frac, label) => {
+        byId('reel-bar-fill').style.width = Math.max(4, Math.min(100, Math.round(frac * 100))) + '%';
+        byId('reel-status').textContent = label;
+      },
+    });
+    download(`${molecule.id || 'so3lr'}-${preset}.${out.ext}`, out.blob, out.mime);
+    byId('reel-dialog').close();
+    flash(`Exported ${preset} reel (.${out.ext}).`);
+  } catch (e) {
+    if (e?.name !== 'AbortError') {
+      errEl.hidden = false;
+      errEl.textContent = e.message;
+    }
+  } finally {
+    reelAbort = null;
+    byId('reel-start').disabled = false;
+    byId('reel-cancel').hidden = true;
+    byId('reel-progress-wrap').hidden = true;
+  }
+};
+
+// ---- Quantum GPU Speedometer (?bench=1) -------------------------------------------------------
+let benchRunning = false;
+let benchCancelRunId = null;
+let benchLastReport = null;
+
+function renderBenchRows(bench, systems, stateMap) {
+  const container = byId('bench-rows');
+  container.replaceChildren(...systems.map(sys => {
+    const st = stateMap.get(sys.id) || { status: 'pending' };
+    const row = node('div', undefined, 'bench-row' + (st.status === 'running' ? ' active' : st.status === 'done' ? ' done' : ''));
+    const info = node('div');
+    info.append(node('strong', sys.label));
+    const sub = node('small');
+    sub.append(document.createTextNode(st.detail || sys.subtitle));
+    if (st.status === 'done' && Number.isFinite(st.cvPct)) {
+      const badge = node(
+        'span',
+        st.converged ? `✓ converged (CV ${st.cvPct.toFixed(1)}%)` : `±${st.cvPct.toFixed(1)}% (CV ${st.cvPct.toFixed(1)}%)`,
+        'bench-conv' + (st.converged ? '' : ' warn'),
+      );
+      sub.append(badge);
+    }
+    info.append(sub);
+
+    const c1 = node('div', undefined, 'bench-num pace');
+    const paceText = Number.isFinite(st.sPerAtomStep)
+      ? bench.formatPaceWithCv(st.sPerAtomStep, st.cvPct)
+      : (st.status === 'running' ? '…' : '—');
+    c1.append(node('b', 's/atom/step'), document.createTextNode(paceText));
+    if (Number.isFinite(st.sPerAtomStep) && Number.isFinite(st.stdSPerAtomStep)) {
+      c1.title = `${bench.formatPace(st.sPerAtomStep, 3)} ± ${bench.formatPace(st.stdSPerAtomStep, 2)} s/atom/step across ${st.blocks}×${st.stepsPerBlock} steps`;
+    }
+    const c2 = node('div', undefined, 'bench-num');
+    c2.append(node('b', 'ms/step'), document.createTextNode(Number.isFinite(st.msPerStep) ? st.msPerStep.toFixed(2) : '—'));
+    const c3 = node('div', undefined, 'bench-num');
+    c3.append(node('b', 'ns/day'), document.createTextNode(Number.isFinite(st.nsPerDay) ? bench.formatNsPerDay(st.nsPerDay) : '—'));
+    row.append(info, c1, c2, c3);
+    return row;
+  }));
+}
+
+function renderBenchBars(bench, gpuName, summary) {
+  const kpi = byId('bench-kpi'), kpiPace = byId('bench-kpi-pace'), kpiMeta = byId('bench-kpi-meta');
+  const wrap = byId('bench-compare'), barsEl = byId('bench-bars'), speedEl = byId('bench-speedup');
+  if (!(summary.geoMeanSPerAtomStep > 0)) {
+    kpi.hidden = true;
+    wrap.hidden = true;
+    return;
+  }
+  kpi.hidden = false;
+  kpiPace.textContent = `Best pace: ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step`;
+  kpiMeta.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step · ~${summary.dftSpeedup.toLocaleString()}× vs 16-core CPU DFT`;
+  wrap.hidden = false;
+  speedEl.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`;
+
+  const entries = bench.buildComparisonBars(gpuName, summary);
+  barsEl.replaceChildren(...entries.map(e => {
+    const item = node('div', undefined, 'bench-bar-item');
+    const lbl = node('div', undefined, 'bench-bar-label' + (e.kind === 'yours' ? ' yours' : ''));
+    lbl.append(node('span', e.name), node('span', e.paceLabel));
+    const track = node('div', undefined, 'bench-track');
+    const fill = node('div', undefined, 'bench-fill' + (e.kind === 'yours' ? ' yours' : e.kind === 'dft' ? ' dft' : ''));
+    fill.style.width = (e.frac * 100).toFixed(1) + '%';
+    track.append(fill);
+    item.append(lbl, track);
+    return item;
+  }));
+}
+
+async function openBenchmarkDialog(autoStart = false) {
+  if (working) { flash('Wait for the current calculation to finish first.'); return; }
+  const bench = await loadBench();
+  const stateMap = new Map();
+  if (benchLastReport?.results?.length) {
+    for (const r of benchLastReport.results) {
+      stateMap.set(r.id, {
+        status: 'done',
+        detail: `${r.atoms.toLocaleString()} atoms · ${r.periodic ? 'Periodic PME' : 'Isolated'} · ${r.blocks}×${r.stepsPerBlock.toLocaleString()} st`,
+        ...r,
+      });
+    }
+    renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+    renderBenchBars(bench, benchLastReport.gpuName, benchLastReport.summary);
+  } else {
+    renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+    byId('bench-kpi').hidden = true;
+    byId('bench-compare').hidden = true;
+    byId('bench-submit').hidden = true;
+    byId('bench-png').hidden = true;
+    byId('bench-copy').hidden = true;
+  }
+  byId('bench-error').hidden = true;
+  byId('bench-gpu-info').textContent = gpuAdapterInfo
+    ? `${bench.formatAdapterName(gpuAdapterInfo)} · SO3LR Tauri-M WebGPU steady-state gauntlet`
+    : 'SO3LR Tauri-M · WebGPU 4-system steady-state gauntlet (DHA → Ala15 → Water → Chignolin)';
+  byId('bench-dialog').showModal();
+  if (autoStart) runBenchmarkGauntlet();
+}
+
+async function runBenchmarkGauntlet() {
+  if (benchRunning || working) return;
+  const bench = await loadBench();
+  benchRunning = true;
+  benchLastReport = null;
+  const errEl = byId('bench-error');
+  errEl.hidden = true;
+  byId('bench-run').disabled = true;
+  byId('bench-run').replaceChildren(glyph('play'), node('span', 'Running…'));
+  byId('bench-stop').hidden = false;
+  byId('bench-submit').hidden = true;
+  byId('bench-png').hidden = true;
+  byId('bench-copy').hidden = true;
+  byId('bench-kpi').hidden = true;
+  byId('bench-compare').hidden = true;
+
+  const stateMap = new Map();
+  const collected = [];
+  let detectedAdapter = gpuAdapterInfo;
+  let f16Flag = gpuHasF16, sgFlag = gpuHasSubgroups;
+  let cancelled = false;
+  renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+
+  try {
+    const worker = getBrowserWorker();
+    for (const sys of bench.BENCHMARK_SYSTEMS) {
+      if (cancelled) break;
+      const item = exampleItems.find(e => e.id === sys.id);
+      if (!item) throw new Error(`Benchmark structure "${sys.id}" is missing from catalog.`);
+      stateMap.set(sys.id, { status: 'running', detail: 'Loading & compiling WebGPU kernels…' });
+      renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+
+      const full = item.structure_file ? { ...item, ...await request(item.structure_file) } : item;
+      loadMolecule(full, { task: 'md', model: 'so3lr-tauri-m' }, { preselect: false, preview: false });
+      cancelPendingSnapshotProbe();
+
+      const runId = ++browserRunId;
+      benchCancelRunId = runId;
+      const res = await new Promise((resolve, reject) => {
+        activeBenchHandler = {
+          onError(ev) { activeBenchHandler = null; reject(Error(ev.message || 'Benchmark worker stopped.')); },
+          onMessage(data) {
+            if (data.runId !== runId) return;
+            if (data.benchmarkProgress) {
+              const detail = data.phase === 'compile'
+                ? 'Compiling WebGPU pipelines…'
+                : data.phase === 'warmup'
+                  ? 'Warming up shaders & GPU clocks…'
+                  : `Steady-state block ${data.block}/${data.blocks} · ${data.blockSteps.toLocaleString()} steps…`;
+              stateMap.set(sys.id, { status: 'running', detail });
+              renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+              return;
+            }
+            if (data.benchmarkFrame && data.positions) {
+              scene.positions(visiblePositions(full, data.positions, full.cell), null, focusIndices ? null : full.cell);
+              stateMap.set(sys.id, {
+                status: 'running',
+                detail: `Block ${data.block}/${data.blocks} · ${data.step.toLocaleString()} / ${data.total.toLocaleString()} steps…`,
+              });
+              renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+              return;
+            }
+            if (data.benchmarkResult) {
+              activeBenchHandler = null;
+              if (data.cancelled) resolve({ cancelled: true });
+              else if (data.error) reject(Error(data.error));
+              else resolve(data);
+            }
+          },
+        };
+        const { id, elements, coordinates, charge, multiplicity, cell, pbc } = full;
+        worker.postMessage({
+          benchmark: {
+            runId,
+            structure: { id, elements, coordinates, charge, multiplicity, ...(cell ? { cell, pbc } : {}) },
+            model: 'so3lr-tauri-m',
+            minWarmupSteps: sys.minWarmupSteps,
+          },
+        });
+      });
+
+      if (res.cancelled) { cancelled = true; break; }
+      if (res.adapterInfo) { detectedAdapter = gpuAdapterInfo = res.adapterInfo; }
+      f16Flag = gpuHasF16 = Boolean(res.f16);
+      sgFlag = gpuHasSubgroups = Boolean(res.subgroups);
+      const gpuName = bench.formatAdapterName(detectedAdapter);
+      byId('bench-gpu-info').textContent = `${gpuName} · ${f16Flag ? 'shader-f16' : 'float32'}${sgFlag ? ' · subgroups-32' : ''}`;
+
+      const rec = {
+        ...sys,
+        atoms: res.atoms,
+        blocks: res.blocks,
+        stepsPerBlock: res.stepsPerBlock,
+        totalSteps: res.totalSteps,
+        sPerAtomStep: res.sPerAtomStep,
+        stdSPerAtomStep: res.stdSPerAtomStep,
+        cvPct: res.cvPct,
+        converged: res.converged,
+        msPerStep: res.msPerStep,
+        nsPerDay: res.nsPerDay,
+      };
+      collected.push(rec);
+      stateMap.set(sys.id, {
+        status: 'done',
+        detail: `${res.atoms.toLocaleString()} atoms · ${sys.periodic ? 'Periodic PME' : 'Isolated'} · ${res.blocks}×${res.stepsPerBlock.toLocaleString()} st`,
+        ...rec,
+      });
+      renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+      renderBenchBars(bench, gpuName, bench.summarizeBenchmark(collected));
+    }
+
+    if (!cancelled && collected.length) {
+      const gpuName = bench.formatAdapterName(detectedAdapter);
+      const summary = bench.summarizeBenchmark(collected);
+      const env = bench.detectClientEnv();
+      benchLastReport = {
+        gpuName,
+        results: collected,
+        summary,
+        f16: f16Flag,
+        subgroups: sgFlag,
+        browser: env.browser,
+        os: env.os,
+        date: new Date().toISOString().slice(0, 10),
+      };
+      renderBenchBars(bench, gpuName, summary);
+      byId('bench-submit').hidden = false;
+      byId('bench-png').hidden = false;
+      byId('bench-copy').hidden = false;
+      flash(`Benchmark complete · Best pace ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step on ${gpuName}.`);
+    }
+  } catch (e) {
+    errEl.hidden = false;
+    errEl.textContent = e.message;
+  } finally {
+    benchRunning = false;
+    benchCancelRunId = null;
+    activeBenchHandler = null;
+    byId('bench-run').disabled = false;
+    byId('bench-run').replaceChildren(glyph('play'), node('span', benchLastReport ? 'Re-run' : 'Run benchmark'));
+    byId('bench-stop').hidden = true;
+  }
+}
+
+byId('open-bench').onclick = () => openBenchmarkDialog(false);
+byId('bench-run').onclick = runBenchmarkGauntlet;
+byId('bench-stop').onclick = () => {
+  if (benchCancelRunId != null && browserWorker) {
+    browserWorker.postMessage({ control: 'cancel', runId: benchCancelRunId });
+  }
+};
+byId('bench-dialog').addEventListener('close', () => {
+  if (benchCancelRunId != null && browserWorker) {
+    browserWorker.postMessage({ control: 'cancel', runId: benchCancelRunId });
+  }
+});
+byId('bench-submit').onclick = async () => {
+  if (!benchLastReport) return;
+  const bench = await loadBench();
+  const url = bench.buildLeaderboardIssueUrl(benchLastReport);
+  window.open(url, '_blank', 'noopener,noreferrer');
+};
+byId('bench-png').onclick = async () => {
+  if (!benchLastReport) return;
+  try {
+    const bench = await loadBench();
+    const blob = await bench.renderScorecardPng(benchLastReport);
+    download('so3lr-webgpu-scorecard.png', blob, 'image/png');
+    flash('PNG hardware scorecard downloaded.');
+  } catch (e) {
+    flash(e.message);
+  }
+};
+byId('bench-copy').onclick = async () => {
+  if (!benchLastReport) return;
+  const bench = await loadBench();
+  await copyText(bench.formatScoreForSocial(benchLastReport));
+  flash('Benchmark score copied.');
+};
+
 async function initialize(){
   refreshRepoFacts();
   // DSSP (42 kB) loads with the examples, so the opening recording's helices are coloured from
@@ -3310,7 +5398,8 @@ async function initialize(){
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; WebGPU also runs periodic cells and structures up to atomLimits.gpu
     const inCatalog=item=>item.recording||withinLimits(item)||(item.calculation_allowed!==false && atomCount(item)>=2 && atomCount(item)<=atomLimits.gpu && browserForces==='webgpu');
-    const items=exampleItems=[...core,...paper].filter(inCatalog);
+    allCatalogItems=[...core,...paper];
+    const items=exampleItems=allCatalogItems.filter(inCatalog);
     for(const item of items)item.default_model??='so3lr-tauri-m';
     items.sort((a,b)=>atomCount(a)-atomCount(b));
     // Group examples by scientific category, smallest-first inside each group, while keeping the
@@ -3341,30 +5430,60 @@ async function initialize(){
       )));
       return g;
     }).filter(Boolean);
-    picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}), ...optGroups);
-    picker.onchange=()=>{const item=items.find(e=>e.id===picker.value);picker.value='';if(item)selectExample(item,{scroll:false});};
+    const rfd4Group = document.createElement('optgroup');
+    rfd4Group.label = 'RFD4-Proteina Designs';
+    rfd4Group.append(
+      Object.assign(node('option', 'RFD4 Metalloenzyme (2 Zn²⁺ + Paraoxon)'), { value: 'rfd4:pte-design', title: 'Bundled MIT-licensed RFD4-Proteina metalloenzyme active site (2 Zn²⁺ + Paraoxon + KCX + H₂O · 19 res)' }),
+      Object.assign(node('option', 'RFD4 2KL8 Miniprotein (59 res)'), { value: 'rfd4:2kl8', title: 'Bundled MIT-licensed RFD4-Proteina 2KL8 α/β miniprotein scaffold (59 res)' }),
+    );
+    picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}), ...optGroups, rfd4Group);
+    picker.onchange=()=>{
+      const val=picker.value;
+      picker.value='';
+      if(val.startsWith('rfd4:')){
+        selectRfd4PresetById(val.slice(5), { openModal: false }).catch(e=>flash(e.message));
+        return;
+      }
+      const item=items.find(e=>e.id===val);
+      if(item)selectExample(item,{scroll:false});
+    };
     let job;try{job=JSON.parse(sessionStorage.getItem(sessionKey));}catch{}
     const query=new URLSearchParams(location.search),example=query.get('example'),remoteTraj=query.get('trajectory');
-    let sharedDoc=null;
+    const omniboxQuery=query.get('q') || (query.get('pdb') ? 'pdb:' + query.get('pdb') : '') || (query.get('cod') ? 'cod:' + query.get('cod') : '') || query.get('smiles') || '';
+    const wantRun=query.get('run'), wantTemp=Number(query.get('temp')), wantBench=['1','true'].includes(query.get('bench'));
+    let sharedDoc=null, cifHandoff=null;
     if(location.hash.startsWith('#share=')){
       try{sharedDoc=await (await loadShare()).decodeShareHash(location.hash);}catch(e){flash('Could not open shared link: '+e.message);}
+    }else if(location.hash.startsWith('#cif=') || query.get('cif_url')){
+      try{cifHandoff=await (await loadRfd4()).readCifHandoff(location);}catch(e){flash('Could not load CIF handoff: '+e.message);}
     }else if(remoteTraj){
       try{sharedDoc=await (await loadShare()).loadRemoteShared(remoteTraj);}catch(e){flash('Could not load shared trajectory: '+e.message);}
     }
     // older links: ala15, and the two lysine peptides that were one example (now in the opening three)
-    const explicitUrl = Boolean(sharedDoc || example || remoteTraj);
+    const explicitUrl = Boolean(sharedDoc || cifHandoff || example || remoteTraj || omniboxQuery);
     const preset=items.find(item=>item.id===({ala15:'ala15_folded',ala15_lys_pair:'polyala_trio'}[example]??example))??landing;
     const online=await engineCheck;
     if(!engine && job?.id){remember(null);job=null;}
-    if(!engine)byId('smiles-help').textContent='Build a 3D starting geometry with explicit hydrogens in your browser. Use @ or @@ to specify a chiral center.';
     const shouldReconnect = Boolean(engine && !explicitUrl && job?.id && job.config && job.structure);
-    if(!shouldReconnect && !sharedDoc){
-      await selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example && !query.get('draw') && !query.has('frame')});
+    if(!shouldReconnect && !sharedDoc && !cifHandoff){
+      if(omniboxQuery){
+        byId('omnibox-input').value = omniboxQuery;
+        try{
+          await runOmniboxSearch(omniboxQuery);
+        }catch(e){
+          flash(e.message);
+          await selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:false});
+        }
+      }else{
+        await selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example && !query.get('draw') && !query.has('frame') && !wantRun && !wantBench});
+      }
     }
     startupExplicitStyle=null;
     startupProtons=null;
     if(sharedDoc){
       await restoreSharedDoc(sharedDoc);
+    }else if(cifHandoff){
+      await openDesignAuditWithText(cifHandoff.text, cifHandoff.filename, { openModal: false });
     }else if(!shouldReconnect){
       if(query.has('frame') && shown?.result?.frames?.length){
         const f=Math.max(0,Math.min(shown.result.frames.length-1,Number(query.get('frame'))||0));
@@ -3372,10 +5491,38 @@ async function initialize(){
       }
       if(query.get('note')){showCollaboratorNote(query.get('note'));byId('share-note').value=query.get('note');}
     }
+    if(Number.isFinite(wantTemp) && wantTemp>=1 && wantTemp<=2000){
+      byId('md-temp').value=wantTemp;
+      liveLabParams.temperature=wantTemp;
+      syncLiveLabUi(false);
+    }
     if(query.get('draw')==='1' && !reducedMotion())byId('draw-sketch').click();
     setupDevices(online,byId('device').value);updateAction();
+    syncEmbedBar();
+    if(wantBench && !isEmbedMode){
+      setTimeout(() => openBenchmarkDialog(true), 120);
+    }else if(wantRun && ['md','relax','energy'].includes(wantRun) && molecule && !runParts(molecule)){
+      if(gpuUsable===null && browserForces==='webgpu'){
+        probeGPU();
+        await gpuProbe?.catch?.(()=>{});
+      }
+      if(!byId('method').querySelector(`[value=${wantRun}]`)?.disabled){
+        byId('method').value=wantRun;
+        configureMethod();
+        updateAction();
+        if(canCalculate(molecule))byId('setup').requestSubmit(byId('action'));
+      }
+    }
     window.addEventListener('hashchange',async()=>{
-      if(working || !location.hash.startsWith('#share='))return;
+      if(working)return;
+      if(location.hash.startsWith('#cif=')){
+        try{
+          const handoff=await (await loadRfd4()).decodeCifHash(location.hash);
+          if(handoff)await openDesignAuditWithText(handoff.text, handoff.filename, { openModal: false });
+        }catch(e){flash(e.message);}
+        return;
+      }
+      if(!location.hash.startsWith('#share='))return;
       lock(true);
       try{
         const doc=await (await loadShare()).decodeShareHash(location.hash);

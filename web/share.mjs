@@ -34,6 +34,7 @@ async function gzipBytes(bytes) {
 const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 const ALLOWED_SOURCE_HOSTS = new Set([
   'doi.org', 'dx.doi.org', 'arxiv.org', 'zenodo.org', 'pubchem.ncbi.nlm.nih.gov',
+  'www.rcsb.org', 'files.rcsb.org', 'www.crystallography.net',
   'github.com', 'www.sgdml.org', 'sgdml.org', 'mdtraj.org', 'so3lr.github.io',
 ]);
 const PUBLIC_WORKBENCH_URL = 'https://so3lr.github.io/gui/';
@@ -1025,6 +1026,13 @@ export async function loadRemoteShared(url) {
   const bytes = res.body ? await readStreamCapped(res.body, MAX_DECOMPRESSED_BYTES) : new Uint8Array(await res.arrayBuffer());
   const raw = await gunzipBytes(bytes);
   return received(raw[0] === 0x7b ? JSON.parse(new TextDecoder().decode(raw)) : unpackTrajectoryPayload(raw));
+}
+
+export function makeEmbedSnippet({ shareUrl }) {
+  const url = new URL(String(shareUrl || PUBLIC_WORKBENCH_URL));
+  url.searchParams.set('embed', '1');
+  const escaped = url.href.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  return `<iframe src="${escaped}" width="100%" height="560" style="border:1px solid #d7dadf;border-radius:12px" loading="lazy" allowfullscreen></iframe>`;
 }
 
 export function makeNotebookSnippet({ reportFilename, shareUrl }) {

@@ -1,0 +1,481 @@
+// Quantum GPU Speedometer (?bench=1): converged steady-state WebGPU benchmark across
+// DHA (56), Ala15 (162), Water (501), and Chignolin in water (1,514), reporting s/atom/step
+// (mean ± std & CV % across 3 adaptive steady-state blocks), ms/step, ns/day, hardware
+// comparison chart, downloadable PNG scorecard, and 1-click GitHub Issue submission.
+
+export const BENCHMARK_SYSTEMS = [
+  {
+    id: 'dha',
+    label: 'DHA',
+    subtitle: '56 atoms · Isolated · Tauri-M',
+    atoms: 56,
+    periodic: false,
+    minWarmupSteps: 100,
+  },
+  {
+    id: 'ala15_folded',
+    label: 'Ala15',
+    subtitle: '162 atoms · Isolated · Tauri-M',
+    atoms: 162,
+    periodic: false,
+    minWarmupSteps: 80,
+  },
+  {
+    id: 'water-box-501',
+    label: 'Water',
+    subtitle: '501 atoms · Periodic PME · Tauri-M',
+    atoms: 501,
+    periodic: true,
+    minWarmupSteps: 60,
+  },
+  {
+    id: 'chignolin-water-1514',
+    label: 'Chignolin in water',
+    subtitle: '1,514 atoms · Periodic PME · Tauri-M',
+    atoms: 1514,
+    periodic: true,
+    minWarmupSteps: 40,
+  },
+];
+
+export const BENCHMARK_CONFIG = {
+  primeSteps: 8,
+  warmupTargetMs: 250,
+  blocks: 3,
+  blockTargetMs: 900,
+  minBlockSteps: 120,
+  maxBlockSteps: 6000,
+  convergedCvPct: 5.0,
+};
+
+// Verified baselines in s/atom/step (lower = faster; multi-system geomean).
+// Community hardware entries are expanded from user-submitted benchmarks.
+export const REFERENCE_HARDWARE = [
+  { name: '16-core CPU DFT (ωB97M-D3BJ · ballpark)', sPerAtomStep: 8.3e-2, kind: 'dft' },
+  { name: 'Apple M5 Pro (16-core · Chrome WebGPU · measured)', sPerAtomStep: 1.42e-6, kind: 'ref' },
+];
+
+export const LEADERBOARD_ISSUES_URL = 'https://github.com/so3lr/gui/issues/new';
+
+export function formatAdapterName(info) {
+  if (!info || typeof info !== 'object') return 'WebGPU Device';
+  const desc = String(info.description || '').trim();
+  const dev = String(info.device || '').trim();
+  const vendor = String(info.vendor || '').trim();
+  const arch = String(info.architecture || '').trim();
+  if (desc && desc.length >= 4) return desc;
+  const parts = [vendor, dev || arch].filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1));
+  return parts.length ? parts.join(' ') : 'WebGPU GPU';
+}
+
+export function formatPace(sPerAtomStep, digits = 2) {
+  if (!Number.isFinite(sPerAtomStep) || sPerAtomStep <= 0) return '—';
+  return sPerAtomStep.toExponential(digits).replace('e+', 'e');
+}
+
+export function formatPaceWithCv(mean, cvPct) {
+  if (!Number.isFinite(mean) || mean <= 0) return '—';
+  const base = formatPace(mean, 2);
+  if (!Number.isFinite(cvPct)) return base;
+  return `${base} ± ${cvPct.toFixed(1)}%`;
+}
+
+export function formatNsPerDay(nsPerDay) {
+  if (!Number.isFinite(nsPerDay) || nsPerDay <= 0) return '—';
+  if (nsPerDay >= 100) return nsPerDay.toFixed(1);
+  return nsPerDay.toFixed(2);
+}
+
+export function chooseBlockSteps(msPerStep, cfg = BENCHMARK_CONFIG) {
+  const minSteps = cfg?.minBlockSteps ?? BENCHMARK_CONFIG.minBlockSteps;
+  const maxSteps = cfg?.maxBlockSteps ?? BENCHMARK_CONFIG.maxBlockSteps;
+  const targetMs = cfg?.blockTargetMs ?? BENCHMARK_CONFIG.blockTargetMs;
+  if (!Number.isFinite(msPerStep) || msPerStep <= 0) return minSteps;
+  const raw = Math.round(targetMs / msPerStep);
+  return Math.max(minSteps, Math.min(maxSteps, raw));
+}
+
+export function computeBlockStats(blockList, atoms, cfg = BENCHMARK_CONFIG) {
+  const valid = (Array.isArray(blockList) ? blockList : [])
+    .filter(b => b && Number.isFinite(b.steps) && b.steps > 0 && Number.isFinite(b.elapsedMs) && b.elapsedMs > 0);
+  if (!valid.length || !(atoms > 0)) {
+    return {
+      blocks: 0,
+      stepsPerBlock: 0,
+      totalSteps: 0,
+      totalElapsedMs: 0,
+      sPerAtomStep: NaN,
+      stdSPerAtomStep: NaN,
+      cvPct: NaN,
+      converged: false,
+      msPerStep: NaN,
+      stdMsPerStep: NaN,
+      nsPerDay: NaN,
+      blockSPerAtomStep: [],
+    };
+  }
+  const paces = valid.map(b => (b.elapsedMs / 1000) / (atoms * b.steps));
+  const k = paces.length;
+  const mean = paces.reduce((acc, v) => acc + v, 0) / k;
+  const variance = k > 1
+    ? paces.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / (k - 1)
+    : 0;
+  const std = Math.sqrt(Math.max(0, variance));
+  const cvPct = mean > 0 ? (100 * std) / mean : 0;
+  const cvLimit = cfg?.convergedCvPct ?? BENCHMARK_CONFIG.convergedCvPct;
+  const msPerStep = mean * atoms * 1000;
+  const stdMsPerStep = std * atoms * 1000;
+  const nsPerDay = msPerStep > 0 ? 86.4 / msPerStep : NaN;
+  const totalSteps = valid.reduce((acc, b) => acc + b.steps, 0);
+  const totalElapsedMs = valid.reduce((acc, b) => acc + b.elapsedMs, 0);
+  return {
+    blocks: k,
+    stepsPerBlock: Math.round(totalSteps / k),
+    totalSteps,
+    totalElapsedMs,
+    sPerAtomStep: mean,
+    stdSPerAtomStep: std,
+    cvPct,
+    converged: k >= 2 && cvPct <= cvLimit,
+    msPerStep,
+    stdMsPerStep,
+    nsPerDay,
+    blockSPerAtomStep: paces,
+  };
+}
+
+export function summarizeBenchmark(results) {
+  const valid = (results || []).filter(r => r && Number.isFinite(r.sPerAtomStep) && r.sPerAtomStep > 0);
+  if (!valid.length) {
+    return {
+      bestSPerAtomStep: NaN,
+      geoMeanSPerAtomStep: NaN,
+      dftSpeedup: 0,
+      meanCvPct: NaN,
+      allConverged: false,
+    };
+  }
+  const bestSPerAtomStep = Math.min(...valid.map(r => r.sPerAtomStep));
+  const geoMeanSPerAtomStep = Math.exp(valid.reduce((s, r) => s + Math.log(r.sPerAtomStep), 0) / valid.length);
+  const dftRef = REFERENCE_HARDWARE[0].sPerAtomStep;
+  const cvs = valid.map(r => r.cvPct).filter(Number.isFinite);
+  const meanCvPct = cvs.length ? cvs.reduce((a, b) => a + b, 0) / cvs.length : NaN;
+  return {
+    bestSPerAtomStep,
+    geoMeanSPerAtomStep,
+    dftSpeedup: Math.round(dftRef / geoMeanSPerAtomStep),
+    meanCvPct,
+    allConverged: valid.every(r => Boolean(r.converged)),
+  };
+}
+
+export function detectClientEnv(nav = typeof navigator !== 'undefined' ? navigator : null) {
+  const ua = String(nav?.userAgent || '');
+  const plat = String(nav?.userAgentData?.platform || nav?.platform || '');
+  let browser = 'Unknown';
+  const mEdge = ua.match(/Edg\/(\d+)/);
+  const mChrome = ua.match(/Chrome\/(\d+)/);
+  const mFirefox = ua.match(/Firefox\/(\d+)/);
+  const mSafari = ua.match(/Version\/(\d+(?:\.\d+)?).*Safari/);
+  if (mEdge) browser = `Edge ${mEdge[1]}`;
+  else if (mChrome) browser = `Chrome ${mChrome[1]}`;
+  else if (mFirefox) browser = `Firefox ${mFirefox[1]}`;
+  else if (mSafari) browser = `Safari ${mSafari[1]}`;
+
+  let os = 'Unknown';
+  const src = `${plat} ${ua}`;
+  if (/iPhone|iPad|iPod/i.test(src)) os = 'iOS';
+  else if (/Android/i.test(src)) os = 'Android';
+  else if (/CrOS/i.test(src)) os = 'ChromeOS';
+  else if (/Mac|macOS/i.test(src)) os = 'macOS';
+  else if (/Win/i.test(src)) os = 'Windows';
+  else if (/Linux/i.test(src)) os = 'Linux';
+  return { browser, os };
+}
+
+export function formatScoreForSocial({ gpuName, results, summary, f16 = false, subgroups = false }) {
+  const flags = [f16 ? 'f16' : 'f32', subgroups ? 'subgroups' : null].filter(Boolean).join(', ');
+  const lines = [
+    `SO3LR Tauri-M WebGPU Benchmark — ${gpuName} (${flags})`,
+    '',
+  ];
+  for (const r of results) {
+    if (!r || r.error || !Number.isFinite(r.sPerAtomStep)) continue;
+    const conv = Number.isFinite(r.cvPct) ? ` ± ${r.cvPct.toFixed(1)}%` : '';
+    const stepsNote = r.blocks && r.stepsPerBlock ? ` · ${r.blocks}×${r.stepsPerBlock} st` : '';
+    lines.push(
+      `• ${r.label} (${r.atoms.toLocaleString()} atoms${r.periodic ? ', PME' : ''}): ${formatPace(r.sPerAtomStep)}${conv} s/atom/step · ${r.msPerStep.toFixed(2)} ms/step · ${formatNsPerDay(r.nsPerDay)} ns/day${stepsNote}`,
+    );
+  }
+  lines.push('');
+  lines.push(
+    `Best pace: ${formatPace(summary.bestSPerAtomStep)} s/atom/step · Geomean: ${formatPace(summary.geoMeanSPerAtomStep)} s/atom/step (~${summary.dftSpeedup.toLocaleString()}× vs 16-core ωB97M-D3BJ DFT)`,
+  );
+  lines.push('Run in your browser: https://so3lr.github.io/gui/?bench=1');
+  return lines.join('\n');
+}
+
+export function buildLeaderboardIssueUrl({
+  gpuName,
+  results,
+  summary,
+  f16 = false,
+  subgroups = false,
+  browser,
+  os,
+  date,
+} = {}) {
+  const env = detectClientEnv();
+  const cleanGpu = String(gpuName || 'WebGPU GPU').replace(/[\r\n|]+/g, ' ').trim().slice(0, 80);
+  const browserStr = String(browser || env.browser || 'Unknown').slice(0, 40);
+  const osStr = String(os || env.os || 'Unknown').slice(0, 32);
+  const dateStr = String(date || new Date().toISOString().slice(0, 10)).slice(0, 16);
+  const valid = (results || []).filter(r => r && !r.error && Number.isFinite(r.sPerAtomStep));
+  const sum = summary && Number.isFinite(summary.geoMeanSPerAtomStep) ? summary : summarizeBenchmark(valid);
+
+  const title = `[Benchmark] ${cleanGpu} — ${formatPace(sum.geoMeanSPerAtomStep)} s/atom/step (Tauri-M WebGPU)`;
+  const flags = [f16 ? '`shader-f16`' : '`float32`', subgroups ? '`subgroups-32`' : '`portable-wgsl`'].join(', ');
+
+  const rows = valid.map(r => {
+    const mode = r.periodic ? 'PME' : 'Isolated';
+    const paceCell = Number.isFinite(r.stdSPerAtomStep)
+      ? `\`${formatPace(r.sPerAtomStep)} ± ${formatPace(r.stdSPerAtomStep, 1)}\``
+      : `\`${formatPace(r.sPerAtomStep)}\``;
+    const cvCell = Number.isFinite(r.cvPct) ? `${r.cvPct.toFixed(1)}%` : '—';
+    const stepsCell = r.blocks && r.stepsPerBlock ? `${r.blocks}×${r.stepsPerBlock}` : String(r.totalSteps || '—');
+    return `| ${r.label} | ${r.atoms} | ${mode} | ${paceCell} | ${cvCell} | ${r.msPerStep.toFixed(2)} | ${formatNsPerDay(r.nsPerDay)} | ${stepsCell} |`;
+  });
+
+  const payload = {
+    v: 1,
+    model: 'so3lr-tauri-m',
+    gpu: cleanGpu,
+    f16: Boolean(f16),
+    subgroups: Boolean(subgroups),
+    browser: browserStr,
+    os: osStr,
+    date: dateStr,
+    best_s_per_atom_step: Number(sum.bestSPerAtomStep.toExponential(3)),
+    geomean_s_per_atom_step: Number(sum.geoMeanSPerAtomStep.toExponential(3)),
+    dft_speedup: sum.dftSpeedup,
+    systems: valid.map(r => ({
+      id: r.id,
+      atoms: r.atoms,
+      pbc: Boolean(r.periodic),
+      s_per_atom_step: Number(r.sPerAtomStep.toExponential(3)),
+      std: Number.isFinite(r.stdSPerAtomStep) ? Number(r.stdSPerAtomStep.toExponential(2)) : null,
+      cv_pct: Number.isFinite(r.cvPct) ? Number(r.cvPct.toFixed(2)) : null,
+      ms_per_step: Number(r.msPerStep.toFixed(3)),
+      ns_per_day: Number(r.nsPerDay.toFixed(2)),
+      steps: `${r.blocks ?? 3}x${r.stepsPerBlock ?? 0}`,
+    })),
+  };
+
+  const makeBody = (includeSummaryLine) => [
+    '### SO3LR Tauri-M WebGPU Benchmark',
+    '',
+    `- **GPU:** ${cleanGpu}`,
+    `- **Flags:** ${flags}`,
+    `- **Browser / OS:** ${browserStr} / ${osStr}`,
+    `- **Date:** ${dateStr}`,
+    ...(includeSummaryLine ? [
+      `- **Summary:** Best \`${formatPace(sum.bestSPerAtomStep)} s/atom/step\` · Geomean \`${formatPace(sum.geoMeanSPerAtomStep)} s/atom/step\` (~${sum.dftSpeedup.toLocaleString()}× vs 16-core ωB97M-D3BJ DFT)`,
+    ] : []),
+    '',
+    '| System | Atoms | Mode | s/atom/step (mean ± std) | CV | ms/step | ns/day | Steps |',
+    '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |',
+    ...rows,
+    '',
+    '```json',
+    JSON.stringify(payload),
+    '```',
+  ].join('\n');
+
+  const encodeUrl = (t, b) =>
+    `${LEADERBOARD_ISSUES_URL}?labels=benchmark&title=${encodeURIComponent(t)}&body=${encodeURIComponent(b)}`;
+
+  let url = encodeUrl(title, makeBody(true));
+  if (url.length > 4000) {
+    url = encodeUrl(title.slice(0, 100), makeBody(false));
+  }
+  return url;
+}
+
+export function buildComparisonBars(gpuName, summary) {
+  const shortName = gpuName && gpuName.length > 26 ? gpuName.slice(0, 25) + '…' : (gpuName || 'WebGPU GPU');
+  const bars = [
+    ...REFERENCE_HARDWARE.map(r => ({
+      ...r,
+      rate: 1 / r.sPerAtomStep,
+      paceLabel: `${formatPace(r.sPerAtomStep, 1)} s/atom/step`,
+    })),
+    {
+      name: `Your GPU · ${shortName}`,
+      sPerAtomStep: summary.geoMeanSPerAtomStep,
+      rate: 1 / Math.max(1e-12, summary.geoMeanSPerAtomStep),
+      paceLabel: `${formatPace(summary.geoMeanSPerAtomStep, 2)} s/atom/step`,
+      kind: 'yours',
+    },
+  ].sort((a, b) => a.rate - b.rate);
+
+  const logMin = Math.log10(Math.min(5, ...bars.map(b => b.rate * 0.5)));
+  const logMax = Math.log10(Math.max(1_500_000, ...bars.map(b => b.rate * 1.6)));
+  return bars.map(b => ({
+    ...b,
+    frac: Math.max(0.04, Math.min(1, (Math.log10(Math.max(1, b.rate)) - logMin) / (logMax - logMin))),
+  }));
+}
+
+// High-DPI 1200×675 PNG hardware scorecard for sharing on X / HN / slides.
+export function renderScorecardPng({ gpuName, results, summary, f16 = false, subgroups = false }) {
+  const W = 1200, H = 675;
+  const cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d');
+
+  // Crisp editorial dark-slate / warm-amber scorecard canvas
+  const bg = ctx.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#141820');
+  bg.addColorStop(1, '#1d2430');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Top amber accent stripe
+  const stripe = ctx.createLinearGradient(0, 0, W, 0);
+  stripe.addColorStop(0, '#ae4e18');
+  stripe.addColorStop(0.55, '#ffae68');
+  stripe.addColorStop(1, '#ae4e18');
+  ctx.fillStyle = stripe;
+  ctx.fillRect(0, 0, W, 6);
+
+  // Header
+  ctx.fillStyle = '#ffae68';
+  ctx.font = '700 15px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText('SO3LR TAURI-M · WEBGPU QUANTUM GPU SPEEDOMETER', 48, 52);
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = '700 32px system-ui,-apple-system,sans-serif';
+  const titleGpu = gpuName.length > 34 ? gpuName.slice(0, 33) + '…' : gpuName;
+  ctx.fillText(titleGpu, 48, 96);
+
+  const tags = [
+    f16 ? 'shader-f16' : 'float32',
+    subgroups ? 'subgroups-32' : 'portable-wgsl',
+    '1 fs MD · 3-block steady state',
+  ];
+  ctx.font = '600 13px "SFMono-Regular",Consolas,monospace';
+  let tx = 48;
+  for (const tag of tags) {
+    const tw = ctx.measureText(tag).width + 18;
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(tx, 112, tw, 24, 12); else ctx.rect(tx, 112, tw, 24);
+    ctx.fill();
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText(tag, tx + 9, 128);
+    tx += tw + 8;
+  }
+
+  // Headline KPI badge on top right
+  const kpiW = 372, kpiX = W - 48 - kpiW;
+  ctx.fillStyle = 'rgba(255,174,104,0.12)';
+  ctx.strokeStyle = 'rgba(255,174,104,0.45)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(kpiX, 32, kpiW, 108, 12); else ctx.rect(kpiX, 32, kpiW, 108);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#ffae68';
+  ctx.font = '600 12px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText('BEST PACE', kpiX + 20, 56);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 26px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText(`${formatPace(summary.bestSPerAtomStep)} s/atom/step`, kpiX + 20, 90);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = '500 12.5px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText(
+    `Geomean ${formatPace(summary.geoMeanSPerAtomStep)} · ~${summary.dftSpeedup.toLocaleString()}× vs 16-core DFT`,
+    kpiX + 20,
+    120,
+  );
+
+  // Left panel: 4-system gauntlet results table
+  const leftX = 48, leftY = 166, leftW = 576;
+  ctx.fillStyle = 'rgba(255,255,255,0.04)';
+  ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(leftX, leftY, leftW, 420, 12); else ctx.rect(leftX, leftY, leftW, 420);
+  ctx.fill(); ctx.stroke();
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 11.5px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText('SYSTEM (TAURI-M)', leftX + 20, leftY + 30);
+  ctx.fillText('S/ATOM/STEP', leftX + 258, leftY + 30);
+  ctx.fillText('MS/STEP', leftX + 422, leftY + 30);
+  ctx.fillText('NS/DAY', leftX + 500, leftY + 30);
+
+  results.forEach((r, idx) => {
+    const ry = leftY + 50 + idx * 88;
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.beginPath(); ctx.moveTo(leftX + 16, ry); ctx.lineTo(leftX + leftW - 16, ry); ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '600 16.5px system-ui,-apple-system,sans-serif';
+    ctx.fillText(r.label, leftX + 20, ry + 33);
+    ctx.fillStyle = r.converged ? '#86efac' : '#94a3b8';
+    ctx.font = '500 11.5px "SFMono-Regular",Consolas,monospace';
+    const cvTag = Number.isFinite(r.cvPct)
+      ? (r.converged ? ` · ✓ CV ${r.cvPct.toFixed(1)}%` : ` · CV ${r.cvPct.toFixed(1)}%`)
+      : '';
+    const stTag = r.blocks && r.stepsPerBlock ? ` · ${r.blocks}×${r.stepsPerBlock}` : '';
+    ctx.fillText(`${r.atoms.toLocaleString()} at · ${r.periodic ? 'PME' : 'Isol.'}${stTag}${cvTag}`, leftX + 20, ry + 56);
+
+    ctx.fillStyle = '#ffae68';
+    ctx.font = '700 14.5px "SFMono-Regular",Consolas,monospace';
+    ctx.fillText(formatPaceWithCv(r.sPerAtomStep, r.cvPct), leftX + 258, ry + 42);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '600 14.5px "SFMono-Regular",Consolas,monospace';
+    ctx.fillText(Number.isFinite(r.msPerStep) ? r.msPerStep.toFixed(2) : '—', leftX + 422, ry + 42);
+    ctx.fillText(formatNsPerDay(r.nsPerDay), leftX + 500, ry + 42);
+  });
+
+  // Right panel: Hardware comparison log-scale bar chart (faster = longer bar, labeled in s/atom/step)
+  const rightX = 646, rightY = 166, rightW = W - rightX - 48;
+  ctx.fillStyle = 'rgba(255,255,255,0.04)';
+  ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(rightX, rightY, rightW, 420, 12); else ctx.rect(rightX, rightY, rightW, 420);
+  ctx.fill(); ctx.stroke();
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 11.5px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText('HARDWARE COMPARISON (LOG 1/PACE · FASTER = LONGER)', rightX + 20, rightY + 30);
+
+  const bars = buildComparisonBars(gpuName, summary);
+  const barMaxW = rightW - 44;
+
+  bars.forEach((b, idx) => {
+    const by = rightY + 54 + idx * 58;
+    const bw = Math.round(barMaxW * b.frac);
+    ctx.fillStyle = b.kind === 'yours' ? '#ffae68' : '#e2e8f0';
+    ctx.font = (b.kind === 'yours' ? '700 ' : '500 ') + '13.5px system-ui,-apple-system,sans-serif';
+    ctx.fillText(b.name, rightX + 20, by + 13);
+    ctx.fillStyle = b.kind === 'yours' ? '#ffae68' : '#94a3b8';
+    ctx.font = '600 12.5px "SFMono-Regular",Consolas,monospace';
+    ctx.fillText(b.paceLabel, rightX + rightW - 22 - ctx.measureText(b.paceLabel).width, by + 13);
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(rightX + 20, by + 22, barMaxW, 13, 6.5); else ctx.rect(rightX + 20, by + 22, barMaxW, 13);
+    ctx.fill();
+    ctx.fillStyle = b.kind === 'yours' ? '#ffae68' : (b.kind === 'dft' ? '#64748b' : '#475569');
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(rightX + 20, by + 22, bw, 13, 6.5); else ctx.rect(rightX + 20, by + 22, bw, 13);
+    ctx.fill();
+  });
+
+  // Footer
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '500 13.5px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText('so3lr.github.io/gui/?bench=1 · Machine-learned quantum force field running locally via WebGPU', 48, H - 30);
+
+  return new Promise((resolve, reject) => cv.toBlob(b => b ? resolve(b) : reject(Error('Could not render PNG scorecard.')), 'image/png'));
+}
