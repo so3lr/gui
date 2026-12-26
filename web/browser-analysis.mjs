@@ -1,6 +1,6 @@
 import { alignedView } from './alignment.mjs';
 import { lattice } from './cell.mjs';
-import { assignSecondary, loadDssp } from './secondary.mjs';
+import { assignSecondarySeries, covalentNeighbors, findBackbone, loadDssp } from './secondary.mjs';
 
 const MASS_O = 15.999;
 const MASS_H = 1.008;
@@ -57,7 +57,7 @@ function periodic(cell) {
   try { box = lattice(cell); } catch { return null; }
   const { volume, reciprocal, cart, fractions } = box;
   return {
-    cell, reciprocal, volume: Math.abs(volume),
+    cell, reciprocal, cart, fractions, volume: Math.abs(volume),
     half: 0.5 / Math.max(...reciprocal.map((v) => Math.hypot(...v))),
     image: (from, to) => cart(fractions([to[0] - from[0], to[1] - from[1], to[2] - from[2]]).map((u) => u - Math.round(u))),
   };
@@ -147,8 +147,15 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
   if (!(totalPs > 0)) return null;
   const eqDiscardedPs = fStart > 0 ? Math.max(0, (timesFs[fStart] - timesFs[0]) / 1000) : 0;
   const dt0 = tSlice[1] - tSlice[0];
-  const uniform = tSlice.every((t, i) => Math.abs(t - tSlice[0] - i * dt0) <= Math.max(1e-3, 0.01 * dt0));
-  const maxLagPs = Fp >= 10 ? 0.5 * totalPs : totalPs;
+  const isUniform = (len) => {
+    const tol = Math.max(1e-3, 0.01 * dt0);
+    for (let i = 0; i < len; i++) if (Math.abs(tSlice[i] - tSlice[0] - i * dt0) > tol) return false;
+    return true;
+  };
+  const uniformFull = isUniform(Fp);
+  const uniformPrefix = !uniformFull && Fp >= 5 && isUniform(Fp - 1);
+  const uniform = uniformFull || uniformPrefix;
+  const FpUse = uniformPrefix ? Fp - 1 : Fp;
 
   const tauPs = [0];
   const msdA2 = [0];
@@ -167,7 +174,7 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
 
   if (uniform) {
     const dtPs = dt0 / 1000;
-    const maxLag = Fp >= 10 ? Math.max(3, Math.floor(0.5 * (Fp - 1))) : Fp - 1;
+    const maxLag = FpUse >= 10 ? Math.max(3, Math.floor(0.5 * (FpUse - 1))) : FpUse - 1;
     // Union of dense early lags, log-spaced lags (for log-log linearity across all decades), and linear lags
     const lagSet = new Set();
     const denseHead = Math.min(maxLag, 24);
@@ -179,13 +186,14 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
     }
     const lagList = Array.from(lagSet).sort((a, b) => a - b);
     for (const l of lagList) {
-      const origins = Fp - l;
+      const origins = FpUse - l;
       let acc = 0;
       for (let f = 0; f < origins; f++) acc += squared(f, f + l);
       tauPs.push(round(l * dtPs, 5));
       msdA2.push(round(acc / (origins * M), 5));
     }
   } else {
+    const maxLagPs = Fp >= 10 ? 0.5 * totalPs : totalPs;
     const nBins = Math.min(60, Fp - 1);
     const bw = maxLagPs / nBins;
     const tauSum = new Float64Array(nBins), msdSum = new Float64Array(nBins), cnt = new Int32Array(nBins);
@@ -285,14 +293,17 @@ function computeMsd(comUnwrapped, F, M, timesFs, { boxLA = 17.114, temperatureK 
 
 // A frame's pairs of sites of different molecules, by distance. (Within analyzeWater this loop is several
 // times slower in Safari.)
-function countPairs(sites, cell, rMax2, invDr, { rawOO, rawOH, rawHH }) {
+function countPairs(sites, cell, rMax2, invDr, nBins, { rawOO, rawOH, rawHH }) {
   const [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = cell;
   for (let p = 0; p < sites.length; p += 3) for (let q = 9 * (Math.floor(p / 9) + 1); q < sites.length; q += 3) {
     let u = sites[q] - sites[p], v = sites[q + 1] - sites[p + 1], w = sites[q + 2] - sites[p + 2];
     u -= Math.round(u); v -= Math.round(v); w -= Math.round(w);
     const dx = u * ax + v * bx + w * cx, dy = u * ay + v * by + w * cy, dz = u * az + v * bz + w * cz;
     const d2 = dx * dx + dy * dy + dz * dz;
-    if (d2 < rMax2) (p % 9 ? (q % 9 ? rawHH : rawOH) : (q % 9 ? rawOH : rawOO))[(Math.sqrt(d2) * invDr) | 0]++;
+    if (d2 < rMax2) {
+      const bin = (Math.sqrt(d2) * invDr) | 0;
+      if (bin < nBins) (p % 9 ? (q % 9 ? rawHH : rawOH) : (q % 9 ? rawOH : rawOO))[bin]++;
+    }
   }
 }
 
@@ -317,78 +328,114 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
   const boxes = frames.map((_, f) => (cells?.[f] && periodic(cells[f])) || pbc0);
   const dr = 0.05;
   const minHalf = Math.min(...(cells?.length === F ? boxes : [pbc0]).map((b) => b.half));
-  const rMax = Math.max(4.0, Math.min(8.0, Math.floor(minHalf * 20) / 20));
-  const nBins = Math.round(rMax / dr);
+  // Never exceed inscribed half-height minHalf, or pairs in (minHalf, rMax] are missed while shells stay full.
+  const rMax = Math.min(8.0, Math.floor(minHalf * 20) / 20);
+  const hasRdf = rMax >= 2.0;
+  const nBins = hasRdf ? Math.round(rMax / dr) : 0;
   const invDr = 1 / dr;
   const rMax2 = (nBins * dr) ** 2;
   const rawOO = new Float64Array(nBins), rawOH = new Float64Array(nBins), rawHH = new Float64Array(nBins);
 
   const densitySeries = boxes.map((b) => round((M * MASS_H2O * AMU_A3_TO_G_CM3) / b.volume, 5));
   const comUnwrapped = new Float64Array(F * M * 3);
-  let before = [];
+  let beforeFrac = null, prevBox = null;
   const sites = new Float64Array(9 * M); // O, H, H of each molecule, in fractions of the cell
-  let volSumRdf = 0;
+  let volSumRdf = 0, invVolSumRdf = 0;
 
   for (let f = 0; f < F; f++) {
     const frame = frames[f], pbc = boxes[f], base = f * M * 3;
-    const centers = [], drift = [0, 0, 0];
+    const curFrac = new Array(M), drift = [0, 0, 0];
+    const midCell = prevBox ? prevBox.cell.map((row, a) => row.map((v, b) => 0.5 * (v + pbc.cell[a][b]))) : pbc.cell;
     for (let m = 0; m < M; m++) {
       const O = frame[triplets[3 * m]];
       const d1 = pbc.image(O, frame[triplets[3 * m + 1]]), d2 = pbc.image(O, frame[triplets[3 * m + 2]]);
-      const center = O.map((v, k) => v + H_COM_WEIGHT * (d1[k] + d2[k]));
-      const step = f ? pbc.image(before[m], center) : center;
+      const center = [O[0] + H_COM_WEIGHT * (d1[0] + d2[0]), O[1] + H_COM_WEIGHT * (d1[1] + d2[1]), O[2] + H_COM_WEIGHT * (d1[2] + d2[2])];
+      const frac = pbc.fractions(center);
+      curFrac[m] = frac;
+      let step;
+      if (f) {
+        const df0 = frac[0] - beforeFrac[m][0], df1 = frac[1] - beforeFrac[m][1], df2 = frac[2] - beforeFrac[m][2];
+        const u0 = df0 - Math.round(df0), u1 = df1 - Math.round(df1), u2 = df2 - Math.round(df2);
+        step = [
+          u0 * midCell[0][0] + u1 * midCell[1][0] + u2 * midCell[2][0],
+          u0 * midCell[0][1] + u1 * midCell[1][1] + u2 * midCell[2][1],
+          u0 * midCell[0][2] + u1 * midCell[1][2] + u2 * midCell[2][2],
+        ];
+      } else {
+        step = center;
+      }
       for (let k = 0; k < 3; k++) {
         const at = base + 3 * m + k;
         comUnwrapped[at] = step[k] + (f ? comUnwrapped[at - 3 * M] : 0);
         drift[k] += comUnwrapped[at] / M;
       }
-      centers.push(center);
-      if (sampled.has(f)) [O, O.map((v, k) => v + d1[k]), O.map((v, k) => v + d2[k])].forEach((p, a) =>
+      if (hasRdf && sampled.has(f)) [O, [O[0] + d1[0], O[1] + d1[1], O[2] + d1[2]], [O[0] + d2[0], O[1] + d2[1], O[2] + d2[2]]].forEach((p, a) =>
         pbc.reciprocal.forEach((r, k) => { sites[9 * m + 3 * a + k] = p[0] * r[0] + p[1] * r[1] + p[2] * r[2]; }));
     }
-    before = centers;
+    beforeFrac = curFrac;
+    prevBox = pbc;
     // displacements are about the box's centre of mass
     for (let at = 0; at < 3 * M; at++) comUnwrapped[base + at] -= drift[at % 3];
     if (!sampled.has(f)) continue;
 
     volSumRdf += pbc.volume;
-    countPairs(sites, pbc.cell, rMax2, invDr, { rawOO, rawOH, rawHH });
+    invVolSumRdf += 1 / pbc.volume;
+    if (hasRdf) countPairs(sites, pbc.cell, rMax2, invDr, nBins, { rawOO, rawOH, rawHH });
   }
   const nRdf = sampled.size;
 
-  // Normalize RDFs
+  // Normalize RDFs using exact ensemble average <1/V> under NPT
   const meanVolRdf = volSumRdf / Math.max(1, nRdf);
-  const rGrid = Array.from({ length: nBins }, (_, b) => round((b + 0.5) * dr, 3));
-  const pairsOO = 0.5 * M * (M - 1);
-  const pairsInter = 2 * M * (M - 1);
-  const gOORaw = new Float64Array(nBins);
-  const gOHRaw = new Float64Array(nBins);
-  const gHHRaw = new Float64Array(nBins);
-  for (let b = 0; b < nBins; b++) {
-    const r0 = b * dr, r1 = (b + 1) * dr;
-    const shell = (4 / 3) * Math.PI * (r1 ** 3 - r0 ** 3);
-    const volFrac = shell / meanVolRdf;
-    gOORaw[b] = rawOO[b] / (nRdf * pairsOO * volFrac);
-    gOHRaw[b] = rawOH[b] / (nRdf * pairsInter * volFrac);
-    gHHRaw[b] = rawHH[b] / (nRdf * pairsInter * volFrac);
+  const meanInvVolRdf = invVolSumRdf / Math.max(1, nRdf);
+  let rdf = null;
+  if (hasRdf) {
+    const rGrid = Array.from({ length: nBins }, (_, b) => round((b + 0.5) * dr, 3));
+    const pairsOO = 0.5 * M * (M - 1);
+    const pairsInter = 2 * M * (M - 1);
+    const gOORaw = new Float64Array(nBins);
+    const gOHRaw = new Float64Array(nBins);
+    const gHHRaw = new Float64Array(nBins);
+    for (let b = 0; b < nBins; b++) {
+      const r0 = b * dr, r1 = (b + 1) * dr;
+      const shell = (4 / 3) * Math.PI * (r1 ** 3 - r0 ** 3);
+      const volFrac = shell * meanInvVolRdf;
+      gOORaw[b] = rawOO[b] / (nRdf * pairsOO * volFrac);
+      gOHRaw[b] = rawOH[b] / (nRdf * pairsInter * volFrac);
+      gHHRaw[b] = rawHH[b] / (nRdf * pairsInter * volFrac);
+    }
+
+    const shown = (raw, core) => (nRdf * M >= 3000 ? Array.from(raw, (v) => round(v, 4)) : smoothRdf(rGrid, raw, core));
+    const gOO = shown(gOORaw, 2.2), gOH = shown(gOHRaw, 1.3), gHH = shown(gHHRaw, 1.55);
+
+    const ooPeak = findExtrema(rGrid, gOO, 2.45, Math.min(3.15, rMax), 'max') ?? { r: 2.8, g: 0 };
+    const ooMin = findExtrema(rGrid, gOO, Math.max(3.15, ooPeak.r + 0.25), Math.min(3.85, rMax), 'min') ?? { r: Math.min(3.36, rMax), g: 0 };
+    const ohPeak = findExtrema(rGrid, gOH, 1.45, Math.min(2.35, rMax), 'max') ?? { r: 1.85, g: 0 };
+    const hhPeak = findExtrema(rGrid, gHH, 1.95, Math.min(2.9, rMax), 'max') ?? { r: 2.4, g: 0 };
+
+    let cnPairs = 0;
+    for (let b = 0; b < nBins; b++) {
+      const r0 = b * dr, r1 = (b + 1) * dr;
+      if (r1 <= ooMin.r) cnPairs += rawOO[b];
+      else if (r0 < ooMin.r) cnPairs += rawOO[b] * ((ooMin.r - r0) / dr);
+      else break;
+    }
+    const ooCn = round((2 * cnPairs) / (nRdf * M), 2);
+    rdf = {
+      r: rGrid,
+      g_OO: gOO,
+      g_OH: gOH,
+      g_HH: gHH,
+      oo_peak_g: ooPeak.g,
+      oo_peak_r: ooPeak.r,
+      oo_min_g: ooMin.g,
+      oo_min_r: ooMin.r,
+      oo_cn: ooCn,
+      oh_peak_g: ohPeak.g,
+      oh_peak_r: ohPeak.r,
+      hh_peak_g: hhPeak.g,
+      hh_peak_r: hhPeak.r,
+    };
   }
-
-  const shown = (raw, core) => (nRdf * M >= 3000 ? Array.from(raw, (v) => round(v, 4)) : smoothRdf(rGrid, raw, core));
-  const gOO = shown(gOORaw, 2.2), gOH = shown(gOHRaw, 1.3), gHH = shown(gHHRaw, 1.55);
-
-  const ooPeak = findExtrema(rGrid, gOO, 2.45, 3.15, 'max') ?? { r: 2.8, g: 0 };
-  const ooMin = findExtrema(rGrid, gOO, Math.max(3.15, ooPeak.r + 0.25), 3.85, 'min') ?? { r: 3.36, g: 0 };
-  const ohPeak = findExtrema(rGrid, gOH, 1.45, 2.35, 'max') ?? { r: 1.85, g: 0 };
-  const hhPeak = findExtrema(rGrid, gHH, 1.95, 2.9, 'max') ?? { r: 2.4, g: 0 };
-
-  let cnPairs = 0;
-  for (let b = 0; b < nBins; b++) {
-    const r0 = b * dr, r1 = (b + 1) * dr;
-    if (r1 <= ooMin.r) cnPairs += rawOO[b];
-    else if (r0 < ooMin.r) cnPairs += rawOO[b] * ((ooMin.r - r0) / dr);
-    else break;
-  }
-  const ooCn = round((2 * cnPairs) / (nRdf * M), 2);
 
   // Mass density statistics over production window [prodStart..F-1]
   const prodDensities = densitySeries.slice(prodStart);
@@ -426,48 +473,81 @@ export function analyzeWater(structure, frames, { times_fs, cells, temperature_K
     box_L_A: round(meanBoxLA, 3),
     density_g_cm3: round(rhoMean, 4),
     density: densityInfo,
-    rdf: {
-      r: rGrid,
-      g_OO: gOO,
-      g_OH: gOH,
-      g_HH: gHH,
-      oo_peak_g: ooPeak.g,
-      oo_peak_r: ooPeak.r,
-      oo_min_g: ooMin.g,
-      oo_min_r: ooMin.r,
-      oo_cn: ooCn,
-      oh_peak_g: ohPeak.g,
-      oh_peak_r: ohPeak.r,
-      hh_peak_g: hhPeak.g,
-      hh_peak_r: hhPeak.r,
-    },
+    rdf,
     msd: computeMsd(comUnwrapped, F, M, times_fs, { boxLA: meanBoxLA, temperatureK: targetT, prodStart }),
   };
 }
 
-// The bundled Ac-(Ala)15-NHMe: each Ala is ten atoms, N first; the caps have no DSSP class.
-async function ala15Dssp(frames) {
+// General peptide DSSP via backbone perception + batched MDTraj DSSP for any chain >= 10 residues.
+async function peptideDssp(structure, frames) {
+  const protein = findBackbone(structure.elements, covalentNeighbors(structure.elements, frames[0]));
+  const longChains = protein?.chains.filter((c) => c.residues.length >= 10) ?? [];
+  if (!longChains.length) return null;
   await loadDssp();
-  const residues = Array.from({ length: 15 }, (_, i) => ({ n: 6 + 10 * i, ca: 8 + 10 * i, c: 14 + 10 * i, o: 15 + 10 * i }));
-  const codes = frames.map((frame) => assignSecondary({ chains: [{ residues }] }, frame));
-  const fractions = Object.fromEntries(Array.from('HGTCBEIS', (code) => [code, codes.map((row) => (row.split(code).length - 1) / 15)]));
-  return { method: 'DSSP (MDTraj)', residue_count: 15, fractions };
+  const series = assignSecondarySeries({ chains: longChains }, frames);
+  if (!series) return null;
+  const alphabet = Array.from('HGTCBEIS');
+  let offset = 0;
+  const perChain = longChains.map((c, idx) => {
+    const count = c.residues.length, start = offset;
+    offset += count;
+    const fractions = Object.fromEntries(alphabet.map((code) => [
+      code,
+      series.map((row) => {
+        let hits = 0;
+        for (let r = 0; r < count; r++) if (row[start + r] === code) hits++;
+        return hits / count;
+      }),
+    ]));
+    return {
+      method: 'DSSP (MDTraj)',
+      residue_count: count,
+      ...(longChains.length > 1 ? { label: 'Chain ' + (idx < 26 ? String.fromCharCode(65 + idx) : String(idx + 1)) } : {}),
+      fractions,
+    };
+  });
+  return perChain.length === 1 ? { peptide: perChain[0] } : { peptides: perChain };
 }
 
 export async function analyzeFrames(structure, frames, options = {}) {
-  if (structure.id === 'ala15_folded') return { peptide: await ala15Dssp(frames) };
   const heavy = structure.elements.flatMap((el, i) => (el === 'H' ? [] : [i]));
   if (!heavy.length) return {};
   const reference = frames[0];
   if (structure.cell || options.cells?.length) {
     const water = analyzeWater(structure, frames, options);
     if (water) return { heavy_atom_count: heavy.length, water };
-    const displacement = frames.map((frame) => {
+    const pbc0 = periodic(options.cells?.[0] ?? structure.cell);
+    const boxes = frames.map((_, f) => (options.cells?.[f] && periodic(options.cells[f])) || pbc0);
+    const unwrapped = heavy.map((i) => [...reference[i]]);
+    let prevFrac = boxes[0] ? heavy.map((i) => boxes[0].fractions(reference[i])) : null;
+    const displacement = [0];
+    for (let f = 1; f < frames.length; f++) {
+      const prev = frames[f - 1], cur = frames[f], pbc = boxes[f], prevBox = boxes[f - 1];
+      const curFrac = pbc ? heavy.map((i) => pbc.fractions(cur[i])) : null;
+      const midCell = pbc && prevBox ? prevBox.cell.map((row, a) => row.map((v, b) => 0.5 * (v + pbc.cell[a][b]))) : pbc?.cell;
       let squared = 0;
-      for (const i of heavy)
-        for (let k = 0; k < 3; k++) squared += (frame[i][k] - reference[i][k]) ** 2;
-      return Math.sqrt(squared / heavy.length);
-    });
+      for (let h = 0; h < heavy.length; h++) {
+        const i = heavy[h];
+        let step;
+        if (curFrac && prevFrac && midCell) {
+          const u0 = curFrac[h][0] - prevFrac[h][0], u1 = curFrac[h][1] - prevFrac[h][1], u2 = curFrac[h][2] - prevFrac[h][2];
+          const w0 = u0 - Math.round(u0), w1 = u1 - Math.round(u1), w2 = u2 - Math.round(u2);
+          step = [
+            w0 * midCell[0][0] + w1 * midCell[1][0] + w2 * midCell[2][0],
+            w0 * midCell[0][1] + w1 * midCell[1][1] + w2 * midCell[2][1],
+            w0 * midCell[0][2] + w1 * midCell[1][2] + w2 * midCell[2][2],
+          ];
+        } else {
+          step = pbc ? pbc.image(prev[i], cur[i]) : [cur[i][0] - prev[i][0], cur[i][1] - prev[i][1], cur[i][2] - prev[i][2]];
+        }
+        for (let k = 0; k < 3; k++) {
+          unwrapped[h][k] += step[k];
+          squared += (unwrapped[h][k] - reference[i][k]) ** 2;
+        }
+      }
+      prevFrac = curFrac;
+      displacement.push(Math.sqrt(squared / heavy.length));
+    }
     return { displacement, heavy_atom_count: heavy.length };
   }
   const rmsd = frames.map((frame) => {
@@ -480,5 +560,6 @@ export async function analyzeFrames(structure, frames, options = {}) {
       for (let k = 0; k < 3; k++) squared += (rotated[i][k] - reference[i][k] - mean[k]) ** 2;
     return Math.sqrt(squared / heavy.length);
   });
-  return { rmsd, heavy_atom_count: heavy.length };
+  const dssp = await peptideDssp(structure, frames).catch(() => null);
+  return { ...(dssp ?? {}), rmsd, heavy_atom_count: heavy.length };
 }

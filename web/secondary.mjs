@@ -12,14 +12,14 @@ export const secondaryClasses = {
 
 // SO3LR default secondary-structure classes keep α-helix ('H') and 3₁₀-helix ('G') distinct,
 // while also supporting β-strands ('E') and optional PyMOL / Jmol 3-state palettes from py2Dmol.
-export const cartoonClasses = ['H', 'G', 'E'];
+export const cartoonClasses = ['H', 'G', 'I', 'E'];
 export const cartoonLabels = { H: 'Helix', E: 'Sheet', C: 'Loop' };
 export const cartoonClass = code => cartoonClasses.includes(code) ? code : 'C';
 
 export const ssePalettes = {
-  so3lr: { H: '#c95715', G: '#2879b3', E: '#25868c', C: '#a3a8b0', L: '#a0a0a0' },
-  pymol: { H: '#e06060', G: '#e06060', E: '#f0d060', C: '#7ec87e', N: '#f0a05a', L: '#c878c8' },
-  jmol:  { H: '#e864aa', G: '#e864aa', E: '#f0d060', C: '#ebebe6', N: '#96beeb', L: '#969696' },
+  so3lr: { H: '#c95715', G: '#2879b3', I: '#8e5ab0', E: '#25868c', C: '#a3a8b0', L: '#a0a0a0' },
+  pymol: { H: '#e06060', G: '#e06060', I: '#e06060', E: '#f0d060', C: '#7ec87e', N: '#f0a05a', L: '#c878c8' },
+  jmol:  { H: '#e864aa', G: '#e864aa', I: '#e864aa', E: '#f0d060', C: '#ebebe6', N: '#96beeb', L: '#969696' },
 };
 
 export function cartoonColor(code, palette = 'so3lr') {
@@ -93,18 +93,63 @@ export const chainColor = index => chainPalette[((index % chainPalette.length) +
 // o, proline} plus the trace's end atoms (head, tail; null without a cap); role is per atom
 // 0 not protein, 1 backbone or cap (drawn as the cartoon), 2 side chain (CA included when the
 // residue has one), 3 a hydrogen on the protein.
+const ORGANIC_BACKBONE = new Set(['C', 'N', 'O', 'S', 'P', 'Se', 'B', 'Si', 'F', 'Cl', 'Br', 'I']);
+const BACKBONE_RADII = { H: 0.31, B: 0.84, C: 0.76, N: 0.71, O: 0.66, F: 0.57, Si: 1.11, P: 1.07, S: 1.05, Cl: 1.02, Se: 1.20, Br: 1.20, I: 1.39 };
+
+// Lightweight covalent bond perception for organic/peptide atoms (usable in workers without renderer.mjs).
+export function covalentNeighbors(elements, coords) {
+  const n = elements.length, links = [];
+  if (n < 2) return links;
+  const r = Float64Array.from(elements, el => BACKBONE_RADII[el] ?? 0.88);
+  const cellSize = 3.2, grid = new Map();
+  const key = (x, y, z) => `${x},${y},${z}`;
+  for (let i = 0; i < n; i++) {
+    const p = coords[i];
+    const gx = Math.floor(p[0] / cellSize), gy = Math.floor(p[1] / cellSize), gz = Math.floor(p[2] / cellSize);
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dz = -1; dz <= 1; dz++) {
+          const bucket = grid.get(key(gx + dx, gy + dy, gz + dz));
+          if (!bucket) continue;
+          for (const j of bucket) {
+            const q = coords[j];
+            const ux = p[0] - q[0], uy = p[1] - q[1], uz = p[2] - q[2];
+            const d2 = ux * ux + uy * uy + uz * uz;
+            const cut = 1.19 * (r[i] + r[j]);
+            if (d2 > 0.16 && d2 <= cut * cut) links.push([j, i]);
+          }
+        }
+    const k = key(gx, gy, gz);
+    let bucket = grid.get(k);
+    if (!bucket) { bucket = []; grid.set(k, bucket); }
+    bucket.push(i);
+  }
+  return links;
+}
+
 export function findBackbone(elements, links) {
   const n = elements.length, adj = Array.from({length: n}, () => []);
   for (const [i, j] of links) { adj[i].push(j); adj[j].push(i); }
   const is = (i, symbol) => elements[i] === symbol;
-  const oxygens = c => adj[c].filter(o => is(o, 'O') && adj[o].length === 1);
-  const carbonyl = c => is(c, 'C') && adj[c].length === 3 && oxygens(c).length > 0;
+  const hasH = elements.includes('H');
+  const isOrganic = i => ORGANIC_BACKBONE.has(elements[i]);
+  const heavyOrganic = i => adj[i].filter(a => !is(a, 'H') && isOrganic(a));
+  const oxygens = c => adj[c].filter(o => is(o, 'O') && heavyOrganic(o).length === 1 && !adj[o].some(a => is(a, 'H')));
+  const carbonyl = c => is(c, 'C') && heavyOrganic(c).length >= 2 && heavyOrganic(c).length <= 3 && oxygens(c).length > 0;
   const found = [];
   for (let ca = 0; ca < n; ca++) {
-    if (!is(ca, 'C') || adj[ca].length !== 4) continue;
+    if (!is(ca, 'C') || carbonyl(ca)) continue;
+    const hOrg = heavyOrganic(ca);
+    if (hOrg.length < 2 || hOrg.length > 4) continue;
+    if (hasH && adj[ca].some(a => is(a, 'H'))) {
+      const deg = adj[ca].filter(a => is(a, 'H') || isOrganic(a)).length;
+      if (deg !== 4) continue;
+    }
     const N = adj[ca].filter(a => is(a, 'N')), C = adj[ca].filter(carbonyl);
-    if (N.length === 1 && C.length === 1)
-      found.push({n: N[0], ca, c: C[0], o: oxygens(C[0])[0], proline: !adj[N[0]].some(a => is(a, 'H'))});
+    if (N.length === 1 && C.length === 1) {
+      const proline = hasH ? !adj[N[0]].some(a => is(a, 'H')) : heavyOrganic(N[0]).length >= 3;
+      found.push({n: N[0], ca, c: C[0], o: oxygens(C[0])[0], proline});
+    }
   }
   const byN = new Map(found.map(r => [r.n, r])), byC = new Map(found.map(r => [r.c, r]));
   const next = r => byN.get(adj[r.c].find(a => byN.has(a) && a !== r.n));
@@ -114,41 +159,48 @@ export function findBackbone(elements, links) {
     if (seen.has(start)) continue;
     const residues = [];
     for (let r = start; r && !seen.has(r); r = next(r)) { seen.add(r); residues.push(r); }
-    if (residues.length >= 3) chains.push({residues, head: null, tail: null});
+    const cyclic = residues.length >= 3 && next(residues.at(-1)) === residues[0];
+    if (residues.length >= 3) chains.push({residues, head: null, tail: null, cyclic});
   }
   if (!chains.length) return null;
 
   const role = new Uint8Array(n);
   const backbone = new Set(chains.flatMap(({residues}) => residues.flatMap(r => [r.n, r.ca, r.c, r.o])));
   // atoms reachable from `from` without entering `stop`, or null past `limit` atoms
-  const flood = (from, stop, limit) => {
+  const flood = (from, stop, limit, organicOnly = false) => {
     const stopSet = stop instanceof Set ? stop : new Set(stop);
+    if (organicOnly && !is(from, 'H') && !isOrganic(from)) return null;
     const out = [from], mark = new Set([from]);
     for (let k = 0; k < out.length; k++) for (const a of adj[out[k]]) {
       if (mark.has(a) || stopSet.has(a)) continue;
+      if (organicOnly && !is(a, 'H') && !isOrganic(a)) return null;
       mark.add(a); out.push(a);
       if (out.length > limit) return null;
     }
     return out;
   };
   for (const chain of chains) {
-    const first = chain.residues[0], last = chain.residues.at(-1);
-    const head = adj[first.n].find(a => carbonyl(a) && a !== first.ca && !byC.has(a));
-    const tail = adj[last.c].find(a => is(a, 'N') && !byN.has(a));
-    for (const [end, through, key] of [[head, first.n, 'head'], [tail, last.c, 'tail']]) {
-      if (end === undefined) continue;
-      const cap = flood(end, [through], 10);
-      if (!cap) continue;
-      cap.forEach(a => { role[a] = 1; });
-      chain[key] = cap.find(a => a !== end && is(a, 'C')) ?? end;
+    if (!chain.cyclic) {
+      const first = chain.residues[0], last = chain.residues.at(-1);
+      const head = adj[first.n].find(a => carbonyl(a) && a !== first.ca && !byC.has(a));
+      const tail = adj[last.c].find(a => is(a, 'N') && !byN.has(a));
+      for (const [end, through, key] of [[head, first.n, 'head'], [tail, last.c, 'tail']]) {
+        if (end === undefined) continue;
+        const cap = flood(end, [through], 16, true);
+        if (!cap) continue;
+        cap.forEach(a => { role[a] = 1; });
+        chain[key] = cap.find(a => a !== end && is(a, 'C')) ?? end;
+      }
     }
     for (const r of chain.residues) {
       for (const a of [r.n, r.c, ...adj[r.c].filter(a => is(a, 'O'))]) role[a] = 1;
       role[r.ca] = 1;
       for (const a of adj[r.ca]) {
         if (backbone.has(a) || is(a, 'H')) continue;
+        const sc = flood(a, backbone, 24, true);
+        if (!sc) continue;   // keep covalent prosthetic groups / metals / large ligands visible
         role[r.ca] = 2;
-        for (const s of flood(a, backbone, Infinity)) role[s] = 2;
+        for (const s of sc) role[s] = 2;
       }
     }
   }
@@ -190,25 +242,62 @@ export function loadDssp() {
   return loading ??= import('./vendor/mdtraj/dssp.mjs').then(m => m.default()).then(r => { runtime = r; return r; });
 }
 
+// Batched DSSP across one or more frames: one string per frame, chain after chain, or null until
+// loadDssp() has resolved. Marking residue 0 of each chain as non-donor prevents MDTraj's
+// ks_assign_hydrogens from orienting chain c > 0's virtual amide H along chain c - 1's C=O.
+// Frames are chunked into <= 2 MiB slabs so dssp.wasm's fixed 16 MiB heap never OOM-aborts.
+export function assignSecondarySeries(protein, frames) {
+  if (!runtime || !protein || !frames?.length) return null;
+  const flat = [];
+  protein.chains.forEach((c, id) => c.residues.forEach((r, idx) => flat.push({ r, id, first: idx === 0 })));
+  const m = flat.length, atoms = 4 * m, F = frames.length;
+  if (!m) return null;
+  const maxBatch = Math.min(F, Math.max(1, Math.floor((2 * 1024 * 1024) / Math.max(1, 49 * m))));
+  const ptrs = [];
+  const alloc = (bytes) => {
+    const p = runtime._malloc(bytes);
+    if (!p) throw Error('Out of WebAssembly memory in DSSP.');
+    ptrs.push(p);
+    return p;
+  };
+  try {
+    const xyz = alloc(maxBatch * atoms * 12), nco = alloc(m * 12), ca = alloc(m * 4);
+    const pro = alloc(m * 4), chain = alloc(m * 4), out = alloc(maxBatch * m);
+    for (let k = 0; k < m; k++) {
+      runtime.HEAP32.set([4 * k, 4 * k + 2, 4 * k + 3], nco / 4 + 3 * k);
+      runtime.HEAP32[ca / 4 + k] = 4 * k + 1;
+      runtime.HEAP32[pro / 4 + k] = flat[k].first || flat[k].r.proline ? 1 : 0;
+      runtime.HEAP32[chain / 4 + k] = flat[k].id;
+    }
+    const baseF32 = xyz / 4;
+    const series = new Array(F);
+    for (let start = 0; start < F; start += maxBatch) {
+      const count = Math.min(maxBatch, F - start);
+      for (let f = 0; f < count; f++) {
+        const coords = frames[start + f], frameOff = baseF32 + f * 3 * atoms;
+        for (let k = 0; k < m; k++) {
+          const { n, ca: caIdx, c, o } = flat[k].r;
+          const ids = [n, caIdx, c, o];
+          for (let j = 0; j < 4; j++) {
+            const p = coords[ids[j]], at = frameOff + 12 * k + 3 * j;
+            runtime.HEAPF32[at] = p[0] * 0.1;
+            runtime.HEAPF32[at + 1] = p[1] * 0.1;
+            runtime.HEAPF32[at + 2] = p[2] * 0.1;
+          }
+        }
+      }
+      runtime._dssp(xyz, nco, ca, pro, chain, count, atoms, m, out);
+      for (let f = 0; f < count; f++) {
+        series[start + f] = String.fromCharCode(...runtime.HEAPU8.subarray(out + f * m, out + (f + 1) * m)).replaceAll(' ', 'C');
+      }
+    }
+    return series;
+  } finally {
+    for (const p of ptrs) runtime._free(p);
+  }
+}
+
 // One DSSP code per residue, chain after chain, or null until loadDssp() has resolved.
 export function assignSecondary(protein, coords) {
-  if (!runtime || !protein) return null;
-  const residues = protein.chains.flatMap(c => c.residues), m = residues.length, atoms = 4*m;
-  const xyz = runtime._malloc(atoms*12), nco = runtime._malloc(m*12), ca = runtime._malloc(m*4);
-  const pro = runtime._malloc(m*4), chain = runtime._malloc(m*4), out = runtime._malloc(m);
-  let k = 0;
-  protein.chains.forEach((c, id) => c.residues.forEach(r => {
-    [r.n, r.ca, r.c, r.o].forEach((atom, j) => {
-      for (let x = 0; x < 3; x++) runtime.HEAPF32[xyz/4 + 12*k + 3*j + x] = coords[atom][x]*0.1;
-    });
-    runtime.HEAP32.set([4*k, 4*k + 2, 4*k + 3], nco/4 + 3*k);
-    runtime.HEAP32[ca/4 + k] = 4*k + 1;
-    runtime.HEAP32[pro/4 + k] = r.proline ? 1 : 0;
-    runtime.HEAP32[chain/4 + k] = id;
-    k++;
-  }));
-  runtime._dssp(xyz, nco, ca, pro, chain, 1, atoms, m, out);
-  const codes = String.fromCharCode(...runtime.HEAPU8.subarray(out, out + m)).replaceAll(' ', 'C');
-  for (const p of [xyz, nco, ca, pro, chain, out]) runtime._free(p);
-  return codes;
+  return assignSecondarySeries(protein, [coords])?.[0] ?? null;
 }

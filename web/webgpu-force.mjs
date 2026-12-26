@@ -17,7 +17,7 @@ import {
   postOffsets, saveOffsets, subgroupCheckWGSL, rowsWGSL,
   pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
-import { fetchWeights } from './download.mjs';
+import { evictWeights, fetchWeights } from './download.mjs';
 import { lattice } from './cell.mjs';
 
 const GPU_PHI_INTERVALS = 1024;
@@ -144,7 +144,7 @@ const cellKernels = (gc, lc) => ({
   lrSg4: () => lrSg4WGSL(lc), ...Object.fromEntries([64, 128].flatMap((B) => [['lrSym' + B, () => lrSymWGSL(lc, B)], ['lrSum' + B, () => lrSumWGSL(lc, B)]])),
   rows: () => rowsWGSL(gc),
   pairs: () => pairsWGSL(gc), assemble: () => assembleWGSL(lc.pbc),
-  mdA: () => mdWGSL('A', VERLET_SKIN, lc.pbc), mdB: () => mdWGSL('B', VERLET_SKIN, lc.pbc),
+  mdA: () => mdWGSL('A', VERLET_SKIN, lc.pbc, gc.rc), mdB: () => mdWGSL('B', VERLET_SKIN, lc.pbc, gc.rc),
 });
 
 // Pipelines by name, compiled when first asked for (needPipes(names)) and then in pipes. specs: a
@@ -236,10 +236,13 @@ export function webgpuDevice() {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw Error('No WebGPU adapter.');
     if (!adapter.features.has('subgroups')) throw Error('The GPU has no WebGPU subgroups.');
+    const info = adapter.info;
+    if (info?.subgroupMinSize && info?.subgroupMaxSize && (info.subgroupMinSize > 32 || info.subgroupMaxSize < 32))
+      throw Error('The GPU does not support 32-lane subgroups.');
     const lim = adapter.limits;
     if (lim.maxStorageBuffersPerShaderStage < 10) throw Error('Too few storage buffers per shader stage.');
-    if (lim.maxComputeWorkgroupStorageSize < 24576) throw Error('Too little workgroup memory.');
     const wantF16 = adapter.features.has('shader-f16') && 'Float16Array' in globalThis;
+    if (lim.maxComputeWorkgroupStorageSize < (wantF16 ? 16384 : 24576)) throw Error('Too little workgroup memory.');
     const device = await adapter.requestDevice({
       requiredFeatures: wantF16 ? ['subgroups', 'shader-f16'] : ['subgroups'],
       requiredLimits: {
@@ -250,16 +253,24 @@ export function webgpuDevice() {
       },
     });
     device.so3lrF16 = device.features.has('shader-f16');
-    // workgroups of 128 threads and of 256, eight of each: [8 128] then [8 256]
-    const sizes = [128, 256], bytes = 4 * 8 * (sizes[0] + sizes[1]), out = zeros(device, bytes / 4);
+    // check every workgroup size the kernels use (32, 64, 128, 256), eight workgroups each
+    const sizes = [32, 64, 128, 256];
+    let totalThreads = 0;
+    const offsets = sizes.map((size) => { const at = totalThreads; totalThreads += 8 * size; return at; });
+    const bytes = 4 * totalThreads, out = zeros(device, totalThreads);
     const pipes = await Promise.all(sizes.map((size) => compile(device, subgroupCheckWGSL(size), 'subgroup check ' + size)));
-    submitSteps(device, pipes.map((pipe, k) => step(device, pipe, [{ buffer: out, offset: 4 * 8 * sizes[0] * k, size: 4 * 8 * sizes[k] }], [8])));
+    submitSteps(device, pipes.map((pipe, k) => step(device, pipe, [{ buffer: out, offset: 4 * offsets[k], size: 4 * 8 * sizes[k] }], [8])));
     const flags = new Uint32Array(await readParts(device, [[out, 0, bytes]]));
     out.destroy();
     if (flags.some((v) => v)) throw Error('The GPU lays out subgroups other than the kernels assume.');
     // work the GPU refuses (a buffer it has no memory for) is left out, and what is read back is wrong
-    // (of a model's buffers too: the next system loads it again)
-    device.addEventListener('uncapturederror', ({ error }) => { device.so3lrFault ??= error.message || 'out of memory'; models.clear(); });
+    // (of a model's buffers too: the next system loads it again and frees the abandoned ones once idle)
+    device.so3lrStale = [];
+    device.addEventListener('uncapturederror', ({ error }) => {
+      device.so3lrFault ??= error.message || 'out of memory';
+      for (const loading of models.values()) device.so3lrStale.push(loading);
+      models.clear();
+    });
     device.lost.then((info) => {
       console.warn('SO3LR: the WebGPU device was lost (' + info.message + ').');
       devicePromise = null;
@@ -291,7 +302,8 @@ export function loadWebGPUModel(key) {
 
 async function buildModel(key) {
   const [device, bytes] = await Promise.all([webgpuDevice(), fetchWeights(key)]);
-  const W = parseWeights(bytes);
+  let W;
+  try { W = parseWeights(bytes); } catch (err) { await evictWeights(key); throw err; }
   const L = W.num('num_layers'), F = W.num('num_features'), NH = W.num('num_heads');
   const degrees = W.statics.degrees.split(',').map(Number);
   const G = F / NH;
@@ -364,6 +376,7 @@ async function buildModel(key) {
   const dstart = rcLr - W.num('dispersion_damping'), near = useF16 && rcLr > 20;
   const free = farField(device, W, rcLr, near ? { dstart: Math.min(dstart, 17), dcut: 20 } : { dstart });
   const lc = free.constants;
+  const forceApart = !useF16 && F === 256 && device.limits.maxComputeWorkgroupStorageSize < 26112;
   const { pipes, needPipes } = pipelineSet(device, {
     // the pairs' kernels, by pairs in a workgroup, threads that share a sum, and layer
     ...Object.fromEntries([[4, 4], [4, 1], [8, 1]].flatMap(([Q, T]) => spherical.flatMap((_, li) => [
@@ -373,7 +386,7 @@ async function buildModel(key) {
     pairStarts: () => pairStartsWGSL(),
     // the dense layers' kernels, by threads that share a sum and atoms in a tile
     ...Object.fromEntries([[8, 1], [4, 1], [4, 2], [2, 2], [2, 4]].flatMap(([S, A]) => Object.entries({
-      postFwd: () => postFwdWGSL(x, S, A), postFwdTables: () => postFwdWGSL(x, S, A, { tables: true }), postFwdEnd: () => postFwdWGSL(x, S, A, { last: true }), postBwd: () => postBwdWGSL(x, S, A),
+      postFwd: () => postFwdWGSL(x, S, A), postFwdTables: () => postFwdWGSL(x, S, A, { tables: true }), postFwdEnd: () => postFwdWGSL(x, S, A, { last: true }), postBwd: () => postBwdWGSL(x, S, A, false, false, forceApart),
       postBwdEnd: () => postBwdWGSL(x, S, A, true), postBwdLr: () => postBwdWGSL(x, S, A, true, true),
     }).map(([k, make]) => [k + S + 'x' + A, make]))),
     lrPrep: () => lrPrepWGSL(), lrFinish: () => lrFinishWGSL(),
@@ -510,7 +523,7 @@ async function buildModel(key) {
   }
   return {
     pairTable: upload(device, pt),
-    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, Wproj0: projections(0), filters0: filters[0], useF16, gc, free: { ...free, pipes, needPipes },
+    key, device, pipes, needPipes, d, W, L, F, NH, G, M, rc, layers, Wproj0: projections(0), filters0: filters[0], useF16, forceApart, gc, free: { ...free, pipes, needPipes },
     pbcCache: new Map(),
     heads: { hw: uploadHalf(hw), ht: uploadHalf(ht), bias: hbias },
     lambdas: { resid: W.get('resid_lambdas'), x0: W.get('x0_lambdas') },
@@ -519,6 +532,15 @@ async function buildModel(key) {
       scale: W.get('observables_0/atomic_scales'), offset: W.get('observables_0/energy_offset'),
       eq: W.get('observables_0/electrostatic_energy/partial_charges/Embed_0/embedding'),
       ea: W.get('observables_2/Embed_0/embedding'), ec: W.get('observables_3/Embed_0/embedding'),
+    },
+    destroy() {
+      this.pairTable.destroy();
+      this.free.table.destroy();
+      this.heads.hw.destroy();
+      this.heads.ht.destroy();
+      for (const lay of this.layers) { lay.attn.destroy(); lay.post.destroy(); lay.postT.destroy(); }
+      for (const entry of this.pbcCache.values()) entry.table?.destroy();
+      this.pbcCache.clear();
     },
   };
 }
@@ -615,7 +637,7 @@ function parsePeriodicCell(rows, minHalfRequired) {
   const spans = inv.map((v) => 1 / Math.hypot(...v)), minHalfSpan = 0.5 * Math.min(...spans);
   if (!(minHalfSpan > minHalfRequired)) throw Error('The periodic cell is narrower than twice the ' + minHalfRequired.toFixed(1) + ' Å cutoff.');
   const mic = (d) => { const image = cart(fractions(d).map(Math.round)); return d.map((v, k) => v - image[k]); };
-  return { cell, inv, vol, spans, minHalfSpan, mic, kind: cell.flat().every((v, k) => k % 4 === 0 || v === 0) ? 'box' : 'cell' };
+  return { cell, inv, vol, spans, minHalfSpan, cart, fractions, mic, kind: cell.flat().every((v, k) => k % 4 === 0 || v === 0) ? 'box' : 'cell' };
 }
 
 // webgpu-kernels.mjs PbcState
@@ -635,21 +657,25 @@ function packPbcState({ cell, inv, vol }, scaleMin, barostat = null) {
   const dtFs = barostat?.timestep_fs ?? 1;
   const tauFs = Math.max(50, barostat?.tau_p_fs ?? 1000);
   f.set([vol, p0, kT, (beta * dtFs) / tauFs], 76);
-  f.set([scaleMin, 1.25, 2.2 * Math.max(...cell.map((v) => Math.hypot(...v))), barostat ? 1.0 : 0.0], 80);
+  f.set([scaleMin, 1.25, 0.0, barostat ? 1.0 : 0.0], 80);
   return f;
 }
 
-// the Ewald sum's k-vectors [kx ky kz weight]: of k and -k one, with weight 2, where the mesh has both
-function buildEwaldKvecs(pbc, eta, spacing, minCellScale) {
-  const rec = pbc.inv.map((v) => v.map((x) => x * 2 * Math.PI)), size = pbc.cell.map((v) => Math.max(1, Math.ceil(Math.hypot(...v) / spacing)));
-  const lo = size.map((m) => -Math.floor(m / 2)), hi = size.map((m) => Math.floor((m - 1) / 2));
-  const etaMin2 = (eta * minCellScale) ** 2, out = [];
-  for (let a = lo[0]; a <= hi[0]; a++) for (let b = lo[1]; b <= hi[1]; b++) for (let c = lo[2]; c <= hi[2]; c++) {
-    const both = [a, b, c].every((v, k) => -v >= lo[k] && -v <= hi[k]), lead = a || b || c;
-    if (!lead || (both && lead < 0)) continue;
-    const k = [0, 1, 2].map((e) => a * rec[0][e] + b * rec[1][e] + c * rec[2][e]);
-    if (0.5 * etaMin2 * (k[0] ** 2 + k[1] ** 2 + k[2] ** 2) <= 13.5) out.push(...k, both ? 2 : 1);
-  }
+// the Ewald sum's k-vectors [kx ky kz weight]: symmetric bounds sized for maxCellScale so the
+// spherical cutoff 0.5*(eta/maxCellScale)^2*k^2 <= 13.5 governs without box clipping under NPT.
+function buildEwaldKvecs(pbc, eta, maxCellScale = 1) {
+  const rec = pbc.inv.map((v) => v.map((x) => x * 2 * Math.PI));
+  const etaEff = eta / maxCellScale, etaEff2 = etaEff * etaEff, kMax = Math.sqrt(27) / etaEff;
+  const bound = pbc.cell.map((v) => Math.max(1, Math.ceil((Math.hypot(...v) * kMax) / (2 * Math.PI))));
+  const out = [];
+  for (let a = -bound[0]; a <= bound[0]; a++)
+    for (let b = -bound[1]; b <= bound[1]; b++)
+      for (let c = -bound[2]; c <= bound[2]; c++) {
+        const lead = a || b || c;
+        if (lead <= 0) continue;
+        const k = [0, 1, 2].map((e) => a * rec[0][e] + b * rec[1][e] + c * rec[2][e]);
+        if (0.5 * etaEff2 * (k[0] ** 2 + k[1] ** 2 + k[2] ** 2) <= 13.5) out.push(...k, 2);
+      }
   return new Float32Array(out);
 }
 
@@ -679,8 +705,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   if (model.device.so3lrFault) {   // of a system before this one: its last errors are in once its work is done
     await model.device.queue.onSubmittedWorkDone();
     model.device.so3lrFault = null;
+    for (const stale of model.device.so3lrStale.splice(0)) stale.then((m) => m !== model && m.destroy()).catch(() => {});
   }
-  const minCellScale = evalOptions.barostat ? 0.92 : 1;
+  const minCellScale = evalOptions.barostat ? 0.92 : 1, maxCellScale = evalOptions.barostat ? 1.25 : 1;
   const pbc = parsePeriodicCell(evalOptions.cell, (model.rc + VERLET_SKIN * 0.52) / minCellScale);
   const field = pbc ? periodicField(model, pbc, minCellScale) : model.free;   // the long range, and the kernels that differ under PBC
   const { device, pipes, d, F, M, NH, L, layers, useF16 } = model, half = useF16 ? 0.5 : 1;   // float32s per weight or feature in memory
@@ -693,14 +720,15 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const NT = zu.length;
   const lrBlock = n < 2500 ? 64 : 128, lrBlocks = Math.ceil(n / lrBlock);
   const lrParts = lrBlocks * n * (pbc ? 9 : 8), useLrSym = n >= 768 && !field.constants.images && 4 * lrParts <= device.limits.maxStorageBufferBindingSize;
-  const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, 0.77 * field.eta, minCellScale) : new Float32Array(0);
+  const kvecs = field.eta ? buildEwaldKvecs(pbc, field.eta, maxCellScale) : new Float32Array(0);
   const ewaldNk = kvecs.length >> 2;
   const wantPairs = options.pairTables && NT <= 16 && 32 * NT * NT * d.nodes * NH <= 64 << 20;
   // by atoms times features (measured in whole steps): the per-atom kernels' threads that share a sum and
   // atoms in a tile; the pairs in a workgroup of theirs and threads that share a sum
   const [, share, A, Q, T] = [[8000, 1024 / F, 1, 4, 4], [12000, 4, 1, 4, 4], [16000, 4, 1, 4, 1], [36000, 4, 2, 4, 1], [76000, 2, 2, 4, 1],
     [Infinity, 2, 4, 8, 1]].find(([most]) => n * F < most);
-  const tile = share + 'x' + A, team = Q + 'x' + T, rowsApart = share <= A;
+  const tile = share + 'x' + A, team = Q + 'x' + T;
+  const rowsApart = share <= A || model.forceApart;
   const task = evalOptions.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
   const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : [])];
@@ -1041,9 +1069,10 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const ready = Promise.all([model.needPipes([keepName, ...kernels]), field.needPipes(velocities ? ['mdA', 'mdB'] : [])]);
       const x0 = Float64Array.from(settings.x);
       if (options.mdRows) sizeRows(options.mdRows, count, 1);
-      else if (K < rowWidth(most, MD_HEADROOM)) sizeRows(most, count, MD_HEADROOM);
+      else if (K < rowWidth(most, MD_HEADROOM) || np < Math.min((n * K) / 2, 64 * Math.ceil((count * MD_HEADROOM) / 64 + 1), pairLimit))
+        sizeRows(most, count, MD_HEADROOM);
       if (n >= 64) applyOrder(compactOrder(x0));
-      const c = pbc ? [0, 0, 0] : centroid(x0);
+      const c = pbc ? pbc.cart(pbc.fractions(centroid(x0)).map(Math.round)) : centroid(x0);
       putPositions(x0, c);
       if (pbc) write(buf.PBCS, packPbcState(pbc, minCellScale, settings.barostat));
       clearStatus(settings.from ?? 0);
@@ -1057,19 +1086,20 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const part = (k) => new Float32Array(data, o + 16 * n * k, 4 * n), st = new Float32Array(data, o + frameBytes - 32, 8);
         const hi = part(0), lo = part(1), vv = velocities && part(2), fe = part(velocities ? 3 : 2);
         const x = new Float64Array(3 * n), v = new Float64Array(3 * n), forces = new Float64Array(3 * n);
+        const cellScale = pbc && velocities ? (st[5] + st[6] || 1) : 1;
         let energy = offsetSum;
         for (let i = 0; i < n; i++) {
           const oi = at(i);
           energy += fe[4 * i + 3];
           for (let a = 0; a < 3; a++) {
-            x[3 * oi + a] = hi[4 * i + a] + lo[4 * i + a] + c[a];
+            x[3 * oi + a] = hi[4 * i + a] + lo[4 * i + a] + c[a] * cellScale;
             forces[3 * oi + a] = fe[4 * i + a];
             if (vv) v[3 * oi + a] = vv[4 * i + a];
           }
         }
         if (!Number.isFinite(energy)) throw Error(FAULT_NAN);
         return { step: new Uint32Array(data, st.byteOffset, 3)[2], x, v, energy, forces, kinetic: st[3],
-          ...(pbc && velocities ? { cell: pbc.cell.map((v) => v.map((e) => e * (st[5] + st[6] || 1))), pressure_bar: st[7] } : {}) };
+          ...(pbc && velocities ? { cell: pbc.cell.map((v) => v.map((e) => e * cellScale)), pressure_bar: st[7] } : {}) };
       };
       const perStep = (ms) => Math.max(4, Math.min(maxPer, Math.round(target / ms)));
       let next = first, per = perStep(took ?? guess), rate = null, since = performance.now(), last = null;
@@ -1113,8 +1143,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         while (flight.length < 2 && next <= to && !paused() && !cancelled()) submit();
         if (!flight.length) continue;
         const b = flight.shift();
-        const data = (await b.mapped) && b.stage.getMappedRange().slice(0, b.bytes);
-        b.stage.unmap();
+        const mapped = await b.mapped;
+        const data = mapped ? b.stage.getMappedRange().slice(0, b.bytes) : null;
+        if (mapped) b.stage.unmap();
         if (pool.length < 3) pool.push(b.stage); else b.stage.destroy();
         if (cancelled()) break;
         checkFault();
@@ -1153,6 +1184,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       checkCancel();
       return last && { ...last, msPerStep: rate, widened };
     } finally {
+      if (flight.length) await Promise.allSettled(flight.map((q) => q.mapped));
       for (const b of [...flight.map((q) => q.stage), ...pool, ...made]) b.destroy();
       unlock();
     }

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Run Python unit tests
+        run: uv run --locked python -m unittest discover -p 'test_*.py' -v
+
+  js-and-browser-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run chemistry module tests
+        run: node --test test_chemistry.mjs
+      - name: Install Playwright Chromium
+        run: |
+          mkdir -p /tmp/pw
+          npm --prefix /tmp/pw install --no-save playwright
+          /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
+      - name: Run browser tests
+        env:
+          NODE_PATH: /tmp/pw/node_modules
+        run: |
+          mkdir -p /tmp/ci-serve
+          ln -s "$PWD/web" /tmp/ci-serve/gui
+          python3 -m http.server 8000 --directory /tmp/ci-serve >/tmp/http.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/gui/index.html >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          node test_browser.cjs

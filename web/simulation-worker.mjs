@@ -52,7 +52,7 @@ const inTurn = (task) => (runTail = runTail.catch(() => {}).then(task));
 
 self.onmessage = async ({ data }) => {
   if (data?.control) {
-    const target = data.runId != null ? (pendingControls.get(data.runId) ?? activeControl) : activeControl;
+    const target = data.runId != null ? pendingControls.get(data.runId) : activeControl;
     if (data.control === 'pause') target?.pause();
     else if (data.control === 'resume') target?.resume();
     else if (data.control === 'cancel') target?.cancel();
@@ -75,8 +75,10 @@ self.onmessage = async ({ data }) => {
     if (key) import('./webgpu-force.mjs').then(async (m) => {
       await m.loadWebGPUModel(key);
       // (a run asked for meanwhile sets up its own system)
-      if (elements && !pendingControls.size) await inTurn(async () =>
-        (await m.createWebGPUEvaluator(key, elements.map((el) => symbols.indexOf(el)), 0, 0, { task, cell, barostat })).free());
+      if (elements && !pendingControls.size) await inTurn(async () => {
+        if (pendingControls.size || activeControl) return;
+        (await m.createWebGPUEvaluator(key, elements.map((el) => symbols.indexOf(el)), 0, 0, { task, cell, barostat })).free();
+      });
     }).catch(() => {});
     return;
   }

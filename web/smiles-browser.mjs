@@ -77,12 +77,40 @@ export async function buildInBrowser(smiles) {
 
   const conformer = new OCL.ConformerGenerator(SEED).getOneConformerAsMolecule(molecule);
   if (!conformer) throw new Error('Could not generate a 3D conformer for this SMILES. Import XYZ coordinates instead.');
+  const parts = fragments(conformer);
+  const separateInPlace = () => {
+    if (parts.length <= 1) return;
+    let offset = 0;
+    for (const part of parts) {
+      let low = Infinity, high = -Infinity;
+      for (const i of part) { const x = conformer.getAtomX(i); if (x < low) low = x; if (x > high) high = x; }
+      const shift = offset - low;
+      for (const i of part) conformer.setAtomX(i, conformer.getAtomX(i) + shift);
+      offset = high + shift + 3.5;
+    }
+  };
+  // Separate disconnected fragments before force-field minimization so overlapping fragments do not clash.
+  separateInPlace();
+  const backup = Array.from({ length: conformer.getAllAtoms() }, (_, i) => [
+    conformer.getAtomX(i), conformer.getAtomY(i), conformer.getAtomZ(i),
+  ]);
   let method = 'its conformer generator and up to 500 MMFF94 minimisation steps';
   try {
     new OCL.ForceFieldMMFF94(conformer, OCL.ForceFieldMMFF94.MMFF94).minimise({ maxIts: 500 });
+    for (let i = 0; i < conformer.getAllAtoms(); i++) {
+      if (!Number.isFinite(conformer.getAtomX(i)) || !Number.isFinite(conformer.getAtomY(i)) || !Number.isFinite(conformer.getAtomZ(i))) {
+        throw new Error('Non-finite minimized coordinates');
+      }
+    }
   } catch {
+    for (let i = 0; i < backup.length; i++) {
+      conformer.setAtomX(i, backup[i][0]);
+      conformer.setAtomY(i, backup[i][1]);
+      conformer.setAtomZ(i, backup[i][2]);
+    }
     method = 'its conformer generator; MMFF94 does not cover this molecule, so the geometry is not minimised';
   }
+  separateInPlace();
 
   const elements = [], coordinates = [];
   for (let i = 0; i < conformer.getAllAtoms(); i++) {
@@ -90,18 +118,7 @@ export async function buildInBrowser(smiles) {
     coordinates.push([conformer.getAtomX(i), conformer.getAtomY(i), conformer.getAtomZ(i)]);
   }
   let source = `3D conformer generated in the browser from ${canonical} with OpenChemLib ${OCL.version}, ${method}, seed ${SEED}.`;
-  const parts = fragments(conformer);
-  if (parts.length > 1) {
-    // Conformers of disconnected fragments can overlap. Separate their x extents,
-    // retaining internal geometry and atom ordering.
-    let offset = 0;
-    for (const part of parts) {
-      const xs = part.map(i => coordinates[i][0]), low = Math.min(...xs);
-      for (const i of part) coordinates[i][0] += offset - low;
-      offset = Math.max(...part.map(i => coordinates[i][0])) + 3.5;
-    }
-    source += ' Disconnected fragments start 3.5 Å apart along x.';
-  }
+  if (parts.length > 1) source += ' Disconnected fragments start 3.5 Å apart along x.';
   const centre = [0, 1, 2].map(k => coordinates.reduce((sum, p) => sum + p[k], 0) / coordinates.length);
   for (const p of coordinates) for (let k = 0; k < 3; k++) p[k] = Math.round((p[k] - centre[k]) * 1e8) / 1e8;
   const formula = validate({ elements, coordinates, charge });

@@ -42,7 +42,7 @@ export function createForceEvaluator(model, species, charge, options = {}) {
       try {
         out = await (await gpu)(x);
       } catch (error) {
-        if (/same position|periodic cell/i.test(error.message) || pbcCell) throw error;
+        if (/same position|periodic cell|Non-finite|Element \d+ is not supported/i.test(error.message) || pbcCell) throw error;
         console.warn('SO3LR: WebGPU cannot serve (' + error.message + '); using the CPU kernels.');
         engine = 'kernels';
         gpu.then((g) => g.free()).catch(() => {});

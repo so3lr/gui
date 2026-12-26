@@ -57,7 +57,7 @@ export function validate({ elements, coordinates, charge }, maxAtoms = atomLimit
 export function parseXYZ(text, name = 'Imported molecule') {
   if (typeof text !== 'string' || !text.trim()) throw new Error('The XYZ file is empty.');
   if (text.length > 2000000) throw new Error('The XYZ file exceeds 2 MB.');
-  const rows = text.trimEnd().split(/\r\n|[\r\n]/);
+  const rows = text.replace(/^(?:[ \t]*(?:\r\n|[\r\n]))+/, '').trimEnd().split(/\r\n|[\r\n]/);
   const size = rows[0].trim();
   if (!/^\d+$/.test(size)) throw new Error('Start the XYZ file with its atom count.');
   const count = Number(size);
