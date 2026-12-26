@@ -772,7 +772,30 @@ export async function analyzeFrames(structure, frames, options = {}) {
       prevFrac = curFrac;
       displacement.push(Math.sqrt(squared / heavy.length));
     }
-    return { displacement, heavy_atom_count: heavy.length };
+    let dssp = null;
+    const range = Array.isArray(structure.focus_range) && structure.focus_range.length === 2 ? structure.focus_range : null;
+    if (range) {
+      const [lo, hi] = range;
+      if (Number.isInteger(lo) && Number.isInteger(hi) && lo >= 0 && hi > lo && hi <= structure.elements.length) {
+        const subStruct = { elements: structure.elements.slice(lo, hi) };
+        const subFrames = frames.map((frame, f) => {
+          const pbc = boxes[f];
+          const out = new Array(hi - lo);
+          out[0] = frame[lo];
+          for (let k = 1; k < hi - lo; k++) {
+            if (pbc) {
+              const step = pbc.image(frame[lo + k - 1], frame[lo + k]);
+              out[k] = [out[k - 1][0] + step[0], out[k - 1][1] + step[1], out[k - 1][2] + step[2]];
+            } else {
+              out[k] = frame[lo + k];
+            }
+          }
+          return out;
+        });
+        dssp = await peptideDssp(subStruct, subFrames).catch(() => null);
+      }
+    }
+    return { ...(dssp ?? {}), displacement, heavy_atom_count: heavy.length };
   }
   const rmsd = frames.map((frame) => {
     const rotated = alignedView(frame, reference, structure.elements).positions;

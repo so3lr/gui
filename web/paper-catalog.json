@@ -14,6 +14,7 @@
     "description": "A twisted benchmark conformer. Geometry optimization relaxes the two rings toward a common plane.",
     "structure_file": "paper-data/paper-benchmark-torsionnet500.json",
     "structure_kind": "Molecular geometry",
+    "default_task": "relax",
     "periodic": false,
     "pbc": [
       false,
@@ -22,6 +23,106 @@
     ],
     "source_id": "305",
     "relax_steps": 2000
+  },
+  {
+    "id": "buckycatcher-c60",
+    "name": "C₆₀ @ C₆₀H₂₈ buckyball-catcher",
+    "section": "Small molecules & non-covalent",
+    "group": "S12L",
+    "category": "Host–guest · S12L",
+    "formula": "C120H28",
+    "atom_count": 148,
+    "charge": 0,
+    "multiplicity": 1,
+    "source": "S12L (4a) · Grimme et al.",
+    "source_url": "https://doi.org/10.1002/chem.201200497",
+    "description": "Sygula's corannulene buckycatcher with C₆₀ displaced 3.5 Å above its bound minimum (COM 8.8 Å). Long-range dispersion captures C₆₀ into the pincers in ~2.5 ps at 300 K (ΔE = −35.5 kcal/mol).",
+    "structure_file": "paper-data/buckycatcher-c60.json",
+    "structure_kind": "Molecular geometry",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "periodic": false,
+    "pbc": [
+      false,
+      false,
+      false
+    ]
+  },
+  {
+    "id": "pd-oxidative-addition",
+    "name": "Pd(PMe₃)₂ + Ph–I oxidative addition",
+    "section": "Metals, spin & catalysis",
+    "group": "Catalysis",
+    "category": "Organometallic · Pd(0)/Pd(II)",
+    "formula": "C12H23IP2Pd",
+    "atom_count": 39,
+    "charge": 0,
+    "multiplicity": 1,
+    "source": "SO3LR Tauri · Catalysis showcase",
+    "description": "Concerted three-center oxidative addition of iodobenzene to Pd(PMe₃)₂ (r(C–I) = 2.42 Å). Geometry optimization cleaves C–I (→ 3.64 Å) and forms square-planar cis-Ph–Pd(I)(PMe₃)₂.",
+    "structure_file": "paper-data/pd-oxidative-addition.json",
+    "structure_kind": "Molecular geometry",
+    "default_task": "relax",
+    "default_model": "so3lr-tauri-m",
+    "relax_steps": 400,
+    "periodic": false,
+    "pbc": [
+      false,
+      false,
+      false
+    ]
+  },
+  {
+    "id": "fe-bpy3-spin",
+    "name": "[Fe(bpy)₃]²⁺ spin crossover",
+    "section": "Metals, spin & catalysis",
+    "group": "Spin crossover",
+    "category": "Transition metal · Fe(II) d⁶",
+    "formula": "C30H24FeN6",
+    "atom_count": 61,
+    "charge": 2,
+    "multiplicity": 5,
+    "source": "SO3LR Tauri · Spin-state showcase",
+    "description": "Octahedral [Fe(bpy)₃]²⁺ (q = +2) initialized in its low-spin singlet geometry (Fe–N = 1.99 Å) with quintet spin (2S+1 = 5). Geometry optimization expands all six Fe–N bonds to 2.16 Å; switch 2S+1 back to 1 to contract.",
+    "structure_file": "paper-data/fe-bpy3-spin.json",
+    "structure_kind": "Molecular geometry",
+    "default_task": "relax",
+    "default_model": "so3lr-tauri-m",
+    "relax_steps": 100,
+    "periodic": false,
+    "pbc": [
+      false,
+      false,
+      false
+    ]
+  },
+  {
+    "id": "ala5-lysh",
+    "name": "Ac-Ala₅-LysH⁺",
+    "section": "Peptides & biomolecules",
+    "group": "IR spectroscopy",
+    "category": "Peptide · IR tutorial",
+    "formula": "C23H42N7O8",
+    "atom_count": 80,
+    "charge": 1,
+    "multiplicity": 1,
+    "source": "SO3LR IR Tutorial · Ac-Ala5-LysH+",
+    "source_url": "https://so3lr.github.io/",
+    "description": "Gas-phase protonated peptide Ac-Ala₅-LysH⁺ (q = +1) from the SO3LR IR spectroscopy tutorial. Run at 0.5 fs to resolve amide and ammonium N–H stretching dynamics.",
+    "structure_file": "paper-data/ala5-lysh.json",
+    "structure_kind": "Molecular geometry",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_dt": 0.5,
+    "default_steps": 20000,
+    "periodic": false,
+    "pbc": [
+      false,
+      false,
+      false
+    ]
   },
   {
     "id": "paper-test-dna",
@@ -116,6 +217,97 @@
     ]
   },
   {
+    "id": "zif8-co2-300",
+    "name": "CO₂ in ZIF-8",
+    "section": "Condensed phase (periodic)",
+    "group": "MOF",
+    "category": "MOF · Carbon capture",
+    "formula": "C104H120N48O16Zn12",
+    "atom_count": 300,
+    "charge": 0,
+    "source": "Park et al. (PNAS 2006) · ZIF-8",
+    "source_url": "https://doi.org/10.1073/pnas.0602439103",
+    "description": "Cubic I-43m ZIF-8 metal–organic framework (Zn₁₂(mIm)₂₄, a = 16.991 Å) loaded with 8 CO₂ molecules in its two sodalite cages (ΔE_ads = −3.8 kcal/mol per CO₂).",
+    "structure_file": "paper-data/zif8-co2-300.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "nvt",
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "periodic": true,
+    "cell": [
+      [16.991, 0.0, 0.0],
+      [0.0, 16.991, 0.0],
+      [0.0, 0.0, 16.991]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "lipf6-ec-dmc-420",
+    "name": "1 M LiPF₆ in EC:DMC",
+    "section": "Condensed phase (periodic)",
+    "group": "Electrolyte",
+    "category": "Battery electrolyte · 300 K",
+    "formula": "C108H180F18Li3O108P3",
+    "atom_count": 420,
+    "charge": 0,
+    "source": "SO3LR Tauri · Battery electrolyte",
+    "description": "1.0 M LiPF₆ in 1:1 ethylene carbonate / dimethyl carbonate (3 LiPF₆ + 18 EC + 18 DMC, 420 atoms in a 17.0 Å cubic cell at 1.24 g/cm³).",
+    "structure_file": "paper-data/lipf6-ec-dmc-420.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "npt",
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "periodic": true,
+    "cell": [
+      [17.0, 0.0, 0.0],
+      [0.0, 17.0, 0.0],
+      [0.0, 0.0, 17.0]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "hcl-water-497",
+    "name": "4 HCl in water (proton transfer)",
+    "section": "Condensed phase (periodic)",
+    "group": "Reactive solution",
+    "category": "Acid ionization · 300 K",
+    "formula": "Cl4H330O163",
+    "atom_count": 497,
+    "charge": 0,
+    "source": "SO3LR Tauri · Reactive solution",
+    "description": "Four intact HCl molecules embedded in 163 periodic waters (497 atoms, 17.114 Å cubic box, 1.02 g/cm³). Reactive 0.5 fs dynamics ionizes HCl into Cl⁻ + H₃O⁺ within ~100–250 fs; multi-picosecond runs capture Grotthuss proton hopping.",
+    "structure_file": "paper-data/hcl-water-497.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "nvt",
+    "default_dt": 0.5,
+    "default_steps": 4000,
+    "periodic": true,
+    "cell": [
+      [17.114, 0.0, 0.0],
+      [0.0, 17.114, 0.0],
+      [0.0, 0.0, 17.114]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
     "id": "water-box-501",
     "name": "Water",
     "group": "Water",
@@ -136,6 +328,41 @@
       [17.114, 0.0, 0.0],
       [0.0, 17.114, 0.0],
       [0.0, 0.0, 17.114]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "chignolin-water-1514",
+    "name": "Chignolin β-hairpin in water",
+    "section": "Condensed phase (periodic)",
+    "group": "Solvated protein",
+    "category": "β-hairpin · PDB 1UAO",
+    "formula": "C48H977N11Na2O476",
+    "atom_count": 1514,
+    "charge": 0,
+    "source": "Honda et al. (Structure 2004) · PDB 1UAO",
+    "source_url": "https://www.rcsb.org/structure/1UAO",
+    "description": "10-residue Chignolin β-hairpin (GYDPETGTWG, q = −2, 4 β-strand residues) neutralized with 2 Na⁺ in 458 explicit periodic waters (1,514 atoms, 25.0 Å cubic box, 1.00 g/cm³). Switch Show to Full cell to view solvent.",
+    "structure_file": "paper-data/chignolin-water-1514.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "npt",
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "default_scope": "solute",
+    "default_color": "auto",
+    "focus_range": [0, 138],
+    "focus_label": "Chignolin",
+    "periodic": true,
+    "cell": [
+      [25.0, 0.0, 0.0],
+      [0.0, 25.0, 0.0],
+      [0.0, 0.0, 25.0]
     ],
     "pbc": [
       true,
