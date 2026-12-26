@@ -3357,6 +3357,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     for (const [i, j] of activeBonds) {
       const a = dots[i], b = dots[j];
       if (!a || !b) continue;
+      if (cell && elements.length > LARGE_ATOM_LIMIT) {
+        const pi = sketch[i], pj = sketch[j];
+        const dx = pi[0] - pj[0], dy = pi[1] - pj[1], dz = pi[2] - pj[2];
+        if (dx * dx + dy * dy + dz * dz > 12.25) continue;
+      }
       const dim = Boolean(protonRole && protonRole[i] === 1 && protonRole[j] === 1);
       const mx = (a.x + b.x) * 0.5, my = (a.y + b.y) * 0.5, mz = (a.z + b.z) * 0.5;
       const rw = rodWidth[lookKey] ?? rodWidth.illustrative;
@@ -4182,7 +4187,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     if (cell) origin = lattice(cell).cart([0.5, 0.5, 0.5]);
     let initView = null;
     if (cell) {
-      if (elements.length <= LARGE_ATOM_LIMIT) {
+      if (elements.length <= 12000) {
         initView = cellGeometry(cell, coords, elements, bondRadius, true, isCovalentBond);
         topology = initView.links.slice();
         if (initView.outside.length) {
