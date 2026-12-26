@@ -228,9 +228,9 @@ async function readParts(device, parts) {
   return bytes;
 }
 
-// The adapter, if it serves the kernels: ten storage buffers per stage, enough workgroup memory. Else null
-// with the reason. so3lrSubgroups: it has subgroups of 32 laid out as consecutive invocations; the
-// kernels do without them otherwise (as in Safari).
+// The device, if it serves the kernels (hardware, ten storage buffers per stage, enough workgroup memory);
+// else it throws the reason. so3lrSubgroups: it has subgroups of 32 laid out as consecutive invocations;
+// the kernels do without them otherwise (as in Safari).
 export function webgpuDevice() {
   devicePromise ??= (async () => {
     if (typeof navigator === 'undefined' || !navigator.gpu) throw Error('WebGPU is not available.');
@@ -251,15 +251,18 @@ export function webgpuDevice() {
       },
     });
     device.so3lrF16 = wantF16; device.so3lrSubgroups = false;
-    if (subgroups) {   // check every workgroup size the kernels use, eight workgroups each
-      const sizes = [32, 64, 128, 256], first = (k) => 8 * sizes.slice(0, k).reduce((a, b) => a + b, 0), out = zeros(device, first(4));
+    if (subgroups) try {   // check every workgroup size the kernels use, eight workgroups each
+      const sizes = [32, 64, 128, 256], first = (k) => 256 * (2 ** k - 1), out = zeros(device, first(4));
       const pipes = await Promise.all(sizes.map((size) => compile(device, subgroupCheckWGSL(size), 'subgroup check ' + size)));
       submitSteps(device, pipes.map((pipe, k) => step(device, pipe, [{ buffer: out, offset: 4 * first(k), size: 4 * 8 * sizes[k] }], [8])));
       device.so3lrSubgroups = !new Uint32Array(await readParts(device, [[out, 0, 4 * first(4)]])).some((v) => v);
       out.destroy();
-    }
+    } catch { /* a check that does not compile: no subgroups */ }
     // the kernels' most, and what the sums take without subgroups
-    if (lim.maxComputeWorkgroupStorageSize < (wantF16 ? 16384 : 24576) + (device.so3lrSubgroups ? 0 : 6144)) throw Error('Too little workgroup memory.');
+    if (lim.maxComputeWorkgroupStorageSize < (wantF16 ? 16384 : 24576) + (device.so3lrSubgroups ? 0 : 6144)) {
+      device.destroy();
+      throw Error('Too little workgroup memory.');
+    }
     // work the GPU refuses (a buffer it has no memory for) is left out, and what is read back is wrong
     // (of a model's buffers too: the next system loads it again and frees the abandoned ones once idle)
     device.so3lrStale = [];
@@ -285,7 +288,7 @@ const models = new Map();
 // widening when they outgrow it). pairTables: layer 0 by element pairs (up to 16 elements, 15 with Tauri L
 // in float32, 64 MB of tables; false: by the other layers' kernels, a check). f16: weights and features in
 // memory as f16, and the pairs' filters computed in it, when shader-f16 is available (false: pure f32).
-// subgroups: used where the device has them (false, before the first model loads: a check of the kernels without).
+// subgroups: used where the device has them (false, before the device opens: a check of the kernels without).
 export const options = { mdRows: 0, pairTables: true, f16: true, subgroups: true };
 
 export function loadWebGPUModel(key) {

@@ -45,7 +45,7 @@ async function main() {
       const actual = await page.evaluate(
         async ({ id, model, engine }) => {
           const { createForceEvaluator } = await import('./browser-force.mjs');
-          (await import('./webgpu-force.mjs')).options.f16 = false;
+          if (engine === 'webgpu') (await import('./webgpu-force.mjs')).options.f16 = false;
           const { symbols } = await import('./atomic-data.mjs');
           const inputs = await (await fetch('molecules.json')).json();
           let structure = inputs.find((s) => s.id === id);
@@ -75,18 +75,16 @@ async function main() {
       );
     }
 
-    // Open shells: the CPU kernels take the multiplicity (CH3 radical, Tauri S; the reference is
-    // the so3lr CPU engine's float64 energy).
-    const radical = await page.evaluate(async () => {
-      const { createForceEvaluator } = await import('./browser-force.mjs');
-      const x = [0, 0, 0, 1.08, 0, 0, -0.54, 0.935, 0, -0.54, -0.935, 0];
-      const doublet = await createForceEvaluator('so3lr-tauri-s', [6, 1, 1, 1], 0, { multiplicity: 2, engine: 'kernels' })(x);
-      return { energy: doublet.energy, engine: doublet.engine };
-    });
-    assert.equal(radical.engine, 'kernels');
-    assert.ok(Math.abs(radical.energy - -14.5726252) < 0.002, 'CH3 doublet energy (eV)');
-
     for (const engine of engines) {
+      // Open shells: CH3 radical, Tauri S; the reference is the so3lr CPU engine's float64 energy.
+      const radical = await page.evaluate(async (engine) => {
+        const { createForceEvaluator } = await import('./browser-force.mjs');
+        const x = [0, 0, 0, 1.08, 0, 0, -0.54, 0.935, 0, -0.54, -0.935, 0];
+        const doublet = await createForceEvaluator('so3lr-tauri-s', [6, 1, 1, 1], 0, { multiplicity: 2, engine })(x);
+        return { energy: doublet.energy, engine: doublet.engine };
+      }, engine);
+      assert.equal(radical.engine, engine);
+      assert.ok(Math.abs(radical.energy - -14.5726252) < 0.002, 'CH3 doublet energy (eV)');
       const promotion = await page.evaluate(async (engine) => {
         const {createForceEvaluator} = await import('./browser-force.mjs');
         const {symbols} = await import('./atomic-data.mjs');

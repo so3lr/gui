@@ -49,8 +49,8 @@ export function forDevice(code, subgroups) {
 }
 // The loops of a known number of turns, from 0 or a thread's own place within the stride, by eight turns
 // at a time: WebKit, which has no subgroups, does not unroll them itself and spends some 40 ns on a turn.
-function unrolled(code) {
-  const consts = Object.fromEntries([...code.matchAll(/const (\w+) = (\d+)u;/g)].map(([, k, v]) => [k, Number(v)]));
+function unrolled(code, outer = {}) {
+  const consts = { ...outer, ...Object.fromEntries([...code.matchAll(/const (\w+) = (\d+)u;/g)].map(([, k, v]) => [k, Number(v)])) };
   const value = (e) => e.split(' * ').reduce((p, f) => p * (/^\d+u$/.test(f) ? parseInt(f) : consts[f]), 1);
   const head = /for \(var (\w+) = (?:(\d+)u \+ )?(0u|t|kp|lane|t % \d+u); \1 < ([^;]+); \1(?:\+\+| \+= (\w+))\) \{/g;
   let out = '', from = 0;
@@ -58,7 +58,7 @@ function unrolled(code) {
     let end = head.lastIndex;
     for (let depth = 1; depth; end++) depth += { '{': 1, '}': -1 }[code[end]] ?? 0;
     const [, v, base = '0', start, bound, by = '1u'] = m, last = value(bound), stride = value(by), turns = Math.ceil((last - base) / stride);
-    const body = unrolled(code.slice(head.lastIndex, end - 1)), some = start !== '0u' && (last - base) % stride;   // threads with a turn less
+    const body = unrolled(code.slice(head.lastIndex, end - 1), consts), some = start !== '0u' && (last - base) % stride;   // threads with a turn less
     let many = turns > 0 && !/\b(continue|break|return)\b/.test(body) ? 8 : 1;
     while (many > 1 && (many - 1) * body.length > 2000) many /= 2;   // (more code runs slower)
     const turn = (k, of = '') => `{ let ${v} = ${of}${Number(base) + k * stride}u + ${start}; ${some ? `if (${v} < ${last}u) { ${body} }` : body} }`;

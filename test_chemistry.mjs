@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readFileSync} from 'node:fs';
 import {makePython, parseXYZ} from './web/chemistry.mjs';
+import {forDevice} from './web/webgpu-kernels.mjs';
 
 const atoms = 'H 0 0 0\nF 0 0 0.917';
 const molecule = parseXYZ('2\nHF\n' + atoms, 'HF');
@@ -46,4 +47,14 @@ test('Python optimization exports accept the larger step budget and tighter defa
   const periodic = {...molecule, cell:[[10,0,0],[0,10,0],[0,0,10]], pbc:[true,true,true]};
   const source = readFileSync(new URL('./web/periodic_job.py', import.meta.url), 'utf8');
   assert.match(makePython(periodic, model, 'relax', settings, source), /steps=2000, fmax=0\.01/);
+});
+
+test('the GPU kernels’ unrolled loops take the turns of the loops they stand for', () => {
+  const turns = (loop, t, subgroups) => {
+    const code = forDevice(`const M = 25u; @workgroup_size(32) fn main(x) { ${loop} { hit(k); } }`, subgroups), out = [];
+    Function('hit', 't', 'M', code.slice(code.indexOf('{') + 1, code.lastIndexOf('}')).replace(/\b(\d+)u\b/g, '$1').replaceAll('var ', 'let '))((k) => out.push(k), t, 25);
+    return out;
+  };
+  for (const loop of ['for (var k = 0u; k < M; k++)', 'for (var k = t; k < 3u * M; k += 32u)', 'for (var k = 5u + t; k < 300u; k += 32u)', 'for (var k = t % 4u; k < M; k += 4u)'])
+    for (let t = 0; t < 32; t++) assert.deepEqual(turns(loop, t, false), turns(loop, t, true), loop);
 });

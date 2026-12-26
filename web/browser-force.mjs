@@ -1,3 +1,4 @@
+import { atomLimits } from './chemistry.mjs';
 import { createKernelEvaluator } from './kernel-force.mjs';
 
 function checkOverlap(x) {
@@ -14,7 +15,8 @@ const released = new FinalizationRegistry((free) => free());
 
 // evaluate(positions) -> {energy, forces, engine}. options.engine: 'webgpu' (default: SO3LR Tauri
 // S, M or L on the GPU, webgpu-force.mjs) or 'kernels' (the so3lr CPU engine's kernels,
-// kernel-force.mjs). Falls back from WebGPU to CPU kernels when the GPU cannot serve them.
+// kernel-force.mjs). Falls back from WebGPU to CPU kernels when the GPU cannot serve them, up to 256
+// atoms and without a cell.
 // options.multiplicity: 2S + 1. evaluate.free() releases this system's buffers.
 export function createForceEvaluator(model, species, charge, options = {}) {
   const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[model];
@@ -42,7 +44,9 @@ export function createForceEvaluator(model, species, charge, options = {}) {
       try {
         out = await (await gpu)(x);
       } catch (error) {
-        if (/same position|periodic cell|Non-finite|Element \d+ is not supported/i.test(error.message) || pbcCell) throw error;
+        if (/same position|periodic cell|Non-finite|Element \d+ is not supported/i.test(error.message)) throw error;
+        if (pbcCell || species.length > atomLimits.browser)
+          throw Error('Periodic cells and structures over 256 atoms run only on this device’s GPU: ' + error.message);
         console.warn('SO3LR: WebGPU cannot serve (' + error.message + '); using the CPU kernels.');
         engine = 'kernels';
         gpu.then((g) => g.free()).catch(() => {});
