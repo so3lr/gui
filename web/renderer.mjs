@@ -2644,12 +2644,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     if (pCtx !== realCtx && offCv) {
       let minX = w, minY = h, maxX = 0, maxY = 0;
       for (const g of prims) {
-        if (g.kind === 'arrow') {
-        if (!anim) drawForceArrow(pCtx, g, dark);
-        continue;
-      }
-
-      if (g.kind === 'atom') {
+        if (g.kind === 'atom') {
           if (g.x - g.r < minX) minX = g.x - g.r;
           if (g.x + g.r > maxX) maxX = g.x + g.r;
           if (g.y - g.r < minY) minY = g.y - g.r;
