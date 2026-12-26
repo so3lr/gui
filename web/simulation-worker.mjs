@@ -17,6 +17,23 @@ function triples(v) {
   return out;
 }
 
+function sameCoords(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function computeDipole(charges, x, charge) {
+  if (!charges || charge !== 0) return null;
+  let dx = 0, dy = 0, dz = 0;
+  for (let i = 0; i < charges.length; i++) {
+    dx += charges[i] * x[3 * i];
+    dy += charges[i] * x[3 * i + 1];
+    dz += charges[i] * x[3 * i + 2];
+  }
+  return [dx * E_ANG_TO_DEBYE, dy * E_ANG_TO_DEBYE, dz * E_ANG_TO_DEBYE];
+}
+
 function createRunControl() {
   let paused = false;
   let cancelled = false;
@@ -113,6 +130,69 @@ async function freeSculptSession() {
   if (s?.evaluator) await s.evaluator.free().catch(() => {});
 }
 
+async function ensureSculptSession({ structure, model, charge, multiplicity, engine, baseCoords, startCoords, resetBase }) {
+  const z = structure.elements.map((el) => symbols.indexOf(el));
+  const effCharge = charge ?? 0;
+  const effMult = multiplicity ?? defaultMultiplicity(structure.elements, effCharge);
+  const effEngine = engine ?? 'webgpu';
+  const key = JSON.stringify({ model, z, charge: effCharge, multiplicity: effMult, engine: effEngine });
+  let coordsChanged = false;
+  if (!sculptSession || sculptSession.key !== key) {
+    if (sculptSession?.evaluator) await sculptSession.evaluator.free().catch(() => {});
+    const evaluator = createForceEvaluator(model, z, effCharge, {
+      engine: effEngine,
+      multiplicity: effMult,
+      task: 'sculpt',
+    });
+    const restX = Float64Array.from((baseCoords ?? structure.coordinates).flat());
+    const restOut = await evaluator(restX);
+    const gpu = restOut.engine === 'webgpu' ? await evaluator.webgpu() : null;
+    const startX = Float64Array.from((startCoords ?? structure.coordinates).flat());
+    const sameAsRest = sameCoords(startX, restX);
+    sculptSession = {
+      key,
+      model,
+      charge: effCharge,
+      multiplicity: effMult,
+      engine: restOut.engine,
+      evaluator,
+      gpu,
+      baseEnergy: restOut.energy,
+      baseX: restX,
+      x: startX,
+      lastState: sameAsRest ? { energy: restOut.energy, forces: restOut.forces } : null,
+      onGpu: false,
+      dragAtom: -1,
+      anchors: [],
+      anchorCoords: [],
+    };
+    coordsChanged = true;
+  } else {
+    if (resetBase && baseCoords) {
+      const nextBaseX = Float64Array.from(baseCoords.flat());
+      if (!sameCoords(sculptSession.baseX, nextBaseX)) {
+        const restOut = await sculptSession.evaluator(nextBaseX);
+        sculptSession.baseX = nextBaseX;
+        sculptSession.baseEnergy = restOut.energy;
+        sculptSession.onGpu = false;
+        if (sameCoords(sculptSession.x, nextBaseX)) {
+          sculptSession.lastState = { energy: restOut.energy, forces: restOut.forces };
+        }
+      }
+    }
+    if (startCoords) {
+      const nextX = Float64Array.from(startCoords.flat());
+      if (!sameCoords(sculptSession.x, nextX)) {
+        sculptSession.x = nextX;
+        sculptSession.lastState = null;
+        sculptSession.onGpu = false;
+        coordsChanged = true;
+      }
+    }
+  }
+  return coordsChanged;
+}
+
 async function processSculptQueue() {
   if (sculptRunning) return;
   sculptRunning = true;
@@ -129,35 +209,16 @@ async function processSculptQueue() {
         await releaseProbeEvaluator();
         const { reqId, structure, model, charge, multiplicity, engine, atom, target, startCoords, baseCoords, resetBase, steps } = req;
         try {
-          const z = structure.elements.map((el) => symbols.indexOf(el));
-          const key = JSON.stringify({ model, z, charge: charge ?? 0, multiplicity: multiplicity ?? 1, engine: engine ?? 'webgpu' });
-          if (!sculptSession || sculptSession.key !== key) {
-            if (sculptSession?.evaluator) await sculptSession.evaluator.free().catch(() => {});
-            const evaluator = createForceEvaluator(model, z, charge ?? 0, {
-              engine: engine ?? 'webgpu',
-              multiplicity: multiplicity ?? 1,
-              task: 'energy',
-            });
-            const restX = Float64Array.from((baseCoords ?? structure.coordinates).flat());
-            const restOut = await evaluator(restX);
-            sculptSession = {
-              key,
-              evaluator,
-              baseEnergy: restOut.energy,
-              x: Float64Array.from((startCoords ?? structure.coordinates).flat()),
-              dragAtom: -1,
-              anchors: [],
-              anchorCoords: [],
-            };
-          } else {
-            if (resetBase && baseCoords) {
-              const restOut = await sculptSession.evaluator(Float64Array.from(baseCoords.flat()));
-              sculptSession.baseEnergy = restOut.energy;
-            }
-            if (startCoords) {
-              sculptSession.x = Float64Array.from(startCoords.flat());
-            }
-          }
+          const coordsChanged = await ensureSculptSession({
+            structure,
+            model,
+            charge,
+            multiplicity,
+            engine,
+            baseCoords,
+            startCoords,
+            resetBase,
+          });
 
           if (req.newDrag || sculptSession.dragAtom !== atom) {
             const curTriples = triples(sculptSession.x);
@@ -166,14 +227,50 @@ async function processSculptQueue() {
             sculptSession.anchorCoords = sculptSession.anchors.map((idx) => [...curTriples[idx]]);
           }
 
-          const out = await sculptStep(sculptSession.evaluator, sculptSession.x, {
-            atom,
-            target,
-            anchors: sculptSession.anchors,
-            anchorCoords: sculptSession.anchorCoords,
-            maxSteps: steps ?? 6,
-            timeBudgetMs: 42,
-          });
+          let out = null;
+          if (sculptSession.gpu?.sculpt) {
+            try {
+              out = await sculptSession.gpu.sculpt({
+                x: sculptSession.x,
+                atom,
+                target,
+                anchors: sculptSession.anchors,
+                anchorCoords: sculptSession.anchorCoords,
+                kPull: 36.0,
+                fmaxPull: 60.0,
+                kAnchor: 0.4,
+                fmaxAnchor: 5.0,
+                steps: steps ?? 16,
+                resetCoords: Boolean(startCoords) || coordsChanged || !sculptSession.onGpu,
+              });
+              sculptSession.x = out.x;
+              sculptSession.onGpu = true;
+              sculptSession.lastState = { energy: out.energy, forces: out.forces };
+            } catch (gpuErr) {
+              if (/same position|Non-finite|Invalid sculpt/i.test(gpuErr.message)) throw gpuErr;
+              console.warn('SO3LR: GPU sculpt fell back to CPU kernels (' + gpuErr.message + ').');
+              sculptSession.gpu = null;
+              sculptSession.onGpu = false;
+              sculptSession.lastState = null;
+            }
+          }
+          if (!out) {
+            out = await sculptStep(sculptSession.evaluator, sculptSession.x, {
+              atom,
+              target,
+              anchors: sculptSession.anchors,
+              anchorCoords: sculptSession.anchorCoords,
+              maxSteps: steps ?? 8,
+              timeBudgetMs: 42,
+              initState: sculptSession.lastState,
+            });
+            sculptSession.lastState = { energy: out.energy, forces: out.forces };
+          }
+
+          const partial_charges = out.partial_charges ? Array.from(out.partial_charges) : null;
+          const hirshfeld_ratios = out.hirshfeld_ratios ? Array.from(out.hirshfeld_ratios) : null;
+          const forces = out.forces ? triples(out.forces) : null;
+          const dipole_debye = computeDipole(partial_charges, sculptSession.x, sculptSession.charge);
           const deltaKcal = (out.energy - sculptSession.baseEnergy) * EV_TO_KCAL_MOL;
           postMessage({
             sculptResult: true,
@@ -184,8 +281,21 @@ async function processSculptQueue() {
             baseEnergy: sculptSession.baseEnergy,
             delta_kcal_mol: deltaKcal,
             fpull_eV_A: out.fpull_eV_A,
+            ...(partial_charges ? { partial_charges } : {}),
+            ...(hirshfeld_ratios ? { hirshfeld_ratios } : {}),
+            ...(forces ? { forces } : {}),
+            ...(out.energy_components ? { energy_components: out.energy_components } : {}),
+            ...(dipole_debye ? { dipole_debye } : {}),
+            model: sculptSession.model,
+            charge: sculptSession.charge,
+            multiplicity: sculptSession.multiplicity,
+            engine: sculptSession.engine,
           });
         } catch (error) {
+          if (sculptSession) {
+            sculptSession.onGpu = false;
+            sculptSession.lastState = null;
+          }
           postMessage({ sculptResult: true, reqId, error: error.message });
         }
       });
@@ -207,6 +317,33 @@ self.onmessage = async ({ data }) => {
   }
   if (data?.sculptReset) {
     inTurn(() => freeSculptSession());
+    return;
+  }
+  if (data?.sculptWarmup) {
+    const req = data.sculptWarmup;
+    if (activeControl || pendingControls.size || sculptRunning || pendingSculpt) return;
+    inTurn(async () => {
+      if (activeControl || pendingControls.size || sculptRunning || pendingSculpt || latestProbeId > handledProbeId) return;
+      try {
+        const s = req.structure;
+        if (!s?.elements?.length || s.cell || s.elements.length > atomLimits.browser) return;
+        const effCharge = req.charge ?? s.charge ?? 0;
+        const effMult = req.multiplicity ?? defaultMultiplicity(s.elements, effCharge);
+        validate({ ...s, charge: effCharge }, atomLimits.browser);
+        validateMultiplicity(s.elements, effCharge, effMult, false);
+        await releaseProbeEvaluator();
+        await ensureSculptSession({
+          structure: s,
+          model: req.model,
+          charge: effCharge,
+          multiplicity: effMult,
+          engine: req.engine,
+          baseCoords: s.coordinates,
+          startCoords: s.coordinates,
+          resetBase: true,
+        });
+      } catch {}
+    });
     return;
   }
   if (data?.sculpt) {

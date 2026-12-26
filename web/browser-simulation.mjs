@@ -311,9 +311,9 @@ export async function simulate(structure, config, onFrame, control) {
         const f = lat.fractions([dx, dy, dz]).map((u) => u - Math.round(u));
         [dx, dy, dz] = lat.cart(f);
       }
-      const k = Number.isFinite(pull.k) ? Math.max(0, pull.k) : 3.0;
-      const fmax = Number.isFinite(pull.fmax) ? Math.max(0.1, pull.fmax) : 12.0;
-      const damp = Number.isFinite(pull.damp) ? Math.max(0.1, Math.min(1.0, pull.damp)) : 0.85;
+      const k = Number.isFinite(pull.k) ? Math.max(0, pull.k) : 6.0;
+      const fmax = Number.isFinite(pull.fmax) ? Math.max(0.1, pull.fmax) : 18.0;
+      const damp = Number.isFinite(pull.damp) ? Math.max(0.1, Math.min(1.0, pull.damp)) : 0.92;
       let fx = k * dx, fy = k * dy, fz = k * dz;
       const fmag = Math.hypot(fx, fy, fz);
       if (fmag > fmax && fmag > 0) {

@@ -377,11 +377,14 @@ async function constrainedLbfgs(evaluate, x, addBias, {
   timeBudgetMs = Infinity,
   minSteps = 1,
   checkCancel = null,
+  initState = null,
 } = {}) {
   const started = performance.now();
   const n3 = x.length;
-  let state = await evaluate(x);
-  let evals = 1;
+  let state = initState?.forces?.length === n3 && Number.isFinite(initState.energy)
+    ? initState
+    : await evaluate(x);
+  let evals = state === initState ? 0 : 1;
   let totalF = Float64Array.from(state.forces);
   addBias?.(x, totalF);
   let fmaxVal = maxNorm(totalF);
@@ -499,12 +502,14 @@ export async function sculptStep(evaluate, x, {
   target,
   anchors = [],
   anchorCoords = [],
-  kPull = 12.0,
-  fmaxPull = 25.0,
+  kPull = 32.0,
+  fmaxPull = 50.0,
   kAnchor = 0.4,
   fmaxAnchor = 5.0,
-  maxSteps = 6,
+  maxSteps = 8,
+  maxAtomStep = 0.22,
   timeBudgetMs = 42,
+  initState = null,
 } = {}) {
   let lastFpull = 0;
   const addBias = (pos, forces) => {
@@ -545,9 +550,10 @@ export async function sculptStep(evaluate, x, {
   const out = await constrainedLbfgs(evaluate, x, addBias, {
     maxSteps,
     fmax: 0.04,
-    maxAtomStep: 0.14,
+    maxAtomStep,
     timeBudgetMs,
     minSteps: 2,
+    initState,
   });
   return { ...out, fpull_eV_A: lastFpull };
 }

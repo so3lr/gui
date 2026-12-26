@@ -1363,7 +1363,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
   let picked=null, hover=null, measured=[], mode='richardson', colorMode='auto', paper=true, showHydrogens=true, showForces=false, factor=1, panX=0, panY=0, disposed=false, dots=[];
   let physics = { charges: null, hirshfeld: null, forces: null, scale: null };
   let residueAtomGroups = null;
-  let tugMode=false, tugState=null, tugRaf=0, viewProj=null;
+  let tugMode=false, tugState=null, tugRaf=0, lastDrawAt=0, viewProj=null;
   const initialCamera = compose(quaternion([0,0,1],0.25), compose(quaternion([0,1,0],0.3), quaternion([1,0,0],-0.9)));
   let home = initialCamera;
   let span=null, edges=null, depthCache=null, padCache=null;
@@ -1564,9 +1564,10 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
   function startTugAnim() {
     if (tugRaf || disposed) return;
     if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (sketch.length > 150) return;
     const tick = () => {
-      if (!tugState || disposed) { tugRaf = 0; return; }
-      scheduleDraw();
+      if (!tugState || disposed || sketch.length > 150) { tugRaf = 0; return; }
+      if (performance.now() - lastDrawAt >= 80) scheduleDraw();
       tugRaf = requestAnimationFrame(tick);
     };
     tugRaf = requestAnimationFrame(tick);
@@ -1938,6 +1939,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onD
     if (pendingDrawRaf) { cancelAnimationFrame(pendingDrawRaf); pendingDrawRaf = 0; }
     const w = canvasW || canvas.clientWidth, h = canvasH || canvas.clientHeight;
     if (!w || !h) return;
+    lastDrawAt = performance.now();
     canvasW = w; canvasH = h;
     const ratio = Math.min(3, window.devicePixelRatio || 1);
     const dw = Math.round(w * ratio), dh = Math.round(h * ratio);
