@@ -214,7 +214,10 @@ async function smoothShown(entry){
   calm=null;
   const r=entry.result;
   if(r.frames.length<3)return;
-  const series=await scene.secondarySeries(r.frames.map((c,k)=>visiblePositions(molecule,c,r.cells?.[k]??molecule.cell)));
+  const series=await scene.secondarySeries(
+    r.frames.map((c,k)=>visiblePositions(molecule,c,r.cells?.[k]??molecule.cell)),
+    focusIndices ? null : r.cells
+  );
   if(!series||shown!==entry)return;
   calm={entry,codes:smoothSecondary(series)};
   changeFrame(+byId('scrub').value, true, 'none');
@@ -3078,7 +3081,8 @@ async function currentShareContext() {
   if (!dsspCodes && currentResidues >= 3 && entry.result?.frames?.length) {
     try {
       const raw = await scene.secondarySeries(
-        entry.result.frames.map((c, k) => visiblePositions(entry.structure, c, entry.result.cells?.[k] ?? entry.structure.cell))
+        entry.result.frames.map((c, k) => visiblePositions(entry.structure, c, entry.result.cells?.[k] ?? entry.structure.cell)),
+        focusIndices ? null : entry.result.cells
       );
       if (raw) dsspCodes = raw.length >= 3 ? smoothSecondary(raw) : raw;
     } catch {}

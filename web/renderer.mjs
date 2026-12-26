@@ -457,6 +457,104 @@ function buildResidueAtomGroups(protein, links, n) {
   }
   return groups.map(cg => cg.map(g => g.list));
 }
+function buildProteinTree(protein, links, n) {
+  if (!protein?.chains?.length) return null;
+  const adj = Array.from({ length: n }, () => []);
+  for (let k = 0; k < links.length; k++) {
+    const a = links[k][0], b = links[k][1];
+    adj[a].push(b); adj[b].push(a);
+  }
+  const visited = new Uint8Array(n);
+  const inProtein = new Uint8Array(n);
+  const components = [];
+  let total = 0;
+
+  const bfsFrom = (seed) => {
+    if (seed == null || seed < 0 || seed >= n || visited[seed]) return;
+    visited[seed] = 1;
+    const idxList = [seed];
+    const parentSlotList = [-1];
+    for (let q = 0; q < idxList.length; q++) {
+      const u = idxList[q];
+      const nbrs = adj[u];
+      for (let j = 0; j < nbrs.length; j++) {
+        const v = nbrs[j];
+        if (visited[v]) continue;
+        visited[v] = 1;
+        idxList.push(v);
+        parentSlotList.push(q);
+      }
+    }
+    for (let k = 0; k < idxList.length; k++) inProtein[idxList[k]] = 1;
+    components.push({
+      idx: Int32Array.from(idxList),
+      parentSlot: Int32Array.from(parentSlotList),
+    });
+    total += idxList.length;
+  };
+
+  for (const chain of protein.chains) {
+    if (chain.residues.length) bfsFrom(chain.residues[0].n);
+  }
+  for (let i = 0; i < n; i++) {
+    if (protein.role[i] > 0 && !visited[i]) bfsFrom(i);
+  }
+  if (!total) return null;
+  return {
+    components,
+    inProtein,
+    total,
+    uX: new Float64Array(total),
+    uY: new Float64Array(total),
+    uZ: new Float64Array(total),
+  };
+}
+function unwrapProteinInPlace(tree, coords, useCell) {
+  const lat = lattice(useCell);
+  const [[a0, a1, a2], [b0, b1, b2], [c0, c1, c2]] = useCell;
+  const [[r00, r01, r02], [r10, r11, r12], [r20, r21, r22]] = lat.reciprocal;
+  const { components, uX, uY, uZ } = tree;
+  let off = 0, sumX = 0, sumY = 0, sumZ = 0;
+  let refX = 0, refY = 0, refZ = 0;
+
+  for (let ci = 0; ci < components.length; ci++) {
+    const { idx, parentSlot } = components[ci];
+    const m = idx.length;
+    const p0 = coords[idx[0]];
+    if (ci === 0) {
+      uX[off] = p0[0]; uY[off] = p0[1]; uZ[off] = p0[2];
+    } else {
+      const dx = p0[0] - refX, dy = p0[1] - refY, dz = p0[2] - refZ;
+      let fu = dx * r00 + dy * r01 + dz * r02; fu -= Math.round(fu);
+      let fv = dx * r10 + dy * r11 + dz * r12; fv -= Math.round(fv);
+      let fw = dx * r20 + dy * r21 + dz * r22; fw -= Math.round(fw);
+      uX[off] = refX + fu * a0 + fv * b0 + fw * c0;
+      uY[off] = refY + fu * a1 + fv * b1 + fw * c1;
+      uZ[off] = refZ + fu * a2 + fv * b2 + fw * c2;
+    }
+    let cSumX = uX[off], cSumY = uY[off], cSumZ = uZ[off];
+    for (let k = 1; k < m; k++) {
+      const i = idx[k], pSlot = parentSlot[k], pIdx = idx[pSlot];
+      const pi = coords[i], pp = coords[pIdx];
+      const dx = pi[0] - pp[0], dy = pi[1] - pp[1], dz = pi[2] - pp[2];
+      let fu = dx * r00 + dy * r01 + dz * r02; fu -= Math.round(fu);
+      let fv = dx * r10 + dy * r11 + dz * r12; fv -= Math.round(fv);
+      let fw = dx * r20 + dy * r21 + dz * r22; fw -= Math.round(fw);
+      const x = uX[off + pSlot] + fu * a0 + fv * b0 + fw * c0;
+      const y = uY[off + pSlot] + fu * a1 + fv * b1 + fw * c1;
+      const z = uZ[off + pSlot] + fu * a2 + fv * b2 + fw * c2;
+      uX[off + k] = x; uY[off + k] = y; uZ[off + k] = z;
+      cSumX += x; cSumY += y; cSumZ += z;
+    }
+    if (ci === 0) {
+      refX = cSumX / m; refY = cSumY / m; refZ = cSumZ / m;
+    }
+    sumX += cSumX; sumY += cSumY; sumZ += cSumZ;
+    off += m;
+  }
+  const invN = 1 / tree.total;
+  return { lat, cx: sumX * invN, cy: sumY * invN, cz: sumZ * invN };
+}
 function drawForceArrow(ctx, a, dark) {
   const { x0, y0, x1, y1, pe, frac, pointingFront } = a;
   const dx = x1 - x0, dy = y1 - y0, d = Math.hypot(dx, dy);
@@ -1371,12 +1469,13 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
   let canvasW=0, canvasH=0, pendingDrawRaf=0;
   let coil = classicSections.C[0];
   let camera=identity, dipole=null, cell=null, corners=[], outside=[];
-  let protein=null, pureProtein=false, cartoonGuides=null, covered=null, linksDirty=false, topology=[], codes=null;
+  let protein=null, proteinTree=null, shiftedBuf=[], pureProtein=false, cartoonGuides=null, covered=null, linksDirty=false, topology=[], codes=null;
   let cartoonCache=null, cartoonCacheKey='', tubes=null, fresh=false;
   let chainLayout = {chainOf:new Int32Array(0), chainT:new Float32Array(0), drawU:new Float32Array(0), chainCount:0};
   let mobilityValues=null, mobilityRange=[0,1], atomMobility=null;
   let showHBonds=false, hbondsCache=[], hbondsDirty=true, highlightedHBond=null, bbAtomMap=null;
   let showProtons=false, protonTopo=null, liveProtonTracker=null, protonTrajectory=null, protonFrameIdx=-1, protonState=null, protonDirty=true, lastProtonNotifyKey='';
+  let initialWaterH=null, solventRoleBuf=null, solventRoleCache=null, solventRoleDirty=true, lastDimRole=null;
   let given=null, fog=null;
   let offCv=null, grainCv=null, grainPat=null, grainPatTile=null, grainPatW=0, grainPatH=0, lastOffRect=null;
   let drawAnim=null, drawRaf=0;
@@ -1614,11 +1713,66 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     const deg = (Math.atan2(inner(cross(b1, v), w), inner(v, w)) * 180) / Math.PI;
     return { atoms: [...measured], kind: 'dihedral', value: deg, unit: '°', text: deg.toFixed(1) + '°' };
   }
-  function current(coords, keepLinks = false, initialLinks = null) {
+  function current(coords, keepLinks = false, prebuilt = null) {
     if (cell) {
-      const view = cellGeometry(cell, coords, elements, bondRadius, elements.length <= LARGE_ATOM_LIMIT, isCovalentBond);
-      sketch = view.points.map(convert); corners = view.corners.map(convert); links = view.links;
-      outside = view.outside.map(([a,b,i,j]) => [convert(a), convert(b), i, j]);
+      if (protein && proteinTree?.total) {
+        const { cx, cy, cz } = unwrapProteinInPlace(proteinTree, coords, cell);
+        const tx = origin[0] - cx, ty = origin[1] - cy, tz = origin[2] - cz;
+        const n = coords.length;
+        if (shiftedBuf.length !== n) {
+          shiftedBuf = Array.from({ length: n }, () => [0, 0, 0]);
+        }
+        for (let i = 0; i < n; i++) {
+          const p = coords[i], dst = shiftedBuf[i];
+          dst[0] = p[0] + tx; dst[1] = p[1] + ty; dst[2] = p[2] + tz;
+        }
+        const view = cellGeometry(cell, shiftedBuf, elements, bondRadius, elements.length <= LARGE_ATOM_LIMIT, isCovalentBond);
+        sketch = view.points.map(convert);
+        corners = view.corners.map(convert);
+        links = view.links;
+        const { components, inProtein, uX, uY, uZ } = proteinTree;
+        let off = 0;
+        for (let ci = 0; ci < components.length; ci++) {
+          const idx = components[ci].idx;
+          for (let k = 0; k < idx.length; k++) {
+            sketch[idx[k]] = convert([uX[off + k] + tx, uY[off + k] + ty, uZ[off + k] + tz]);
+          }
+          off += idx.length;
+        }
+        if (view.outside.length) {
+          outside = [];
+          let seenLink = null;
+          for (let k = 0; k < view.outside.length; k++) {
+            const entry = view.outside[k];
+            const a = entry[2], b = entry[3];
+            if (a != null && b != null && inProtein[a] && inProtein[b]) {
+              if (!seenLink) {
+                seenLink = new Set();
+                for (let l = 0; l < links.length; l++) {
+                  const u = links[l][0], v = links[l][1];
+                  seenLink.add((u < v ? u : v) * n + (u < v ? v : u));
+                }
+              }
+              const lo = a < b ? a : b, hi = a < b ? b : a;
+              const key = lo * n + hi;
+              if (!seenLink.has(key)) {
+                seenLink.add(key);
+                const pa = sketch[lo], pb = sketch[hi];
+                const dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = pa[2] - pb[2];
+                if (dx * dx + dy * dy + dz * dz < 16) links.push([lo, hi]);
+              }
+            } else {
+              outside.push([convert(entry[0]), convert(entry[1]), a, b]);
+            }
+          }
+        } else {
+          outside = [];
+        }
+      } else {
+        const view = prebuilt ?? cellGeometry(cell, coords, elements, bondRadius, elements.length <= LARGE_ATOM_LIMIT, isCovalentBond);
+        sketch = view.points.map(convert); corners = view.corners.map(convert); links = view.links;
+        outside = view.outside.map(([a,b,i,j]) => [convert(a), convert(b), i, j]);
+      }
       linksDirty = false;
       invalidateMetrics();
     } else {
@@ -1628,8 +1782,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       sketch = coords.map(convert); corners = []; outside = [];
       if (isBackboneDrawn() && pureProtein) {
         links = []; linksDirty = true;
-      } else if (initialLinks) {
-        links = initialLinks;
+      } else if (prebuilt) {
+        links = prebuilt;
         linksDirty = false;
       } else if (!keepLinks) {
         links = elements.length <= LARGE_ATOM_LIMIT ? neighbors(elements, sketch) : [];
@@ -1646,7 +1800,44 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         span = extend(span ?? extend(null, boundPoints(reference), focal), bp, focal);
       }
     }
-    fresh = true; cartoonCache = null; tubes = null; hbondsDirty = true; protonDirty = true;
+    fresh = true; cartoonCache = null; tubes = null; hbondsDirty = true; protonDirty = true; solventRoleDirty = true;
+  }
+
+  function ensureSolventRole() {
+    if (!solventRoleDirty) return solventRoleCache;
+    solventRoleDirty = false;
+    if (!protonTopo?.hasWater || !sketch.length) {
+      solventRoleCache = null;
+      return null;
+    }
+    const n = elements.length;
+    const role = solventRoleBuf && solventRoleBuf.length === n ? solventRoleBuf : (solventRoleBuf = new Uint8Array(n));
+    role.fill(0);
+    const isWO = protonTopo.isWaterO;
+    const protRole = protein?.role;
+    const inProt = proteinTree?.inProtein;
+    for (let i = 0; i < n; i++) {
+      if (isWO[i] && !(protRole?.[i] > 0) && !inProt?.[i]) role[i] = 1;
+    }
+    for (let k = 0; k < links.length; k++) {
+      const a = links[k][0], b = links[k][1];
+      if (role[a] === 1 && elements[b] === 'H' && !(protRole?.[b] > 0) && !inProt?.[b]) role[b] = 1;
+      else if (role[b] === 1 && elements[a] === 'H' && !(protRole?.[a] > 0) && !inProt?.[a]) role[a] = 1;
+    }
+    for (let k = 0; k < outside.length; k++) {
+      const a = outside[k][2], b = outside[k][3];
+      if (a == null || b == null) continue;
+      if (role[a] === 1 && elements[b] === 'H' && !(protRole?.[b] > 0) && !inProt?.[b]) role[b] = 1;
+      else if (role[b] === 1 && elements[a] === 'H' && !(protRole?.[a] > 0) && !inProt?.[a]) role[a] = 1;
+    }
+    if (initialWaterH) {
+      for (let k = 0; k < initialWaterH.length; k++) {
+        const h = initialWaterH[k];
+        if (!role[h] && !(protRole?.[h] > 0) && !inProt?.[h]) role[h] = 1;
+      }
+    }
+    solventRoleCache = role;
+    return role;
   }
 
   // Geometric H-bond detector on current frame coordinates (MIC-aware under PBC):
@@ -1672,23 +1863,69 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
     // Precompute fractional coordinates once under PBC so inner loops do zero matrix solves or array allocations.
     let daFx, daFy, daFz, hFx, hFy, hFz, ax, ay, az, bx, by, bz, cx, cy, cz;
+    let pbcGrid = null;
     if (lat) {
       [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = cell;
       daFx = new Float64Array(da.length); daFy = new Float64Array(da.length); daFz = new Float64Array(da.length);
       for (let i = 0; i < da.length; i++) {
         const f = lat.fractions(sketch[da[i]]);
-        daFx[i] = f[0]; daFy[i] = f[1]; daFz[i] = f[2];
+        let u = f[0]; u -= Math.floor(u); if (u >= 1) u = 0;
+        let v = f[1]; v -= Math.floor(v); if (v >= 1) v = 0;
+        let w = f[2]; w -= Math.floor(w); if (w >= 1) w = 0;
+        daFx[i] = u; daFy[i] = v; daFz[i] = w;
       }
       hFx = new Float64Array(hs.length); hFy = new Float64Array(hs.length); hFz = new Float64Array(hs.length);
       for (let i = 0; i < hs.length; i++) {
         const f = lat.fractions(sketch[hs[i]]);
-        hFx[i] = f[0]; hFy[i] = f[1]; hFz[i] = f[2];
+        let u = f[0]; u -= Math.floor(u); if (u >= 1) u = 0;
+        let v = f[1]; v -= Math.floor(v); if (v >= 1) v = 0;
+        let w = f[2]; w -= Math.floor(w); if (w >= 1) w = 0;
+        hFx[i] = u; hFy[i] = v; hFz[i] = w;
+      }
+      const rec = lat.reciprocal;
+      const nx = Math.min(32, Math.floor(1 / Math.max(1e-9, 3.55 * Math.hypot(rec[0][0], rec[0][1], rec[0][2]))));
+      const ny = Math.min(32, Math.floor(1 / Math.max(1e-9, 3.55 * Math.hypot(rec[1][0], rec[1][1], rec[1][2]))));
+      const nz = Math.min(32, Math.floor(1 / Math.max(1e-9, 3.55 * Math.hypot(rec[2][0], rec[2][1], rec[2][2]))));
+      if (nx >= 3 && ny >= 3 && nz >= 3 && da.length >= 64) {
+        const head = new Int32Array(nx * ny * nz).fill(-1);
+        const next = new Int32Array(da.length);
+        for (let i = 0; i < da.length; i++) {
+          const cid = (((daFx[i] * nx) | 0) * ny + ((daFy[i] * ny) | 0)) * nz + ((daFz[i] * nz) | 0);
+          next[i] = head[cid];
+          head[cid] = i;
+        }
+        pbcGrid = { nx, ny, nz, head, next };
       }
     }
 
     // Map bonded H atoms to each donor in da
     const donorHs = Array.from({length: da.length}, () => []);
-    if (lat) {
+    if (pbcGrid) {
+      const { nx, ny, nz, head, next } = pbcGrid;
+      for (let hi = 0; hi < hs.length; hi++) {
+        const fx = hFx[hi], fy = hFy[hi], fz = hFz[hi];
+        const bx0 = (fx * nx) | 0, by0 = (fy * ny) | 0, bz0 = (fz * nz) | 0;
+        for (let du = -1; du <= 1; du++) {
+          let uC = bx0 + du; if (uC < 0) uC += nx; else if (uC >= nx) uC -= nx;
+          const uOff = uC * ny;
+          for (let dv = -1; dv <= 1; dv++) {
+            let vC = by0 + dv; if (vC < 0) vC += ny; else if (vC >= ny) vC -= ny;
+            const uvOff = (uOff + vC) * nz;
+            for (let dw = -1; dw <= 1; dw++) {
+              let wC = bz0 + dw; if (wC < 0) wC += nz; else if (wC >= nz) wC -= nz;
+              for (let a = head[uvOff + wC]; a !== -1; a = next[a]) {
+                let u = fx - daFx[a]; if (u > 0.5) u -= 1; else if (u < -0.5) u += 1;
+                let v = fy - daFy[a]; if (v > 0.5) v -= 1; else if (v < -0.5) v += 1;
+                let w = fz - daFz[a]; if (w > 0.5) w -= 1; else if (w < -0.5) w += 1;
+                const dx = u * ax + v * bx + w * cx, dy = u * ay + v * by + w * cy, dz = u * az + v * bz + w * cz;
+                const d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 <= HB_R_DH2 && d2 > 0.25) donorHs[a].push([hs[hi], [dx, dy, dz], 1 / Math.sqrt(d2)]);
+              }
+            }
+          }
+        }
+      }
+    } else if (lat) {
       for (let a = 0; a < da.length; a++) {
         const fx0 = daFx[a], fy0 = daFy[a], fz0 = daFz[a];
         for (let hi = 0; hi < hs.length; hi++) {
@@ -1759,7 +1996,32 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       testDir(bi, ai, -dx, -dy, -dz);
     };
 
-    if (lat) {
+    if (pbcGrid) {
+      const { nx, ny, nz, head, next } = pbcGrid;
+      for (let i = 0; i < da.length; i++) {
+        const fx0 = daFx[i], fy0 = daFy[i], fz0 = daFz[i];
+        const bx0 = (fx0 * nx) | 0, by0 = (fy0 * ny) | 0, bz0 = (fz0 * nz) | 0;
+        for (let du = -1; du <= 1; du++) {
+          let uC = bx0 + du; if (uC < 0) uC += nx; else if (uC >= nx) uC -= nx;
+          const uOff = uC * ny;
+          for (let dv = -1; dv <= 1; dv++) {
+            let vC = by0 + dv; if (vC < 0) vC += ny; else if (vC >= ny) vC -= ny;
+            const uvOff = (uOff + vC) * nz;
+            for (let dw = -1; dw <= 1; dw++) {
+              let wC = bz0 + dw; if (wC < 0) wC += nz; else if (wC >= nz) wC -= nz;
+              for (let j = head[uvOff + wC]; j !== -1; j = next[j]) {
+                if (j <= i) continue;
+                let u = daFx[j] - fx0; if (u > 0.5) u -= 1; else if (u < -0.5) u += 1;
+                let v = daFy[j] - fy0; if (v > 0.5) v -= 1; else if (v < -0.5) v += 1;
+                let w = daFz[j] - fz0; if (w > 0.5) w -= 1; else if (w < -0.5) w += 1;
+                const dx = u * ax + v * bx + w * cx, dy = u * ay + v * by + w * cy, dz = u * az + v * bz + w * cz;
+                checkPair(i, j, dx, dy, dz, dx * dx + dy * dy + dz * dz);
+              }
+            }
+          }
+        }
+      }
+    } else if (lat) {
       for (let i = 0; i < da.length - 1; i++) {
         const fx0 = daFx[i], fy0 = daFy[i], fz0 = daFz[i];
         for (let j = i + 1; j < da.length; j++) {
@@ -1834,7 +2096,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
   // Project H-bonds (plus optional highlighted donor-acceptor pair) into depth-sortable 2D segments,
   // clipping periodic boundary-crossing H-bonds neatly at the unit cell faces.
-  function buildHBondSegments(project, dark) {
+  function buildHBondSegments(project, dark, dimRole = null) {
     if (!showHBonds && !highlightedHBond) return [];
     const list = ensureHBonds();
     let lat = null;
@@ -1846,16 +2108,16 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       return dark ? '#4fd1c5' : '#0f8a8c';
     };
     const out = [];
-    const pushSeg = (pA, pB, color, width, dash, anchorsA, anchorsB, highlighted, distText) => {
+    const pushSeg = (pA, pB, color, width, dash, anchorsA, anchorsB, highlighted, distText, dim) => {
       const a = project(pA), b = project(pB);
       if (!a || !b) return;
       const zMid = (a[2] + b[2]) * 0.5;
       out.push({
         kind: 'hbond', a, b, z: zMid, depth: zMid, color, width, dash,
-        anchorsA, anchorsB, highlighted, distText, u: 0.5,
+        anchorsA, anchorsB, highlighted, distText, dim, u: 0.5,
       });
     };
-    const emitPair = (fromIdx, toIdx, kind, highlighted, distText, softBroken = false) => {
+    const emitPair = (fromIdx, toIdx, kind, highlighted, distText, softBroken = false, dim = false) => {
       const p1 = sketch[fromIdx], p2 = sketch[toIdx];
       if (!p1 || !p2) return;
       const col = colorOf(kind, highlighted);
@@ -1863,7 +2125,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       const dash = softBroken ? [2.5, 4] : highlighted ? [5.5, 3.5] : [4.2, 3.6];
       const anc1 = !shown(fromIdx), anc2 = !shown(toIdx);
       clipPeriodicSegment(lat, p1, p2, 0.05, (pA, pB, startsAt1, endsAt2, fracLen) => {
-        pushSeg(pA, pB, col, w, dash, startsAt1 && anc1, endsAt2 && anc2, highlighted, fracLen > 0.45 ? distText : null);
+        pushSeg(pA, pB, col, w, dash, startsAt1 && anc1, endsAt2 && anc2, highlighted, fracLen > 0.45 ? distText : null, dim);
       });
     };
 
@@ -1873,18 +2135,20 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       const isHl = Boolean(hl && ((hb.d === hl[0] && hb.a === hl[1]) || (hb.d === hl[1] && hb.a === hl[0])));
       if (isHl) hlMatched = true;
       const useH = shown(hb.h) && shown(hb.a);
-      emitPair(useH ? hb.h : hb.d, hb.a, hb.kind, isHl, isHl ? hb.dist.toFixed(2) + ' Å' : null);
+      const dim = Boolean(!isHl && dimRole && dimRole[hb.d] === 1 && dimRole[hb.a] === 1);
+      emitPair(useH ? hb.h : hb.d, hb.a, hb.kind, isHl, isHl ? hb.dist.toFixed(2) + ' Å' : null, false, dim);
     }
     if (hl && !hlMatched && hl[0] >= 0 && hl[0] < sketch.length && hl[1] >= 0 && hl[1] < sketch.length) {
       const d = len3(...micVec(sketch[hl[0]], sketch[hl[1]]));
-      emitPair(hl[0], hl[1], 'other', true, d.toFixed(2) + ' Å', d > 3.5);
+      emitPair(hl[0], hl[1], 'other', true, d.toFixed(2) + ' Å', d > 3.5, false);
     }
     return out;
   }
 
   function drawHBondSegment(targetCtx, hb, dark) {
-    const {a, b, color, width, dash, anchorsA, anchorsB, highlighted, distText} = hb;
+    const {a, b, color, width, dash, anchorsA, anchorsB, highlighted, distText, dim} = hb;
     targetCtx.save();
+    if (dim) targetCtx.globalAlpha = 0.28;
     targetCtx.lineCap = 'round';
     targetCtx.setLineDash(dash);
     // Crisp subtle halo so dashed H-bonds read clearly over colored ribbons and dark canvases
@@ -2361,12 +2625,15 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     if (showProtons) ensureProtons(false);
     const protonRole = showProtons && protonState?.waterCount > 0 && protonState.atomRole?.length === elements.length
       ? protonState.atomRole : null;
-    const isSpectatorAtom = i => Boolean(protonRole && protonRole[i] === 1);
-    const isSpectatorBond = (i, j) => Boolean(protonRole && protonRole[i] === 1 && (j == null || protonRole[j] === 1));
+    const dimRole = protonRole ?? (hasCartoon() && isBackboneMode(mode) && protonTopo?.hasWater ? ensureSolventRole() : null);
+    lastDimRole = dimRole;
+    const dimAlpha = protonRole ? 0.22 : 0.24;
+    const isSpectatorAtom = i => Boolean(dimRole && dimRole[i] === 1);
+    const isSpectatorBond = (i, j) => Boolean(dimRole && dimRole[i] === 1 && (j == null || dimRole[j] === 1));
     const protonPrims = showProtons && !drawAnim ? buildProtonPrimitives(project, size) : [];
     const forceArrows = buildForceArrows(project);
     if (styleName === 'points' || (elements.length > LARGE_ATOM_LIMIT && !isBackboneDrawn())) {
-      const ordered = [...dots.filter(Boolean), ...forceArrows, ...buildHBondSegments(project, dark), ...protonPrims].sort((a, b) => (a.z ?? a.depth) - (b.z ?? b.depth));
+      const ordered = [...dots.filter(Boolean), ...forceArrows, ...buildHBondSegments(project, dark, dimRole), ...protonPrims].sort((a, b) => (a.z ?? a.depth) - (b.z ?? b.depth));
       for (const d of ordered) {
         if (d.kind === 'arrow') { drawForceArrow(ctx, d, dark); continue; }
         if (d.kind === 'hbond') { drawHBondSegment(ctx, d, dark); continue; }
@@ -2382,8 +2649,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       }
     } else if (!isPy2d) {
       // Classic SO3LR 3D cartoon and all-atom modes (cartoon, ball, sticks, space, wire).
-      const waterAlpha = styleName === 'wire' ? 0.28 : 0.22;
-      const items = [...dots.filter(Boolean), ...forceArrows, ...buildHBondSegments(project, dark), ...protonPrims];
+      const waterAlpha = styleName === 'wire' ? 0.28 : dimAlpha;
+      const items = [...dots.filter(Boolean), ...forceArrows, ...buildHBondSegments(project, dark, dimRole), ...protonPrims];
       const bonds = styleName === 'cartoon' && elements.length > LARGE_ATOM_LIMIT ? topology : links;
       if (styleName !== 'space') for (const [i, j] of bonds) {
         const a = dots[i], b = dots[j];
@@ -2485,14 +2752,14 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     } else if (lookKey === 'tube') {
       // Exact py2Dmol Tube painter (src/core/mol.js _paintTubeSegments + src/parts/shadow.js).
       if (protein) ensureSecondary();
-      paintPy2dTube(ctx, w, h, size, focal, project, projectCam, dark, protonRole, protonPrims);
+      paintPy2dTube(ctx, w, h, size, focal, project, projectCam, dark, dimRole, protonPrims, dimAlpha);
       if (forceArrows.length) {
         forceArrows.sort((a, b) => a.z - b.z);
         for (const a of forceArrows) drawForceArrow(ctx, a, dark);
       }
     } else {
       // Exact py2Dmol Cartoon & Illustrative 2D painter (src/cartoon/geom.js + src/cartoon/paint2d.js).
-      paintPy2dCartoonAndAtoms(ctx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows, protonRole, protonPrims);
+      paintPy2dCartoonAndAtoms(ctx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows, dimRole, protonPrims, dimAlpha);
     }
 
     if (dipole && Math.hypot(...dipole) > 1e-6) {
@@ -2687,7 +2954,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
   // Exact py2Dmol Tube painter: CA-CA (and ligand half-bond) segments with 3D ambient-occlusion
   // shadows, white depth-separation tints, and 0.7x gap-filler outlines at lineWidth + 3.0 px.
-  function paintPy2dTube(targetCtx, w, h, size, focal, project, projectCam, dark, protonRole = null, protonBackPrims = []) {
+  function paintPy2dTube(targetCtx, w, h, size, focal, project, projectCam, dark, protonRole = null, protonBackPrims = [], dimAlpha = 0.22) {
     const segs = [];
     // from A to B in camera space (behind the eye: nothing); `more` holds colour, joints and place
     const add = (A, B, type, more) => {
@@ -2768,7 +3035,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     const sketchFront = anim ? anim.sketch : 1;
     const washFront = anim ? anim.wash : 1;
     const sketchCss = dark ? SKETCH_ON_BLACK : SKETCH_ON_WHITE;
-    const hbSegs = !anim ? [...buildHBondSegments(project, dark), ...protonBackPrims].sort((a, b) => a.z - b.z) : [];
+    const hbSegs = !anim ? [...buildHBondSegments(project, dark, protonRole), ...protonBackPrims].sort((a, b) => a.z - b.z) : [];
     let hbCur = 0;
     const drawOverlayItem = item => {
       if (item.kind?.startsWith('proton-')) drawProtonPrimitive(targetCtx, item, dark);
@@ -2801,7 +3068,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
       const hasWash = !anim || (washFront > 0 && s.u <= washFront);
       if (!anim) {
-        if (s.dim) { targetCtx.save(); targetCtx.globalAlpha = 0.22; }
+        if (s.dim) { targetCtx.save(); targetCtx.globalAlpha = dimAlpha; }
         const disc = (x, y, r, style) => {
           targetCtx.fillStyle = style;
           targetCtx.beginPath(); targetCtx.arc(x, y, r, 0, Math.PI * 2); targetCtx.fill();
@@ -2823,6 +3090,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         if (s.dim) targetCtx.restore();
       } else {
         if (hasWash) {
+          if (s.dim) { targetCtx.save(); targetCtx.globalAlpha = dimAlpha; }
           targetCtx.strokeStyle = fillCss;
           targetCtx.lineWidth = lw;
           targetCtx.lineCap = 'round';
@@ -2830,20 +3098,23 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
           targetCtx.moveTo(x1 + WASH_OFF_X, y1 + WASH_OFF_Y);
           targetCtx.lineTo(x2 + WASH_OFF_X, y2 + WASH_OFF_Y);
           targetCtx.stroke();
+          if (s.dim) targetCtx.restore();
         }
-        const dx = x2 - x1, dy = y2 - y1, dl = Math.hypot(dx, dy) || 1;
-        const nx = (-dy / dl) * lw * 0.5, ny = (dx / dl) * lw * 0.5;
-        targetCtx.save();
-        targetCtx.strokeStyle = sketchCss;
-        targetCtx.lineWidth = SKETCH_PX;
-        targetCtx.globalAlpha = SKETCH_ALPHA * (hasWash ? SKETCH_UNDER : 1);
-        targetCtx.beginPath();
-        targetCtx.moveTo(x1 - nx + SKETCH_WOBBLE_PX * wobble(idx, 1), y1 - ny + SKETCH_WOBBLE_PX * wobble(1, idx));
-        targetCtx.lineTo(x2 - nx + SKETCH_WOBBLE_PX * wobble(idx, 2), y2 - ny + SKETCH_WOBBLE_PX * wobble(2, idx));
-        targetCtx.moveTo(x1 + nx + SKETCH_WOBBLE_PX * wobble(idx, 3), y1 + ny + SKETCH_WOBBLE_PX * wobble(3, idx));
-        targetCtx.lineTo(x2 + nx + SKETCH_WOBBLE_PX * wobble(idx, 4), y2 + ny + SKETCH_WOBBLE_PX * wobble(4, idx));
-        targetCtx.stroke();
-        targetCtx.restore();
+        if (!s.dim) {
+          const dx = x2 - x1, dy = y2 - y1, dl = Math.hypot(dx, dy) || 1;
+          const nx = (-dy / dl) * lw * 0.5, ny = (dx / dl) * lw * 0.5;
+          targetCtx.save();
+          targetCtx.strokeStyle = sketchCss;
+          targetCtx.lineWidth = SKETCH_PX;
+          targetCtx.globalAlpha = SKETCH_ALPHA * (hasWash ? SKETCH_UNDER : 1);
+          targetCtx.beginPath();
+          targetCtx.moveTo(x1 - nx + SKETCH_WOBBLE_PX * wobble(idx, 1), y1 - ny + SKETCH_WOBBLE_PX * wobble(1, idx));
+          targetCtx.lineTo(x2 - nx + SKETCH_WOBBLE_PX * wobble(idx, 2), y2 - ny + SKETCH_WOBBLE_PX * wobble(2, idx));
+          targetCtx.moveTo(x1 + nx + SKETCH_WOBBLE_PX * wobble(idx, 3), y1 + ny + SKETCH_WOBBLE_PX * wobble(3, idx));
+          targetCtx.lineTo(x2 + nx + SKETCH_WOBBLE_PX * wobble(idx, 4), y2 + ny + SKETCH_WOBBLE_PX * wobble(4, idx));
+          targetCtx.stroke();
+          targetCtx.restore();
+        }
       }
     }
     while (hbCur < hbSegs.length) drawOverlayItem(hbSegs[hbCur++]);
@@ -2860,7 +3131,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
   // Exact py2Dmol Cartoon (Richardson, Ribbon, 3D) + Illustrative 2D painter with CAD hidden-line ink pass
   // and 0.4x fine paper-tooth grain (src/cartoon/geom.js + src/cartoon/paint2d.js).
-  function paintPy2dCartoonAndAtoms(realCtx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows = [], protonRole = null, protonBackPrims = []) {
+  function paintPy2dCartoonAndAtoms(realCtx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows = [], protonRole = null, protonBackPrims = [], dimAlpha = 0.22) {
     const rich = lookKey === 'richardson';
     const cel = !look.smooth;
     const soft = v => 1 + (v - 1) * look.shade;
@@ -3043,7 +3314,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
     // 3. Collect H-bond & proton-tracking primitives and sort back-to-front by centroid z.
     if (!anim) {
-      for (const hb of buildHBondSegments(project, dark)) prims.push(hb);
+      for (const hb of buildHBondSegments(project, dark, protonRole)) prims.push(hb);
       for (const pp of protonBackPrims) prims.push(pp);
     }
     prims.sort((a, b) => a.z - b.z);
@@ -3132,7 +3403,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
       if (g.kind === 'atom') {
         const sz = g.r > 12 ? 128 : 64;
-        if (g.dim) { pCtx.save(); pCtx.globalAlpha = 0.22; }
+        if (g.dim) { pCtx.save(); pCtx.globalAlpha = dimAlpha; }
         pCtx.drawImage(py2dAtomSprite(owner, g.color, lookKey, !anim, dark, sz), g.x - g.r, g.y - g.r, g.r * 2, g.r * 2);
         if (g.dim) pCtx.restore();
         if (!anim && (g.i === picked || g.i === hover)) {
@@ -3145,7 +3416,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       }
 
       if (g.kind === 'bond') {
-        if (g.dim) { pCtx.save(); pCtx.globalAlpha = 0.22; }
+        if (g.dim) { pCtx.save(); pCtx.globalAlpha = dimAlpha; }
         py2dHalfBond(pCtx, g, look, dark, zoomW, anim ? 'fill' : 'both', null);
         if (g.dim) pCtx.restore();
         continue;
@@ -3454,7 +3725,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       // Graphite pencil under-drawing during Draw animation (src/cartoon/paint2d.js L2295-2334).
       if (sketching) {
         for (const g of prims) {
-          if (g.u > sketchMax) continue;
+          if (g.u > sketchMax || g.dim) continue;
           if (g.kind === 'bond') {
             const dx = g.mx - g.endX, dy = g.my - g.endY, dl = Math.hypot(dx, dy);
             if (dl > g.endR * 0.75) {
@@ -3715,8 +3986,35 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     coil = coilRadius ?? classicSections.C[0];
     origin = [0,1,2].map(i => coords.reduce((s,p) => s + p[i], 0) / (coords.length || 1));
     if (cell) origin = lattice(cell).cart([0.5, 0.5, 0.5]);
-    topology = cell ? [] : neighbors(elements, coords);
-    protein = cell ? null : findBackbone(elements, topology);
+    let initView = null;
+    if (cell) {
+      if (elements.length <= LARGE_ATOM_LIMIT) {
+        initView = cellGeometry(cell, coords, elements, bondRadius, true, isCovalentBond);
+        topology = initView.links.slice();
+        if (initView.outside.length) {
+          const n = elements.length;
+          const seen = new Set();
+          for (let k = 0; k < topology.length; k++) {
+            const a = topology[k][0], b = topology[k][1];
+            seen.add((a < b ? a : b) * n + (a < b ? b : a));
+          }
+          for (let k = 0; k < initView.outside.length; k++) {
+            const a = initView.outside[k][2], b = initView.outside[k][3];
+            if (a == null || b == null || a === b) continue;
+            const lo = a < b ? a : b, hi = a < b ? b : a;
+            const key = lo * n + hi;
+            if (!seen.has(key)) { seen.add(key); topology.push([lo, hi]); }
+          }
+        }
+      } else {
+        topology = [];
+      }
+    } else {
+      topology = neighbors(elements, coords);
+    }
+    protein = topology.length ? findBackbone(elements, topology) : null;
+    proteinTree = cell && protein ? buildProteinTree(protein, topology, elements.length) : null;
+    shiftedBuf = [];
     residueAtomGroups = buildResidueAtomGroups(protein, topology, elements.length);
     physics = { charges: null, hirshfeld: null, forces: null, scale: null };
     bbAtomMap = null;
@@ -3732,6 +4030,22 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     mobilityValues = null; mobilityRange = [0, 1]; atomMobility = null;
     highlightedHBond = null; hbondsCache = []; hbondsDirty = true;
     protonTopo = classifyWaterTopology(elements, coords, cell);
+    initialWaterH = null;
+    if (protonTopo?.hasWater && topology.length) {
+      const isWO = protonTopo.isWaterO;
+      const protRole = protein?.role;
+      const inProt = proteinTree?.inProtein;
+      const wH = new Uint8Array(elements.length);
+      for (let k = 0; k < topology.length; k++) {
+        const a = topology[k][0], b = topology[k][1];
+        if (isWO[a] && elements[b] === 'H' && !(protRole?.[b] > 0) && !inProt?.[b]) wH[b] = 1;
+        else if (isWO[b] && elements[a] === 'H' && !(protRole?.[a] > 0) && !inProt?.[a]) wH[a] = 1;
+      }
+      const list = [];
+      for (let i = 0; i < elements.length; i++) if (wH[i]) list.push(i);
+      if (list.length) initialWaterH = Int32Array.from(list);
+    }
+    solventRoleCache = null; solventRoleDirty = true; lastDimRole = null;
     liveProtonTracker = null; protonTrajectory = null; protonFrameIdx = -1; protonState = null; protonDirty = true; lastProtonNotifyKey = '';
     cartoonGuides = protein ? [
       ...protein.chains.flatMap(c => [c.head, ...c.residues.map(r => r.ca), c.tail].filter(i => i != null)),
@@ -3742,7 +4056,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     codes = null; fog = null; given = null; covered = null; tubes = null; reference = [];
     invalidateMetrics();
     if (protein) loadDssp().then(() => { if (!disposed) { fresh = true; cartoonCache = null; tubes = null; draw(); } }).catch(() => {});
-    current(coords, false, !cell && elements.length <= LARGE_ATOM_LIMIT ? topology : null);
+    current(coords, false, cell ? (protein ? null : initView) : (elements.length <= LARGE_ATOM_LIMIT ? topology : null));
     chainLayout = buildChainLayout(elements, sketch, topology, protein);
     reference = sketch; span = null; edges = null; invalidateMetrics();
     picked = hover = null; measured = []; dipole = null; panX = 0; panY = 0;
@@ -3759,11 +4073,28 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     if (measured.length >= 2) onMeasure?.(computeMeasurement());
     draw();
   }
-  async function secondarySeries(frames) {
+  async function secondarySeries(frames, frameCells = null) {
     const chain = protein;
     if (!chain) return null;
     await loadDssp();
-    return assignSecondarySeries(chain, frames);
+    if (!cell || !proteinTree?.total) return assignSecondarySeries(chain, frames);
+    const { components, uX, uY, uZ } = proteinTree;
+    const unwrappedFrames = frames.map((coords, f) => {
+      const useCell = frameCells?.[f] ?? cell;
+      if (!useCell) return coords;
+      const out = coords.slice();
+      unwrapProteinInPlace(proteinTree, coords, useCell);
+      let off = 0;
+      for (let ci = 0; ci < components.length; ci++) {
+        const idx = components[ci].idx;
+        for (let k = 0; k < idx.length; k++) {
+          out[idx[k]] = [uX[off + k], uY[off + k], uZ[off + k]];
+        }
+        off += idx.length;
+      }
+      return out;
+    });
+    return assignSecondarySeries(chain, unwrappedFrames);
   }
   function style(name) {
     if (!ALL_STYLES.includes(name)) return;
@@ -3986,9 +4317,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       const front = p.z + Math.sqrt(inside) / p.f;
       if (front > nearest) { nearest = front; index = p.i; }
     }
-    if (index === null && includeBackbone && isBackboneDrawn() && cartoonGuides?.length && viewProj) {
+    const preferBackbone = includeBackbone && (index === null || Boolean(lastDimRole && lastDimRole[index] === 1));
+    if (preferBackbone && isBackboneDrawn() && cartoonGuides?.length && viewProj) {
       const { ox, oy, size, focal } = viewProj;
+      let bbIndex = null, bbNearest = -Infinity;
       for (const i of cartoonGuides) {
+        if (!protein?.role[i]) continue;
         const pt = sketch[i];
         if (!pt) continue;
         const [cx, cy, cz] = turn(camera, pt);
@@ -3997,11 +4331,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         const pe = focal / dz, f = size * pe;
         const sx = ox + cx * f, sy = oy - cy * f;
         const hitR = Math.max(13, 1.35 * f);
-        if ((x - sx) ** 2 + (y - sy) ** 2 <= hitR * hitR && cz > nearest) {
-          nearest = cz;
-          index = i;
+        if ((x - sx) ** 2 + (y - sy) ** 2 <= hitR * hitR && cz > bbNearest) {
+          bbNearest = cz;
+          bbIndex = i;
         }
       }
+      if (bbIndex !== null) return bbIndex;
     }
     return index;
   }
