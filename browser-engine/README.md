@@ -45,7 +45,9 @@ gzip -9 web/browser-engine/so3lr-tauri-m.bin
 
 **The radial filters' tables** (512 intervals with half precision, 1,024 without) are made in JavaScript in float64 when the model loads, since rounding from node to node in float32 would show in the forces. An interval holds the parabola through its two nodes with the mean of their second differences. Layer 0's scores by element pair are cubics over the same intervals, each through the four nodes around it.
 
-**Requirements.** The engine needs subgroups of 32 laid out as consecutive invocations (in workgroups of 128 and of 256 threads), ten storage buffers per shader stage and 24 KB of workgroup memory (26 KB for L without `shader-f16`). It checks these when the device opens. If they are missing, if the device is lost, or if the GPU refuses any work (out of memory, for instance), it throws, and `browser-force.mjs` goes on with the CPU kernels.
+**Subgroups.** The kernels write their sums over threads in a small notation (`SUM1x8(q: vec4f);`), and `forDevice` turns it into WGSL. Where the device has subgroups of 32 laid out as consecutive invocations (in workgroups of 32 to 256 threads; checked when the device opens), these are subgroup operations. Elsewhere, as in Safari, the threads leave their values in workgroup memory and add up what the others left, and loops of known length are unrolled. `&subgroups=0` on the check page runs these kernels on any device.
+
+**Requirements.** The engine needs a hardware adapter, ten storage buffers per shader stage and workgroup memory: 16 KB, or 24 KB without `shader-f16`, and 6 KB more without subgroups. If they are missing, if the device is lost, or if the GPU refuses any work (out of memory, for instance), it throws, and `browser-force.mjs` goes on with the CPU kernels.
 
 ### Accuracy
 
@@ -76,6 +78,6 @@ Milliseconds per MD step on a laptop GPU in Chrome; timings vary by about 20% be
 | 3,000, periodic | 2.1 | 3.4 | 10 |
 | 9,450 | 6.6 | 10 | 28 |
 
-A relaxation step takes about 5–15% longer than an MD step. The first forces come 0.3–0.4 s after a page has the weights, most of it for compiling the kernels.
+WebKit, Safari’s engine, has no subgroups and takes 1.2–1.7 times as long on the same laptop. A relaxation step takes about 5–15% longer than an MD step. The first forces come 0.3–0.4 s after a page has the weights, most of it for compiling the kernels.
 
 The workbench takes structures of 257–10,000 atoms, and periodic cells, when this engine can run: a worker opens the GPU when such a structure loads, and a run stops if another engine would serve it. A run keeps at most a million recorded atom positions (about 100 frames at 10,000 atoms). Python jobs and the local service keep 2–256 atoms. Above 256 atoms the viewer draws atoms without shadows, whose blur takes GPU time from the run. Above 2,500 atoms it offers points and, for proteins, the cartoon.

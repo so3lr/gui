@@ -7,13 +7,14 @@
 </head>
 <body>
 <p>The WebGPU force engine against float64 references (browser-engine/webgpu_reference.py):
-<code>?ref=&lt;json&gt;&amp;cases=a,b&amp;stages=1&amp;fd=1</code> (<code>&amp;f16=0</code>: float32 throughout, as with <code>stages=1</code>; <code>&amp;pairs=0</code>: layer 0 without element-pair tables).</p>
+<code>?ref=&lt;json&gt;&amp;cases=a,b&amp;stages=1&amp;fd=1</code> (<code>&amp;f16=0</code>: float32 throughout, as with <code>stages=1</code>; <code>&amp;pairs=0</code>: layer 0 without element-pair tables; <code>&amp;subgroups=0</code>: as on a device without subgroups).</p>
 <pre id="out">running…</pre>
 <script type="module">
 import { createWebGPUEvaluator, options } from './webgpu-force.mjs';
 
 const qs = new URLSearchParams(location.search);
 if (qs.get('f16')) options.f16 = qs.get('f16') !== '0';
+if (qs.get('subgroups')) options.subgroups = qs.get('subgroups') !== '0';
 if (qs.get('pairs')) options.pairTables = qs.get('pairs') !== '0';
 const stages = qs.get('stages') === '1';
 if (stages) options.f16 = false;   // (reads the buffers as float32)
