@@ -6,7 +6,7 @@
 
 ## Rebuilding
 
-The kernels come from a so3lr checkout at the commit in `KERNELS_COMMIT`; `build.sh` checks them against `KERNELS.sha256` and patches two register-tile constants into macros. The XLA FFI headers come from jaxlib 0.10.1 (`jax.ffi.include_dir()`). Install Emscripten 4.0.21 as in `browser-build/README.md`, then run:
+The kernels come from a so3lr checkout at the commit in `KERNELS_COMMIT`; `build.sh` checks them against `KERNELS.sha256` and patches two register-tile constants into macros. The XLA FFI headers come from jaxlib 0.10.1 (`jax.ffi.include_dir()`). Install Emscripten 4.0.21 (`git clone https://github.com/emscripten-core/emsdk.git && cd emsdk && ./emsdk install 4.0.21 && ./emsdk activate 4.0.21`), then run:
 
 ```sh
 SO3LR=/path/to/so3lr EMSDK=/path/to/emsdk PYTHON=/path/to/python-with-jaxlib browser-engine/build.sh web

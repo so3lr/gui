@@ -209,7 +209,7 @@ const analysis=createAnalysis(byId('trajectory-analysis'),{
 
 function settings() {
   const task=byId('method').value;
-  const periodicMd=task==='md' && Boolean(molecule?.cell) && !engine;
+  const periodicMd=task==='md' && Boolean(molecule?.cell);
   const ensemble=periodicMd?byId('md-ensemble').value:'nvt';
   return {
     task,
@@ -240,7 +240,7 @@ const isPeriodicWater=entry=>{
 function withinLimits(structure) {
   const atoms=atomCount(structure);
   if(isPeriodic(structure) && (structure.charge??0)!==0)return false;
-  return !(!engine && isPeriodic(structure)) && structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.browser;
+  return (engine || !isPeriodic(structure)) && structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.browser;
 }
 // One persistent worker serves WebGPU probing and browser runs, so the GPUDevice, compiled
 // pipelines, and model tables stay warm across runs, pauses, and cooperative cancels.
@@ -279,14 +279,17 @@ function probeGPU() {
   }).then(data=>{
     if(data?.transient){gpuProbe=null;gpuUsable=null;}
     else gpuUsable=data?.gpu===true;
+    if(!working)configureMethod();
     updateAction();
   });
 }
 // Loading a model and compiling the GPU programs for a system of this size takes a second or more: the
 // worker starts on it when the run panel is first used, not on landing.
 function warmUp() {
-  if(engine || browserForces!=='webgpu' || working || !molecule || !(canCalculate(molecule)||runParts(molecule)))return;
-  const {model,task,ensemble}=settings(), {elements,cell}=runParts(molecule)?.[0].item??molecule;
+  if(browserForces!=='webgpu' || working || !molecule || !(canCalculate(molecule)||runParts(molecule)))return;
+  const target=runParts(molecule)?.[0].item??molecule;
+  if(usesLocalService(target))return;
+  const {model,task,ensemble}=settings(), {elements,cell}=target;
   const key=[model,task,ensemble,elements?.length,cell].join();
   const worker=getBrowserWorker();
   if(key===warmed)return;
@@ -294,23 +297,31 @@ function warmUp() {
   worker.postMessage({warmup:{model,task,elements,cell,barostat:ensemble==='npt'}});
 }
 for(const type of ['pointerenter','focusin','change'])byId('setup').addEventListener(type,warmUp);
-function onGPU(structure) {
+// Whether the local Python service handles this structure and task (2-256 atoms, isolated or neutral periodic non-MD).
+function usesLocalService(structure, task = byId('method').value) {
+  return Boolean(engine && withinLimits(structure) && !(isPeriodic(structure) && task === 'md'));
+}
+function onGPU(structure, task = byId('method').value) {
   const atoms=atomCount(structure);
-  return !engine && structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.gpu
+  if(usesLocalService(structure, task))return false;
+  if(isPeriodic(structure) && (structure.charge??0)!==0)return false;
+  return structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.gpu
     && (isPeriodic(structure) || atoms>atomLimits.browser) && gpuUsable===true;
 }
-const canCalculate=structure=>withinLimits(structure) || onGPU(structure);
+const canCalculate=(structure, task = byId('method').value)=>usesLocalService(structure, task) || (!engine && withinLimits(structure)) || onGPU(structure, task);
 // why a structure over 256 atoms (or a periodic cell) cannot run here
 function largeNote(structure) {
   const atoms=atomCount(structure), periodic=isPeriodic(structure);
-  if(atoms>atomLimits.gpu || engine)
-    return 'Calculations support 2–256 atoms'+(engine?'':', or up to '+atomLimits.gpu.toLocaleString('en-US')+' on a GPU')+'.';
+  if(atoms>atomLimits.gpu)
+    return 'Calculations support 2–256 atoms, or up to '+atomLimits.gpu.toLocaleString('en-US')+' on a GPU.';
   if(gpuUsable===null)probeGPU();
   if(gpuUsable===null)return 'Checking this device’s GPU…';
-  if(!gpuUsable)return browserForces==='webgpu'
-    ?(periodic?'Periodic cells need a GPU through WebGPU, which this browser does not offer here.'
-      :'Structures over 256 atoms need a GPU through WebGPU, which this browser does not offer here.')
-    :(periodic?'Periodic cells need the WebGPU engine.':'Structures over 256 atoms need the WebGPU engine.');
+  if(!gpuUsable){
+    const subject=periodic?(engine && byId('method').value==='md'?'Periodic MD':'Periodic cells'):'Structures over 256 atoms';
+    return browserForces==='webgpu'
+      ?subject+' need a GPU through WebGPU, which this browser does not offer here.'
+      :subject+' need the WebGPU engine.';
+  }
   return 'Calculations support 2–256 atoms.';
 }
 function updateAction() {
@@ -342,18 +353,21 @@ function updateAction() {
   byId('run-input-note').hidden=!shown || !supported;
   const label=byId('method').value==='md'?'Run dynamics':'Optimize geometry';
   action.replaceChildren(glyph('play'),node('span',label));
-  byId('python').hidden=!withinLimits(molecule);
+  const localServiceActive=usesLocalService(molecule);
+  const showDeviceRows=Boolean(hostStatus?.devices?.some(d=>d.id==='gpu') && (!engine || localServiceActive));
+  for(const row of document.querySelectorAll('.device-row'))row.hidden=!showDeviceRows;
+  byId('python').hidden=!(localServiceActive || (!engine && withinLimits(molecule)));
   byId('local-guide').hidden=!needsService;
-  const large=molecule.calculation_allowed!==false && (atomCount(molecule)>atomLimits.browser || (!engine && isPeriodic(molecule)));
+  const large=molecule.calculation_allowed!==false && (atomCount(molecule)>atomLimits.browser || (isPeriodic(molecule) && (!engine || byId('method').value==='md')));
   byId('engine-note').textContent=!supported?(isPeriodic(molecule) && (molecule.charge??0)!==0?'Periodic calculations require a neutral cell (charge 0).':large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
-    :engine?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
+    :usesLocalService(molecule)?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
   updateContinue();
 }
 // A browser MD run goes on from its last frame and velocities (same model, charge, temperature and
 // time step) for the time picked beside the button; the trajectory grows by the new frames.
 function continuable() {
   const r=shown?.result;
-  return !working && !engine && shown?.structure===molecule && shown.config.task==='md' && !!r?.velocities
+  return !working && shown?.structure===molecule && shown.config.task==='md' && !!r?.velocities
     && byId('method').value==='md' && !runParts(molecule);
 }
 function updateContinue() {
@@ -482,7 +496,7 @@ function configureMethod() {
     group.hidden=!enabled;
     group.querySelectorAll('input').forEach(input=>input.disabled=!enabled);
   }
-  const showEnsemble=method==='md' && Boolean(molecule?.cell) && !engine;
+  const showEnsemble=method==='md' && Boolean(molecule?.cell) && browserForces==='webgpu' && gpuUsable!==false;
   const isNpt=showEnsemble && byId('md-ensemble').value==='npt';
   byId('ensemble-field').hidden=!showEnsemble;
   byId('pressure-field').hidden=!showEnsemble;
@@ -576,10 +590,10 @@ function loadMolecule(entry,config) {
   }
   byId('molecular-info').replaceChildren(document.createTextNode(prettyFormula(entry.formula)),node('span','·'),document.createTextNode(entry.elements.length+' atoms'));
   byId('charge').value=config?.charge??entry.charge;
-  const periodicMDAllowed=!entry.cell || !engine;
+  const periodicMDAllowed=!entry.cell || !engine || browserForces==='webgpu';
   byId('method').querySelector('[value=md]').disabled=!periodicMDAllowed;
-  // molecular dynamics unless the example or a restored run asks otherwise; local service periodic cells optimize
-  const requestedTask=config?.task??entry.default_task??'md';
+  // molecular dynamics unless the example or a restored run asks otherwise; other periodic cells optimize
+  const requestedTask=config?.task??entry.default_task??(entry.cell?'relax':'md');
   byId('method').value=requestedTask==='md' && periodicMDAllowed?'md':'relax';
   byId('environment').closest('.property').hidden=!entry.cell;
   byId('scope-control').hidden=!(entry.focus_range||entry.focus_indices);
@@ -676,7 +690,7 @@ byId('replay-peptide').onclick=()=>{
 };
 document.addEventListener('visibilitychange',()=>{if(document.hidden)haltPlayback();});
 async function saveScript() {
-  if (!molecule || !withinLimits(molecule) || !byId('setup').reportValidity()) return;
+  if (!molecule || !(usesLocalService(molecule) || (!engine && withinLimits(molecule))) || !byId('setup').reportValidity()) return;
   const config=settings(), structure={...molecule,charge:config.charge};
   try{
     let kernel='';
@@ -1058,7 +1072,7 @@ async function calculate(event) {
   try{
     if(config.task==='md')config.seed=Math.floor(Math.random()*101);
     byId('action').textContent='Calculating…';
-    if(engine){
+    if(usesLocalService(molecule, config.task)){
       const {id}=await post('api/calculate',{...config,elements:molecule.elements,coordinates:molecule.coordinates,cell:molecule.cell,pbc:molecule.pbc});
       await monitor({id,config,structure:molecule});
     }else{

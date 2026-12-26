@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from queue import Full
 from secrets import randbelow
-from threading import Condition, Thread
+from threading import BoundedSemaphore, Condition, Thread
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -35,13 +35,27 @@ with jax.default_device(jax.local_devices(backend="cpu")[0]):
 
 from web.native_md import friction, run_dynamics
 from web.periodic_job import run_periodic, validate_periodic_geometry
-from compute_runtime import choose_device, device_name, device_status, precision_context
+from compute_runtime import choose_device, device_name, device_status, precision_context, warm_devices
 from peptide_analysis import analyze_trajectory
 from trajectory_io import MAX_UPLOAD, MODELS, analyze_file, charge_tolerance
 
 
 DIST = Path(__file__).resolve().parent / "web"
+DIST_RESOLVED = DIST.resolve()
 LIMIT = 256
+HEAVY_POST_LIMIT = BoundedSemaphore(2)
+HTTP_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'wasm-unsafe-eval' 'sha256-/dljItdCrRXOb4zAij5vP0k/JtergMHQSO3pt29eysQ='; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self'; "
+    "connect-src 'self' https: http:; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
 
 
 def real(value):
@@ -137,21 +151,30 @@ def calculator(model, atom_count, device, precision):
 
 def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, progress, precision="mixed", cell=None, on_frame=None, paused_time=None):
     platform, target = choose_device(device, precision)
+    step_t0 = None
+
+    def timed_progress(step, total):
+        nonlocal step_t0
+        if step_t0 is None:
+            step_t0 = time.perf_counter()
+        return progress(step, total) if progress else False
+
     t0 = time.perf_counter()
     with precision_context(precision), jax.default_device(target):
         if cell is not None:
             result = run_periodic(elements, coordinates, cell, model=model, precision=precision,
-                                  task=task, steps=steps, fmax=fmax, progress=progress, on_frame=on_frame)
+                                  task=task, steps=steps, fmax=fmax, progress=timed_progress, on_frame=on_frame)
         elif task == "md":
-            result = dynamics_result(elements, coordinates, charge, model, precision, steps, md, progress, on_frame)
+            result = dynamics_result(elements, coordinates, charge, model, precision, steps, md, timed_progress, on_frame)
         else:
             atoms = Atoms(elements, positions=coordinates, pbc=False)
             atoms.info["charge"] = charge
             atoms.calc = calculator(model, len(atoms), target, precision)
             # ASE does not compare atoms.info when deciding whether a result is reusable.
             atoms.calc.reset()
-            result = static_or_relax(atoms, task, steps, fmax, progress, on_frame)
-    elapsed_s = max(0.0, time.perf_counter() - t0 - (paused_time() if paused_time else 0.0))
+            result = static_or_relax(atoms, task, steps, fmax, timed_progress, on_frame)
+    start = step_t0 if step_t0 is not None else t0
+    elapsed_s = max(0.0, time.perf_counter() - start - (paused_time() if paused_time else 0.0))
     steps_done = result["frame_steps"][-1] if result.get("frame_steps") else 0
     result["timing"] = {
         "elapsed_s": elapsed_s,
@@ -328,9 +351,9 @@ class JobQueue:
     def progress(self, key, step, total):
         with self.changed:
             now = time.perf_counter()
-            if step > 0 and key not in self.started:
+            if key not in self.started:
                 self.started[key] = now
-            elapsed_s = max(0.0, (now - self.started[key]) - self.paused_total.get(key, 0.0)) if key in self.started else 0.0
+            elapsed_s = max(0.0, (now - self.started[key]) - self.paused_total.get(key, 0.0))
             self.records[key] = {**self.records[key], "progress": {"step": step, "total": total, "elapsed_s": elapsed_s}}
             while self.records[key]["status"] == "paused":
                 paused_at = time.perf_counter()
@@ -344,7 +367,6 @@ class JobQueue:
                 self.changed.wait_for(lambda: self.waiting)
                 key, settings = self.waiting.popleft()
                 self.records[key] = {"status": "running"}
-                self.started[key] = time.perf_counter()
                 self.paused_total[key] = 0.0
             try:
                 result = solve(**settings, progress=partial(self.progress, key),
@@ -362,6 +384,29 @@ class JobQueue:
 
 
 class Handler(SimpleHTTPRequestHandler):
+    timeout = 30.0
+
+    def end_headers(self):
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", HTTP_CSP)
+        super().end_headers()
+
+    def list_directory(self, path):
+        self.send_error(404, "Not found")
+        return None
+
+    def translate_path(self, path):
+        base = Path(getattr(self, "directory", DIST)).resolve()
+        try:
+            resolved = Path(super().translate_path(path)).resolve()
+        except (OSError, ValueError):
+            return str(base / "__nonexistent__")
+        if resolved != base and base not in resolved.parents:
+            return str(base / "__nonexistent__")
+        return str(resolved)
+
     def parse_request(self):
         if not super().parse_request():
             return False
@@ -402,19 +447,29 @@ class Handler(SimpleHTTPRequestHandler):
         job_action = parts[3] if len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] in ("cancel", "pause", "resume") else None
         if not job_action and path not in ("/api/calculate", "/api/smiles", "/api/analyze"):
             return self.reply(404, {"error": "Unknown API endpoint."})
-        origin = self.headers.get("Origin")
-        if origin and origin != "http://" + self.headers.get("Host", ""):
+        origins = self.headers.get_all("Origin", [])
+        if len(origins) > 1 or (len(origins) == 1 and origins[0].lower() != ("http://" + self.headers.get("Host", "")).lower()):
             return self.reply(403, {"error": "Submit calculations from this local workbench."})
-        if self.headers.get_content_type() != "application/json" and not (job_action and self.headers.get("Content-Length", "0") == "0"):
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_content_type() != "application/json" and not (job_action and (not lengths or lengths == ["0"])):
             return self.reply(415, {"error": "Send the request as application/json."})
         if job_action:
             record = getattr(self.server.jobs, job_action)(parts[2])
             return self.reply(200 if record else 404, record or {"error": "Job no longer available."})
+        if not lengths:
+            return self.reply(411, {"error": "Content-Length header is required."})
+        if len(lengths) > 1 or not re.fullmatch(r"[0-9]+", lengths[0].strip()):
+            return self.reply(400, {"error": "Invalid Content-Length header."})
+        length = int(lengths[0].strip())
+        if length <= 0:
+            return self.reply(400, {"error": "Request body must not be empty."})
+        maximum = MAX_UPLOAD if path == "/api/analyze" else 1_000_000
+        if length > maximum:
+            return self.reply(413, {"error": "The upload exceeds the limit for this request."})
+        heavy = path in ("/api/analyze", "/api/smiles")
+        if heavy and not HEAVY_POST_LIMIT.acquire(blocking=False):
+            return self.reply(503, {"error": "Too many concurrent structure requests. Try again shortly."})
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            maximum = MAX_UPLOAD if path == "/api/analyze" else 1_000_000
-            if not 0 < length <= maximum:
-                return self.reply(413, {"error": "The upload exceeds the limit for this request."})
             body = json.loads(self.rfile.read(length))
             if path == "/api/analyze":
                 return self.reply(200, analyze_file(body))
@@ -429,6 +484,11 @@ class Handler(SimpleHTTPRequestHandler):
             return self.reply(400, {"error": str(error)})
         except Full:
             return self.reply(503, {"error": "The calculation queue is full. Try again shortly."})
+        except RuntimeError as error:
+            return self.reply(500, {"error": str(error) or "Internal calculation error."})
+        finally:
+            if heavy:
+                HEAVY_POST_LIMIT.release()
         self.reply(202, {"id": job, "status": "queued"})
 
 
@@ -436,6 +496,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8773)
     args = parser.parse_args()
+    warm_devices()
     with ThreadingHTTPServer(("127.0.0.1", args.port), partial(Handler, directory=DIST)) as server:
         server.jobs = JobQueue()
         print(f"SO3LR is ready at http://127.0.0.1:{server.server_port}/", flush=True)

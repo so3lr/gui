@@ -1,6 +1,6 @@
 # Paper examples and source coordinates
 
-The five examples selected from the Tauri benchmark archive are the TorsionNet500 benzimidazole–indazole conformer and four QCell structures (sugar, ion with water, single lipid and DNA dinucleotide). The catalog records the selected archive members and frame numbers. Coordinates are in ångströms. [Structure catalog](../web/paper-catalog.json) · [Tauri dataset](https://doi.org/10.5281/zenodo.22920714) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+The six examples selected from the Tauri benchmark archive are the TorsionNet500 benzimidazole–indazole conformer, four QCell structures (sugar, ion with water, single lipid and DNA dinucleotide), and the 501-atom periodic liquid water box. The catalog records the selected archive members and frame numbers. Coordinates are in ångströms. [Structure catalog](../web/paper-catalog.json) · [Tauri dataset](https://doi.org/10.5281/zenodo.22920714) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 
 ## Upstream benchmark credits
 
