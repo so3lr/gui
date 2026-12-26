@@ -159,9 +159,19 @@ function slimResult(r, task, keepForces = false) {
   delete out.coordinates;
   delete out.velocities;
   delete out.partial_charges;
+  delete out.hirshfeld_ratios;
+  delete out.frame_forces;
+  delete out.fragments;
   if (!keepForces || !['energy', 'relax'].includes(task)) delete out.forces;
   else if (Array.isArray(out.forces)) out.forces = out.forces.map(f => roundArr(f, 4));
   if (out.energies) out.energies = roundArr(out.energies, 6);
+  if (out.energy_components) {
+    const ec = {};
+    for (const k of ['short', 'zbl', 'elec', 'disp']) {
+      if (out.energy_components[k]) ec[k] = roundArr(out.energy_components[k], 6);
+    }
+    out.energy_components = ec;
+  }
   if (out.kinetic_energies) out.kinetic_energies = roundArr(out.kinetic_energies, 5);
   if (out.temperatures) out.temperatures = roundArr(out.temperatures, 2);
   if (out.pressures_bar) out.pressures_bar = roundArr(out.pressures_bar, 1);
@@ -212,7 +222,17 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
     if (sub[key]) sub[key] = pick(sub[key]);
   }
   delete sub.partial_charges;
+  delete sub.hirshfeld_ratios;
+  delete sub.frame_forces;
+  delete sub.fragments;
   delete sub.velocities;
+  if (sub.energy_components) {
+    const ec = {};
+    for (const k of ['short', 'zbl', 'elec', 'disp']) {
+      if (sub.energy_components[k]) ec[k] = pick(sub.energy_components[k]);
+    }
+    sub.energy_components = ec;
+  }
   if (sub.analysis) {
     const a = { ...sub.analysis };
     if (a.rmsd) a.rmsd = pick(a.rmsd);

@@ -98,7 +98,6 @@ nav button:hover,.references a:hover,footer a:hover,.execution-note button:hover
 .color-legend-title{color:#5e6674;font-weight:600}
 .color-legend-bar{position:relative;display:inline-block;width:86px;height:8px;border-radius:999px;box-shadow:inset 0 0 0 1px #151b251c}
 .color-legend-bar.diverging::after{content:"";position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:#374151a8;transform:translateX(-.5px)}
-.color-legend-zero{color:#667080;font-size:.66rem}
 .color-legend.loading{border-color:#e6ccb8;background:#fff8f2;color:#8f4018}
 .color-legend.error{border-color:#e7c5c0;background:#fff5f4;color:#9d382d}
 .color-legend-dot{display:inline-block;width:7px;height:7px;border-radius:999px;background:#ae4e18;animation:so3lr-pulse 1.1s ease-in-out infinite}

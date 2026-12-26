@@ -222,8 +222,10 @@ async function main() {
     const torsionXYZ = await readFile(await (await torsionDownload).path(), 'utf8');
     assert.match(torsionXYZ, /optimizer="LBFGS"/);
     assert.match(torsionXYZ, /force_backend="(so3lr CPU-engine kernels \(WebAssembly\)|SO3LR WebGPU kernels \(GPU\))"/);
+    const hasCharges = /Properties=[^\n]*:partial_charges:R:1/.test(torsionXYZ);
+    const expectedCols = hasCharges ? 7 : 6;
     const lastAtoms = torsionXYZ.trim().split('\n').slice(-28).map(line => line.split(/\s+/).slice(1).map(Number));
-    assert.ok(lastAtoms.every(atom => atom.length === 6 && Math.hypot(...atom.slice(3)) <= 0.01));
+    assert.ok(lastAtoms.every(atom => atom.length === expectedCols && Math.hypot(...atom.slice(-3)) <= 0.01));
     // The first four atoms span the inter-ring bond in the deposited XYZ.
     const bonds = lastAtoms.slice(0, 3).map((a, i) => a.slice(0, 3).map((v, k) => lastAtoms[i+1][k] - v));
     const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];

@@ -146,6 +146,10 @@ function serializeSvg(svg) {
   const style = vector('style', {},
     'text{fill:#59606b;font:11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}'
     + '.pa-axis-title{font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#4a515d}'
+    + '.pa-bar-label{fill:#2d3440;font:550 11.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}'
+    + '.pa-bar-val{fill:#1f2530;font:550 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}'
+    + '.pa-bar-sub{fill:#6a7382;font:500 10px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}'
+    + '.pa-bar-unit{fill:#6a7382;font:500 10px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}'
     + '.pa-grid{stroke:#d6dbe2;stroke-width:1}'
     + '.pa-reference{stroke:#568097;stroke-width:1.1;stroke-dasharray:5 4;opacity:.8}'
     + '.pa-marker{display:none}');
@@ -952,7 +956,10 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
       currentIdx = idx;
       const sum = ec.short[idx] + ec.zbl[idx] + ec.elec[idx] + ec.disp[idx];
       totalOut.textContent = `Σ = ${signed(sum, 4)} eV`;
-      totalOut.title = `E_total = ${result.energies[idx].toFixed(6)} eV · Σ components = ${sum.toFixed(6)} eV (Δ = ${(result.energies[idx] - sum).toExponential(2)} eV)`;
+      const eTot = result.energies?.[idx];
+      totalOut.title = Number.isFinite(eTot)
+        ? `E_total = ${eTot.toFixed(6)} eV · Σ components = ${sum.toFixed(6)} eV (Δ = ${(eTot - sum).toExponential(2)} eV)`
+        : `Σ components = ${sum.toFixed(6)} eV`;
       for (const t of DECOMP_TERMS) {
         const el = badgeEls.get(t.key);
         if (el) el.textContent = signed(ec[t.key][idx], 3) + ' eV';
@@ -1057,6 +1064,8 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
               chargeA = Math.round(sumA);
               qAInput.value = String(chargeA);
             }
+            errEl.hidden = true;
+            if (lastInteraction) runBtn.textContent = 'Recompute';
             syncLabels();
           };
           return chip;
@@ -1142,6 +1151,7 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
       if (Number.isInteger(v) && Math.abs(v) <= 10 && Math.abs(totalCharge - v) <= 10) {
         chargeA = v;
         errEl.hidden = true;
+        if (lastInteraction) runBtn.textContent = 'Recompute';
         syncLabels();
       }
     };
@@ -1162,15 +1172,17 @@ export function createAnalysis(host,{onFrame,onFragmentInteraction}={}) {
       try {
         const frameIdx = activeIndex;
         const res = await onFragmentInteraction({ frameIdx, idxA, idxB, chargeA, chargeB: totalCharge - chargeA });
+        if (data !== result) return;
         computedAtFrame = frameIdx;
         renderResult(res);
         runBtn.textContent = 'Recompute';
       } catch (error) {
+        if (data !== result) return;
         errEl.textContent = error.message || 'Could not compute fragment interaction.';
         errEl.hidden = false;
         runBtn.textContent = oldLabel;
       } finally {
-        runBtn.disabled = false;
+        if (data === result) runBtn.disabled = false;
       }
     };
 

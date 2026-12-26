@@ -304,9 +304,6 @@ function snapshotProbeSupport(structure) {
   }
   return { any: true, electronic: gpuPossible, forces: true };
 }
-function canEvaluateSnapshot(structure) {
-  return snapshotProbeSupport(structure).any;
-}
 function snapshotProbeParams(struct, entry) {
   const periodic = Boolean(struct?.cell);
   const model = document.querySelector('input[name=potential]:checked')?.value
@@ -327,24 +324,30 @@ function snapshotProbeParams(struct, entry) {
         : (entry?.config?.multiplicity ?? struct?.multiplicity ?? defaultMultiplicity(struct?.elements, charge)));
   return { model, charge, multiplicity };
 }
-function computeSnapshotScale({ charges, hirshfeld, forces }) {
+function computePhysicsScale({ chargeFrames, hirshfeldFrames, forceFrames }) {
   let qMax = 0, a0Min = Infinity, a0Max = -Infinity, fMax = 0, hasAny = false;
-  if (charges?.length) {
-    for (const q of charges) if (Number.isFinite(q)) { qMax = Math.max(qMax, Math.abs(q)); hasAny = true; }
-  }
-  if (hirshfeld?.length) {
-    for (const a of hirshfeld) if (Number.isFinite(a)) {
-      if (a < a0Min) a0Min = a;
-      if (a > a0Max) a0Max = a;
-      hasAny = true;
+  if (chargeFrames?.length) {
+    for (const frame of chargeFrames) if (frame?.length) {
+      for (const q of frame) if (Number.isFinite(q)) { qMax = Math.max(qMax, Math.abs(q)); hasAny = true; }
     }
   }
-  if (forces?.length) {
-    for (const v of forces) {
-      const m = Math.hypot(v[0], v[1], v[2]);
-      if (Number.isFinite(m)) {
+  if (hirshfeldFrames?.length) {
+    for (const frame of hirshfeldFrames) if (frame?.length) {
+      for (const a of frame) if (Number.isFinite(a)) {
+        if (a < a0Min) a0Min = a;
+        if (a > a0Max) a0Max = a;
         hasAny = true;
-        if (m > fMax) fMax = m;
+      }
+    }
+  }
+  if (forceFrames?.length) {
+    for (const frame of forceFrames) if (frame?.length) {
+      for (const v of frame) {
+        const m = Math.hypot(v[0], v[1], v[2]);
+        if (Number.isFinite(m)) {
+          hasAny = true;
+          if (m > fMax) fMax = m;
+        }
       }
     }
   }
@@ -356,36 +359,13 @@ function computeSnapshotScale({ charges, hirshfeld, forces }) {
     fMax: fMax > 0 ? Math.max(0.05, fMax) : 1.0,
   };
 }
-function computePhysicsScale(result) {
+function computeResultPhysicsScale(result) {
   if (!result) return null;
-  let qMax = 0, a0Min = Infinity, a0Max = -Infinity, fMax = 0, hasAny = false;
-  if (result.partial_charges?.length) {
-    for (const frame of result.partial_charges) for (const q of frame) if (Number.isFinite(q)) { qMax = Math.max(qMax, Math.abs(q)); hasAny = true; }
-  }
-  if (result.hirshfeld_ratios?.length) {
-    for (const frame of result.hirshfeld_ratios) for (const a of frame) if (Number.isFinite(a)) {
-      if (a < a0Min) a0Min = a;
-      if (a > a0Max) a0Max = a;
-      hasAny = true;
-    }
-  }
-  const fFrames = result.frame_forces?.length ? result.frame_forces : (result.forces?.length ? [result.forces] : null);
-  if (fFrames) {
-    for (const frame of fFrames) for (const v of frame) {
-      const m = Math.hypot(v[0], v[1], v[2]);
-      if (Number.isFinite(m)) {
-        hasAny = true;
-        if (m > fMax) fMax = m;
-      }
-    }
-  }
-  if (!hasAny) return null;
-  return {
-    qMax: qMax > 0 ? Math.max(0.2, qMax) : 0.5,
-    a0Min: Number.isFinite(a0Min) ? a0Min : 0.4,
-    a0Max: Number.isFinite(a0Max) ? Math.max(a0Min + 0.1, a0Max) : 1.2,
-    fMax: fMax > 0 ? Math.max(0.05, fMax) : 1.0,
-  };
+  return computePhysicsScale({
+    chargeFrames: result.partial_charges,
+    hirshfeldFrames: result.hirshfeld_ratios,
+    forceFrames: result.frame_forces?.length ? result.frame_forces : (result.forces?.length ? [result.forces] : null),
+  });
 }
 function resolveActivePhysics(frameIdx = activeFrameIndex()) {
   if (!molecule) return null;
@@ -394,10 +374,14 @@ function resolveActivePhysics(frameIdx = activeFrameIndex()) {
   if (!coords?.length) return null;
   const cell = r?.cells?.[frameIdx] ?? r?.cell ?? molecule.cell ?? null;
   const { model, charge, multiplicity } = snapshotProbeParams(molecule, shown);
-  const resCharges = r?.partial_charges?.[frameIdx] ?? null;
-  const resHirshfeld = r?.hirshfeld_ratios?.[frameIdx] ?? null;
-  const resForces = frameForces(r, frameIdx) ?? null;
-  const resDipole = r?.dipoles_debye?.[frameIdx] ?? null;
+  const rCfg = shown?.config;
+  const rCharge = rCfg?.charge ?? molecule.charge ?? 0;
+  const rMult = molecule.cell ? 1 : (rCfg?.multiplicity ?? molecule.multiplicity ?? defaultMultiplicity(molecule.elements, rCharge));
+  const resMatches = Boolean(r) && (!rCfg?.model || rCfg.model === model) && rCharge === charge && rMult === multiplicity;
+  const resCharges = resMatches ? (r?.partial_charges?.[frameIdx] ?? null) : null;
+  const resHirshfeld = resMatches ? (r?.hirshfeld_ratios?.[frameIdx] ?? null) : null;
+  const resForces = resMatches ? (frameForces(r, frameIdx) ?? null) : null;
+  const resDipole = resMatches ? (r?.dipoles_debye?.[frameIdx] ?? null) : null;
   const eKey = entryKeyFor(molecule, shown);
   const key = [
     eKey,
@@ -423,21 +407,18 @@ function resolveActivePhysics(frameIdx = activeFrameIndex()) {
   const hirshfeld = exactHirshfeld ?? fb?.hirshfeld_ratios ?? null;
   const forces = exactForces;
   const dipole = resDipole ?? probed?.dipole_debye ?? null;
-  const probeScale = (probed || fb) ? computeSnapshotScale({
-    charges: probed?.partial_charges ?? fb?.partial_charges,
-    hirshfeld: probed?.hirshfeld_ratios ?? fb?.hirshfeld_ratios,
-    forces: probed?.forces,
-  }) : null;
+  const probeScale = probed?.scale ?? fb?.scale ?? null;
+  const resScale = resMatches ? shownPhysicsScale : null;
   let scale = null;
-  if (shownPhysicsScale || probeScale) {
-    const hasResQ = Boolean(r?.partial_charges?.length);
-    const hasResA = Boolean(r?.hirshfeld_ratios?.length);
-    const hasResF = Boolean(r?.frame_forces?.length || r?.forces?.length);
+  if (resScale || probeScale) {
+    const hasResQ = resMatches && Boolean(r?.partial_charges?.length);
+    const hasResA = resMatches && Boolean(r?.hirshfeld_ratios?.length);
+    const hasResF = resMatches && Boolean(r?.frame_forces?.length || r?.forces?.length);
     scale = {
-      qMax: (hasResQ ? shownPhysicsScale?.qMax : probeScale?.qMax) ?? shownPhysicsScale?.qMax ?? probeScale?.qMax ?? 0.5,
-      a0Min: (hasResA ? shownPhysicsScale?.a0Min : probeScale?.a0Min) ?? shownPhysicsScale?.a0Min ?? probeScale?.a0Min ?? 0.4,
-      a0Max: (hasResA ? shownPhysicsScale?.a0Max : probeScale?.a0Max) ?? shownPhysicsScale?.a0Max ?? probeScale?.a0Max ?? 1.2,
-      fMax: (hasResF ? shownPhysicsScale?.fMax : probeScale?.fMax) ?? shownPhysicsScale?.fMax ?? probeScale?.fMax ?? 1.0,
+      qMax: (hasResQ ? resScale?.qMax : probeScale?.qMax) ?? resScale?.qMax ?? probeScale?.qMax ?? 0.5,
+      a0Min: (hasResA ? resScale?.a0Min : probeScale?.a0Min) ?? resScale?.a0Min ?? probeScale?.a0Min ?? 0.4,
+      a0Max: (hasResA ? resScale?.a0Max : probeScale?.a0Max) ?? resScale?.a0Max ?? probeScale?.a0Max ?? 1.2,
+      fMax: (hasResF ? resScale?.fMax : probeScale?.fMax) ?? resScale?.fMax ?? probeScale?.fMax ?? 1.0,
     };
   }
   return {
@@ -477,36 +458,21 @@ function applyResolvedPhysics({ redraw = true, updateDipole = false } = {}) {
   byId('dipole-control').hidden = !vector;
   byId('dipole-label').textContent = vector ? 'Dipole · ' + Math.hypot(...vector).toFixed(2) + ' D' : 'Dipole';
   const wantDipole = Boolean(vector && byId('dipole-toggle').checked);
-  if (shown) {
-    const data = shown.result;
-    const view = frameView(data, frameIdx, phys);
-    const needPos = !playback && (updateDipole || wantDipole !== sceneHasDipole || (wantDipole && redraw));
-    scene.setPhysics({
-      charges: sliceVisible(phys?.charges),
-      hirshfeld: sliceVisible(phys?.hirshfeld),
-      forces: view.forces,
-      scale: phys?.scale,
-    }, redraw && !needPos);
-    if (needPos && redraw) {
-      const classes = calm?.entry === shown ? calm.codes[frameIdx] : null;
-      const shownDipole = wantDipole ? view.vector : null;
-      sceneHasDipole = Boolean(shownDipole);
-      scene.positions(view.positions, shownDipole, focusIndices ? null : view.cell, classes);
-    }
-  } else {
-    const view = drawn(molecule, molecule.coordinates, molecule.cell, molecule.coordinates, vector, false, phys?.forces);
-    const needPos = updateDipole || wantDipole !== sceneHasDipole || (wantDipole && redraw);
-    scene.setPhysics({
-      charges: sliceVisible(phys?.charges),
-      hirshfeld: sliceVisible(phys?.hirshfeld),
-      forces: view.forces,
-      scale: phys?.scale,
-    }, redraw && !needPos);
-    if (needPos && redraw) {
-      const shownDipole = wantDipole ? view.vector : null;
-      sceneHasDipole = Boolean(shownDipole);
-      scene.positions(view.positions, shownDipole, focusIndices ? null : molecule.cell);
-    }
+  const view = shown
+    ? frameView(shown.result, frameIdx, phys)
+    : drawn(molecule, molecule.coordinates, molecule.cell, molecule.coordinates, vector, false, phys?.forces);
+  const needPos = (!shown || !playback) && (updateDipole || wantDipole !== sceneHasDipole || (wantDipole && redraw));
+  scene.setPhysics({
+    charges: sliceVisible(phys?.charges),
+    hirshfeld: sliceVisible(phys?.hirshfeld),
+    forces: view.forces,
+    scale: phys?.scale,
+  }, redraw && !needPos);
+  if (needPos && redraw) {
+    const classes = shown && calm?.entry === shown ? calm.codes[frameIdx] : null;
+    const shownDipole = wantDipole ? view.vector : null;
+    sceneHasDipole = Boolean(shownDipole);
+    scene.positions(view.positions, shownDipole, focusIndices ? null : (shown ? view.cell : molecule.cell), classes);
   }
   syncPhysicsControls(frameIdx, phys);
   describeAtom(phys);
@@ -620,10 +586,16 @@ async function dispatchSnapshotProbe(phys, seq) {
     }
 
     if (!reply.skipped) {
+      const partial_charges = reply.partial_charges ?? null;
+      const hirshfeld_ratios = reply.hirshfeld_ratios ?? null;
+      const forces = reply.forces ?? null;
+      const scale = computePhysicsScale({
+        chargeFrames: partial_charges ? [partial_charges] : null,
+        hirshfeldFrames: hirshfeld_ratios ? [hirshfeld_ratios] : null,
+        forceFrames: forces ? [forces] : null,
+      });
       const probedData = {
-        partial_charges: reply.partial_charges ?? null,
-        hirshfeld_ratios: reply.hirshfeld_ratios ?? null,
-        forces: reply.forces ?? null,
+        partial_charges, hirshfeld_ratios, forces, scale,
         energy: reply.energy,
         energy_components: reply.energy_components ?? null,
         dipole_debye: reply.dipole_debye ?? null,
@@ -631,17 +603,16 @@ async function dispatchSnapshotProbe(phys, seq) {
         engine: reply.engine ?? null,
       };
       cacheSetProbe(key, probedData);
-      if (playback && entry === shown && struct === molecule && (probedData.partial_charges || probedData.hirshfeld_ratios)) {
+      if (playback && entry === shown && struct === molecule && (partial_charges || hirshfeld_ratios)) {
         playbackElectronicFallback = {
           entryKey: eKey,
           model, charge, multiplicity,
-          partial_charges: probedData.partial_charges,
-          hirshfeld_ratios: probedData.hirshfeld_ratios,
+          partial_charges, hirshfeld_ratios, scale,
         };
       }
-      if (reply.engine === 'kernels') {
+      if (reply.engine === 'kernels' && struct === molecule && entry === shown) {
         const color = byId('color-mode').value;
-        if ((color === 'charge' && !reply.partial_charges) || (color === 'hirshfeld' && !reply.hirshfeld_ratios)) {
+        if ((color === 'charge' && !partial_charges) || (color === 'hirshfeld' && !hirshfeld_ratios)) {
           flash('Partial charges and Hirshfeld ratios require WebGPU; Force lens is available on CPU kernels.');
         }
       }
@@ -800,12 +771,11 @@ function renderColorLegend(phys = resolveActivePhysics()) {
   }
 }
 function syncPhysicsControls(frameIdx = activeFrameIndex(), phys = null) {
-  const r = shown?.result;
   const support = molecule ? snapshotProbeSupport(molecule) : { any: false, electronic: false, forces: false };
   const activePhys = phys ?? resolveActivePhysics(frameIdx);
-  const canCharge = Boolean(r?.partial_charges?.[frameIdx]?.length || activePhys?.charges?.length || support.electronic);
-  const canHirshfeld = Boolean(r?.hirshfeld_ratios?.[frameIdx]?.length || activePhys?.hirshfeld?.length || support.electronic);
-  const canForce = Boolean(frameForces(r, frameIdx)?.length || activePhys?.forces?.length || support.forces);
+  const canCharge = Boolean(activePhys?.charges?.length || support.electronic);
+  const canHirshfeld = Boolean(activePhys?.hirshfeld?.length || support.electronic);
+  const canForce = Boolean(activePhys?.forces?.length || support.forces);
   const picker = byId('color-mode');
   for (const opt of picker.options) {
     if (opt.value === 'charge') opt.disabled = !canCharge;
@@ -815,6 +785,7 @@ function syncPhysicsControls(frameIdx = activeFrameIndex(), phys = null) {
   if (picker.selectedOptions[0]?.disabled) {
     picker.value = 'auto';
     scene.setColorMode('auto');
+    if (lastSecondaryCodes) showSecondary(lastSecondaryCodes);
   }
   const fCtrl = byId('forces-control');
   fCtrl.hidden = !canForce;
@@ -1253,7 +1224,7 @@ function playButton(action) {
   button.title=action==='play'?'Play trajectory':'Pause trajectory';
   button.setAttribute('aria-label',button.title);
 }
-function clearOutput() {
+function clearOutput(syncControls = true) {
   haltPlayback();
   cancelPendingSnapshotProbe();
   shown=null; shownPhysicsScale=null; selectedAtom=null; currentMeasure=null; lastAtomPickText=''; sceneHasDipole=false; analysis.clear();updateContinue();
@@ -1263,7 +1234,7 @@ function clearOutput() {
   byId('replay-peptide').textContent='Open 500 ps recording';
   byId('dipole-control').hidden=true;byId('dipole-toggle').checked=false;
   byId('forces-control').hidden=true;byId('forces-toggle').checked=false;scene.setShowForces(false);
-  syncPhysicsControls();
+  if(syncControls)syncPhysicsControls();
   byId('atom-pick').hidden=true; byId('result').hidden=true; byId('viewport-player').hidden=true; byId('job-error').hidden=true;
 }
 function configureMethod() {
@@ -1337,7 +1308,9 @@ function displayStructure(entry,fresh=false){
 }
 byId('structure-scope').onchange=()=>{displayStructure(molecule);if(shown)changeFrame(+byId('scrub').value,true,'immediate');else{applyResolvedPhysics({redraw:true});scheduleSnapshotProbe({immediate:true});}};
 function loadMolecule(entry,config) {
-  molecule=entry; clearOutput(); showCollaboratorNote(''); byId('share-note').value=''; lastSecondaryLegendKey='';
+  const prevMol=molecule;
+  molecule=entry; clearOutput(false); showCollaboratorNote(''); byId('share-note').value=''; lastSecondaryLegendKey='';
+  if(browserWorker && prevMol && prevMol!==entry)browserWorker.postMessage({releaseProbe:true});
   byId('structure-title').textContent=entry.name;
   byId('structure-title').title=entry.source?.replace('Frame 1 of','Frame '+(entry.source_frame??1)+' of')||'';
   const bar=byId('source-bar'),framePicker=byId('frame-picker'),picker=byId('starting-frame'),sourceLink=byId('source-xyz');
@@ -1649,7 +1622,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
     :entry.provenance==='Imported coordinates'?'Imported trajectory':c.task==='md'?'Dynamics trajectory':'Optimization trajectory';
   byId('scrub').max=r.frames.length-1;
   byId('animate').disabled=!multi;
-  shownPhysicsScale=computePhysicsScale(r);
+  shownPhysicsScale=computeResultPhysicsScale(r);
   const fragCoords=r.frames?.[initialFrame]??entry.structure.coordinates;
   r.fragments=detectFragments(entry.structure,fragCoords,c.charge??entry.structure.charge??0,r.partial_charges?.[initialFrame]);
   analysis.load(r);
@@ -1959,6 +1932,11 @@ byId('starting-frame').onchange=async event=>{
 byId('setup').onsubmit=calculate;
 byId('continue-run').onclick=continueRun;
 byId('continue-length').onchange=updateContinue;
+function onPhysicsParamChange(immediate) {
+  playbackElectronicFallback=null;
+  applyResolvedPhysics({redraw:true});
+  scheduleSnapshotProbe(immediate ? {immediate:true} : {immediate:false,debounceMs:120});
+}
 byId('setup').oninput=event=>{
   if(event.target.id==='precision') {
     setupDevices(hostStatus,byId('device').value);
@@ -1976,19 +1954,11 @@ byId('setup').oninput=event=>{
   }
   byId('job-error').hidden=true;configureMethod();updateAction();
   if(!shown && event.target.id==='md-temp')showSnapshotPreview(molecule);
-  if(event.target.name==='potential' || event.target.id==='charge' || event.target.id==='multiplicity'){
-    playbackElectronicFallback=null;
-    applyResolvedPhysics({redraw:true});
-    scheduleSnapshotProbe({immediate:event.target.name==='potential',debounceMs:120});
-  }
+  if(event.target.id==='charge' || event.target.id==='multiplicity')onPhysicsParamChange(false);
 };
 byId('setup').addEventListener('change',event=>{
   if(!molecule)return;
-  if(event.target.name==='potential' || event.target.id==='charge' || event.target.id==='multiplicity'){
-    playbackElectronicFallback=null;
-    applyResolvedPhysics({redraw:true});
-    scheduleSnapshotProbe({immediate:true});
-  }
+  if(event.target.name==='potential' || event.target.id==='charge' || event.target.id==='multiplicity')onPhysicsParamChange(true);
 });
 byId('python').onclick=saveScript;
 byId('dipole-toggle').onchange=()=>{
@@ -2020,8 +1990,8 @@ byId('mode').onchange=()=>{
   showStyle();
 };
 byId('color-mode').onchange=()=>{
+  applyResolvedPhysics({redraw:false});
   showStyle();
-  applyResolvedPhysics({redraw:true});
   scheduleSnapshotProbe({immediate:true});
 };
 byId('draw-sketch').onclick=()=>{

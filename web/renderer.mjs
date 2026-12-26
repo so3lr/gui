@@ -1420,7 +1420,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
   }
   function residueColor(chainIdx, resIdx, resCount, ssCode) {
     const eff = effectivePolymerColorMode();
-    if (eff === 'charge' && physics.charges) {
+    if (eff === 'charge' && physics.charges?.length === elements.length) {
       const atoms = residueAtomGroups?.[chainIdx]?.[resIdx];
       if (atoms?.length) {
         let sum = 0;
@@ -1428,7 +1428,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
         return sampleRamp(chargeTable, 0.5 + 0.5 * (sum / Math.max(0.5, physics.scale?.qMax ?? 0.5)));
       }
     }
-    if (eff === 'hirshfeld' && physics.hirshfeld) {
+    if (eff === 'hirshfeld' && physics.hirshfeld?.length === elements.length) {
       const atoms = residueAtomGroups?.[chainIdx]?.[resIdx];
       if (atoms?.length) {
         let sum = 0;
@@ -1436,7 +1436,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
         return hirshfeldHex(sum / atoms.length);
       }
     }
-    if (eff === 'force' && physics.forces) {
+    if (eff === 'force' && physics.forces?.length === elements.length) {
       const atoms = residueAtomGroups?.[chainIdx]?.[resIdx];
       if (atoms?.length) {
         let maxF = 0;
@@ -1454,13 +1454,13 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
   }
   function atomColor(i) {
     const el = elements[i];
-    if (colorMode === 'charge' && physics.charges && Number.isFinite(physics.charges[i])) {
+    if (colorMode === 'charge' && physics.charges?.length === elements.length && Number.isFinite(physics.charges[i])) {
       return chargeHex(physics.charges[i]);
     }
-    if (colorMode === 'hirshfeld' && physics.hirshfeld && Number.isFinite(physics.hirshfeld[i])) {
+    if (colorMode === 'hirshfeld' && physics.hirshfeld?.length === elements.length && Number.isFinite(physics.hirshfeld[i])) {
       return hirshfeldHex(physics.hirshfeld[i]);
     }
-    if (colorMode === 'force' && physics.forces?.[i]) {
+    if (colorMode === 'force' && physics.forces?.length === elements.length && physics.forces[i]) {
       const f = physics.forces[i];
       return forceHex(len3(f[0], f[1], f[2]));
     }
@@ -1476,7 +1476,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onDrawDone,i
     return tint(el);
   }
   function buildForceArrows(project) {
-    if (!showForces || !physics.forces?.length || !sketch.length) return [];
+    if (!showForces || !physics.forces?.length || physics.forces.length !== sketch.length) return [];
     const fRef = Math.max(0.05, physics.scale?.fMax ?? 1.0);
     const arrows = [];
     const candidates = [];

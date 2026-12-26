@@ -84,6 +84,10 @@ self.onmessage = async ({ data }) => {
     else if (data.control === 'cancel') target?.cancel();
     return;
   }
+  if (data?.releaseProbe) {
+    inTurn(() => releaseProbeEvaluator());
+    return;
+  }
   if (data?.analyze) {
     const { reqId, structure: s, frames, options } = data.analyze;
     import('./browser-analysis.mjs')
@@ -297,9 +301,9 @@ self.onmessage = async ({ data }) => {
     const { elements, task, cell, barostat } = warmup;
     if (key) import('./webgpu-force.mjs').then(async (m) => {
       await m.loadWebGPUModel(key);
-      // (a run asked for meanwhile sets up its own system)
+      // (a run or cached probe already owns the GPU buffers: skip duplicating a second large system)
       if (elements && !pendingControls.size) await inTurn(async () => {
-        if (pendingControls.size || activeControl || latestProbeId > handledProbeId) return;
+        if (pendingControls.size || activeControl || latestProbeId > handledProbeId || cachedProbeEval) return;
         (await m.createWebGPUEvaluator(key, elements.map((el) => symbols.indexOf(el)), 0, 0, { task, cell, barostat })).free();
       });
     }).catch(() => {});
