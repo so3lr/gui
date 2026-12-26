@@ -97,5 +97,28 @@ class PeriodicTrajectoryTest(unittest.TestCase):
         data = analyze_file({"xyz": xyz})
         self.assertEqual(len(data["structure"]["elements"]), 1000)
         self.assertIsNone(data["result"]["times_fs"])
-        with self.assertRaisesRegex(ValueError, "2–256"):
-            analyze_file({"xyz": xyz.replace("T T T", "F F F")})
+        # Isolated trajectories support up to 10,000 atoms (matching WebGPU); >10,000 fails cleanly.
+        iso_ok = ('522\nProperties=species:S:1:pos:R:3 time_fs=0\n' + ("H 0 0 0\n" * 522)
+                  + '522\nProperties=species:S:1:pos:R:3 time_fs=10\n' + ("H 0 0 0\n" * 522))
+        self.assertEqual(len(analyze_file({"xyz": iso_ok})["structure"]["elements"]), 522)
+        too_big = ('10001\nProperties=species:S:1:pos:R:3 time_fs=0\n' + ("H 0 0 0\n" * 10001)
+                   + '10001\nProperties=species:S:1:pos:R:3 time_fs=10\n' + ("H 0 0 0\n" * 10001))
+        with self.assertRaisesRegex(ValueError, "2–10,000"):
+            analyze_file({"xyz": too_big})
+
+    def test_webgpu_npt_and_wasm_metadata_roundtrip(self):
+        common = ('Lattice="17 0 0 0 17 0 0 0 17" pbc="T T T" task=md md_engine=webgpu '
+                  'integrator="BAOAB Langevin + C-rescale" ensemble=NPT barostat=C-rescale '
+                  'target_pressure_bar=1.0 tau_p_fs=1000 force_backend="SO3LR WebGPU kernels (GPU)" '
+                  'seeds="7,42" timestep_fs=1.0 target_temperature_K=300')
+        xyz = (f'2\nProperties=species:S:1:pos:R:3 time_fs=0 step=0 pressure_bar=12.5 {common}\nO 0 0 0\nH 0.96 0 0\n'
+               f'2\nProperties=species:S:1:pos:R:3 time_fs=10 step=10 pressure_bar=-4.2 {common}\nO 0 0 0\nH 0.96 0 0\n')
+        result = analyze_file({"xyz": xyz})["result"]
+        self.assertEqual(result["md"]["engine"], "webgpu")
+        self.assertEqual(result["md"]["integrator"], "BAOAB Langevin + C-rescale")
+        self.assertEqual(result["md"]["barostat"], "C-rescale")
+        self.assertEqual(result["md"]["pressure_bar"], 1.0)
+        self.assertEqual(result["md"]["tau_p_fs"], 1000.0)
+        self.assertEqual(result["md"]["force_backend"], "SO3LR WebGPU kernels (GPU)")
+        self.assertEqual(result["md"]["seeds"], [7, 42])
+        self.assertEqual(result["pressures_bar"], [12.5, -4.2])

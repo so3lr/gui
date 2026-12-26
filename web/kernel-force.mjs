@@ -2,7 +2,7 @@
 // (browser-engine/engine.cc). One module per kernel width serves its models (S and M share one,
 // L has its own); a model's tables are built from its weights when it first loads, once per
 // worker. Free space, float32, one thread.
-import { fetchWeights } from './download.mjs';
+import { evictWeights, fetchWeights } from './download.mjs';
 
 const family = { s: 'sm', m: 'sm', l: 'l' };
 const modules = new Map(),
@@ -23,10 +23,14 @@ function loadKernelModel(key) {
     const loading = (async () => {
       const [module, weights] = await Promise.all([instance(key), fetchWeights(key)]);
       const blob = module._malloc(weights.byteLength);
+      if (!blob) throw Error('Out of WebAssembly memory while loading SO3LR.');
       module.HEAPU8.set(new Uint8Array(weights), blob);
       const model = module._so3lr_model_load(blob, weights.byteLength, 0);   // 0: float32
       module._free(blob);
-      if (!model) throw Error('Could not load SO3LR: ' + module.UTF8ToString(module._so3lr_error()));
+      if (!model) {
+        evictWeights(key);
+        throw Error('Could not load SO3LR: ' + module.UTF8ToString(module._so3lr_error()));
+      }
       return { module, model };
     })();
     models.set(key, loading);
@@ -41,12 +45,19 @@ export async function createKernelEvaluator(key, species, charge, unpaired = 0) 
   const { module, model } = await loadKernelModel(key);
   const n = species.length;
   const z = module._malloc(4 * n);
+  if (!z) throw Error('Out of WebAssembly memory while setting up SO3LR.');
   module.HEAP32.set(Int32Array.from(species), z / 4);
   const system = module._so3lr_system(model, z, n, charge, unpaired);
   module._free(z);
   if (!system) throw Error('Could not set up SO3LR: ' + module.UTF8ToString(module._so3lr_error()));
   const r = module._malloc(8 * 3 * n),
     out = module._malloc(8 * (1 + 3 * n));
+  if (!r || !out) {
+    if (r) module._free(r);
+    if (out) module._free(out);
+    module._so3lr_system_free(system);
+    throw Error('Out of WebAssembly memory while allocating force buffers.');
+  }
   function evaluate(x) {
     // HEAPF64 is replaced when the memory grows: read it at every call
     module.HEAPF64.set(x, r / 8);

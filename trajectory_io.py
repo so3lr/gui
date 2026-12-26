@@ -11,6 +11,7 @@ from peptide_analysis import analyze_trajectory
 
 MAX_UPLOAD = 56 * 1024 * 1024
 MAX_FRAMES = 5000
+MAX_ISOLATED_ATOMS = 10_000
 MAX_PERIODIC_ATOMS = 50_000
 MAX_ATOM_FRAMES = 500_000
 MODELS = tuple(name for name in model_aliases() if name.startswith("so3lr-tauri-"))
@@ -81,7 +82,7 @@ def analyze_file(payload):
     elements, charge, formula = None, None, None
     frames, times, steps = [], [], []
     energies, temperatures, charges, dipoles, models, precisions = [], [], [], [], [], []
-    kinetic_energies = []
+    kinetic_energies, pressures = [], []
     periodic = None
     cells, volumes = [], []
     tasks = []
@@ -102,8 +103,8 @@ def analyze_file(payload):
                 periodic = is_periodic
             if periodic != is_periodic:
                 raise ValueError("Use the same periodic boundary conditions in every frame.")
-            if not periodic and not 2 <= len(atoms) <= 256:
-                raise ValueError("Each isolated trajectory frame must contain 2–256 atoms.")
+            if not periodic and not 2 <= len(atoms) <= MAX_ISOLATED_ATOMS:
+                raise ValueError(f"Each isolated trajectory frame must contain 2–{MAX_ISOLATED_ATOMS:,} atoms.")
             if periodic:
                 lattice = vector(atoms.cell.array, (3, 3), "periodic lattice vectors")
                 volume = float(abs(np.linalg.det(lattice)))
@@ -114,11 +115,17 @@ def analyze_file(payload):
 
             kind = str(info.get("task", "")).lower()
             tasks.append("relax" if kind in ("relax", "optimization") else kind)
-            for field in ("ensemble", "thermostat", "optimizer", "seed", "timestep_fs",
-                          "friction_per_fs", "temperature_dof", "chain_length"):
+            for field in ("ensemble", "thermostat", "barostat", "optimizer", "seed", "seeds", "timestep_fs",
+                          "friction_per_fs", "temperature_dof", "chain_length", "target_pressure_bar", "tau_p_fs"):
                 value = info.get(field)
                 if value is not None:
-                    if field in ("ensemble", "thermostat", "optimizer"):
+                    if field == "seeds":
+                        if isinstance(value, (list, tuple, np.ndarray)):
+                            parsed = tuple(int(x) for x in np.asarray(value).ravel())
+                        else:
+                            parsed = tuple(int(s) for s in str(value).replace(" ", ",").split(",") if s.strip().isdigit())
+                        value = parsed if parsed else None
+                    elif field in ("ensemble", "thermostat", "barostat", "optimizer"):
                         value = str(value)
                     else:
                         value = finite_scalar(value, field)
@@ -126,7 +133,7 @@ def analyze_file(payload):
                             if not value.is_integer() or value < (0 if field == "seed" else 1):
                                 raise ValueError(f"Invalid {field} in trajectory metadata.")
                             value = int(value)
-                        elif value < 0 or (field == "timestep_fs" and value == 0):
+                        elif field != "target_pressure_bar" and (value < 0 or (field in ("timestep_fs", "tau_p_fs") and value == 0)):
                             raise ValueError(f"Invalid {field} in trajectory metadata.")
                 metadata.setdefault(field, set()).add(value)
             length_unit = str(info.get("length_unit", info.get("coordinate_unit", info.get("units", "angstrom")))).lower()
@@ -168,6 +175,8 @@ def analyze_file(payload):
             if kinetic is not None and kinetic < 0:
                 raise ValueError("Kinetic energies must be nonnegative.")
             kinetic_energies.append(kinetic)
+            pressure = info.get("pressure_bar")
+            pressures.append(finite_scalar(pressure, "pressure_bar") if pressure is not None else None)
             forces = results.get("forces")
             if forces is not None:
                 if str(info.get("force_unit", "eV/angstrom")).lower() not in ("ev/angstrom", "ev/å"):
@@ -220,7 +229,8 @@ def analyze_file(payload):
                   frame_steps=steps, energies=energies,
                   energy=energies[-1] if energies else None, forces=forces, converged=None,
                   temperatures=optional_column(temperatures, "temperature_K"),
-                  kinetic_energies=optional_column(kinetic_energies, "kinetic_energy_eV"), partial_charges=charges,
+                  kinetic_energies=optional_column(kinetic_energies, "kinetic_energy_eV"),
+                  pressures_bar=optional_column(pressures, "pressure_bar"), partial_charges=charges,
                   dipoles_debye=optional_column(dipoles, "dipole_debye"), model=model,
                   precision=precisions[0] if len(set(precisions)) == 1 else None,
                   analysis=({"cell_volumes": volumes, "peptide": None, "rmsd": None} if periodic else
@@ -234,12 +244,16 @@ def analyze_file(payload):
         result["units"]["cell_volume"] = "Å³"
     if len(integrators) == 1:
         engine, integrator = integrators.pop()
-        if (engine, integrator) in {("wasm", "BAOAB Langevin"), ("ase", "ASE Langevin"), ("jax", "JAX BAOAB Langevin"),
+        if (engine, integrator) in {("wasm", "BAOAB Langevin"), ("webgpu", "BAOAB Langevin"),
+                                    ("webgpu", "BAOAB Langevin + C-rescale"), ("webgpu-then-wasm", "BAOAB Langevin"),
+                                    ("ase", "ASE Langevin"), ("jax", "JAX BAOAB Langevin"),
                                     ("jax", "JAX-MD Nosé–Hoover chain")}:
             result["md"] = dict(engine=engine, integrator=integrator)
     if len(force_backends) == 1:
         backend = force_backends.pop()
-        if backend in {"Custom Metal long-range", "SO3LR directed sparse (Metal)", "SO3LR JAX-MD"}:
+        if backend in {"SO3LR WebGPU kernels (GPU)", "so3lr CPU-engine kernels (WebAssembly)",
+                       "SO3LR WebGPU kernels (GPU), then so3lr CPU-engine kernels (WebAssembly)",
+                       "SO3LR JAX-MD", "Custom Metal long-range", "SO3LR directed sparse (Metal)"}:
             result.setdefault("md", {})["force_backend"] = backend
     if len(temperature_targets) == 1:
         target = temperature_targets.pop()
@@ -252,7 +266,12 @@ def analyze_file(payload):
                 if task == "relax":
                     result["optimizer"] = value
             elif task != "relax":
-                result.setdefault("md", {})["timestep" if field == "timestep_fs" else field] = value
+                if field == "seeds":
+                    if value:
+                        result.setdefault("md", {})["seeds"] = list(value)
+                else:
+                    key = {"timestep_fs": "timestep", "target_pressure_bar": "pressure_bar"}.get(field, field)
+                    result.setdefault("md", {})[key] = value
     name = str(payload.get("name") or "Imported trajectory")[:150]
     structure = dict(id="trajectory", name=name, formula=formula, charge=charge, elements=elements,
                      coordinates=frames[0], source="Imported molecular trajectory in ångströms.")

@@ -46,6 +46,19 @@ def from_smiles(smiles):
         if AllChem.EmbedMolecule(molecule, embedding) < 0:
             raise ValueError("RDKit could not generate a 3D conformer for this SMILES. Import XYZ coordinates instead.")
 
+    parts = Chem.GetMolFrags(molecule)
+    if len(parts) > 1:
+        # Separate overlapping embedded fragments BEFORE force-field minimization to avoid clashes.
+        conf = molecule.GetConformer()
+        pos = conf.GetPositions()
+        offset = 0.0
+        for part in parts:
+            indices = list(part)
+            shift = offset - float(pos[indices, 0].min())
+            for idx in indices:
+                conf.SetAtomPosition(idx, (float(pos[idx, 0] + shift), float(pos[idx, 1]), float(pos[idx, 2])))
+            offset = float(pos[indices, 0].max()) + shift + 3.5
+
     method = "ETKDGv3"
     if AllChem.MMFFHasAllMoleculeParams(molecule):
         AllChem.MMFFOptimizeMolecule(molecule, maxIters=500)
@@ -56,10 +69,8 @@ def from_smiles(smiles):
 
     coords = molecule.GetConformer().GetPositions()
     source = f"3D conformer generated from {canonical} with RDKit {rdBase.rdkitVersion}, {method}, seed {SEED}."
-    parts = Chem.GetMolFrags(molecule)
     if len(parts) > 1:
-        # ETKDG embeds disconnected fragments separately around the same origin.
-        # Separate their x extents, retaining internal geometry and atom ordering.
+        # Ensure disconnected fragments remain separated by 3.5 Å along x after minimization.
         offset = 0.0
         for part in parts:
             indices = list(part)
@@ -69,6 +80,11 @@ def from_smiles(smiles):
     coords -= coords.mean(axis=0)
     if not np.isfinite(coords).all():
         raise ValueError("RDKit returned invalid coordinates. Import XYZ coordinates instead.")
+    diffs = coords[:, None, :] - coords[None, :, :]
+    dist2 = np.sum(diffs * diffs, axis=-1)
+    np.fill_diagonal(dist2, np.inf)
+    if float(dist2.min()) < 1e-8:
+        raise ValueError("Generated conformer has overlapping atoms. Import XYZ coordinates instead.")
 
     elements = [atom.GetSymbol() for atom in molecule.GetAtoms()]
     formula = Formula.from_list(elements).format('hill')

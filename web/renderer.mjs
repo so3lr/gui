@@ -1,5 +1,5 @@
 import {cellGeometry,lattice} from './cell.mjs';
-import {findBackbone,assignSecondary,loadDssp,cartoonClass,cartoonColor,ssePalettes,rainbowColor,chainColor} from './secondary.mjs';
+import {findBackbone,assignSecondary,assignSecondarySeries,loadDssp,cartoonClass,cartoonColor,ssePalettes,rainbowColor,chainColor} from './secondary.mjs';
 
 // Exact py2Dmol element colours (Pseudo3DRenderer.ELEMENT_COLORS + DEFAULT_GREY = 160,160,160 for carbon).
 const ELEMENT_HEX = {
@@ -2509,7 +2509,7 @@ export function createScene(canvas, {onSelect,onSecondary,onDrawDone,interactive
     const chain = protein;
     if (!chain) return null;
     await loadDssp();
-    return frames.map(f => assignSecondary(chain, f));
+    return assignSecondarySeries(chain, frames);
   }
   function style(name) {
     if (!ALL_STYLES.includes(name)) return;

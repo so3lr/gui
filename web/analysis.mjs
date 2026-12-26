@@ -88,12 +88,20 @@ function niceScale(min, max, { zero = false, divs = 3, minSpan = 1e-3 } = {}) {
 
 function sampleAt(xs, ys, x) {
   if (!xs?.length || !ys?.length || x < xs[0] - 1e-6 || x > xs.at(-1) + 1e-6) return null;
-  if (xs.length === 2) {
-    const t = (x - xs[0]) / (xs[1] - xs[0] || 1);
-    return ys[0] + Math.max(0, Math.min(1, t)) * (ys[1] - ys[0]);
+  if (xs.length === 1) return ys[0];
+  let lo = 0, hi = xs.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (xs[mid] <= x) lo = mid; else hi = mid;
   }
-  return ys[closest(xs, x)];
+  const y0 = ys[lo], y1 = ys[hi];
+  if (!Number.isFinite(y0) || !Number.isFinite(y1)) return Number.isFinite(y0) ? y0 : Number.isFinite(y1) ? y1 : null;
+  const span = xs[hi] - xs[lo];
+  if (!(span > 0)) return y0;
+  const t = Math.max(0, Math.min(1, (x - xs[lo]) / span));
+  return y0 + t * (y1 - y0);
 }
+let clipCounter = 0;
 
 // A legend entry; with onToggle, a button that shows and hides what it names.
 function legendItem(label, {color,mark='pa-swatch',badge,title}, onToggle) {
@@ -154,10 +162,19 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
       const guide=vector('line',{x1:start,y1:py(reference),x2:end,y2:py(reference),class:'pa-reference'});
       guide.append(vector('title',{},'Target '+numeric(reference)));svg.append(guide);
     }
-    let ticks=width<330?[lo,(lo+hi)/2,hi]:[lo,lo+(hi-lo)*0.25,(lo+hi)/2,lo+(hi-lo)*0.75,hi];
-    if(!axis.unit)ticks=[...new Set(ticks.map(Math.round))];
+    let ticks;
+    if (axis.unit && hi > lo) {
+      const divs = width < 330 ? 2 : 4;
+      const nice = niceScale(lo, hi, { divs, minSpan: 1e-6 }).ticks.filter((v) => v >= lo - 1e-9 && v <= hi + 1e-9);
+      ticks = nice.length >= 2 ? nice : (width < 330 ? [lo, (lo + hi) / 2, hi] : [lo, lo + (hi - lo) * 0.25, (lo + hi) / 2, lo + (hi - lo) * 0.75, hi]);
+      if (Math.abs(ticks[0] - lo) > 0.08 * (hi - lo)) ticks = [lo, ...ticks];
+      if (Math.abs(ticks.at(-1) - hi) > 0.08 * (hi - lo)) ticks = [...ticks, hi];
+    } else {
+      ticks = width < 330 ? [lo, (lo + hi) / 2, hi] : [lo, lo + (hi - lo) * 0.25, (lo + hi) / 2, lo + (hi - lo) * 0.75, hi];
+      if (!axis.unit) ticks = [...new Set(ticks.map(Math.round))];
+    }
     for(const v of ticks){
-      const pos=px(v),align=v===lo?'start':v===hi?'end':'middle';
+      const pos=px(v),align=Math.abs(pos-start)<3?'start':Math.abs(pos-end)<3?'end':'middle';
       svg.append(vector('text',{x:pos,y:bottom+18,'text-anchor':align},numeric(v)));
     }
     svg.append(vector('text',{x:(start+end)/2,y:height-2,'text-anchor':'middle',class:'pa-axis-title'},
@@ -183,8 +200,8 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
     move(index);
   }
   function seek(event) {
-    const bounds=svg.getBoundingClientRect(),x=(event.clientX-bounds.left)/bounds.width*width;
-    const target=lo+Math.max(0,Math.min(1,(x-start)/(end-start)))*(hi-lo);
+    const bounds=svg.getBoundingClientRect(),x=(event.clientX-bounds.left)/(bounds.width||1)*width;
+    const target=lo+Math.max(0,Math.min(1,(x-start)/(end-start||1)))*(hi-lo);
     onFrame(closest(xs,target));
   }
   svg.onpointerdown=e=>{if(e.button!==0)return;drag=e.pointerId;svg.setPointerCapture(e.pointerId);seek(e);};
@@ -199,9 +216,16 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
     else return;
     e.preventDefault();onFrame(next);
   };
-  const resize=new ResizeObserver(()=>{if(Math.floor(host.clientWidth)!==width)render();});
-  resize.observe(host);render();
-  return {move,render,dispose:()=>resize.disconnect()};
+  let lastRawWidth=0, raf=0;
+  const scheduleRender=()=>{if(raf)return;raf=requestAnimationFrame(()=>{raf=0;render();});};
+  const resize=new ResizeObserver(entries=>{
+    const w=Math.floor(entries[0]?.contentRect?.width??0);
+    if(w>0 && w!==lastRawWidth){lastRawWidth=w;scheduleRender();}
+  });
+  resize.observe(host);
+  lastRawWidth=Math.floor(host.clientWidth);
+  render();
+  return {move,render,dispose:()=>{resize.disconnect();if(raf)cancelAnimationFrame(raf);raf=0;}};
 }
 
 // A curve against a quantity other than time, read by hovering; with guides and a shaded fit window.
@@ -225,7 +249,7 @@ function curveChart(host, {
     svg.replaceChildren();
     hoverDots = [];
 
-    const clipId = 'pa-clip-' + Math.random().toString(36).slice(2, 9);
+    const clipId = 'pa-clip-' + (++clipCounter);
     const defs = vector('defs', {});
     const clip = vector('clipPath', { id: clipId });
     clip.append(vector('rect', { x: start, y: top - 2, width: Math.max(1, end - start), height: bottom - top + 4 }));
@@ -289,11 +313,12 @@ function curveChart(host, {
     svg.append(plotLayer);
 
     for (const s of series.filter((item) => item.visible !== false)) {
-      let d = '';
+      let d = '', open = false;
       for (let i = 0; i < s.x.length; i++) {
         const xv = s.x[i], yv = s.y[i];
-        if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
-        d += `${d ? 'L' : 'M'}${numeric(px(xv), 2)},${numeric(py(yv), 2)}`;
+        if (!Number.isFinite(xv) || !Number.isFinite(yv)) { open = false; continue; }
+        d += `${open ? 'L' : 'M'}${numeric(px(xv), 2)},${numeric(py(yv), 2)}`;
+        open = true;
       }
       if (!d) continue;
       const attrs = {
@@ -349,10 +374,16 @@ function curveChart(host, {
     onHover?.(null);
   };
 
-  const resize = new ResizeObserver(() => { if (Math.floor(host.clientWidth) !== width) render(); });
+  let lastRawWidth = 0, raf = 0;
+  const scheduleRender = () => { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; render(); }); };
+  const resize = new ResizeObserver((entries) => {
+    const w = Math.floor(entries[0]?.contentRect?.width ?? 0);
+    if (w > 0 && w !== lastRawWidth) { lastRawWidth = w; scheduleRender(); }
+  });
   resize.observe(host);
+  lastRawWidth = Math.floor(host.clientWidth);
   render();
-  return { move() {}, render, dispose: () => resize.disconnect() };
+  return { move() {}, render, dispose: () => { resize.disconnect(); if (raf) cancelAnimationFrame(raf); raf = 0; } };
 }
 
 export function createAnalysis(host,{onFrame}={}) {
@@ -629,7 +660,7 @@ export function createAnalysis(host,{onFrame}={}) {
     if(!n){data=null;return;}
     const candidate=data.peptide;
     const fits=p=>Object.keys(classes).every(code=>p?.fractions?.[code]?.length===n);
-    peptides=(candidate?.residue_count??candidate?.residues?.length)===15?[candidate]:(data.peptides??[]).filter(fits);
+    peptides=(candidate?.residue_count??candidate?.residues?.length)>=3 && fits(candidate)?[candidate]:(data.peptides??[]).filter(fits);
     const water=data.water;
     const vols=cellVolumes(result);
     const varyingVolumes=!water && vols?.length===n && Math.max(...vols)-Math.min(...vols)>1e-4;
@@ -645,7 +676,7 @@ export function createAnalysis(host,{onFrame}={}) {
          captionRef:{label:'Wagner & Pruß 2002',href:'https://doi.org/10.1063/1.1461829',title:'The IAPWS Formulation 1995 for the Thermodynamic Properties of Ordinary Water Substance, J. Phys. Chem. Ref. Data 31, 387 (2002)'},
          reference:water.density.exp_g_cm3,eqEnd:waterEqEnd},
       ] : []),
-      {name:'Heavy-atom RMSD',values:!peptides.length && !result.cells && !result.cell && data.heavy_atom_count?data.rmsd:null,unit:'Å',color:'#516da1',
+      {name:'Heavy-atom RMSD',values:!result.cells && !result.cell && data.heavy_atom_count?data.rmsd:null,unit:'Å',color:'#516da1',
        caption:'Å · Aligned to frame 1 · '+data.heavy_atom_count+' heavy atoms',zero:true},
       {name:'Diffusive displacement',values:!water?data.displacement:null,unit:'Å',color:'#3c7a89',
        caption:'Å · Root-mean-square unwrapped displacement from frame 1 · '+data.heavy_atom_count+' heavy atoms',zero:true},

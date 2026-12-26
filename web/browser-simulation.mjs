@@ -31,15 +31,11 @@ const yieldMacrotask =
   typeof MessageChannel === 'function'
     ? (() => {
         const ch = new MessageChannel();
-        let next = null;
-        ch.port1.onmessage = () => {
-          const r = next;
-          next = null;
-          r?.();
-        };
+        const queue = [];
+        ch.port1.onmessage = () => { queue.shift()?.(); };
         return () =>
           new Promise((r) => {
-            next = r;
+            queue.push(r);
             ch.port2.postMessage(0);
           });
       })()
@@ -98,14 +94,19 @@ function normals(seed) {
 // Optional Hydrogen Mass Repartitioning (Hopkins et al., JCTC 2015) for 2 fs MD steps: transfers
 // mass from each covalently bonded heavy atom (r < 1.35 Å) to its hydrogens while conserving total
 // mass and keeping heavy atoms >= 4 amu.
-export function repartitionHydrogenMasses(z, x, mass, targetH = 3.024) {
+export function repartitionHydrogenMasses(z, x, mass, targetH = 3.024, cell = null) {
   const n = z.length, parent = new Int32Array(n).fill(-1), counts = new Int32Array(n);
+  const lat = cell ? lattice(cell) : null;
   for (let i = 0; i < n; i++) {
     if (z[i] !== 1) continue;
     let best = -1, bestR2 = 1.35 * 1.35;
     for (let j = 0; j < n; j++) {
       if (z[j] <= 1) continue;
-      const dx = x[3 * j] - x[3 * i], dy = x[3 * j + 1] - x[3 * i + 1], dz = x[3 * j + 2] - x[3 * i + 2];
+      let dx = x[3 * j] - x[3 * i], dy = x[3 * j + 1] - x[3 * i + 1], dz = x[3 * j + 2] - x[3 * i + 2];
+      if (lat) {
+        const shift = lat.cart(lat.fractions([dx, dy, dz]).map(Math.round));
+        dx -= shift[0]; dy -= shift[1]; dz -= shift[2];
+      }
       const r2 = dx * dx + dy * dy + dz * dz;
       if (r2 < bestR2) { bestR2 = r2; best = j; }
     }
@@ -129,7 +130,7 @@ export async function simulate(structure, config, onFrame, control) {
   const x = Float64Array.from(structure.coordinates.flat());
   const mass = z.map((i) => masses[i]);
   const hmrTarget = typeof config.hmr === 'number' && config.hmr > 1 ? config.hmr : 3.024;
-  const hmrCount = config.task === 'md' && config.hmr ? repartitionHydrogenMasses(z, x, mass, hmrTarget) : 0;
+  const hmrCount = config.task === 'md' && config.hmr ? repartitionHydrogenMasses(z, x, mass, hmrTarget, structure.cell) : 0;
   const massSum = mass.reduce((a, b) => a + b, 0);
   const isNpt = config.task === 'md' && Boolean(structure.cell) && String(config.ensemble || 'nvt').toLowerCase() === 'npt';
   const targetPressureBar = Number.isFinite(Number(config.pressure)) ? Number(config.pressure) : 1.0;
@@ -333,9 +334,9 @@ export async function simulate(structure, config, onFrame, control) {
         // (the steps here hold the cell: a run at constant pressure ends)
         if (isNpt || wasCancelled(error) || /same position|Non-finite/.test(error.message)) throw error;
         console.warn('SO3LR: the MD run left the GPU (' + error.message + '); going on step by step.');
-        result.md.engine = 'webgpu-then-wasm';
         step = from;
         state = await evaluate(x);
+        result.md.engine = state.engine === 'webgpu' ? 'webgpu' : 'webgpu-then-wasm';
       }
     }
     for (step = from + 1; step <= config.steps; step++) {

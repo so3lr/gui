@@ -136,13 +136,17 @@ const scene = createScene(byId('structure'),{
     return {top:top+4,bottom:Math.max(0,c.bottom-cam.top)+6,camWidth:Math.max(0,c.right-cam.left)+8};
   }});
 // Residues in each secondary-structure class (and active py2Dmol colour legend) of the frame shown.
+let lastSecondaryLegendKey='';
 function showSecondary(codes){
   lastSecondaryCodes=codes;
   if(!codes)return;
   const counts={};
   for(const code of codes){const k=cartoonClass(code);counts[k]=(counts[k]||0)+1;}
-  const listed=cartoonClasses.filter(k=>k!=='E'||counts.E>0);
+  const listed=cartoonClasses.filter(k=>k==='H'||k==='G'||counts[k]>0);
   const pal=activeSsePalette(), colorVal=byId('color-mode').value;
+  const legendKey=[pal,colorVal,currentChains,molecule?.id,...listed.map(k=>k+':'+(counts[k]??0)),'C:'+(counts.C??0)].join('|');
+  if(legendKey===lastSecondaryLegendKey)return;
+  lastSecondaryLegendKey=legendKey;
   const items=[];
   const add=(mark,text,count)=>{
     const item=node('span');
@@ -152,7 +156,7 @@ function showSecondary(codes){
     items.push(item);
   };
   if(pal && pal!=='so3lr'){
-    for(const [k,n] of [['H',(counts.H??0)+(counts.G??0)],...(counts.E>0?[['E',counts.E]]:[]),['C',counts.C??0]])add(swatch(cartoonColor(k,pal)),cartoonLabels[k],n);
+    for(const [k,n] of [['H',(counts.H??0)+(counts.G??0)+(counts.I??0)],...(counts.E>0?[['E',counts.E]]:[]),['C',counts.C??0]])add(swatch(cartoonColor(k,pal)),cartoonLabels[k],n);
   }else{
     if(!pal && colorVal==='chain' && currentChains>1){
       const partNames=molecule?.parts?.length===currentChains?molecule.parts.map(p=>p.name):null;
@@ -166,6 +170,7 @@ function showSecondary(codes){
 // not flicker; the analysis plots keep each frame's own DSSP.
 let calm=null;
 async function smoothShown(entry){
+  if(calm?.entry===entry && calm.codes?.length===entry.result.frames.length)return;
   calm=null;
   const r=entry.result;
   if(r.frames.length<3)return;
@@ -231,9 +236,10 @@ const isPeriodicWater=entry=>{
   }
   return nO>=2 && nH===2*nO;
 };
-// 2–256 isolated atoms: every engine, the local service and Python jobs.
+// 2–256 isolated atoms (or neutral 2–256-atom periodic cells on local service): every engine and Python jobs.
 function withinLimits(structure) {
   const atoms=atomCount(structure);
+  if(isPeriodic(structure) && (structure.charge??0)!==0)return false;
   return !(!engine && isPeriodic(structure)) && structure.calculation_allowed!==false && atoms>=2 && atoms<=atomLimits.browser;
 }
 // One persistent worker serves WebGPU probing and browser runs, so the GPUDevice, compiled
@@ -254,7 +260,8 @@ function getBrowserWorker() {
     const h=activeRunHandler;
     if(browserWorker===w)browserWorker=null;
     w.terminate();
-    for(const fn of probeListeners)fn({gpu:false});
+    if(gpuUsable===null)gpuProbe=null;
+    for(const fn of probeListeners)fn({gpu:false,transient:true});
     h?.onError(event);
   };
   browserWorker=w;warmed=null;
@@ -266,10 +273,14 @@ let gpuUsable=null, gpuProbe=null;
 function probeGPU() {
   if(browserForces!=='webgpu'){gpuUsable=false;return;}
   gpuProbe??=new Promise(resolve=>{
-    const onMsg=data=>{probeListeners.delete(onMsg);resolve(data.gpu===true);};
+    const onMsg=data=>{probeListeners.delete(onMsg);resolve(data);};
     probeListeners.add(onMsg);
     getBrowserWorker().postMessage({probe:'gpu'});
-  }).then(usable=>{gpuUsable=usable;updateAction();});
+  }).then(data=>{
+    if(data?.transient){gpuProbe=null;gpuUsable=null;}
+    else gpuUsable=data?.gpu===true;
+    updateAction();
+  });
 }
 // Loading a model and compiling the GPU programs for a system of this size takes a second or more: the
 // worker starts on it when the run panel is first used, not on landing.
@@ -328,12 +339,13 @@ function updateAction() {
   }
   const supported=canCalculate(molecule), needsService=!engine && !!molecule.cell && gpuUsable===false;
   action.hidden=action.disabled=!supported;
+  byId('run-input-note').hidden=!shown || !supported;
   const label=byId('method').value==='md'?'Run dynamics':'Optimize geometry';
   action.replaceChildren(glyph('play'),node('span',label));
   byId('python').hidden=!withinLimits(molecule);
   byId('local-guide').hidden=!needsService;
   const large=molecule.calculation_allowed!==false && (atomCount(molecule)>atomLimits.browser || (!engine && isPeriodic(molecule)));
-  byId('engine-note').textContent=!supported?(large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
+  byId('engine-note').textContent=!supported?(isPeriodic(molecule) && (molecule.charge??0)!==0?'Periodic calculations require a neutral cell (charge 0).':large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
     :engine?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
   updateContinue();
 }
@@ -349,8 +361,13 @@ function updateContinue() {
   row.hidden=!continuable();
   if(row.hidden)return;
   // up to the 1,000,000 steps a run takes
-  for(const option of byId('continue-length').options)option.disabled=continueSteps(+option.value)>1000000;
-  byId('continue-run').disabled=byId('continue-length').selectedOptions[0]?.disabled??true;
+  const select=byId('continue-length');
+  for(const option of select.options)option.disabled=continueSteps(+option.value)>1000000;
+  if(select.selectedOptions[0]?.disabled){
+    const fallback=[...select.options].reverse().find(o=>!o.disabled);
+    if(fallback)select.value=fallback.value;
+  }
+  byId('continue-run').disabled=select.selectedOptions[0]?.disabled??true;
 }
 const continueSteps=ps=>Math.round(1000*ps/shown.config.timestep);
 // after a new run, continuing offers its own length again (the nearest choice)
@@ -366,6 +383,8 @@ async function continueRun() {
   const seed=free.length?free[Math.floor(Math.random()*free.length)]:Math.floor(Math.random()*101);
   const config={task:'md',model:c.model,charge:c.charge,temperature:c.temperature,timestep:c.timestep,steps,seed,
     ...(c.ensemble?{ensemble:c.ensemble}:{}),...(Number.isFinite(c.pressure)?{pressure:c.pressure}:{}),
+    ...(c.hmr?{hmr:c.hmr}:{}),...(Number.isFinite(c.tau_p_fs)?{tau_p_fs:c.tau_p_fs}:{}),
+    ...(Number.isInteger(c.multiplicity)?{multiplicity:c.multiplicity}:{}),
     precision:'float32',engine:browserForces,analysis:false,start:{velocities:r.velocities,stride:r.md.frame_stride,step:r.frame_steps.at(-1)}};
   const startCell=r.cells?.at(-1)??r.cell??molecule.cell;
   const runStruct=startCell && startCell!==molecule.cell?{...molecule,cell:startCell}:molecule;
@@ -421,6 +440,11 @@ function runParts(structure) {
 // one peptide of the opening page: its own page, this page's settings (its own charge), then the run
 async function runPart(item) {
   if(working)return;
+  const chargeInput=byId('charge'), wasDisabled=chargeInput.disabled;
+  chargeInput.disabled=true;
+  const valid=byId('setup').reportValidity();
+  chargeInput.disabled=wasDisabled;
+  if(!valid)return;
   await selectExample(item,{replay:false,config:{...settings(),charge:undefined}});
   if(molecule?.id===item.id && !working && canCalculate(molecule))byId('setup').requestSubmit(byId('action'));
 }
@@ -465,7 +489,7 @@ function configureMethod() {
   byId('md-ensemble').disabled=!showEnsemble;
   byId('md-pressure').disabled=!isNpt;
   const steps=byId('md-steps').valueAsNumber, dt=byId('md-dt').valueAsNumber, duration=steps*dt;
-  byId('duration').textContent=Number.isFinite(duration)?formatTime(duration):'—';
+  byId('duration').textContent=Number.isFinite(duration) && duration>0?formatTime(duration):'—';
 }
 function visiblePositions(entry,coords,cell) {
   if(!focusIndices)return coords;
@@ -516,7 +540,7 @@ function displayStructure(entry,fresh=false){
 }
 byId('structure-scope').onchange=()=>{displayStructure(molecule);if(shown)changeFrame(+byId('scrub').value);};
 function loadMolecule(entry,config) {
-  molecule=entry; clearOutput();
+  molecule=entry; clearOutput(); showCollaboratorNote(''); byId('share-note').value=''; lastSecondaryLegendKey='';
   byId('structure-title').textContent=entry.name;
   byId('structure-title').title=entry.source?.replace('Frame 1 of','Frame '+(entry.source_frame??1)+' of')||'';
   const bar=byId('source-bar'),framePicker=byId('frame-picker'),picker=byId('starting-frame'),sourceLink=byId('source-xyz');
@@ -656,8 +680,8 @@ async function saveScript() {
   const config=settings(), structure={...molecule,charge:config.charge};
   try{
     let kernel='';
-    if(structure.cell || config.task==='md'){
-      const response=await fetch(structure.cell?'periodic_job.py':'native_md.py',{cache:'no-cache'});
+    if(isPeriodic(structure) || config.task==='md'){
+      const response=await fetch(isPeriodic(structure)?'periodic_job.py':'native_md.py',{cache:'no-cache'});
       if(!response.ok)throw Error('Could not load the calculation source.');
       kernel=await response.text();
     }
@@ -747,6 +771,11 @@ function revealResult() {
   else target.scrollIntoView({block:'end',behavior:'smooth'});
 }
 function addResult(entry,initialFrame) {
+  const isBuiltinRecording=Boolean(entry.structure?.recording && entry.result?.recording?.production_duration_fs);
+  if(isBuiltinRecording){
+    const existing=journal.findIndex(e=>e.structure?.id===entry.structure.id && e.result?.recording?.production_duration_fs);
+    if(existing>=0)journal.splice(existing,1);
+  }
   journal.unshift(entry);
   if(journal.length>16)journal.pop();
   openResult(entry,initialFrame);
@@ -811,7 +840,7 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
 }
 function lock(active) {
   working=active;
-  document.querySelectorAll('#setup input,#setup button,#setup select,#example,.input-bar button,#runs,#starting-frame,#replay-peptide').forEach(el=>el.disabled=active);
+  document.querySelectorAll('#setup input,#setup button,#setup select,#example,.input-bar button,#runs,#starting-frame,#replay-peptide,#share-result,#save-trajectory,#structure-scope').forEach(el=>el.disabled=active);
   if(!active){configureMethod();updateAction();}
 }
 const sessionKey='so3lr-lab-active-job';
@@ -901,7 +930,7 @@ function runInBrowser(structure,config,start) {
   byId('engine-note').textContent='Loading SO3LR on this device…';
   // The live view draws the latest frame only, and spends at most a fifth of the time drawing:
   // large structures draw slowly, and drawing competes with the run for the GPU.
-  let latest=null, latestCell=null, queued=false, ended=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null;
+  let latest=null, latestCell=null, queued=false, ended=false, analyzing=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null;
   const keepAwake=()=>{
     if(ended||paused||config.task!=='md'||document.visibilityState!=='visible'||wake)return;
     navigator.wakeLock?.request('screen').then(w=>{
@@ -938,7 +967,12 @@ function runInBrowser(structure,config,start) {
     scene.positions(drawn(structure,frame,drawCell).positions,null,focusIndices?null:drawCell);
     nextDraw=performance.now()+4*(performance.now()-started);
   };
-  const hardStop=()=>{worker.terminate();if(browserWorker===worker)browserWorker=null;};
+  const hardStop=()=>{
+    worker.terminate();
+    if(browserWorker===worker)browserWorker=null;
+    if(gpuUsable===null)gpuProbe=null;
+    for(const fn of probeListeners)fn({gpu:false,transient:true});
+  };
   const promise=new Promise((resolve,reject)=>{
     const finish=(fn,val)=>{
       if(activeRunHandler===handler)activeRunHandler=null;
@@ -947,12 +981,12 @@ function runInBrowser(structure,config,start) {
     };
     const discard=()=>{hardStop();finish(resolve,null);};
     // The worker answers between steps, and at the end when the frames are analyzed. If that takes long, a
-    // second press gives the frames up
-    const offerDiscard=()=>{
+    // second press gives the frames up — but never auto-discard a completed run waiting on analysis.
+    const offerDiscard=(allowAutoDiscard=true)=>{
       clearTimeout(cancelTimer);
       cancelTimer=setTimeout(()=>{
-        if(lastStatus?.step>0){cancel.disabled=false;cancel.textContent='Discard run';}else discard();
-      },2500);
+        if(!allowAutoDiscard || lastStatus?.step>0){cancel.disabled=false;cancel.textContent='Discard run';}else discard();
+      },allowAutoDiscard?2500:8000);
     };
     cancelBrowserRun=()=>{
       if(ended)return;
@@ -961,7 +995,7 @@ function runInBrowser(structure,config,start) {
       cancel.disabled=true;pause.disabled=true;cancel.textContent='Stopping…';
       renderStatus();
       worker.postMessage({control:'cancel',runId});
-      offerDiscard();
+      offerDiscard(true);
     };
     toggleBrowserPause=()=>{
       if(ended||cancelling)return;
@@ -981,8 +1015,8 @@ function runInBrowser(structure,config,start) {
         if(data.result){finish(resolve,data.result);return;}
         // its frames follow, once analyzed
         if(data.ended){
-          cancelling=true;cancel.disabled=pause.disabled=true;byId('engine-note').textContent='Analyzing…';
-          lastStatus={step:data.step};offerDiscard();return;
+          analyzing=true;cancelling=true;cancel.disabled=pause.disabled=true;byId('engine-note').textContent='Analyzing…';
+          lastStatus={step:data.step};offerDiscard(false);return;
         }
         if(cancelling)return;
         if(data.positions){
@@ -1046,7 +1080,7 @@ async function loadText(text,title) {
 async function handleFile(file) {
   if(!file)return;
   try{
-    if(file.size>1000000)throw Error('Choose a file smaller than 1 MB.');
+    if(file.size>2000000)throw Error('Choose a file smaller than 2 MB.');
     const name=file.name.replace(/\.xyz$/i,'');
     await loadText(await file.text(),name||'Imported molecule');
   }catch(e){byId('file-error').textContent=e.message;}
@@ -1143,6 +1177,8 @@ byId('runs').onclick=()=>{
 };
 byId('open-trajectory').onclick=()=>{
   byId('trajectory-error').textContent='';
+  byId('trajectory-file').value='';
+  byId('frame-spacing').value='';
   byId('trajectory-import').showModal();
   if(engine)byId('trajectory-file').focus();
 };
@@ -1157,13 +1193,16 @@ byId('trajectory-pane').onsubmit=async event=>{
   try{
     if(file.size>54*1024*1024)throw Error('Choose a trajectory smaller than 54 MiB.');
     const spacing=byId('frame-spacing').valueAsNumber;
-    const data=await post('api/analyze',{name:file.name.replace(/\.(ext)?xyz$/i,''),xyz:await file.text(),
-      spacing_fs:Number.isFinite(spacing)?spacing:undefined},controller.signal);
+    const payload={name:file.name.replace(/\.(ext)?xyz$/i,''),xyz:await file.text(),
+      spacing_fs:Number.isFinite(spacing)?spacing:undefined};
+    if(new Blob([JSON.stringify(payload)]).size>56*1024*1024)throw Error('The encoded trajectory exceeds the 56 MiB upload limit.');
+    const data=await post('api/analyze',payload,controller.signal);
     if(controller.signal.aborted)return;
     const {structure,result}=data, config={task:result.task??'trajectory',model:result.model,charge:structure.charge,temperature:result.md?.temperature,timestep:result.md?.timestep,seed:result.md?.seed};
     await addWater(structure,result,result.md?.temperature);
     loadMolecule(structure);const entry={structure,result,config,provenance:'Imported coordinates'};
     addResult(entry);byId('trajectory-import').close();
+    byId('trajectory-file').value='';byId('frame-spacing').value='';
     byId('trajectory-analysis').scrollIntoView({block:'nearest',behavior:'smooth'});
   }catch(error){if(error.name!=='AbortError')byId('trajectory-error').textContent=error.message;}
   finally{trajectoryRequest=null;button.disabled=false;button.textContent='Analyze trajectory';}
@@ -1209,6 +1248,10 @@ addEventListener('drop',e=>{
   if(!file)return;
   if(working){flash(cancelBrowserRun||activeJob?'Stop the run to open a file.':'Wait until the structure has loaded.');return;}
   const dialog=document.querySelector('dialog[open]');
+  if(dialog?.id==='trajectory-import' && engine){
+    try{const dt=new DataTransfer();dt.items.add(file);byId('trajectory-file').files=dt.files;}catch{}
+    return;
+  }
   if(dialog?.id!=='importer'||byId('xyz-pane').hidden){dialog?.close();openStructureInput(false);}
   handleFile(file);
 });
@@ -1278,6 +1321,7 @@ function saveTrajectory() {
     if(Number.isFinite(r.energies?.[index]))meta.push('energy='+r.energies[index]);
     if(Number.isFinite(r.kinetic_energies?.[index]))meta.push('kinetic_energy_eV='+r.kinetic_energies[index]);
     if(Number.isFinite(r.temperatures?.[index]))meta.push('temperature_K='+r.temperatures[index]);
+    if(Number.isFinite(r.pressures_bar?.[index]))meta.push('pressure_bar='+r.pressures_bar[index]);
     if(Number.isFinite(r.times_fs?.[index]))meta.push('time_fs='+r.times_fs[index]);
     if(s.conformer_count>1)meta.push('source_geometry='+(s.source_frame??1));
     if(r.md?.integrator)meta.push('integrator="'+r.md.integrator+'"');
@@ -1289,7 +1333,9 @@ function saveTrajectory() {
       meta.push('ensemble='+(r.md?.ensemble??'NVT'));
       if(r.md?.thermostat)meta.push('thermostat="'+r.md.thermostat+'"');
       else if(r.md?.integrator?.includes('Langevin'))meta.push('thermostat=Langevin');
+      if(r.md?.barostat)meta.push('barostat='+JSON.stringify(r.md.barostat));
       for(const [name,value] of [['friction_per_fs',r.md?.friction_per_fs],['timestep_fs',c.timestep],['seed',c.seeds?undefined:c.seed],
+                                 ['target_pressure_bar',r.md?.pressure_bar],['tau_p_fs',r.md?.tau_p_fs],
                                  ['temperature_dof',r.md?.temperature_dof],['chain_length',r.md?.chain_length],['lr_cutoff_A',r.md?.lr_cutoff_A]]){
         if(Number.isFinite(value))meta.push(name+'='+value);
       }
@@ -1369,15 +1415,18 @@ async function currentShareContext() {
 }
 
 // What the share buttons do: with what is on screen and share.mjs, progress and errors in the dialog.
+let shareSeq = 0;
 async function sharing(action) {
+  const token = ++shareSeq;
   const hint = byId('share-hint');
   try {
     const [context, share] = await Promise.all([currentShareContext(), loadShare()]);
-    if (!context) return;
-    const link = () => share.encodeShareUrl(context);
-    hint.textContent = await action({ context, share, link });
+    if (!context || token !== shareSeq) return;
+    const link = () => share.encodeShareUrl({ ...context, baseUrl: share.publicBaseUrl(location.href) });
+    const message = await action({ context, share, link });
+    if (token === shareSeq) hint.textContent = message;
   } catch (error) {
-    hint.textContent = error.message;
+    if (token === shareSeq) hint.textContent = error.message;
   }
 }
 const kilobytes = bytes => (bytes / 1024).toFixed(1) + ' KB';
@@ -1389,9 +1438,10 @@ function openShareDialog() {
   byId('share-note').focus();
   return sharing(async ({ context, link }) => {
     const frames = context.entry.result?.frames?.length ?? 1, info = await link();
+    const longWarn = info.bytes > 32768 ? ' · URL is long; prefer the offline HTML report.' : '';
     return frames > 1
-      ? `HTML report includes all ${frames.toLocaleString()} frames offline · Share link (${kilobytes(info.bytes)}${info.subsampled ? `, ${info.keptFrames} key frames` : ''}).`
-      : `HTML report & share link (${kilobytes(info.bytes)}) ready.`;
+      ? `HTML report includes all ${frames.toLocaleString()} frames offline · Share link (${kilobytes(info.bytes)}${info.subsampled ? `, ${info.keptFrames} key frames` : ''})${longWarn}.`
+      : `HTML report & share link (${kilobytes(info.bytes)}) ready${longWarn}.`;
   });
 }
 byId('share-result').onclick = openShareDialog;
@@ -1401,7 +1451,7 @@ byId('download-report').onclick = async () => {
   const button = byId('download-report');
   button.disabled = true;
   await sharing(async ({ context, share }) => {
-    const html = await share.buildInteractiveReportHtml({ ...context, workbenchUrl: new URL('.', location.href).href });
+    const html = await share.buildInteractiveReportHtml({ ...context, workbenchUrl: share.publicBaseUrl(new URL('.', location.href).href) });
     download(context.reportFilename, html, 'text/html;charset=utf-8');
     flash('Interactive HTML report downloaded.');
     return `Downloaded ${context.reportFilename} (${kilobytes(html.length)}, works 100% offline).`;
@@ -1565,17 +1615,19 @@ async function initialize(){
       try{sharedDoc=await (await loadShare()).loadRemoteShared(remoteTraj);}catch(e){flash('Could not load shared trajectory: '+e.message);}
     }
     // older links: ala15, and the two lysine peptides that were one example (now in the opening three)
+    const explicitUrl = Boolean(sharedDoc || example || remoteTraj);
     const preset=items.find(item=>item.id===({ala15:'ala15_folded',ala15_lys_pair:'polyala_trio'}[example]??example))??landing;
-    const startup=job?.id || sharedDoc
-      ?Promise.resolve()
-      :selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example && !query.get('draw') && !query.has('frame')});
     const online=await engineCheck;
+    if(!engine && job?.id){remember(null);job=null;}
     if(!engine)byId('smiles-help').textContent='Build a 3D starting geometry with explicit hydrogens in your browser. Use @ or @@ to specify a chiral center.';
-    await startup;
+    const shouldReconnect = Boolean(engine && !explicitUrl && job?.id && job.config && job.structure);
+    if(!shouldReconnect && !sharedDoc){
+      await selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example && !query.get('draw') && !query.has('frame')});
+    }
     startupExplicitStyle=null;
     if(sharedDoc){
       await restoreSharedDoc(sharedDoc);
-    }else{
+    }else if(!shouldReconnect){
       if(query.has('frame') && shown?.result?.frames?.length){
         const f=Math.max(0,Math.min(shown.result.frames.length-1,Number(query.get('frame'))||0));
         changeFrame(f);
@@ -1584,16 +1636,22 @@ async function initialize(){
     }
     if(query.get('draw')==='1')byId('draw-sketch').click();
     setupDevices(online,byId('device').value);updateAction();
+    let hashSeq=0;
     window.addEventListener('hashchange',async()=>{
-      if(!working && location.hash.startsWith('#share=')){
-        try{const doc=await (await loadShare()).decodeShareHash(location.hash);if(doc)await restoreSharedDoc(doc);}catch(e){flash(e.message);}
-      }
+      if(working || !location.hash.startsWith('#share='))return;
+      const token=++hashSeq;
+      lock(true);
+      try{
+        const doc=await (await loadShare()).decodeShareHash(location.hash);
+        if(doc && token===hashSeq)await restoreSharedDoc(doc);
+      }catch(e){if(token===hashSeq)flash(e.message);}
+      finally{if(token===hashSeq)lock(false);}
     });
-    if(engine && job?.id && job.config && job.structure){
+    if(shouldReconnect){
       loadMolecule(job.structure,job.config);lock(true);byId('action').textContent='Calculating…';
       try{await monitor(job);}catch(e){showError(e);}
       finally{lock(false);}
-    }else if(!molecule){loadMolecule(landing);await selectExample(preset,{scroll:false});}
+    }else if(!molecule){await selectExample(preset,{scroll:false});}
 
   }catch(err){byId('engine-note').textContent='Could not load workspace';flash(err.message);}
 }

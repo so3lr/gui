@@ -25,16 +25,17 @@ class TrajectoryAnalysisTest(unittest.TestCase):
         np.testing.assert_allclose(peptide["fractions"]["C"], np.array([2, 3, 2]) / 15)
         np.testing.assert_allclose(sum(map(np.array, peptide["fractions"].values())), 1)
 
-    def test_ala4_and_multichain_inputs_only_have_general_analysis(self):
+    def test_ala4_short_peptide_only_has_general_analysis(self):
         structures = json.loads((Path(__file__).parent / "web" / "molecules.json").read_text())
         folded = next(item for item in structures if item["id"] == "ala15_folded")
         coil = next(item for item in structures if item["id"] == "ala4")
         positions = np.concatenate([folded["coordinates"], np.asarray(coil["coordinates"]) + 100.])
+        # Short chain (ala4, 3 residues) is ignored; long chain (ala15, 15 residues) is still analyzed.
         peptide = analyze_trajectory(folded["elements"] + coil["elements"], [positions])["peptide"]
-        self.assertIsNone(peptide)
+        self.assertEqual(peptide["residue_count"], 15)
         self.assertIsNone(analyze_trajectory(coil["elements"], [coil["coordinates"]])["peptide"])
 
-    def test_fifteen_residues_must_all_be_alanine(self):
+    def test_non_alanine_and_lysine_peptides_are_analyzed(self):
         library = json.loads((Path(__file__).parent / "web" / "molecules.json").read_text())
         ala15 = next(item for item in library if item["id"] == "ala15_folded")
         elements = list(ala15["elements"])
@@ -49,7 +50,9 @@ class TrajectoryAnalysisTest(unittest.TestCase):
         xyz[h] = xyz[beta] + 1.42 * direction / np.linalg.norm(direction)
         elements[h] = "O"
         self.assertEqual(len(backbone(elements, xyz)[0][0]), 15)
-        self.assertIsNone(analyze_trajectory(elements, [xyz])["peptide"])
+        self.assertEqual(analyze_trajectory(elements, [xyz])["peptide"]["residue_count"], 15)
+        lys = next(item for item in library if item["id"] == "ala15_lys_last")
+        self.assertEqual(analyze_trajectory(lys["elements"], [lys["coordinates"]])["peptide"]["residue_count"], 16)
 
     def test_alignment_removes_translation_rotation_and_hydrogen_motion(self):
         ref = np.array([[0, 0, 0], [1, 0, 0], [0, 2, 0], [0, 0, 3], [1, 1, 1.]])

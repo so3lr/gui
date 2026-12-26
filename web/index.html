@@ -88,7 +88,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <div class="selectbox white"><em data-glyph="wave"></em><select id="method"><option value="md" selected>Molecular dynamics</option><option value="relax">Geometry optimization</option></select><em data-glyph="down"></em></div>
         
         <div class="extra calculation-inputs">
-          <label data-method="relax" hidden>Force tolerance (eV/Å)<input id="force-limit" type="number" value="0.01" min="0.001" max="1" step="0.001" required></label>
+          <label data-method="relax" hidden>Force tolerance (eV/Å)<input id="force-limit" type="number" value="0.01" min="0.001" max="1" step="any" required></label>
           <label data-method="relax" hidden>Maximum steps<input id="max-steps" type="number" value="100" min="1" max="2000" step="1" required></label>
           <label data-method="md">Temperature (K)<input id="md-temp" type="number" min="1" max="2000" step="any" value="300" required></label>
           <label data-method="md">Time step (fs)<input id="md-dt" type="number" min="0.05" max="1.5" step="any" value="1.0" required></label>

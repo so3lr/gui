@@ -21,7 +21,7 @@ def aligned_heavy_rmsd(elements, frames):
     centered = xyz - xyz.mean(axis=1, keepdims=True)
     ref = centered[0]
     u, _, vt = np.linalg.svd(centered.transpose(0, 2, 1) @ ref)
-    u[:, :, -1] *= np.linalg.det(u @ vt)[:, None]
+    u[:, :, -1] *= np.sign(np.linalg.det(u @ vt))[:, None]
     aligned = centered @ (u @ vt)
     rmsd = np.sqrt(np.square(aligned - ref).sum(axis=2).mean(axis=1))
     return rmsd.round(6).tolist(), len(indices)
@@ -96,42 +96,43 @@ def backbone(elements, first):
     return chains, heavy
 
 
+MIN_PEPTIDE_RESIDUES = 10
+
+
 def assign_peptide(elements, frames):
     chains, heavy = backbone(elements, frames[0])
-    if len(chains) != 1 or len(chains[0]) != 15:
-        raise TopologyError("Peptide analysis is available for Ala15.")
-    for n, ca, carbonyl, _ in chains[0]:
-        side_chain = heavy[ca] - {n, carbonyl}
-        if len(side_chain) != 1:
-            raise TopologyError("Ala15 requires one methyl side chain on every residue.")
-        beta = next(iter(side_chain))
-        if elements[beta] != "C" or heavy[beta] != {ca}:
-            raise TopologyError("Ala15 requires one methyl side chain on every residue.")
-    top = md.Topology()
-    mapped = []
-    for chain in chains:
+    long_chains = [chain for chain in chains if len(chain) >= MIN_PEPTIDE_RESIDUES]
+    if not long_chains:
+        raise TopologyError(f"Peptide analysis requires a chain of at least {MIN_PEPTIDE_RESIDUES} residues.")
+    alphabet = "HGTCBEIS"
+    per_chain = []
+    for idx, chain in enumerate(long_chains):
+        top = md.Topology()
+        mapped = []
         md_chain = top.add_chain()
         for number, motif in enumerate(chain, 1):
             # MDTraj uses PRO to exclude a substituted amide N as a hydrogen donor.
             name = "PRO" if len(heavy[motif[0]]) >= 3 else "RES"
             residue = top.add_residue(name, md_chain, resSeq=number)
-            for atom_name, idx in zip(("N", "CA", "C", "O"), motif):
-                top.add_atom(atom_name, md.element.get_by_symbol(elements[idx]), residue)
-                mapped.append(idx)
-    # MDTraj expects nanometres. The complete peptide residues form the DSSP
-    # topology; incomplete terminal caps are not counted as residues.
-    trajectory = md.Trajectory(np.asarray(frames[:, mapped, :] * 0.1, dtype=np.float32), top)
-    raw = md.compute_dssp(trajectory, simplified=False)
-    codes = np.where(raw == " ", "C", raw)
-    alphabet = "HGTCBEIS"
-    if not np.isin(codes, list(alphabet)).all():
-        raise TopologyError("DSSP could not assign all detected peptide residues.")
-    fractions = {code: (codes == code).mean(axis=1).tolist() for code in alphabet}
-    return dict(method="DSSP (MDTraj)", residue_count=top.n_residues, fractions=fractions)
+            for atom_name, atom_idx in zip(("N", "CA", "C", "O"), motif):
+                top.add_atom(atom_name, md.element.get_by_symbol(elements[atom_idx]), residue)
+                mapped.append(atom_idx)
+        # MDTraj expects nanometres. Complete backbone residues form the DSSP topology.
+        trajectory = md.Trajectory(np.asarray(frames[:, mapped, :] * 0.1, dtype=np.float32), top)
+        raw = md.compute_dssp(trajectory, simplified=False)
+        codes = np.where(raw == " ", "C", raw)
+        if not np.isin(codes, list(alphabet)).all():
+            raise TopologyError("DSSP could not assign all detected peptide residues.")
+        fractions = {code: (codes == code).mean(axis=1).tolist() for code in alphabet}
+        entry = dict(method="DSSP (MDTraj)", residue_count=top.n_residues, fractions=fractions)
+        if len(long_chains) > 1:
+            entry["label"] = f"Chain {chr(65 + idx)}"
+        per_chain.append(entry)
+    return per_chain[0] if len(per_chain) == 1 else per_chain
 
 
 def analyze_trajectory(elements, frames):
-    """Return heavy-atom RMSD and, for Ala15, per-frame DSSP fractions.
+    """Return heavy-atom RMSD and, for peptides (>=10 residues), per-frame DSSP fractions.
 
     The residue denominator includes every detected complete backbone residue,
     including terminal residues. DSSP blank is represented by C; S remains bend.
@@ -144,10 +145,14 @@ def analyze_trajectory(elements, frames):
         raise ValueError("Trajectory coordinates must be finite.")
     rmsd, count = aligned_heavy_rmsd(elements, coords)
     result = dict(rmsd=rmsd, heavy_atom_count=count, peptide=None)
-    if elements.count("N") < 15 or elements.count("O") < 15:
+    if elements.count("N") < MIN_PEPTIDE_RESIDUES or elements.count("O") < MIN_PEPTIDE_RESIDUES:
         return result
     try:
-        result["peptide"] = assign_peptide(elements, coords)
+        assigned = assign_peptide(elements, coords)
+        if isinstance(assigned, list):
+            result["peptides"] = assigned
+        else:
+            result["peptide"] = assigned
     except TopologyError as error:
         result["reason"] = str(error)
     return result

@@ -31,10 +31,46 @@ async function gzipBytes(bytes) {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+const ALLOWED_SOURCE_HOSTS = new Set([
+  'doi.org', 'dx.doi.org', 'arxiv.org', 'zenodo.org', 'pubchem.ncbi.nlm.nih.gov',
+  'github.com', 'www.sgdml.org', 'sgdml.org', 'mdtraj.org', 'so3lr.github.io',
+]);
+const PUBLIC_WORKBENCH_URL = 'https://so3lr.github.io/gui/';
+export const publicBaseUrl = (href = location.href) => {
+  try {
+    const u = new URL(href);
+    if (['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) return PUBLIC_WORKBENCH_URL;
+    return u.href;
+  } catch { return PUBLIC_WORKBENCH_URL; }
+};
+
+async function readStreamCapped(stream, maxBytes = MAX_DECOMPRESSED_BYTES) {
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw Error('Shared payload exceeds the maximum supported size.');
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+
 async function gunzipBytes(bytes) {
+  if (bytes.length > MAX_DECOMPRESSED_BYTES) throw Error('Shared payload exceeds the maximum supported size.');
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
+    return readStreamCapped(stream, MAX_DECOMPRESSED_BYTES);
   }
   return bytes;
 }
@@ -71,16 +107,24 @@ export function packTrajectoryPayload(payload, decimals = 3) {
 }
 
 export function unpackTrajectoryPayload(raw) {
+  if (!(raw instanceof Uint8Array) || raw.byteLength < 4) throw Error('Invalid shared trajectory payload.');
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = view.getUint32(0, true);
+  if (jsonLen < 2 || jsonLen > raw.byteLength - 4) throw Error('Truncated shared trajectory header.');
   const doc = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + jsonLen)));
-  const enc = doc.result?.frames_encoding;
+  const enc = doc?.result?.frames_encoding;
   if (!enc) return doc;
   delete doc.result.frames_encoding;
   const { decimals, frames: F, atoms: N, bytes_per_val: bpv = 2 } = enc;
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 6 || (bpv !== 2 && bpv !== 4)
+      || !Number.isInteger(F) || F < 0 || F > 5000 || !Number.isInteger(N) || N < 0 || N > 10000
+      || F * N > 1_000_000) {
+    throw Error('Invalid trajectory frame dimensions in shared payload.');
+  }
   const inv = 1 / 10 ** decimals;
   const total = 3 * F * N;
   const data = raw.subarray(4 + jsonLen);
+  if (data.byteLength < total * bpv) throw Error('Truncated trajectory coordinates in shared payload.');
   const frames = Array.from({ length: F }, () => Array.from({ length: N }, () => [0, 0, 0]));
   let k = 0;
   for (let axis = 0; axis < 3; axis++) {
@@ -178,8 +222,13 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
     if (a.peptide) a.peptide = pickPep(a.peptide);
     if (a.peptides) a.peptides = a.peptides.map(pickPep);
     if (a.water?.density?.series_g_cm3?.length === F) {
+      const origProd = a.water.production_start_frame ?? 0;
+      let mappedProd = 0;
+      for (let p = 0; p < idx.length; p++) if (idx[p] >= origProd) { mappedProd = p; break; }
       a.water = {
         ...a.water,
+        total_frames: idx.length,
+        production_start_frame: mappedProd,
         density: {
           ...a.water.density,
           series_g_cm3: pick(a.water.density.series_g_cm3),
@@ -202,8 +251,8 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
 
 // Encode a simulation/structure state into a URL-safe #share=<gzip+base64url> fragment (fitting comfortably
 // inside browser URL limits by subsampling dense frame arrays only when necessary).
-export async function encodeShareUrl({ entry, view, note = '', dsspCodes = null, baseUrl = location.href }) {
-  const url = new URL(baseUrl);
+export async function encodeShareUrl({ entry, view, note = '', dsspCodes = null, baseUrl = publicBaseUrl() }) {
+  const url = new URL(publicBaseUrl(baseUrl));
   url.search = '';
   url.hash = '';
   const cleanNote = note.trim();
@@ -254,7 +303,50 @@ export async function decodeShareHash(hash = location.hash) {
   if (!m) return null;
   return received(unpackTrajectoryPayload(await gunzipBytes(fromBase64Url(m[1]))));
 }
-const received = (doc) => (doc?.structure ? { ...doc, structure: compactStructure(doc.structure) } : doc);
+function sanitizeSourceUrl(raw) {
+  if (typeof raw !== 'string') return undefined;
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'https:' && ALLOWED_SOURCE_HOSTS.has(u.hostname)) return u.href;
+  } catch {}
+  return undefined;
+}
+function received(doc) {
+  if (!doc || typeof doc !== 'object' || !doc.structure || typeof doc.structure !== 'object') {
+    throw Error('Shared payload is missing structure data.');
+  }
+  const s = compactStructure(doc.structure);
+  if (!Array.isArray(s.elements) || s.elements.length < 2 || s.elements.length > 10000
+      || !s.elements.every(el => typeof el === 'string' && el.length <= 3)) {
+    throw Error('Shared structure has invalid element symbols.');
+  }
+  const N = s.elements.length;
+  const validCoords = arr => Array.isArray(arr) && arr.length === N
+    && arr.every(p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite));
+  if (s.coordinates && !validCoords(s.coordinates)) throw Error('Shared structure has invalid coordinates.');
+  if (doc.result?.frames && (!Array.isArray(doc.result.frames) || doc.result.frames.length > 5000
+      || !doc.result.frames.every(validCoords))) {
+    throw Error('Shared trajectory has invalid frame coordinates.');
+  }
+  if (!s.coordinates && doc.result?.frames?.length) s.coordinates = doc.result.frames[0];
+  if (!validCoords(s.coordinates)) throw Error('Shared structure is missing valid coordinates.');
+  if (s.cell !== undefined && (!Array.isArray(s.cell) || s.cell.length !== 3
+      || !s.cell.every(r => Array.isArray(r) && r.length === 3 && r.every(Number.isFinite)))) {
+    delete s.cell; delete s.pbc;
+  }
+  if (s.focus_range !== undefined) {
+    const [a, b] = Array.isArray(s.focus_range) ? s.focus_range : [];
+    if (!Number.isInteger(a) || !Number.isInteger(b) || a < 0 || b <= a || b > N) delete s.focus_range;
+  }
+  if (s.focus_indices !== undefined) {
+    if (!Array.isArray(s.focus_indices) || !s.focus_indices.length || s.focus_indices.length > N
+        || !s.focus_indices.every(i => Number.isInteger(i) && i >= 0 && i < N)) delete s.focus_indices;
+  }
+  s.source_url = sanitizeSourceUrl(s.source_url);
+  if (s.source_url === undefined) delete s.source_url;
+  const note = typeof doc.note === 'string' ? doc.note.slice(0, 600) : '';
+  return { ...doc, structure: s, note };
+}
 
 // Strip ES module import/export wrappers so fetched live modules can execute inside isolated IIFE closures
 // in a single offline HTML file (without literal .mjs/.css strings inside regexes so pages.yml asset stamping stays clean).
@@ -274,17 +366,23 @@ function loadViewerBundleSources() {
   return (moduleBundlePromise ??= Promise.all([
     './cell.mjs', './secondary.mjs', './renderer.mjs', './alignment.mjs',
     './analysis.mjs', './glyphs.mjs', './analysis.css',
-  ].map(path => fetch(new URL(path, import.meta.url)).then(r => r.text()))).then(([cellSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
+  ].map(path => fetch(new URL(path, import.meta.url)).then(r => {
+    if (!r.ok) throw Error(`Could not load report viewer asset (${r.status}).`);
+    return r.text();
+  }))).then(([cellSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
     js: [
       `const __cell = (() => {\n${stripModuleSyntax(cellSrc)}\nreturn { lattice, cellGeometry };\n})();`,
-      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary };\n})();`,
-      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, chainColor }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors };\n})(__cell, __secondary);`,
+      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
+      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, chainColor }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors };\n})(__cell, __secondary);`,
       `const __alignment = (() => {\n${stripModuleSyntax(alignSrc)}\nreturn { alignedView };\n})();`,
       `const __analysis = (({ secondaryClasses: classes }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary);`,
       `const __glyphs = (() => {\n${stripModuleSyntax(glyphSrc)}\nreturn { glyph, mountGlyphs };\n})();`,
     ].join('\n\n'),
     anaCss,
-  })));
+  })).catch(err => {
+    moduleBundlePromise = null;
+    throw err;
+  }));
 }
 
 const escapeHtml = s => String(s ?? '')
@@ -338,6 +436,7 @@ export async function buildInteractiveReportHtml({
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:;">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(titleText)} — SO3LR Interactive Report</title>
 <style>
@@ -427,9 +526,9 @@ ${safeCss}
       <canvas id="structure" tabindex="0"></canvas>
       <div class="atom-pick" id="atom-pick" hidden></div>
       <div class="camera">
-        <button title="Zoom out" id="smaller" type="button"><em data-glyph="minus"></em></button>
-        <button title="Zoom in" id="larger" type="button"><em data-glyph="plus"></em></button>
-        <button title="Reset camera" id="reset" type="button"><em data-glyph="fit"></em></button>
+        <button title="Zoom out" aria-label="Zoom out" id="smaller" type="button"><em data-glyph="minus"></em></button>
+        <button title="Zoom in" aria-label="Zoom in" id="larger" type="button"><em data-glyph="plus"></em></button>
+        <button title="Reset camera" aria-label="Reset camera" id="reset" type="button"><em data-glyph="fit"></em></button>
       </div>
     </div>
     <div class="view-foot">
@@ -469,7 +568,8 @@ const prettyFormula = t => String(t || '').replace(/\\d/g, n => '₀₁₂₃₄
 const atomNames = {C:'Carbon',H:'Hydrogen',O:'Oxygen',N:'Nitrogen',F:'Fluorine',S:'Sulfur',P:'Phosphorus',Cl:'Chlorine',Na:'Sodium'};
 
 // the decoder of share.mjs
-${[fromBase64, gunzipBytes, unpackTrajectoryPayload].join('\n')}
+const MAX_DECOMPRESSED_BYTES = ${MAX_DECOMPRESSED_BYTES};
+${[fromBase64, readStreamCapped, gunzipBytes, unpackTrajectoryPayload].join('\n')}
 const doc = unpackTrajectoryPayload(await gunzipBytes(fromBase64(byId('so3lr-payload').textContent.trim())));
 const { structure: s, result: r, config: c = {}, view = {}, dsspCodes = null } = doc;
 if (typeof doc.openUrl === 'string' && (doc.openUrl.startsWith('https://') || doc.openUrl.startsWith('http://'))) byId('open-workbench').href = doc.openUrl;
@@ -504,12 +604,19 @@ const scene = createScene(byId('structure'), {
     if (idx != null) p.textContent = (atomNames[s.elements[idx]] || s.elements[idx]) + ' ' + (idx + 1);
   },
   onDrawDone: () => byId('draw-sketch').setAttribute('aria-pressed', 'false'),
+  insets: () => {
+    const c = byId('structure').getBoundingClientRect(), box = el => el ? el.getBoundingClientRect() : { bottom: c.top, top: c.bottom, left: c.right };
+    const top = Math.max(0, box(byId('viewfield').querySelector('.view-heading')).bottom - c.top);
+    const cam = box(byId('viewfield').querySelector('.camera'));
+    return { top: top + 4, bottom: Math.max(0, c.bottom - cam.top) + 6, camWidth: Math.max(0, c.right - cam.left) + 8 };
+  },
 });
 
 const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given', coil: s.cartoon_coil });
-const mode = byId('mode'), colorMode = byId('color-mode');
-for (const opt of mode.options) opt.disabled = ribbonOnlyModes.has(opt.value) ? loaded.residues < MIN_CARTOON_RESIDUES : (opt.value === 'tube' ? (s.elements.length > 3000 && loaded.residues < MIN_CARTOON_RESIDUES) : (s.elements.length > 3000 && opt.value !== 'points'));
+const mode = byId('mode'), colorMode = byId('color-mode'), large = s.elements.length > 3000;
+for (const opt of mode.options) opt.disabled = ribbonOnlyModes.has(opt.value) ? loaded.residues < MIN_CARTOON_RESIDUES : (opt.value === 'tube' ? (large && loaded.residues < MIN_CARTOON_RESIDUES) : (large && opt.value !== 'points'));
 for (const opt of colorMode.options) if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < MIN_CARTOON_RESIDUES;
+byId('draw-sketch').disabled = large && loaded.residues < MIN_CARTOON_RESIDUES;
 const vStyle = view.style;
 if (vStyle && [...mode.options].some(o => o.value === vStyle && !o.disabled)) mode.value = vStyle;
 else mode.value = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : (s.elements.length > 3000 ? 'points' : 'illustrative');
@@ -537,7 +644,7 @@ function renderSecondaryLegend(codes) {
   if (!codes || !backboneModes.has(mode.value) || loaded.residues < MIN_CARTOON_RESIDUES) { host.hidden = true; return; }
   const counts = {};
   for (const ch of codes) { const cl = cartoonClass(ch); counts[cl] = (counts[cl] || 0) + 1; }
-  const listed = cartoonClasses.filter(k => k !== 'E' || counts.E > 0);
+  const listed = cartoonClasses.filter(k => k === 'H' || k === 'G' || counts[k] > 0);
   const cVal = colorMode.value;
   const pal = (cVal === 'auto' || cVal === 'so3lr') ? 'so3lr' : (['pymol','jmol'].includes(cVal) ? cVal : null);
   const items = [];
@@ -615,23 +722,29 @@ function showFrame(i, drawScene = true) {
 }
 function stopPlay() {
   cancelAnimationFrame(playback); playback = 0;
-  byId('animate').replaceChildren(glyph('play'));
+  const btn = byId('animate');
+  btn.replaceChildren(glyph('play'));
+  btn.title = 'Play trajectory';
+  btn.setAttribute('aria-label', 'Play trajectory');
 }
 byId('scrub').oninput = e => { stopPlay(); showFrame(+e.target.value); };
 byId('animate').onclick = () => {
   if (playback) { stopPlay(); return; }
   const end = frames.length - 1;
   if (+byId('scrub').value >= end) showFrame(0);
-  byId('animate').replaceChildren(glyph('pause'));
+  const btn = byId('animate');
+  btn.replaceChildren(glyph('pause'));
+  btn.title = 'Pause trajectory';
+  btn.setAttribute('aria-label', 'Pause trajectory');
   let pos = +byId('scrub').value, prev = performance.now();
   let cachedIdx = -1, pA = null, pB = null, blend = null;
-  const cellLat = !r.cells && s.cell ? lattice(s.cell) : null;
+  const cellLat = !r.cells && s.cell && !large ? lattice(s.cell) : null;
   function tick(now) {
     pos += Math.max(0, now - prev) * 30 * Number(byId('playback-speed').value) / 1000;
     prev = now;
     const idx = Math.min(end, Math.floor(pos));
     const alpha = pos - idx;
-    const willBlend = idx < end && alpha > 0.001 && !r.cells;
+    const willBlend = idx < end && alpha > 0.001 && !r.cells && (!s.cell || cellLat);
     if (idx !== +byId('scrub').value) showFrame(idx, !willBlend);
     if (willBlend) {
       if (cachedIdx !== idx) {
@@ -673,7 +786,7 @@ export async function loadRemoteShared(url) {
   if (!['http:', 'https:'].includes(parsed.protocol)) throw Error('Unsupported trajectory URL scheme.');
   const res = await fetch(parsed.href);
   if (!res.ok) throw Error('Could not fetch shared trajectory (' + res.status + ').');
-  const bytes = new Uint8Array(await res.arrayBuffer());
+  const bytes = res.body ? await readStreamCapped(res.body, MAX_DECOMPRESSED_BYTES) : new Uint8Array(await res.arrayBuffer());
   const raw = await gunzipBytes(bytes);
   return received(raw[0] === 0x7b ? JSON.parse(new TextDecoder().decode(raw)) : unpackTrajectoryPayload(raw));
 }
