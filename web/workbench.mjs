@@ -3436,37 +3436,37 @@ function renderDesignBanner(audit) {
   const strainBtn = byId('banner-audit-strain');
   const mdBtn = byId('banner-run-md');
 
-  relaxBtn.textContent = audit.isRelaxed ? 'Relaxed ✓' : 'Relax Complex';
+  relaxBtn.textContent = audit.isRelaxed ? 'Relaxed' : 'Relax complex';
   relaxBtn.className = 'design-pill' + (!audit.isRelaxed && !solv ? ' primary' : audit.isRelaxed ? ' done' : '');
   relaxBtn.title = audit.isRelaxed && rel
     ? `Fmax ${rel.initialFmax.toFixed(2)} → ${rel.finalFmax.toFixed(2)} eV/Å · heavy RMSD ${rel.heavyRmsdA.toFixed(2)} Å`
-    : 'Relax complex geometry (L-BFGS) before binding & MD';
+    : 'Relax complex geometry (L-BFGS) before binding or MD';
 
-  solvBtn.textContent = solv ? 'Solvated ✓' : 'Solvate + Ions';
+  solvBtn.textContent = solv ? 'Solvated' : 'Solvate & ions';
   solvBtn.className = 'design-pill' + (audit.isRelaxed && !solv ? ' primary' : solv ? ' done' : '');
   solvBtn.title = solv
     ? formatSolvationMeta(solv)
-    : 'Build PCA-aligned periodic water box + neutralizing Na⁺/Cl⁻ ions and relax solvent clashes on GPU';
+    : 'Build periodic water box with neutralizing ions and relax solvent clashes on GPU';
 
   bindBtn.hidden = !audit.fragmentSplit;
   bindBtn.disabled = !audit.fragmentSplit;
   bindBtn.textContent = 'Binding ΔE';
   bindBtn.title = audit.isRelaxed
-    ? 'Compute 4-component active-site binding (ΔE_SR, ΔE_elec, ΔE_disp, ΔE_ZBL) on the relaxed pose'
-    : 'Compute 4-component active-site binding (tip: Relax Complex first to heal raw diffusion noise)';
+    ? 'Compute 4-component active-site binding (ΔE_SR, ΔE_elec, ΔE_disp, ΔE_ZBL)'
+    : 'Compute 4-component active-site binding (relax complex first for accurate poses)';
 
   strainBtn.hidden = !audit.primaryLigand;
   strainBtn.disabled = !audit.primaryLigand;
   if (audit.primaryLigand) {
-    strainBtn.textContent = 'Ligand Strain';
-    strainBtn.title = `Decompose ${ligandDisplayLabel(audit.primaryLigand, audit)} strain into diffusion noise (ΔE_local) and torsional strain (ΔE_torsion)`;
+    strainBtn.textContent = 'Ligand strain';
+    strainBtn.title = `Decompose ${ligandDisplayLabel(audit.primaryLigand, audit)} strain into local relaxation (ΔE_local) and torsional strain (ΔE_torsion)`;
   }
 
-  mdBtn.textContent = solv ? 'Run NPT MD' : 'Run Stability MD';
+  mdBtn.textContent = solv ? 'Run NPT MD' : 'Stability MD';
   mdBtn.className = 'design-pill' + (solv ? ' primary' : '');
   mdBtn.title = solv
-    ? 'Run 300 K periodic NPT molecular dynamics in explicit water (Q = 0 e)'
-    : 'Run 300 K MD (tip: click Solvate + Ions first for periodic NPT in explicit water)';
+    ? 'Prepare 300 K periodic NPT molecular dynamics in explicit water (Q = 0 e)'
+    : 'Prepare 300 K molecular dynamics';
 }
 
 function renderDesignAuditReport(audit, statusMsg = '') {
@@ -3526,28 +3526,34 @@ function renderDesignAuditReport(audit, statusMsg = '') {
     cards.push(statBox('Model Confidence', `pLDDT ${s.meanBfactor.toFixed(1)}`, s.format + ' B-factor'));
   }
   grid.replaceChildren(...cards);
-  statusEl.textContent = statusMsg || (s.addedHCount > 0 ? 'Hydrogens placed via exact local geometry (pH ' + byId('audit-ph').value + ').' : 'Structure already contained explicit hydrogens.');
+  statusEl.textContent = statusMsg || (s.addedHCount > 0 ? 'Hydrogens added at pH ' + byId('audit-ph').value + '.' : 'Structure already contained explicit hydrogens.');
+
+  document.querySelectorAll('[data-rfd4-preset]').forEach((btn) => {
+    const active = Boolean(audit.presetId && btn.dataset.rfd4Preset === audit.presetId);
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
 
   const relaxBtn = byId('audit-relax-complex');
   const solvBtn = byId('audit-solvate-ions');
   const strainBtn = byId('audit-ligand-strain');
   const bindBtn = byId('audit-pocket-bind');
   const mdBtn = byId('audit-stability-md');
-  relaxBtn.textContent = audit.isRelaxed ? 'Re-relax Complex' : 'Relax Complex';
-  solvBtn.textContent = solv ? 'Re-solvate + Ions' : 'Solvate + Ions';
+  relaxBtn.textContent = audit.isRelaxed ? 'Re-relax complex' : 'Relax complex';
+  solvBtn.textContent = solv ? 'Re-solvate & ions' : 'Solvate & ions';
   strainBtn.hidden = !audit.primaryLigand;
   strainBtn.disabled = !audit.primaryLigand;
   if (audit.primaryLigand) {
-    strainBtn.textContent = `Ligand Strain (${ligandDisplayLabel(audit.primaryLigand, audit)})`;
+    strainBtn.textContent = `Ligand strain (${ligandDisplayLabel(audit.primaryLigand, audit)})`;
   }
   bindBtn.hidden = !audit.fragmentSplit;
   bindBtn.disabled = !audit.fragmentSplit;
   mdBtn.disabled = false;
-  mdBtn.textContent = solv ? 'Run NPT Stability MD' : 'Run Stability MD';
+  mdBtn.textContent = solv ? 'Run NPT MD' : 'Stability MD';
   renderDesignBanner(audit);
 }
 
-async function openDesignAuditWithText(text, filename, { openModal = false, autoRelax = null, displayName = null, ligandLabel = null } = {}) {
+async function openDesignAuditWithText(text, filename, { openModal = false, autoRelax = null, displayName = null, ligandLabel = null, presetId = null } = {}) {
   const errEl = byId('design-audit-error');
   errEl.hidden = true;
   if (openModal && !byId('design-audit-dialog').open) byId('design-audit-dialog').showModal();
@@ -3559,6 +3565,7 @@ async function openDesignAuditWithText(text, filename, { openModal = false, auto
     const t0 = performance.now();
     const audit = prepareDesignAudit(text, filename, { pH, cropPocket, displayName });
     if (ligandLabel) audit.ligandLabel = ligandLabel;
+    if (presetId) audit.presetId = presetId;
     const dtMs = performance.now() - t0;
     activeDesignAudit = audit;
     loadMolecule(audit.structure, { task: 'md', charge: audit.structure.charge, multiplicity: audit.structure.multiplicity }, { preselect: false, keepDesignBanner: true });
@@ -3924,7 +3931,7 @@ async function runAuditPocketBinding() {
       colorPicker.value = 'charge';
       showStyle();
     }
-    const rawWarn = !audit.isRelaxed && interaction.dE_kcal > 0 ? ' (raw diffusion pose — click Relax Complex first!)' : '';
+    const rawWarn = !audit.isRelaxed && interaction.dE_kcal > 0 ? ' (unrelaxed pose; consider relaxing complex first)' : '';
     flash(`Pocket ΔE_bind = ${interaction.dE_kcal >= 0 ? '+' : '−'}${Math.abs(interaction.dE_kcal).toFixed(2)} kcal/mol${rawWarn}`);
     revealResult();
   } catch (e) {
@@ -3952,13 +3959,13 @@ async function loadDesignForStabilityMd() {
       multiplicity: 1,
     }, { preselect: false, keepDesignBanner: true });
     byId('action').focus();
-    flash(`Ready for 300 K NPT MD in explicit water (${solv.elements.length.toLocaleString()} atoms, Q = 0 e)!`);
+    flash(`Prepared for 300 K NPT MD in explicit water (${solv.elements.length.toLocaleString()} atoms, Q = 0 e).`);
     return;
   }
   const s = activeDesignAudit.unsolvatedStructure;
   loadMolecule(s, { task: 'md', temperature: 300, timestep: 1.0, steps: 5000, charge: s.charge, multiplicity: s.multiplicity }, { preselect: false, keepDesignBanner: true });
   byId('action').focus();
-  flash(`Loaded in vacuum (${s.elements.length} atoms, Q = ${s.charge >= 0 ? '+' : ''}${s.charge} e) — tip: click Solvate + Ions first for periodic NPT MD (Q = 0 e).`);
+  flash(`Loaded in vacuum (${s.elements.length} atoms, Q = ${s.charge >= 0 ? '+' : ''}${s.charge} e).`);
 }
 
 async function selectRfd4PresetById(presetId, { openModal = false } = {}) {
@@ -3969,6 +3976,7 @@ async function selectRfd4PresetById(presetId, { openModal = false } = {}) {
     openModal,
     displayName: preset.displayName,
     ligandLabel: preset.ligandLabel,
+    presetId,
   });
 }
 
@@ -4012,6 +4020,7 @@ for (const id of ['audit-ph', 'audit-crop-mode']) {
         autoRelax: false,
         displayName: activeDesignAudit.displayName,
         ligandLabel: activeDesignAudit.ligandLabel,
+        presetId: activeDesignAudit.presetId ?? null,
       });
     }
   };
@@ -4282,8 +4291,8 @@ function setImportTab(tab) {
   byId('trajectory-tab-pane').hidden = !isTraj;
   byId('import-title').textContent = isTraj ? 'Open trajectory' : 'Open file';
 }
-byId('import-tab-struct').onclick = () => { setImportTab('structure'); byId('input-file').focus(); };
-byId('import-tab-traj').onclick = () => { setImportTab('trajectory'); byId('trajectory-file').focus(); };
+byId('import-tab-struct').onclick = () => { setImportTab('structure'); };
+byId('import-tab-traj').onclick = () => { setImportTab('trajectory'); };
 byId('importer').addEventListener('close', () => trajectoryRequest?.abort());
 byId('trajectory-pane').onsubmit=async event=>{
   event.preventDefault();
@@ -4333,7 +4342,6 @@ function openStructureInput(tab = 'structure') {
   byId('trajectory-file').value='';byId('frame-spacing').value='';
   setImportTab(tab);
   byId('importer').showModal();
-  byId(tab === 'trajectory' ? 'trajectory-file' : 'input-file').focus();
 }
 byId('open-file-btn').onclick=()=>openStructureInput('structure');
 document.querySelectorAll('[data-dismiss]').forEach(btn=>btn.onclick=()=>btn.closest('dialog').close());
@@ -4550,15 +4558,14 @@ const kilobytes = bytes => (bytes / 1024).toFixed(1) + ' KB';
 
 function openShareDialog() {
   if (!molecule) return;
-  byId('share-hint').textContent = 'Preparing share summary…';
+  byId('share-hint').textContent = 'Preparing share link…';
   byId('share-dialog').showModal();
-  byId('share-note').focus();
   return sharing(async ({ context, link }) => {
     const frames = context.entry.result?.frames?.length ?? 1, info = await link();
     const longWarn = info.bytes > 32768 ? ' · URL is long; prefer the offline HTML report.' : '';
     return frames > 1
       ? `HTML report includes all ${frames.toLocaleString()} frames offline · Share link (${kilobytes(info.bytes)}${info.subsampled ? `, ${info.keptFrames} key frames` : ''})${longWarn}.`
-      : `HTML report & share link (${kilobytes(info.bytes)}) ready${longWarn}.`;
+      : `HTML report and share link (${kilobytes(info.bytes)}) ready${longWarn}.`;
   });
 }
 byId('share-result').onclick = openShareDialog;
@@ -4571,8 +4578,8 @@ byId('download-report').onclick = async () => {
   await sharing(async ({ context, share }) => {
     const html = await share.buildInteractiveReportHtml({ ...context, workbenchUrl: share.publicBaseUrl(new URL('.', location.href).href) });
     download(context.reportFilename, html, 'text/html;charset=utf-8');
-    flash('Interactive HTML report downloaded.');
-    return `Downloaded ${context.reportFilename} (${kilobytes(html.length)}, works 100% offline).`;
+    flash('HTML report downloaded.');
+    return `Downloaded ${context.reportFilename} (${kilobytes(html.length)}, works offline).`;
   });
   button.disabled = false;
 };
@@ -4983,7 +4990,7 @@ function syncReelDialogUi() {
   const preset = selectedReelPreset();
   byId('reel-sparkline-wrap').hidden = !(preset === 'trajectory' && shown?.result?.energies?.length > 1);
   const startBtn = byId('reel-start');
-  startBtn.replaceChildren(glyph('reel'), node('span', preset === 'live' ? 'Start live capture' : 'Export reel'));
+  startBtn.replaceChildren(glyph('reel'), node('span', preset === 'live' ? 'Start recording' : 'Export'));
 }
 for (const el of document.querySelectorAll('input[name=reel-preset],input[name=reel-format]')) {
   el.onchange = syncReelDialogUi;
@@ -4994,14 +5001,14 @@ byId('open-reel').onclick = async () => {
     const rec = activeLiveReel;
     activeLiveReel = null;
     byId('open-reel').classList.remove('recording');
-    byId('open-reel').title = 'Export video or GIF reel';
+    byId('open-reel').title = 'Export video or GIF';
     try {
-      flash('Finalizing live reel…');
+      flash('Finalizing recording…');
       const out = await rec.stop();
-      download((molecule?.id || 'so3lr') + '-live-reel.' + out.ext, out.blob, out.mime);
-      flash(`Live reel downloaded (.${out.ext}).`);
+      download((molecule?.id || 'so3lr') + '-live.' + out.ext, out.blob, out.mime);
+      flash(`Recording saved (.${out.ext}).`);
     } catch (e) {
-      flash('Could not finish live capture: ' + e.message);
+      flash('Could not finish recording: ' + e.message);
     }
     return;
   }
@@ -5042,7 +5049,7 @@ byId('reel-start').onclick = async () => {
         },
       });
       byId('open-reel').classList.add('recording');
-      flash('Live capture running — run MD, tug atoms, or tune temperature, then click the red Reel icon to save!');
+      flash('Recording viewport. Click the camera reel icon again to save.');
       return;
     }
 
@@ -5084,7 +5091,7 @@ byId('reel-start').onclick = async () => {
     });
     download(`${molecule.id || 'so3lr'}-${preset}.${out.ext}`, out.blob, out.mime);
     byId('reel-dialog').close();
-    flash(`Exported ${preset} reel (.${out.ext}).`);
+    flash(`Exported animation (.${out.ext}).`);
   } catch (e) {
     if (e?.name !== 'AbortError') {
       errEl.hidden = false;
@@ -5412,8 +5419,8 @@ byId('bench-png').onclick = async () => {
   try {
     const bench = await loadBench();
     const blob = await bench.renderScorecardPng(benchLastReport);
-    download('so3lr-webgpu-scorecard.png', blob, 'image/png');
-    flash('PNG hardware scorecard downloaded.');
+    download('so3lr-webgpu-benchmark.png', blob, 'image/png');
+    flash('Benchmark PNG saved.');
   } catch (e) {
     flash(e.message);
   }
@@ -5481,11 +5488,11 @@ async function initialize(){
     const extraProteinEntries = [
       {
         sortCount: 546,
-        option: Object.assign(node('option', 'Streptavidin–Biotin (1STP · 121 res)'), { value: 'rfd4:1stp-biotin', title: 'Bundled RCSB PDB 1STP streptavidin β-barrel bound to biotin (auto-crops 6.5 Å pocket, 546 atoms, or toggle Full complex)' }),
+        option: Object.assign(node('option', 'Streptavidin–biotin (1STP · 121 res)'), { value: 'rfd4:1stp-biotin', title: 'RCSB PDB 1STP streptavidin β-barrel bound to biotin (6.5 Å pocket, 546 atoms)' }),
       },
       {
         sortCount: 977,
-        option: Object.assign(node('option', 'RFD4 2KL8 Miniprotein (59 res)'), { value: 'rfd4:2kl8', title: 'Bundled MIT-licensed RFD4-Proteina 2KL8 α/β miniprotein scaffold (59 res)' }),
+        option: Object.assign(node('option', 'RFD4 2KL8 miniprotein (59 res)'), { value: 'rfd4:2kl8', title: 'RFD4-Proteina 2KL8 α/β miniprotein scaffold (59 residues)' }),
       },
     ];
     const picker=byId('example');

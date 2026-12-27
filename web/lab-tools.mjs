@@ -95,10 +95,35 @@ function cloneStructure(mol) {
   };
 }
 
+function niceScale(lo, hi, divs = 4) {
+  let min = lo, max = hi;
+  if (!Number.isFinite(min) || !Number.isFinite(max)) { min = 0; max = 1; }
+  if (Math.abs(max - min) < 1e-6) { min -= 1; max += 1; }
+  const span = max - min;
+  const pow = 10 ** Math.floor(Math.log10(span / divs));
+  const step = ([1, 2, 2.5, 5, 10].find((m) => m * pow >= span / divs) ?? 10) * pow;
+  const start = Math.floor(min / step) * step;
+  const end = Math.ceil(max / step) * step;
+  const ticks = [];
+  for (let v = start; v <= end + step * 1e-6; v += step) {
+    const clean = Math.abs(v) < step * 1e-6 ? 0 : Number(v.toPrecision(10));
+    ticks.push(clean);
+    if (ticks.length > 12) break;
+  }
+  return { range: [ticks[0], ticks[ticks.length - 1]], ticks, step };
+}
+
+function fmtTick(v, step) {
+  if (Math.abs(v) < 1e-9) return '0';
+  if (step >= 1) return String(Math.round(v));
+  const dec = Math.min(3, Math.max(1, Math.ceil(-Math.log10(step))));
+  return v.toFixed(dec);
+}
+
 // Reusable clean SVG multi-series line chart with click/drag scrubbing and marker.
 function renderLineChart({
-  width = 540,
-  height = 210,
+  width = 840,
+  height = 240,
   xVals,
   series,
   xLabel = '',
@@ -108,7 +133,7 @@ function renderLineChart({
   highlightLabel = '',
   onSelectIndex = null,
 }) {
-  const m = { t: 16, r: 16, b: 34, l: 50 };
+  const m = { t: 24, r: 22, b: 36, l: 54 };
   const pw = width - m.l - m.r;
   const ph = height - m.t - m.b;
   const svg = svgEl('svg', { class: 'lab-chart', viewBox: `0 0 ${width} ${height}` });
@@ -116,42 +141,40 @@ function renderLineChart({
   const visible = series.filter((s) => s.visible !== false && s.values?.length);
   const allY = [];
   for (const s of visible) for (const v of s.values) if (Number.isFinite(v)) allY.push(v);
-  let yMin = allY.length ? Math.min(...allY) : 0;
-  let yMax = allY.length ? Math.max(...allY) : 1;
-  if (Math.abs(yMax - yMin) < 1e-4) { yMin -= 1; yMax += 1; }
-  const yPad = (yMax - yMin) * 0.1;
-  yMin -= yPad; yMax += yPad;
+  const rawYMin = allY.length ? Math.min(...allY) : 0;
+  const rawYMax = allY.length ? Math.max(...allY) : 1;
+  const yPad = Math.max(0.25, (rawYMax - rawYMin) * 0.08);
+  const yScale = niceScale(rawYMin - yPad, rawYMax + yPad, 4);
+  const [yMin, yMax] = yScale.range;
 
-  const xMin = xVals.length ? Math.min(...xVals) : 0;
-  const xMax = xVals.length ? Math.max(...xVals) : 1;
-  const xSpan = Math.max(1e-9, xMax - xMin);
-  const sx = (v) => m.l + ((v - xMin) / xSpan) * pw;
-  const sy = (v) => m.t + (1 - (v - yMin) / (yMax - yMin)) * ph;
+  const rawXMin = xVals.length ? Math.min(...xVals) : 0;
+  const rawXMax = xVals.length ? Math.max(...xVals) : 1;
+  const xSpan = Math.max(1e-9, rawXMax - rawXMin);
+  const xScale = niceScale(rawXMin, rawXMax, 5);
+  const sx = (v) => m.l + ((v - rawXMin) / xSpan) * pw;
+  const sy = (v) => m.t + (1 - (v - yMin) / Math.max(1e-9, yMax - yMin)) * ph;
 
-  const nYTicks = 4;
-  for (let i = 0; i <= nYTicks; i++) {
-    const val = yMin + ((yMax - yMin) * i) / nYTicks;
+  for (const val of yScale.ticks) {
     const y = sy(val);
     svg.append(svgEl('line', { x1: m.l, x2: width - m.r, y1: y, y2: y, stroke: '#e5e8ef', 'stroke-width': 1 }));
-    svg.append(svgEl('text', { x: m.l - 6, y: y + 3.5, 'text-anchor': 'end' }, val.toFixed(Math.abs(yMax - yMin) < 5 ? 2 : 1)));
+    svg.append(svgEl('text', { x: m.l - 7, y: y + 3.5, 'text-anchor': 'end' }, fmtTick(val, yScale.step)));
   }
   if (yMin < 0 && yMax > 0) {
     const y0 = sy(0);
     svg.append(svgEl('line', { x1: m.l, x2: width - m.r, y1: y0, y2: y0, stroke: '#9aa3b2', 'stroke-width': 1, 'stroke-dasharray': '4 3' }));
   }
-  const nXTicks = Math.min(5, Math.max(2, xVals.length - 1));
-  for (let i = 0; i <= nXTicks; i++) {
-    const val = xMin + (xSpan * i) / nXTicks;
+  const xTicks = xScale.ticks.filter((t) => t >= rawXMin - xScale.step * 0.01 && t <= rawXMax + xScale.step * 0.01);
+  for (const val of xTicks) {
     const x = sx(val);
-    svg.append(svgEl('text', { x, y: height - 16, 'text-anchor': 'middle' }, val.toFixed(xSpan > 50 ? 0 : 2)));
+    svg.append(svgEl('text', { x, y: height - 16, 'text-anchor': 'middle' }, fmtTick(val, xScale.step)));
   }
   svg.append(svgEl('text', { class: 'lab-axis-lbl', x: m.l + pw / 2, y: height - 2, 'text-anchor': 'middle' }, xLabel));
   svg.append(svgEl('text', {
     class: 'lab-axis-lbl',
-    x: 13,
+    x: 14,
     y: m.t + ph / 2,
     'text-anchor': 'middle',
-    transform: `rotate(-90 13 ${m.t + ph / 2})`,
+    transform: `rotate(-90 14 ${m.t + ph / 2})`,
   }, yLabel));
 
   for (const s of visible) {
@@ -163,7 +186,7 @@ function renderLineChart({
       svg.append(svgEl('polyline', {
         fill: 'none',
         stroke: s.color,
-        'stroke-width': s.bold ? 2.4 : 1.7,
+        'stroke-width': s.bold ? 2.2 : 1.5,
         ...(s.dashed ? { 'stroke-dasharray': '5 3.5' } : {}),
         points: pts.join(' '),
       }));
@@ -173,10 +196,10 @@ function renderLineChart({
         if (!Number.isFinite(s.values[i])) continue;
         svg.append(svgEl('circle', {
           cx: sx(xVals[i]), cy: sy(s.values[i]),
-          r: i === activeIdx ? 4.4 : 2.6,
+          r: i === activeIdx ? 4.2 : 2.6,
           fill: s.color,
           stroke: '#fff',
-          'stroke-width': 1,
+          'stroke-width': 1.2,
         }));
       }
     }
@@ -185,24 +208,35 @@ function renderLineChart({
   if (highlightIdx >= 0 && highlightIdx < xVals.length && visible[0]?.values?.[highlightIdx] != null) {
     const hx = sx(xVals[highlightIdx]);
     const hy = sy(visible[0].values[highlightIdx]);
-    svg.append(svgEl('line', { x1: hx, x2: hx, y1: m.t, y2: height - m.b, stroke: '#ae4e18', 'stroke-width': 1.2, 'stroke-dasharray': '3 3' }));
-    svg.append(svgEl('circle', { cx: hx, cy: hy, r: 5.5, fill: '#ae4e18', stroke: '#fff', 'stroke-width': 1.6 }));
+    let topAtH = hy;
+    for (const s of visible) {
+      const sv = s.values?.[highlightIdx];
+      if (Number.isFinite(sv)) topAtH = Math.min(topAtH, sy(sv));
+    }
+    svg.append(svgEl('line', { x1: hx, x2: hx, y1: m.t, y2: height - m.b, stroke: '#ae4e18', 'stroke-width': 1.1, 'stroke-dasharray': '3 3' }));
+    svg.append(svgEl('circle', { cx: hx, cy: hy, r: 4.8, fill: '#ae4e18', stroke: '#fff', 'stroke-width': 1.5 }));
     if (highlightLabel) {
-      const textX = hx > width - 125 ? hx - 8 : hx + 8;
-      const anchor = hx > width - 125 ? 'end' : 'start';
+      const padX = 6, lblW = highlightLabel.length * 6.8 + padX * 2, lblH = 18;
+      const preferRight = hx + 10 + lblW < width - m.r;
+      const boxX = preferRight ? hx + 8 : hx - 8 - lblW;
+      const boxY = Math.max(3, topAtH - lblH - 5);
+      svg.append(svgEl('rect', {
+        x: boxX, y: boxY, width: lblW, height: lblH, rx: 4,
+        fill: 'rgba(255,255,255,0.92)', stroke: '#e1e5ec', 'stroke-width': 1,
+      }));
       svg.append(svgEl('text', {
-        x: textX,
-        y: Math.max(m.t + 11, hy - 8),
-        'text-anchor': anchor,
+        x: boxX + padX,
+        y: boxY + 12.5,
+        'text-anchor': 'start',
         fill: '#9a4312',
-        'font-weight': '650',
+        'font-weight': '600',
       }, highlightLabel));
     }
   }
 
   if (activeIdx >= 0 && activeIdx < xVals.length) {
     const ax = sx(xVals[activeIdx]);
-    svg.append(svgEl('line', { x1: ax, x2: ax, y1: m.t, y2: height - m.b, stroke: '#475569', 'stroke-width': 1.2 }));
+    svg.append(svgEl('line', { x1: ax, x2: ax, y1: m.t, y2: height - m.b, stroke: '#475569', 'stroke-width': 1.1 }));
   }
 
   if (onSelectIndex && xVals.length > 1) {
@@ -452,12 +486,12 @@ export function createLabTools(api) {
       statusRow.textContent = 'Preparing 2D editor…';
 
       const controls = el('div', 'sketch-controls');
-      const ghostBtn = el('button', 'sketch-mini-btn', 'Ghost MMFF94 diff');
+      const ghostBtn = el('button', 'sketch-mini-btn', 'MMFF94 overlay');
       ghostBtn.type = 'button';
       ghostBtn.id = 'sketch-ghost-btn';
       ghostBtn.disabled = true;
       ghostBtn.setAttribute('aria-pressed', 'false');
-      ghostBtn.title = 'Overlay the initial MMFF94 guess against the SO3LR relaxed geometry';
+      ghostBtn.title = 'Overlay the initial MMFF94 geometry against the SO3LR relaxed structure';
       ghostBtn.onclick = () => {
         if (!mmffGhostState) return;
         mmffGhostState.on = !mmffGhostState.on;
@@ -521,9 +555,9 @@ export function createLabTools(api) {
 
     if (autoLoadedAspirin) {
       setSketchStatus('Loaded Aspirin for 2D editing', 'is-ok');
-      flash('Loaded Aspirin for 2D editing');
+      flash('Loaded Aspirin for 2D editing.');
     } else {
-      setSketchStatus('Draw in 2D or click any 3D atom to swap groups.');
+      setSketchStatus('Edit in 2D, or click an atom in 3D to substitute.');
     }
   }
 
@@ -742,7 +776,7 @@ export function createLabTools(api) {
     const clearBtn = el('button', 'sketch-mini-btn', 'Clear');
     clearBtn.type = 'button';
     clearBtn.onclick = () => { pinnedVariants.length = 0; renderMmpStrip(); };
-    head.append(el('span', '', `Pinned Variants (${pinnedVariants.length})`), clearBtn);
+    head.append(el('span', '', `Saved variants (${pinnedVariants.length})`), clearBtn);
     const list = el('div', 'mmp-list');
     for (const v of pinnedVariants) {
       const row = el('button', 'mmp-row' + (curMol?.id === v.structure.id ? ' is-active' : ''));
@@ -1266,9 +1300,9 @@ export function createLabTools(api) {
     elecState.isError = false;
     elecState.result = null;
     elecState.status = runMode === 'fukui'
-      ? `${statusPrefix}Mapping electrophilic & nucleophilic hotspots…`
+      ? `${statusPrefix}Computing condensed Fukui indices…`
       : runMode === 'mecp'
-        ? `${statusPrefix}Finding spin-state crossing geometry…`
+        ? `${statusPrefix}Locating spin-state crossing geometry…`
         : `${statusPrefix}Running multi-state evaluation…`;
     openPanel('electronic');
     onWorkflowBusy?.(true, {
@@ -1458,8 +1492,8 @@ export function createLabTools(api) {
         widomState.result = res;
         widomState.activeCloudGas = res.gases[0];
         widomState.cloudOn = true;
-        const hostNote = res.strippedGuests ? ` (auto-stripped ${res.guestSummary})` : '';
-        widomState.status = `Completed in ${res.elapsed_s.toFixed(2)} s${hostNote} · Showing 3D ${res.gasResults[res.gases[0]].probe.name} binding cloud.`;
+        const hostNote = res.strippedGuests ? ` (removed ${res.guestSummary})` : '';
+        widomState.status = `Completed in ${res.elapsed_s.toFixed(2)} s${hostNote}.`;
         loadMolecule(res.host, undefined, { preselect: false, preserveWorkflow: true });
         showCloudForGas(widomState.activeCloudGas);
       }
@@ -1547,20 +1581,20 @@ export function createLabTools(api) {
     if (tsCustomWrap) tsCustomWrap.hidden = tsPreset !== 'custom';
     const capR = byId('ts-cap-r'), capP = byId('ts-cap-p'), tsStat = byId('ts-custom-status');
     if (capR) {
-      capR.textContent = nebState.coordsR ? '✓ Reactant captured' : 'Capture Reactant';
+      capR.textContent = nebState.coordsR ? 'Reactant set' : 'Capture reactant';
       capR.classList.toggle('done', Boolean(nebState.coordsR));
     }
     if (capP) {
-      capP.textContent = nebState.coordsP ? '✓ Product captured' : 'Capture Product';
+      capP.textContent = nebState.coordsP ? 'Product set' : 'Capture product';
       capP.classList.toggle('done', Boolean(nebState.coordsP));
     }
     if (tsStat) {
       if (nebState.coordsR && nebState.coordsP) {
         tsStat.textContent = `Ready: ${nebState.name || 'custom reaction'} (${nebState.elements?.length ?? 0} atoms).`;
       } else if (nebState.coordsR) {
-        tsStat.textContent = `Reactant captured (${nebState.elements?.length ?? 0} atoms). Sculpt Product with Tug and click Capture Product.`;
+        tsStat.textContent = `Reactant set (${nebState.elements?.length ?? 0} atoms). Edit into product with Tug, then click Capture product.`;
       } else {
-        tsStat.textContent = 'Capture the 3D molecule as Reactant, tug into Product (or upload two .xyz files).';
+        tsStat.textContent = 'Capture the current geometry as reactant, edit into product, or upload two XYZ files.';
       }
     }
 
@@ -1570,12 +1604,12 @@ export function createLabTools(api) {
     if (rNote) {
       if (rMode === 'mecp') {
         rNote.textContent = mol?.id === 'fe-bpy3-spin'
-          ? 'Locates Singlet × Quintet crossing along Fe–N breathing on [Fe(bpy)₃]²⁺.'
-          : 'Auto-loads [Fe(bpy)₃]²⁺ and locates the Singlet × Quintet spin crossing.';
+          ? 'Locates the singlet–quintet crossing along Fe–N breathing on [Fe(bpy)₃]²⁺.'
+          : 'Loads [Fe(bpy)₃]²⁺ and locates the singlet–quintet spin crossing.';
       } else {
         rNote.textContent = needsSmallMolecule(mol)
-          ? 'Auto-loads p-Benzoquinone and maps electrophilic / nucleophilic sites (20 ms).'
-          : `Maps electrophilic / nucleophilic Fukui Δf sites on ${mol.name} (20 ms).`;
+          ? 'Loads p-benzoquinone and computes condensed Fukui indices (Δf).'
+          : `Computes condensed Fukui indices (Δf) on ${mol.name}.`;
       }
     }
     const sA = byId('elec-spin-a'), sB = byId('elec-spin-b');
@@ -1603,11 +1637,11 @@ export function createLabTools(api) {
     const mNote = byId('mof-note');
     if (mNote) {
       if (mTarget === 'zif8') {
-        mNote.textContent = 'Auto-loads ZIF-8, strips guest CO₂, runs Tauri-M Widom (95% CI) & lights up 3D CO₂ pore clouds.';
+        mNote.textContent = 'Loads ZIF-8, removes guest CO₂, and samples CO₂/N₂ adsorption with Tauri-M.';
       } else if (mol?.cell) {
         mNote.textContent = `Host: ${mol.name} (${mol.elements.length} atoms, periodic cell).`;
       } else {
-        mNote.textContent = 'Current structure is not periodic — upload a .cif MOF below or select ZIF-8.';
+        mNote.textContent = 'Current structure is not periodic. Upload a CIF framework below or choose ZIF-8.';
       }
     }
   }
@@ -1654,11 +1688,20 @@ export function createLabTools(api) {
     if (!activePanelMode) return;
     panelEl.replaceChildren();
 
+    const nebSub = [nebState.name, nebState.result ? `${nebState.result.elapsed_s.toFixed(2)} s` : ''].filter(Boolean).join(' · ');
+    const elecTime = elecState.result
+      ? (elecState.result.elapsed_s < 0.5 ? `${Math.round(elecState.result.elapsed_s * 1000)} ms` : `${elecState.result.elapsed_s.toFixed(2)} s`)
+      : '';
+    const elecSub = [getMolecule()?.name, elecTime].filter(Boolean).join(' · ');
+    const widomSub = [
+      widomState.result?.host?.name || getMolecule()?.name,
+      widomState.result ? `${widomState.result.elapsed_s.toFixed(2)} s` : '',
+    ].filter(Boolean).join(' · ');
     const meta = activePanelMode === 'neb'
-      ? { icon: 'scan', title: 'Reaction Barrier (TS)', sub: nebState.name || '', busy: nebState.running }
+      ? { icon: 'scan', title: 'Reaction barrier (TS)', sub: nebSub, busy: nebState.running }
       : activePanelMode === 'electronic'
-        ? { icon: 'spark', title: 'Reactivity & Spin Crossing', sub: getMolecule()?.name || '', busy: elecState.running }
-        : { icon: 'cloud', title: 'Gas Capture (MOF)', sub: widomState.result?.host?.name || getMolecule()?.name || '', busy: widomState.running };
+        ? { icon: 'spark', title: 'Reactivity & spin crossing', sub: elecSub, busy: elecState.running }
+        : { icon: 'cloud', title: 'Gas adsorption (MOF)', sub: widomSub, busy: widomState.running };
 
     const head = el('div', 'lab-panel-head');
     const titleWrap = el('div', 'lab-panel-title');
@@ -1694,8 +1737,8 @@ export function createLabTools(api) {
   function renderNebBody(body) {
     const busy = nebState.running;
 
-    if (nebState.status) {
-      body.append(el('div', 'lab-status' + (nebState.isError ? ' is-error' : (!busy && nebState.result ? ' is-done' : '')), nebState.status));
+    if (nebState.status && (busy || nebState.isError || !nebState.result)) {
+      body.append(el('div', 'lab-status' + (nebState.isError ? ' is-error' : ''), nebState.status));
     }
 
     if (busy && nebState.liveProgress?.energies?.length > 2) {
@@ -1704,13 +1747,13 @@ export function createLabTools(api) {
       const rel = lp.energies.map((e) => (e - e0) * EV_TO_KCAL_MOL);
       const card = el('div', 'lab-card');
       const liveHead = el('div', 'lab-card-head');
-      liveHead.append(el('h4', '', `Reaction Energy Profile (step ${lp.iter ?? 0})`));
+      liveHead.append(el('h4', '', `Reaction energy profile (step ${lp.iter ?? 0})`));
       card.append(
         liveHead,
         renderLineChart({
           xVals: rel.map((_, i) => i),
           series: [{ label: 'Energy ΔE', color: '#ae4e18', values: rel, bold: true }],
-          xLabel: 'Path Image',
+          xLabel: 'Path image',
           yLabel: 'ΔE (kcal/mol)',
           highlightIdx: lp.peakIdx,
           highlightLabel: `Peak ${Math.max(...rel).toFixed(1)} kcal/mol`,
@@ -1735,7 +1778,7 @@ export function createLabTools(api) {
     const thermLabel = Math.abs(r.reactionEnergy_kcal) < 0.25
       ? 'Thermoneutral'
       : r.reactionEnergy_kcal < 0 ? 'Exothermic' : 'Endothermic';
-    const ircTag = r.irc ? (r.irc.connectsRP ? ' · Path verified ✓' : ' · Check endpoints') : '';
+    const ircTag = r.irc ? (r.irc.connectsRP ? ' · IRC verified' : ' · Check endpoints') : '';
     m2.append(
       el('small', '', 'Reaction ΔE'),
       el('strong', '', `${fmtSigned(r.reactionEnergy_kcal, 2)} kcal/mol`),
@@ -1778,7 +1821,7 @@ export function createLabTools(api) {
       el('span', '', 'Reactant'),
       range,
       el('span', '', 'Product'),
-      el('span', '', `${stepTag} · ${fmtSigned(r.rel_kcal[nebState.activeImage], 1)} kcal/mol`),
+      el('span', 'lab-scrubber-readout', `${stepTag} · ${fmtSigned(r.rel_kcal[nebState.activeImage], 1)} kcal/mol`),
     );
     body.append(scrub);
 
@@ -1795,7 +1838,7 @@ export function createLabTools(api) {
       seg.append(bMep, bAsm);
       cHead.append(seg);
     } else {
-      cHead.append(el('h4', '', 'Reaction Energy Profile'));
+      cHead.append(el('h4', '', 'Reaction energy profile'));
     }
 
     let currentChartSvg = null;
@@ -1838,7 +1881,7 @@ export function createLabTools(api) {
     currentChartSvg = renderLineChart({
       xVals: r.s_A,
       series,
-      xLabel: 'Reaction coordinate (Å) — click or drag to scrub 3D',
+      xLabel: 'Reaction coordinate (Å)',
       yLabel: 'ΔE (kcal/mol)',
       activeIdx: nebState.activeImage,
       highlightIdx: r.peakIdx,
@@ -1855,8 +1898,8 @@ export function createLabTools(api) {
   function renderElectronicBody(body) {
     const busy = elecState.running;
 
-    if (elecState.status) {
-      body.append(el('div', 'lab-status' + (elecState.isError ? ' is-error' : (!busy && elecState.result ? ' is-done' : '')), elecState.status));
+    if (elecState.status && (busy || elecState.isError || !elecState.result)) {
+      body.append(el('div', 'lab-status' + (elecState.isError ? ' is-error' : ''), elecState.status));
     }
 
     const r = elecState.result;
@@ -1868,10 +1911,10 @@ export function createLabTools(api) {
         const keys = el('div', 'lab-color-keys');
         const kRed = el('span', 'lab-color-key');
         const dRed = el('i', 'lab-dot'); dRed.style.background = '#d93829';
-        kRed.append(dRed, document.createTextNode('Red = Electrophilic '), el('small', '', '(attracts electrons)'));
+        kRed.append(dRed, document.createTextNode('Electrophilic '), el('small', '', '(Δf > 0)'));
         const kBlue = el('span', 'lab-color-key');
         const dBlue = el('i', 'lab-dot'); dBlue.style.background = '#2563eb';
-        kBlue.append(dBlue, document.createTextNode('Blue = Nucleophilic '), el('small', '', '(donates electrons)'));
+        kBlue.append(dBlue, document.createTextNode('Nucleophilic '), el('small', '', '(Δf < 0)'));
         keys.append(kRed, kBlue);
 
         const seg = el('div', 'lab-segment');
@@ -1991,14 +2034,14 @@ export function createLabTools(api) {
         const mlTxt = liveMl ? ` · ${liveMl.metalElement}–L ${liveMl.mean_A.toFixed(2)} Å` : '';
         const leftLbl = liic.regime === 'inverted-low' ? 'Crossing' : nameA;
         const rightLbl = liic.regime === 'inverted-high' ? 'Crossing' : nameB;
-        scrub.append(el('span', '', leftLbl), range, el('span', '', rightLbl), el('span', '', `${posLbl}${mlTxt}`));
+        scrub.append(el('span', '', leftLbl), range, el('span', '', rightLbl), el('span', 'lab-scrubber-readout', `${posLbl}${mlTxt}`));
         body.append(scrub);
 
         const card = el('div', 'lab-card');
         const cHead = el('div', 'lab-card-head');
         const title = mecp.metalLigand
-          ? `Spin-State Crossing Curve (${mecp.metalLigand.metalElement}–L breathing${liic.regime !== 'normal' ? ' · inverted regime' : ''})`
-          : 'Spin-State Crossing Curve';
+          ? `Spin-state crossing (${mecp.metalLigand.metalElement}–L breathing${liic.regime !== 'normal' ? ' · inverted regime' : ''})`
+          : 'Spin-state crossing';
         cHead.append(el('h4', '', title));
         const expBtn = el('button', 'sketch-mini-btn', 'Export crossing .xyz');
         expBtn.type = 'button';
@@ -2018,10 +2061,10 @@ export function createLabTools(api) {
         }
         const xAxisVals = liic.xVals ?? liic.lambdas;
         const xAxisLabel = liic.useMetalX
-          ? `Mean ${liic.metalElement}–L bond length (Å) — click or drag to scrub 3D`
+          ? `Mean ${liic.metalElement}–L bond length (Å)`
           : (liic.regime === 'inverted-high'
-            ? `${nameA} → ${nameB} → Crossing — click or drag to scrub 3D`
-            : `${nameA} (0) → Crossing → ${nameB} (1) — click or drag to scrub 3D`);
+            ? `${nameA} → ${nameB} → Crossing`
+            : `${nameA} (0) → Crossing → ${nameB} (1)`);
         const chart = renderLineChart({
           xVals: xAxisVals,
           series,
@@ -2050,7 +2093,7 @@ export function createLabTools(api) {
         const mlStr = st.metalLigand
           ? `${st.metalLigand.mean_A.toFixed(3)}${Number.isFinite(gsMl) ? ` (${fmtSigned(st.metalLigand.mean_A - gsMl, 3)})` : ''}`
           : '—';
-        tr.innerHTML = `<td><b>${st.label}</b>${st.multiplicity === r.groundMultiplicity ? ' ★' : ''}</td><td>${st.dEVert_kcal.toFixed(2)}</td><td><b>${st.dEAdiab_kcal.toFixed(2)}</b></td><td>${mlStr}</td>`;
+        tr.innerHTML = `<td><b>${st.label}</b>${st.multiplicity === r.groundMultiplicity ? ' (ground)' : ''}</td><td>${st.dEVert_kcal.toFixed(2)}</td><td><b>${st.dEAdiab_kcal.toFixed(2)}</b></td><td>${mlStr}</td>`;
         tr.title = 'Click to view relaxed 3D geometry of this spin state';
         tr.onclick = () => {
           const gs = r.states.find((s) => s.multiplicity === r.groundMultiplicity);
@@ -2072,8 +2115,8 @@ export function createLabTools(api) {
   function renderWidomBody(body) {
     const busy = widomState.running;
 
-    if (widomState.status) {
-      body.append(el('div', 'lab-status' + (widomState.isError ? ' is-error' : (!busy && widomState.result ? ' is-done' : '')), widomState.status));
+    if (widomState.status && (busy || widomState.isError || !widomState.result)) {
+      body.append(el('div', 'lab-status' + (widomState.isError ? ' is-error' : ''), widomState.status));
     }
 
     const r = widomState.result;
@@ -2123,7 +2166,7 @@ export function createLabTools(api) {
       b.type = 'button';
       b.setAttribute('aria-pressed', String(widomState.cloudOn && widomState.activeCloudGas === id));
       const dot = el('i', 'lab-dot'); dot.style.background = gr.probe.color;
-      b.append(dot, el('span', '', `${gr.probe.name} Cloud`));
+      b.append(dot, el('span', '', `${gr.probe.name} density`));
       b.onclick = () => {
         showCloudForGas(id);
         renderPanel();
@@ -2184,7 +2227,7 @@ export function createLabTools(api) {
     if (activeGr?.convergence?.length >= 2) {
       const card = el('div', 'lab-card');
       const convHead = el('div', 'lab-card-head');
-      convHead.append(el('h4', '', `${activeGr.probe.name} Adsorption Heat Convergence`));
+      convHead.append(el('h4', '', `${activeGr.probe.name} adsorption heat convergence`));
       card.append(
         convHead,
         renderLineChart({

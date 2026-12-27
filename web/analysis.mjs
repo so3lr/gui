@@ -2444,7 +2444,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
       };
       wrap.append(row);
       if (onFindTs && result?.task === 'md') {
-        const tsBtn = element('button', 'pa-bond-ts-btn', 'Find Exact TS');
+        const tsBtn = element('button', 'pa-bond-ts-btn', 'Find TS');
         tsBtn.type = 'button';
         tsBtn.title = `Launch CI-NEB + Dimer TS search bracketing ${ev.label} ${ev.type} at frame ${ev.frame + 1}`;
         tsBtn.onclick = (e) => {
@@ -2648,7 +2648,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
       const dig = cv.kind === 'distance' ? 2 : 1;
       statsText = `Mean ${mean.toFixed(dig)} ± ${sd.toFixed(dig)} ${cv.unit} · Range [${minV.toFixed(dig)}, ${maxV.toFixed(dig)} ${cv.unit}]`;
     }
-    group.append(head, element('p', 'pa-sub', statsText + ' · Shift-click tracked CV'));
+    group.append(head, element('p', 'pa-sub', statsText + ' · Tracked coordinate'));
 
     const body = element('div', 'pa-cv-body');
     const traceHost = element('div', 'pa-surface');
@@ -2704,7 +2704,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     const titleText = isTautomer
       ? 'Tautomer / isomer ensemble'
       : isPoseAudit
-        ? 'Bioactive pose-strain audit & Boltzmann ensemble'
+        ? 'Pose-strain & conformer ensemble'
         : 'Boltzmann conformer ensemble';
 
     let scatterSvg = null;
@@ -2758,9 +2758,8 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
         ? ` (${ps.rmsd_local_to_global_A.toFixed(2)} Å)`
         : '';
       const localLine = element('div', 'pa-strain-local');
-      localLine.textContent = `Diffusion bond/angle noise ΔE_local = ${signed(ps.deltaE_local_kcal, 2)} kcal/mol (${ps.rmsd_local_A.toFixed(2)} Å, Pose 0 → Local Min)`
-        + ` · Conformational torsional strain ΔE_torsion = ${signed(dTors, 2)} kcal/mol${rmsdTors} (Local → Global Min)`
-        + (ps.localDistortionWarning && dTors <= 6.0 ? ' · Tip: relax complex to remove diffusion noise' : '');
+      localLine.textContent = `Local relaxation ΔE_local = ${signed(ps.deltaE_local_kcal, 2)} kcal/mol (${ps.rmsd_local_A.toFixed(2)} Å, input → local min)`
+        + ` · Conformational strain ΔE_torsion = ${signed(dTors, 2)} kcal/mol${rmsdTors} (local → global min)`;
       left.append(headline, localLine);
 
       const actions = element('div', 'pa-strain-actions');
@@ -2770,7 +2769,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
         ghostChk.type = 'checkbox';
         ghostChk.checked = true;
         ghostChk.onchange = () => onGhostToggle(ghostChk.checked);
-        ghostLabel.append(ghostChk, element('span', '', '3D Ghost Pose 0'));
+        ghostLabel.append(ghostChk, element('span', '', 'Overlay input pose'));
         actions.append(ghostLabel);
       }
       const btnGlobal = element('button', 'pa-pill', 'Global Min');

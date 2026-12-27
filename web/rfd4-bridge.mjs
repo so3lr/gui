@@ -14,23 +14,23 @@ export const LARGE_COMPLEX_HEAVY_THRESHOLD = 400;
 export const RFD4_PRESETS = [
   {
     id: '1stp-biotin',
-    title: 'Streptavidin–Biotin (1STP)',
-    subtitle: 'β-barrel + Biotin (BTN⁻) · 121 res (6.5 Å pocket)',
+    title: 'Streptavidin–biotin (1STP)',
+    subtitle: 'β-barrel + biotin · 121 residues',
     filename: '1stp-streptavidin-biotin.cif',
     path: './paper-data/1stp-streptavidin-biotin.cif',
-    displayName: 'Streptavidin–Biotin (1STP)',
+    displayName: 'Streptavidin–biotin (1STP)',
     ligandLabel: 'Biotin',
-    source: 'Bundled RCSB PDB 1STP preset (Weber et al., Science 1989)',
+    source: 'RCSB PDB 1STP (Weber et al., Science 1989)',
   },
   {
     id: '2kl8',
-    title: 'RFD4 2KL8 Miniprotein',
-    subtitle: 'Inverse-folding α/β scaffold · 59 res',
+    title: 'RFD4 2KL8 miniprotein',
+    subtitle: 'α/β scaffold · 59 residues',
     filename: 'rfd4-2kl8.cif',
     path: './paper-data/rfd4-2kl8.cif',
-    displayName: 'RFD4 2KL8 Miniprotein',
+    displayName: 'RFD4 2KL8 miniprotein',
     ligandLabel: null,
-    source: 'Bundled RFD4-Proteina preset (sokrypton/rfd4-proteina-webgpu, MIT)',
+    source: 'RFD4-Proteina (sokrypton/rfd4-proteina-webgpu, MIT)',
   },
 ];
 
