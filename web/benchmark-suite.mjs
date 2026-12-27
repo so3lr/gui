@@ -228,7 +228,7 @@ export function formatScoreForSocial({ gpuName, results, summary }) {
   lines.push(
     `Best pace: ${formatPace(summary.bestSPerAtomStep)} s/atom/step · Average: ${formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`,
   );
-  lines.push('Run in your browser: https://so3lr.github.io/gui/?bench=1');
+  lines.push('https://so3lr.github.io/gui/?bench=1');
   return lines.join('\n');
 }
 
@@ -348,128 +348,110 @@ export function buildComparisonBars(gpuName, summary) {
   }));
 }
 
-// High-DPI 1200×675 PNG hardware scorecard for sharing on X / HN / slides.
+// Clean light-mode 1200×675 PNG benchmark figure matching the SO3LR workbench aesthetic.
 export function renderScorecardPng({ gpuName, results, summary }) {
   const W = 1200, H = 675;
   const cv = document.createElement('canvas');
   cv.width = W; cv.height = H;
   const ctx = cv.getContext('2d');
 
-  // Crisp editorial dark-slate / warm-amber scorecard canvas
-  const bg = ctx.createLinearGradient(0, 0, W, H);
-  bg.addColorStop(0, '#141820');
-  bg.addColorStop(1, '#1d2430');
-  ctx.fillStyle = bg;
+  // Paper canvas
+  ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, W, H);
 
-  // Top amber accent stripe
-  const stripe = ctx.createLinearGradient(0, 0, W, 0);
-  stripe.addColorStop(0, '#ae4e18');
-  stripe.addColorStop(0.55, '#ffae68');
-  stripe.addColorStop(1, '#ae4e18');
-  ctx.fillStyle = stripe;
-  ctx.fillRect(0, 0, W, 6);
+  // Subtle top accent rule and outer hairline
+  ctx.fillStyle = '#ae4e18';
+  ctx.fillRect(0, 0, W, 4);
+  ctx.strokeStyle = '#d7dadf';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(1, 5, W - 2, H - 6);
 
   // Header
-  ctx.fillStyle = '#ffae68';
-  ctx.font = '700 15px "SFMono-Regular",Consolas,monospace';
-  ctx.fillText('SO3LR TAURI-M · WEBGPU QUANTUM GPU SPEEDOMETER', 48, 52);
-
-  ctx.fillStyle = '#f8fafc';
-  ctx.font = '700 32px system-ui,-apple-system,sans-serif';
-  const titleGpu = gpuName.length > 34 ? gpuName.slice(0, 33) + '…' : gpuName;
-  ctx.fillText(titleGpu, 48, 96);
-
-  const tags = [
-    'SO3LR Tauri-M · WebGPU · 1 fs MD',
-  ];
+  ctx.fillStyle = '#595e66';
   ctx.font = '600 13px "SFMono-Regular",Consolas,monospace';
-  let tx = 48;
-  for (const tag of tags) {
-    const tw = ctx.measureText(tag).width + 18;
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(tx, 112, tw, 24, 12); else ctx.rect(tx, 112, tw, 24);
-    ctx.fill();
-    ctx.fillStyle = '#cbd5e1';
-    ctx.fillText(tag, tx + 9, 128);
-    tx += tw + 8;
-  }
+  ctx.fillText('SO3LR TAURI-M · WEBGPU BENCHMARK', 48, 52);
 
-  // Headline KPI badge on top right
-  const kpiW = 372, kpiX = W - 48 - kpiW;
-  ctx.fillStyle = 'rgba(255,174,104,0.12)';
-  ctx.strokeStyle = 'rgba(255,174,104,0.45)';
-  ctx.lineWidth = 1.5;
+  ctx.fillStyle = '#1b2028';
+  ctx.font = '650 31px system-ui,-apple-system,sans-serif';
+  const titleGpu = gpuName.length > 34 ? gpuName.slice(0, 33) + '…' : gpuName;
+  ctx.fillText(titleGpu, 48, 94);
+
+  ctx.fillStyle = '#595e66';
+  ctx.font = '500 13px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText('3-system steady-state MD (1 fs) · Lower s/atom/step is faster', 48, 124);
+
+  // Headline KPI summary on top right
+  const kpiW = 360, kpiX = W - 48 - kpiW;
+  ctx.fillStyle = '#f8f9fb';
+  ctx.strokeStyle = '#dfe3ea';
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  if (ctx.roundRect) ctx.roundRect(kpiX, 32, kpiW, 108, 12); else ctx.rect(kpiX, 32, kpiW, 108);
+  if (ctx.roundRect) ctx.roundRect(kpiX, 34, kpiW, 100, 8); else ctx.rect(kpiX, 34, kpiW, 100);
   ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#ffae68';
-  ctx.font = '600 12px "SFMono-Regular",Consolas,monospace';
-  ctx.fillText('BEST PACE', kpiX + 20, 56);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '700 26px "SFMono-Regular",Consolas,monospace';
+  ctx.fillStyle = '#595e66';
+  ctx.font = '600 11.5px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText('BEST PACE', kpiX + 20, 57);
+  ctx.fillStyle = '#9a4414';
+  ctx.font = '700 25px "SFMono-Regular",Consolas,monospace';
   ctx.fillText(`${formatPace(summary.bestSPerAtomStep)} s/atom/step`, kpiX + 20, 90);
-  ctx.fillStyle = '#cbd5e1';
+  ctx.fillStyle = '#595e66';
   ctx.font = '500 12.5px "SFMono-Regular",Consolas,monospace';
   ctx.fillText(
     `Average ${formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`,
     kpiX + 20,
-    120,
+    118,
   );
 
-  // Left panel: 3-system gauntlet results table
-  const leftX = 48, leftY = 166, leftW = 576;
-  ctx.fillStyle = 'rgba(255,255,255,0.04)';
-  ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+  // Left panel: 3-system results table
+  const leftX = 48, leftY = 162, leftW = 576;
+  ctx.fillStyle = '#fafbfc';
+  ctx.strokeStyle = '#dfe3ea';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  if (ctx.roundRect) ctx.roundRect(leftX, leftY, leftW, 420, 12); else ctx.rect(leftX, leftY, leftW, 420);
+  if (ctx.roundRect) ctx.roundRect(leftX, leftY, leftW, 424, 8); else ctx.rect(leftX, leftY, leftW, 424);
   ctx.fill(); ctx.stroke();
 
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = '600 11.5px "SFMono-Regular",Consolas,monospace';
+  ctx.fillStyle = '#595e66';
+  ctx.font = '600 11px "SFMono-Regular",Consolas,monospace';
   ctx.fillText('SYSTEM (TAURI-M)', leftX + 20, leftY + 30);
   ctx.fillText('S/ATOM/STEP', leftX + 258, leftY + 30);
   ctx.fillText('MS/STEP', leftX + 422, leftY + 30);
   ctx.fillText('NS/DAY', leftX + 500, leftY + 30);
 
   const displayedResults = results.slice(0, 4);
-  const rowPitch = displayedResults.length > 0 ? Math.min(88, Math.floor(360 / displayedResults.length)) : 88;
+  const rowPitch = displayedResults.length > 0 ? Math.min(96, Math.floor(360 / displayedResults.length)) : 96;
   displayedResults.forEach((r, idx) => {
-    const ry = leftY + 50 + idx * rowPitch;
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    const ry = leftY + 48 + idx * rowPitch;
+    ctx.strokeStyle = '#e5e8ef';
     ctx.beginPath(); ctx.moveTo(leftX + 16, ry); ctx.lineTo(leftX + leftW - 16, ry); ctx.stroke();
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = '600 16.5px system-ui,-apple-system,sans-serif';
-    ctx.fillText(r.label, leftX + 20, ry + 33);
-    ctx.fillStyle = r.converged ? '#86efac' : '#94a3b8';
+    ctx.fillStyle = '#1b2028';
+    ctx.font = '600 16px system-ui,-apple-system,sans-serif';
+    ctx.fillText(r.label, leftX + 20, ry + 34);
+    ctx.fillStyle = '#595e66';
     ctx.font = '500 11.5px "SFMono-Regular",Consolas,monospace';
-    const cvTag = Number.isFinite(r.cvPct)
-      ? (r.converged ? ` · ✓ CV ${r.cvPct.toFixed(1)}%` : ` · CV ${r.cvPct.toFixed(1)}%`)
-      : '';
-    ctx.fillText(`${r.atoms.toLocaleString()} at · ${r.periodic ? 'PME' : 'Isol.'}${cvTag}`, leftX + 20, ry + 56);
+    const cvTag = Number.isFinite(r.cvPct) ? ` · CV ${r.cvPct.toFixed(1)}%` : '';
+    ctx.fillText(`${r.atoms.toLocaleString()} atoms · ${r.periodic ? 'Periodic PME' : 'Isolated'}${cvTag}`, leftX + 20, ry + 57);
 
-    ctx.fillStyle = '#ffae68';
-    ctx.font = '700 14.5px "SFMono-Regular",Consolas,monospace';
-    ctx.fillText(formatPaceWithCv(r.sPerAtomStep, r.cvPct), leftX + 258, ry + 42);
-    ctx.fillStyle = '#e2e8f0';
-    ctx.font = '600 14.5px "SFMono-Regular",Consolas,monospace';
-    ctx.fillText(Number.isFinite(r.msPerStep) ? r.msPerStep.toFixed(2) : '—', leftX + 422, ry + 42);
-    ctx.fillText(formatNsPerDay(r.nsPerDay), leftX + 500, ry + 42);
+    ctx.fillStyle = '#9a4414';
+    ctx.font = '650 14.5px "SFMono-Regular",Consolas,monospace';
+    ctx.fillText(formatPaceWithCv(r.sPerAtomStep, r.cvPct), leftX + 258, ry + 43);
+    ctx.fillStyle = '#252c36';
+    ctx.font = '550 14.5px "SFMono-Regular",Consolas,monospace';
+    ctx.fillText(Number.isFinite(r.msPerStep) ? r.msPerStep.toFixed(2) : '—', leftX + 422, ry + 43);
+    ctx.fillText(formatNsPerDay(r.nsPerDay), leftX + 500, ry + 43);
   });
 
-  // Right panel: Hardware leaderboard bar chart (lower s/atom/step = faster = longer bar)
-  const rightX = 646, rightY = 166, rightW = W - rightX - 48;
-  ctx.fillStyle = 'rgba(255,255,255,0.04)';
-  ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+  // Right panel: Hardware leaderboard bar chart
+  const rightX = 646, rightY = 162, rightW = W - rightX - 48;
+  ctx.fillStyle = '#fafbfc';
+  ctx.strokeStyle = '#dfe3ea';
   ctx.beginPath();
-  if (ctx.roundRect) ctx.roundRect(rightX, rightY, rightW, 420, 12); else ctx.rect(rightX, rightY, rightW, 420);
+  if (ctx.roundRect) ctx.roundRect(rightX, rightY, rightW, 424, 8); else ctx.rect(rightX, rightY, rightW, 424);
   ctx.fill(); ctx.stroke();
 
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = '600 11.5px "SFMono-Regular",Consolas,monospace';
-  ctx.fillText('HARDWARE LEADERBOARD (LOWER S/ATOM/STEP IS FASTER)', rightX + 20, rightY + 30);
+  ctx.fillStyle = '#595e66';
+  ctx.font = '600 11px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText('HARDWARE LEADERBOARD (3-SYSTEM AVERAGE)', rightX + 20, rightY + 30);
 
   const bars = buildComparisonBars(gpuName, summary);
   const barMaxW = rightW - 44;
@@ -477,26 +459,27 @@ export function renderScorecardPng({ gpuName, results, summary }) {
   bars.forEach((b, idx) => {
     const by = rightY + 54 + idx * 58;
     const bw = Math.round(barMaxW * b.frac);
-    ctx.fillStyle = b.kind === 'yours' ? '#ffae68' : '#e2e8f0';
-    ctx.font = (b.kind === 'yours' ? '700 ' : '500 ') + '13.5px system-ui,-apple-system,sans-serif';
+    ctx.fillStyle = b.kind === 'yours' ? '#9a4414' : '#252c36';
+    ctx.font = (b.kind === 'yours' ? '650 ' : '500 ') + '13.5px system-ui,-apple-system,sans-serif';
     ctx.fillText(b.name, rightX + 20, by + 13);
-    ctx.fillStyle = b.kind === 'yours' ? '#ffae68' : '#94a3b8';
+    ctx.fillStyle = b.kind === 'yours' ? '#9a4414' : '#595e66';
     ctx.font = '600 12.5px "SFMono-Regular",Consolas,monospace';
     ctx.fillText(b.paceLabel, rightX + rightW - 22 - ctx.measureText(b.paceLabel).width, by + 13);
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.fillStyle = '#e5e8ef';
     ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(rightX + 20, by + 22, barMaxW, 13, 6.5); else ctx.rect(rightX + 20, by + 22, barMaxW, 13);
+    if (ctx.roundRect) ctx.roundRect(rightX + 20, by + 22, barMaxW, 11, 5.5); else ctx.rect(rightX + 20, by + 22, barMaxW, 11);
     ctx.fill();
-    ctx.fillStyle = b.kind === 'yours' ? '#ffae68' : '#475569';
+    ctx.fillStyle = b.kind === 'yours' ? '#ae4e18' : '#6b7688';
     ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(rightX + 20, by + 22, bw, 13, 6.5); else ctx.rect(rightX + 20, by + 22, bw, 13);
+    if (ctx.roundRect) ctx.roundRect(rightX + 20, by + 22, bw, 11, 5.5); else ctx.rect(rightX + 20, by + 22, bw, 11);
     ctx.fill();
   });
 
   // Footer
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = '500 13.5px "SFMono-Regular",Consolas,monospace';
-  ctx.fillText('so3lr.github.io/gui/?bench=1 · Machine-learned quantum force field running locally via WebGPU', 48, H - 30);
+  ctx.fillStyle = '#595e66';
+  ctx.font = '500 13px "SFMono-Regular",Consolas,monospace';
+  ctx.fillText('so3lr.github.io/gui/?bench=1', 48, H - 30);
+  ctx.fillText('SO3LR WebGPU', W - 48 - ctx.measureText('SO3LR WebGPU').width, H - 30);
 
-  return new Promise((resolve, reject) => cv.toBlob(b => b ? resolve(b) : reject(Error('Could not render PNG scorecard.')), 'image/png'));
+  return new Promise((resolve, reject) => cv.toBlob(b => b ? resolve(b) : reject(Error('Could not render PNG image.')), 'image/png'));
 }

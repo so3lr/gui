@@ -32,7 +32,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
 <body>
 <header id="top"><div class="shell mast">
   <a class="brand" href="#top" aria-label="SO3LR workbench"><img src="so3lr-mark.png" alt="" width="128" height="128"><strong>SO3LR</strong></a>
-  <nav aria-label="Runs"><button id="runs" type="button" aria-haspopup="dialog"><em data-glyph="clock"></em>Run history</button><button id="open-bench" type="button" aria-haspopup="dialog" title="Run the live WebGPU Quantum GPU Speedometer"><em data-glyph="gauge"></em>Benchmark GPU</button></nav>
+  <nav aria-label="Runs"><button id="runs" type="button" aria-haspopup="dialog"><em data-glyph="clock"></em>Run history</button><button id="open-bench" type="button" aria-haspopup="dialog" title="Benchmark SO3LR on this device's GPU"><em data-glyph="gauge"></em>Benchmark</button></nav>
   <div class="references"><a href="https://so3lr.github.io/" target="_blank" rel="noopener" aria-label="SO3LR documentation"><em data-glyph="book"></em><span>Docs</span></a><a id="github-repo" class="repo-link" href="https://github.com/general-molecular-simulations/so3lr" target="_blank" rel="noopener" aria-label="SO3LR on GitHub"><em data-glyph="github"></em><span class="repo-facts"><span class="repo-fact" title="Latest SO3LR release"><em data-glyph="tag"></em><b id="repo-version">v0.2.0</b></span><span class="repo-fact" title="GitHub stars"><em data-glyph="star"></em><b id="repo-stars">310</b></span><span class="repo-fact" title="GitHub forks"><em data-glyph="fork"></em><b id="repo-forks">47</b></span></span></a></div>
 </div></header>
 <main class="shell">
@@ -44,42 +44,42 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <form id="omnibox-form" class="omnibox" role="search" aria-label="Search molecule, PDB ID, COD ID, or SMILES">
           <em data-glyph="search"></em>
           <input id="omnibox-input" type="search" placeholder="Search caffeine, 1L2Y, cod:1500001, or SMILES…" autocomplete="off" spellcheck="false" aria-label="Search molecule name, PDB ID, COD ID, or SMILES">
-          <button id="toggle-2d-sketch" class="omnibox-2d" type="button" aria-pressed="false" title="Edit in 2D / Mutate"><em data-glyph="pencil"></em><span>2D</span></button>
+          <button id="toggle-2d-sketch" class="omnibox-2d" type="button" aria-pressed="false" title="Edit structure in 2D"><em data-glyph="pencil"></em><span>2D</span></button>
         </form>
         <button id="open-file-btn" type="button" aria-haspopup="dialog" title="Open XYZ, extXYZ, SDF/MOL, PDB, CIF, POSCAR, or trajectory">Open…</button>
-        <button id="share-structure" type="button" aria-haspopup="dialog" title="Share interactive HTML report, link, embed, or video reel"><em data-glyph="share"></em>Share</button>
+        <button id="share-structure" type="button" aria-haspopup="dialog" title="Share report, link, embed, or animation"><em data-glyph="share"></em>Share</button>
       </div>
-      <div id="design-banner" class="design-banner" role="region" aria-label="Active biomolecular design audit" hidden>
-        <div class="design-banner-info"><strong id="design-banner-title">Design audit</strong><span id="design-banner-meta"></span></div>
+      <div id="design-banner" class="design-banner" role="region" aria-label="Structure preparation" hidden>
+        <div class="design-banner-info"><strong id="design-banner-title">Structure preparation</strong><span id="design-banner-meta"></span></div>
         <div class="design-banner-actions">
-          <button id="banner-relax-complex" type="button" class="design-pill primary">Relax Complex</button>
-          <button id="banner-solvate-ions" type="button" class="design-pill">Solvate + Ions</button>
+          <button id="banner-relax-complex" type="button" class="design-pill primary">Relax complex</button>
+          <button id="banner-solvate-ions" type="button" class="design-pill">Solvate &amp; ions</button>
           <button id="banner-pocket-bind" type="button" class="design-pill">Binding ΔE</button>
-          <button id="banner-audit-strain" type="button" class="design-pill">Ligand Strain</button>
-          <button id="banner-run-md" type="button" class="design-pill">Run Stability MD</button>
+          <button id="banner-audit-strain" type="button" class="design-pill">Ligand strain</button>
+          <button id="banner-run-md" type="button" class="design-pill">Stability MD</button>
           <button id="banner-reopen-audit" type="button" class="design-pill subtle">Details</button>
         </div>
       </div>
       <div class="viewer-stage">
       <aside id="sketch-drawer" class="sketch-drawer" aria-label="Edit in 2D" hidden></aside>
       <div class="viewfield">
-        <div class="view-heading"><div><h1 id="structure-title" aria-live="polite">Ala15, Ala15-LysH⁺ and LysH⁺-Ala15</h1><div class="formula-line" id="molecular-info"></div><div class="status-row"><p id="view-status" hidden></p><button id="reset-geometry" class="reset-geom" type="button" hidden><em data-glyph="undo"></em><span>Reset geometry</span></button></div></div>
+        <div class="view-heading"><div><h1 id="structure-title" aria-live="polite">Ala15, Ala15‑LysH⁺ and LysH⁺‑Ala15</h1><div class="formula-line" id="molecular-info"></div><div class="status-row"><p id="view-status" hidden></p><button id="reset-geometry" class="reset-geom" type="button" hidden><em data-glyph="undo"></em><span>Reset geometry</span></button></div></div>
           <div class="view-options">
             <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="cartoon">Cartoon</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
-            <label class="selectbox shading color-select"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme" title="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="rmsf" disabled>Mobility (RMSF)</option><option value="element">Element</option><option value="charge">Partial charge (q)</option><option value="hirshfeld">Hirshfeld (α/α⁰)</option><option value="force">Force (|F|)</option><option value="deltaq" hidden>Electronic ripple (Δq)</option><option value="fukui" hidden>Reactivity lens (Δf)</option></select><em data-glyph="down"></em></label>
-            <button id="tug-mode" class="view-pill" type="button" aria-pressed="false" title="Molecular tweezers: drag an atom during MD to steer it, or outside MD to sculpt with SO3LR (or Alt+drag anytime)"><em data-glyph="tug"></em><span>Tug</span></button>
-            <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false" title="Hand-drawn build-up: pencil sketch, watercolour wash, then ink"><em data-glyph="pencil"></em><span>Draw</span></button>
+            <label class="selectbox shading color-select"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme" title="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="rmsf" disabled>Mobility (RMSF)</option><option value="element">Element</option><option value="charge">Partial charge (q)</option><option value="hirshfeld">Hirshfeld (α/α⁰)</option><option value="force">Force (|F|)</option><option value="deltaq" hidden>Charge shift (Δq)</option><option value="fukui" hidden>Fukui index (Δf)</option></select><em data-glyph="down"></em></label>
+            <button id="tug-mode" class="view-pill" type="button" aria-pressed="false" title="Drag an atom during MD to steer it, or outside MD to relax interactively (Alt+drag)"><em data-glyph="tug"></em><span>Tug</span></button>
+            <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false" title="Animate line-and-wash rendering"><em data-glyph="pencil"></em><span>Draw</span></button>
           </div>
         </div>
         <canvas id="structure" tabindex="0" aria-label="Interactive molecule. Drag or use arrow keys to rotate, Shift-drag or right-drag to pan, scroll or press plus and minus to zoom, Home to reset, click an atom to inspect, Alt-drag or toggle Tug to pull or sculpt atoms, and Shift-click 2 to 4 atoms to measure or run a 1D PES scan."></canvas>
         <div class="atom-pick" id="atom-pick" role="status" hidden></div>
         <div class="camera">
-          <button title="Zoom out" aria-label="Zoom out" id="smaller" type="button"><em data-glyph="minus"></em></button><button title="Zoom in" aria-label="Zoom in" id="larger" type="button"><em data-glyph="plus"></em></button><b></b><button title="Reset camera" aria-label="Reset camera" id="reset" type="button"><em data-glyph="fit"></em></button><button title="Save PNG snapshot" aria-label="Save PNG snapshot" id="snapshot-png" type="button"><em data-glyph="camera"></em></button><button title="Export video or GIF reel" aria-label="Export video or GIF reel" id="open-reel" type="button" aria-haspopup="dialog"><em data-glyph="reel"></em></button><button title="Expand viewer" aria-label="Expand viewer" id="expand" type="button" aria-pressed="false"><em data-glyph="fullscreen"></em></button>
+          <button title="Zoom out" aria-label="Zoom out" id="smaller" type="button"><em data-glyph="minus"></em></button><button title="Zoom in" aria-label="Zoom in" id="larger" type="button"><em data-glyph="plus"></em></button><b></b><button title="Reset camera" aria-label="Reset camera" id="reset" type="button"><em data-glyph="fit"></em></button><button title="Save PNG snapshot" aria-label="Save PNG snapshot" id="snapshot-png" type="button"><em data-glyph="camera"></em></button><button title="Export video or GIF" aria-label="Export video or GIF" id="open-reel" type="button" aria-haspopup="dialog"><em data-glyph="reel"></em></button><button title="Expand viewer" aria-label="Expand viewer" id="expand" type="button" aria-pressed="false"><em data-glyph="fullscreen"></em></button>
         </div>
         <div id="embed-bar" class="embed-bar" hidden>
           <button id="embed-play" type="button" title="Play or pause"><em data-glyph="play"></em><span>Play</span></button>
-          <button id="embed-tug" type="button" aria-pressed="false" title="Toggle molecular tweezers"><em data-glyph="tug"></em><span>Tug</span></button>
-          <select id="embed-color" aria-label="Color lens"></select>
+          <button id="embed-tug" type="button" aria-pressed="false" title="Toggle interactive steering"><em data-glyph="tug"></em><span>Tug</span></button>
+          <select id="embed-color" aria-label="Color scheme"></select>
           <a id="embed-open" href="./" target="_blank" rel="noopener">Open in SO3LR ↗</a>
         </div>
       </div>
@@ -129,7 +129,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
             <option value="conformers">Conformer &amp; strain audit</option>
             <option value="ts">Reaction barrier (TS)</option>
             <option value="reactivity">Reactivity &amp; spin crossing</option>
-            <option value="mof">Gas capture (MOF)</option>
+            <option value="mof">Gas adsorption (MOF)</option>
           </optgroup>
         </select><em data-glyph="down"></em></div>
         
@@ -138,13 +138,13 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
           <label data-method="relax" hidden>Maximum steps<input id="max-steps" type="number" value="100" min="1" max="2000" step="1" required></label>
           <label data-method="md">Temperature (K)<input id="md-temp" type="number" min="1" max="2000" step="any" value="300" required></label>
           <label data-method="md">Time step (fs)<input id="md-dt" type="number" min="0.05" max="1.5" step="any" value="1.0" required></label>
-          <label data-method="md">MD steps<input id="md-steps" type="number" min="1" max="1000000" step="1" value="10000" required></label>
-          <label data-method="conformers" class="span-2" hidden>Audit mode<select id="conf-mode"><option value="pose-strain" selected>Pose-strain audit (keep Pose 0)</option><option value="ensemble">Conformer ensemble</option><option value="tautomer">Tautomers / isomers (SMILES)</option></select></label>
-          <label id="conf-count-field" data-method="conformers" hidden>Candidates<select id="conf-count"><option value="16">16 (fastest)</option><option value="24">24</option><option value="32" selected>32 (balanced)</option><option value="48">48</option><option value="64">64 (thorough)</option></select></label>
+          <label data-method="md" class="span-2">MD steps<input id="md-steps" type="number" min="1" max="1000000" step="1" value="10000" required></label>
+          <label data-method="conformers" class="span-2" hidden>Audit mode<select id="conf-mode"><option value="pose-strain" selected>Pose-strain audit (keep input pose)</option><option value="ensemble">Conformer ensemble</option><option value="tautomer">Tautomers / isomers (SMILES)</option></select></label>
+          <label id="conf-count-field" data-method="conformers" hidden>Candidates<select id="conf-count"><option value="16">16</option><option value="24">24</option><option value="32" selected>32</option><option value="48">48</option><option value="64">64</option></select></label>
           <label data-method="conformers" hidden>Temperature (K)<input id="conf-temp" type="number" min="100" max="600" step="any" value="298.15" required></label>
-          <label data-method="ts" class="span-2" hidden>Reaction<select id="ts-preset"><option value="sn2" selected>Cl⁻ + CH₃Cl (Sₙ2 · 0.3 s)</option><option value="formic">(HCOOH)₂ double H-transfer (0.4 s)</option><option value="custom">Custom Reactant / Product</option></select></label>
-          <label data-method="reactivity" class="span-2" hidden>Mode<select id="reactivity-mode"><option value="fukui" selected>Reactive sites (Fukui · 20 ms)</option><option value="mecp">Spin crossing ([Fe(bpy)₃]²⁺ · 0.4 s)</option></select></label>
-          <label data-method="mof" class="span-2" hidden>Framework<select id="mof-target"><option value="zif8" selected>ZIF-8 CO₂ vs N₂ (&lt; 1 s)</option><option value="current">Current periodic host</option></select></label>
+          <label data-method="ts" class="span-2" hidden>Reaction<select id="ts-preset"><option value="sn2" selected>Cl⁻ + CH₃Cl (Sₙ2)</option><option value="formic">(HCOOH)₂ double proton transfer</option><option value="custom">Custom reactant &amp; product</option></select></label>
+          <label data-method="reactivity" class="span-2" hidden>Mode<select id="reactivity-mode"><option value="fukui" selected>Fukui reactivity (Δf)</option><option value="mecp">Spin crossing ([Fe(bpy)₃]²⁺)</option></select></label>
+          <label data-method="mof" class="span-2" hidden>Framework<select id="mof-target"><option value="zif8" selected>ZIF-8 (CO₂ / N₂)</option><option value="current">Current periodic structure</option></select></label>
           <label id="charge-field">Total charge (e)<input id="charge" type="number" step="1" min="-10" max="10" value="0" required></label>
           <label id="multiplicity-field">Spin multiplicity<input id="multiplicity" type="number" step="1" min="1" max="11" value="1" required></label>
           <label id="ensemble-field" hidden>Ensemble<select id="md-ensemble"><option value="nvt" selected>NVT (fixed cell)</option><option value="npt">NPT (isobaric)</option></select></label>
@@ -181,12 +181,12 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <div id="ts-extra" class="wf-extra" data-method="ts" hidden>
           <div id="ts-custom-wrap" class="wf-custom-box" hidden>
             <div class="wf-btn-grid">
-              <button type="button" class="wf-mini-btn" id="ts-cap-r">Capture Reactant</button>
-              <button type="button" class="wf-mini-btn" id="ts-cap-p">Capture Product</button>
+              <button type="button" class="wf-mini-btn" id="ts-cap-r">Capture reactant</button>
+              <button type="button" class="wf-mini-btn" id="ts-cap-p">Capture product</button>
               <button type="button" class="wf-mini-btn" id="ts-up-r">Upload R .xyz</button>
               <button type="button" class="wf-mini-btn" id="ts-up-p">Upload P .xyz</button>
             </div>
-            <p id="ts-custom-status" class="wf-note">Capture the 3D molecule as Reactant, tug into Product (or upload two .xyz files).</p>
+            <p id="ts-custom-status" class="wf-note">Capture the current geometry as reactant, edit into product, or upload two XYZ files.</p>
           </div>
           <details class="wf-details" id="ts-adv-details">
             <summary>NEB, Dimer &amp; IRC options</summary>
@@ -277,9 +277,9 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
     <button id="import-tab-traj" type="button" role="tab" aria-selected="false">Trajectory</button>
   </div>
   <div id="xyz-pane">
-    <p class="input-help">Auto-detects XYZ, multi-frame extXYZ, SDF/MOL, biomolecular PDB/mmCIF (pH 7.4 protonation), periodic crystal/MOF CIF, and VASP POSCAR — or drag &amp; drop anywhere on the viewer.</p>
-    <label class="filezone" id="filezone"><em data-glyph="import"></em><strong>Choose any structure or trajectory file</strong><span>XYZ · extXYZ · SDF/MOL · PDB · CIF · POSCAR · 2–10,000 atoms</span><input id="input-file" type="file" accept=".xyz,.extxyz,.sdf,.mol,.pdb,.ent,.cif,.mmcif,.vasp,text/plain"></label>
-    <label class="field-title" for="coordinates">Or paste XYZ / SDF / PDB / CIF / POSCAR text</label><textarea id="coordinates" spellcheck="false" rows="5" placeholder="3&#10;Water&#10;O 0.000 0.000 0.000&#10;H 0.958 0.000 0.000&#10;H -0.240 0.927 0.000"></textarea>
+    <p class="input-help">Supports XYZ, extXYZ, SDF/MOL, PDB, CIF, and POSCAR (up to 10,000 atoms). You can also drop a file onto the viewer.</p>
+    <label class="filezone" id="filezone"><em data-glyph="import"></em><strong>Choose a structure or trajectory file</strong><span>XYZ · extXYZ · SDF · PDB · CIF · POSCAR</span><input id="input-file" type="file" accept=".xyz,.extxyz,.sdf,.mol,.pdb,.ent,.cif,.mmcif,.vasp,text/plain"></label>
+    <label class="field-title" for="coordinates">Or paste coordinates</label><textarea id="coordinates" spellcheck="false" rows="5" placeholder="3&#10;Water&#10;O 0.000 0.000 0.000&#10;H 0.958 0.000 0.000&#10;H -0.240 0.927 0.000"></textarea>
     <p class="err" id="file-error" role="alert"></p><button class="action" type="button" id="read-paste">Load structure</button>
   </div>
   <div id="trajectory-tab-pane" hidden>
@@ -297,38 +297,38 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   </div>
 </dialog>
 <dialog id="design-audit-dialog" aria-labelledby="design-audit-title">
-  <div class="dialog-head"><h2 id="design-audit-title">RFD4-Proteina &amp; CIF Audit</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
-  <p class="input-help">Auto-protonate RFD4-Proteina, AlphaFold 3, or Boltz-2 designs at pH 7.4 and audit ligand strain, binding energetics, and thermal stability on WebGPU. <a class="audit-ext-link" href="https://web.rfd4-proteina.org/" target="_blank" rel="noopener">web.rfd4-proteina.org<em data-glyph="external"></em></a></p>
+  <div class="dialog-head"><h2 id="design-audit-title">Structure preparation</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
+  <p class="input-help">Protonate RFD4-Proteina, AlphaFold 3, Boltz-2, or PDB/CIF structures at pH 7.4, relax geometry, solvate, and evaluate binding or ligand strain. <a class="audit-ext-link" href="https://web.rfd4-proteina.org/" target="_blank" rel="noopener">web.rfd4-proteina.org<em data-glyph="external"></em></a></p>
   <div class="audit-presets" role="group" aria-label="Bundled structure presets">
     <button type="button" class="audit-preset-card" data-rfd4-preset="1stp-biotin">
-      <strong>Streptavidin–Biotin (1STP)</strong>
-      <span>β-barrel + Biotin (BTN⁻) · 121 res (6.5 Å pocket)</span>
+      <strong>Streptavidin–biotin (1STP)</strong>
+      <span>β-barrel + biotin · 121 residues</span>
     </button>
     <button type="button" class="audit-preset-card" data-rfd4-preset="2kl8">
-      <strong>RFD4 2KL8 Miniprotein</strong>
-      <span>Inverse-folding α/β scaffold · 59 res</span>
+      <strong>RFD4 2KL8 miniprotein</strong>
+      <span>α/β scaffold · 59 residues</span>
     </button>
   </div>
-  <label class="filezone audit-filezone" id="design-filezone"><em data-glyph="import"></em><strong>Drop any <code>.cif</code> or <code>.pdb</code> design</strong><span>RFD4-Proteina · AlphaFold 3 · Boltz-2 · RCSB PDB</span><input id="design-file-input" type="file" accept=".cif,.mmcif,.pdb,.ent,text/plain"></label>
+  <label class="filezone audit-filezone" id="design-filezone"><em data-glyph="import"></em><strong>Drop a <code>.cif</code> or <code>.pdb</code> file</strong><span>RFD4-Proteina · AlphaFold 3 · Boltz-2 · RCSB PDB</span><input id="design-file-input" type="file" accept=".cif,.mmcif,.pdb,.ent,text/plain"></label>
   <div class="audit-opts">
     <label>pH<input id="audit-ph" type="number" min="1" max="13" step="0.1" value="7.4"></label>
     <label>Complex scope<select id="audit-crop-mode"><option value="auto" selected>Auto-crop (&gt; 400 heavy)</option><option value="full">Full complex</option><option value="crop">Crop 6.5 Å pocket</option></select></label>
-    <label class="audit-chk"><input id="audit-relax-h" type="checkbox" checked><span>GPU H-relax</span></label>
+    <label class="audit-chk"><input id="audit-relax-h" type="checkbox" checked><span>Relax H on GPU</span></label>
   </div>
   <div class="audit-opts audit-solvate-opts">
-    <label>Water cushion<select id="audit-solvate-pad"><option value="5.5" selected>Compact (5.5 Å · Chignolin-like)</option><option value="8.5">Standard (8.5 Å)</option></select></label>
-    <label>Counter-ions &amp; salt<select id="audit-solvate-salt"><option value="0" selected>Neutralize only (Q = 0 e)</option><option value="0.15">Neutralize + 0.15 M NaCl</option></select></label>
+    <label>Water cushion<select id="audit-solvate-pad"><option value="5.5" selected>Compact (5.5 Å)</option><option value="8.5">Standard (8.5 Å)</option></select></label>
+    <label>Ions<select id="audit-solvate-salt"><option value="0" selected>Neutralize only (Q = 0 e)</option><option value="0.15">Neutralize + 0.15 M NaCl</option></select></label>
   </div>
   <p class="err" id="design-audit-error" role="alert" hidden></p>
   <div id="design-audit-report" class="audit-report" hidden>
     <div id="design-audit-summary" class="audit-summary-grid"></div>
     <p id="design-audit-hrelax-status" class="audit-status-line"></p>
     <div class="audit-actions-grid">
-      <button id="audit-relax-complex" type="button" class="action">Relax Complex</button>
-      <button id="audit-solvate-ions" type="button" class="outline">Solvate + Ions</button>
+      <button id="audit-relax-complex" type="button" class="action">Relax complex</button>
+      <button id="audit-solvate-ions" type="button" class="outline">Solvate &amp; ions</button>
       <button id="audit-pocket-bind" type="button" class="outline">Binding ΔE</button>
-      <button id="audit-ligand-strain" type="button" class="outline">Ligand Strain</button>
-      <button id="audit-stability-md" type="button" class="outline">Run Stability MD</button>
+      <button id="audit-ligand-strain" type="button" class="outline">Ligand strain</button>
+      <button id="audit-stability-md" type="button" class="outline">Stability MD</button>
     </div>
   </div>
 </dialog>
@@ -336,29 +336,29 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   <div class="dialog-head"><h2 id="journal-title">Run history</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div><div id="entries"></div>
 </dialog>
 <dialog id="share-dialog" aria-labelledby="share-title">
-  <div class="dialog-head"><h2 id="share-title">Share simulation &amp; report</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
-  <p class="input-help">Package this structure, visual style, trajectory, and analysis plots as an immutable interactive artifact, shareable link, or video reel.</p>
-  <label class="field-title" for="share-note">Collaborator note (optional)</label>
-  <textarea id="share-note" rows="3" maxlength="600" placeholder="Add context or observations to highlight in the shared view…"></textarea>
+  <div class="dialog-head"><h2 id="share-title">Share</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
+  <p class="input-help">Download a standalone HTML report, copy a shareable link, or export an animation.</p>
+  <label class="field-title" for="share-note">Note (optional)</label>
+  <textarea id="share-note" rows="3" maxlength="600" placeholder="Optional note shown at the top of the shared view"></textarea>
   <div class="share-actions">
-    <button id="download-report" class="action" type="button"><em data-glyph="save"></em><span>Download interactive HTML report</span></button>
+    <button id="download-report" class="action" type="button"><em data-glyph="save"></em><span>Download HTML report</span></button>
     <div class="share-row">
-      <button id="copy-share-link" class="outline" type="button"><em data-glyph="share"></em><span>Copy share link</span></button>
+      <button id="copy-share-link" class="outline" type="button"><em data-glyph="share"></em><span>Copy link</span></button>
       <button id="copy-embed-code" class="outline" type="button"><em data-glyph="code"></em><span>Embed &lt;iframe&gt;</span></button>
       <button id="copy-notebook-code" class="outline" type="button"><em data-glyph="copy"></em><span>Jupyter / Marimo</span></button>
     </div>
-    <button id="share-open-reel" class="outline" type="button"><em data-glyph="reel"></em><span>Export video / GIF reel</span></button>
+    <button id="share-open-reel" class="outline" type="button"><em data-glyph="reel"></em><span>Export video or GIF</span></button>
   </div>
   <p id="share-hint" class="input-help share-hint" role="status"></p>
 </dialog>
 <dialog id="reel-dialog" aria-labelledby="reel-title">
-  <div class="dialog-head"><h2 id="reel-title">Reel Studio</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
-  <p class="input-help">Export publication-grade video or animated GIF directly from the viewport — 100% client-side.</p>
-  <div class="reel-presets" role="radiogroup" aria-label="Reel preset">
-    <label class="reel-option"><input type="radio" name="reel-preset" value="reveal" checked><span><strong>Watercolor → Quantum Reveal</strong><small>Hand-drawn sketch &amp; wash build-up into trajectory or 360° orbit</small></span></label>
-    <label class="reel-option"><input type="radio" name="reel-preset" value="turntable"><span><strong>360° Turntable</strong><small>Smooth 4 s full orbit showcasing active lenses, H-bonds &amp; H⁺ trails</small></span></label>
-    <label class="reel-option" id="reel-opt-traj"><input type="radio" name="reel-preset" value="trajectory"><span><strong>Trajectory / PES Loop</strong><small>Clean frame-by-frame loop across the loaded trajectory</small></span></label>
-    <label class="reel-option"><input type="radio" name="reel-preset" value="live"><span><strong>Live Action Capture</strong><small>Record in real time while running MD, tugging atoms, or tuning temperature</small></span></label>
+  <div class="dialog-head"><h2 id="reel-title">Export animation</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
+  <p class="input-help">Render the current viewport to video or animated GIF locally in your browser.</p>
+  <div class="reel-presets" role="radiogroup" aria-label="Animation preset">
+    <label class="reel-option"><input type="radio" name="reel-preset" value="reveal" checked><span><strong>Sketch reveal</strong><small>Line-and-wash build-up into orbit or trajectory</small></span></label>
+    <label class="reel-option"><input type="radio" name="reel-preset" value="turntable"><span><strong>360° orbit</strong><small>Four-second rotation around the current view</small></span></label>
+    <label class="reel-option" id="reel-opt-traj"><input type="radio" name="reel-preset" value="trajectory"><span><strong>Trajectory loop</strong><small>Frame-by-frame playback of the loaded trajectory</small></span></label>
+    <label class="reel-option"><input type="radio" name="reel-preset" value="live"><span><strong>Live recording</strong><small>Capture the viewport while running MD or editing</small></span></label>
   </div>
   <div class="reel-controls">
     <div class="reel-format" role="radiogroup" aria-label="Export format">
@@ -366,8 +366,8 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
       <label><input type="radio" name="reel-format" value="gif"><span>Animated GIF</span></label>
     </div>
     <div class="reel-toggles">
-      <label class="foot-toggle"><input id="reel-watermark" type="checkbox" checked><span>Telemetry pill</span></label>
-      <label class="foot-toggle" id="reel-sparkline-wrap"><input id="reel-sparkline" type="checkbox" checked><span>Energy sparkline</span></label>
+      <label class="foot-toggle"><input id="reel-watermark" type="checkbox" checked><span>Model caption</span></label>
+      <label class="foot-toggle" id="reel-sparkline-wrap"><input id="reel-sparkline" type="checkbox" checked><span>Energy curve</span></label>
     </div>
   </div>
   <div id="reel-progress-wrap" class="reel-progress" hidden>
@@ -376,13 +376,13 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   </div>
   <p class="err" id="reel-error" role="alert" hidden></p>
   <div class="reel-actions">
-    <button id="reel-start" class="action" type="button"><em data-glyph="reel"></em><span>Export reel</span></button>
+    <button id="reel-start" class="action" type="button"><em data-glyph="reel"></em><span>Export</span></button>
     <button id="reel-cancel" class="outline" type="button" hidden>Cancel</button>
   </div>
 </dialog>
 <dialog id="bench-dialog" aria-labelledby="bench-title">
   <div class="dialog-head">
-    <div><h2 id="bench-title">Quantum GPU Speedometer</h2><p id="bench-gpu-info" class="bench-sub">SO3LR Tauri-M · WebGPU 3-system benchmark</p></div>
+    <div><h2 id="bench-title">GPU benchmark</h2><p id="bench-gpu-info" class="bench-sub">SO3LR Tauri-M · WebGPU benchmark</p></div>
     <button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button>
   </div>
   <div id="bench-compare" class="bench-compare">
@@ -395,21 +395,21 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   </div>
   <div id="bench-gpu-edit" class="bench-gpu-edit" hidden>
     <label for="bench-gpu-input">GPU label <input id="bench-gpu-input" type="text" placeholder="e.g. Apple M5 Pro (16-core)" spellcheck="false" autocomplete="off"></label>
-    <small>Browsers mask exact Apple Silicon chips in WebGPU (reporting the Metal-3 family) for privacy. Optionally enter your chip model for the scorecard and submission.</small>
+    <small>WebGPU masks exact Apple Silicon models for privacy. Enter your chip name if you want it on the saved image or submission.</small>
   </div>
   <div id="bench-kpi" class="bench-kpi" hidden>
     <strong id="bench-kpi-pace"></strong>
     <span id="bench-kpi-meta"></span>
   </div>
   <div id="bench-rows" class="bench-rows" hidden></div>
-  <p id="bench-idle-note" class="bench-idle-note">3-system steady-state gauntlet: Ala15 (162) · Water (501) · Chignolin in water (1,514) · Tauri-M, 1 fs MD.</p>
+  <p id="bench-idle-note" class="bench-idle-note">Measures Ala15 (162), Water (501), and Chignolin in water (1,514) with Tauri-M (1 fs MD).</p>
   <p class="err" id="bench-error" role="alert" hidden></p>
   <div class="bench-actions">
     <button id="bench-run" class="action" type="button"><em data-glyph="play"></em><span>Run benchmark</span></button>
     <button id="bench-stop" class="outline" type="button" hidden>Stop</button>
-    <button id="bench-submit" class="action bench-submit" type="button" hidden><em data-glyph="external"></em><span>Submit result</span></button>
-    <button id="bench-png" class="outline" type="button" hidden><em data-glyph="save"></em><span>Download PNG scorecard</span></button>
-    <button id="bench-copy" class="outline" type="button" hidden><em data-glyph="copy"></em><span>Copy score</span></button>
+    <button id="bench-submit" class="action bench-submit" type="button" hidden><em data-glyph="external"></em><span>Submit</span></button>
+    <button id="bench-png" class="outline" type="button" hidden><em data-glyph="save"></em><span>Save PNG</span></button>
+    <button id="bench-copy" class="outline" type="button" hidden><em data-glyph="copy"></em><span>Copy</span></button>
   </div>
 </dialog>
 <div id="notice" role="status" hidden></div>

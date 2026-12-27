@@ -84,7 +84,7 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-rama-canvas{display:block;max-width:100%;height:auto;cursor:crosshair;border-radius:4px}
 
 /* Generalized periodic pair selector */
-.pa-pair-select{height:24px;padding:0 6px;border:1px solid #cdd3dc;border-radius:4px;background:#fff;color:#242a34;font:560 .75rem var(--mono);cursor:pointer}
+.pa-pair-select{appearance:none;-webkit-appearance:none;height:24px;padding:0 22px 0 7px;border:1px solid #cdd3dc;border-radius:4px;background:#fff var(--chevron) no-repeat right 5px center/11px 11px;color:#242a34;font:560 .75rem var(--mono);cursor:pointer}
 .pa-pair-select:hover{border-color:#939ba7}
 
 /* Persistent H-bonds list */
@@ -108,7 +108,7 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-cv-hist text{fill:#59606b;font:10px var(--mono)}
 
 /* Reactive Bond Events */
-.pa-bond-events{border-color:#e5c8b6;background:#fffdfb}
+.pa-bond-events{border-color:var(--line);background:#fff}
 .pa-bond-list{display:flex;flex-direction:column;gap:4px;margin-top:9px;max-height:210px;overflow-y:auto}
 .pa-bond-row-wrap{display:flex;align-items:stretch;gap:6px}
 .pa-bond-row{flex:1 1 auto;display:flex;align-items:center;gap:8px;padding:5px 9px;border:1px solid #e4e7ee;border-radius:5px;background:#fff;font:.76rem var(--mono);color:#262c36;text-align:left;cursor:pointer;min-width:0}
@@ -124,7 +124,7 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-bond-dist{margin-left:auto;color:#626b7a}
 
 /* Excess proton & Grotthuss hopping */
-.pa-protons{border-color:#f0c7d3;background:linear-gradient(180deg,#fffafb 0%,#ffffff 100%)}
+.pa-protons{border-color:var(--line);background:#fff}
 .pa-proton-stats{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 6px}
 .pa-proton-stat{display:inline-flex;align-items:baseline;gap:6px;padding:4px 9px;border:1px solid #e3e7ef;border-radius:6px;background:#fff;font-size:.74rem;color:#555e6c}
 .pa-proton-stat strong{font:650 .82rem var(--mono);color:#1f242d;font-variant-numeric:tabular-nums}
@@ -138,8 +138,8 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-hop-time{color:#66707f;font-size:.69rem}
 
 /* 1D Potential Energy Surface */
-.pa-pes{background:linear-gradient(180deg,#fffdfb 0%,#ffffff 100%);border-color:#e5d2c4}
-.pa-barrier-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:#fff1e6;border:1px solid #e7b999;color:#9a4312;font:650 .74rem var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+.pa-pes{background:#fff;border-color:var(--line)}
+.pa-barrier-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:4px;background:#f7f8fb;border:1px solid #d5dae2;color:#262c36;font:600 .74rem var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
 .pa-pes-chart{touch-action:none}
 .pa-chart .pa-pes-ts-label{fill:#a84914;font:600 10.5px var(--mono)}
 
@@ -153,8 +153,8 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-strain-subval{font:.77rem var(--mono);color:#525b68}
 .pa-strain-local{font:.75rem var(--mono);color:#586170}
 .pa-strain-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.pa-ghost-toggle{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border:1px solid #c9d8e4;border-radius:999px;background:#f0f7fc;color:#15547a;font:580 .73rem var(--type);cursor:pointer}
-.pa-ghost-toggle input{accent-color:#1c6ca1;cursor:pointer}
+.pa-ghost-toggle{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border:1px solid #d5dae2;border-radius:5px;background:#fff;color:#373f4b;font:560 .73rem var(--type);cursor:pointer}
+.pa-ghost-toggle input{accent-color:#ae4e18;cursor:pointer}
 .pa-conf-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;margin-top:10px}
 .pa-temp-slider{display:inline-flex;align-items:center;gap:8px;font:.78rem var(--type);color:#3b4350}
 .pa-temp-slider input[type=range]{width:150px;accent-color:#ae4e18;cursor:pointer}
@@ -174,8 +174,8 @@ button.pa-legend-item:hover{border-color:#939ba7}
 .pa-conf-row:hover{background:#faf6f2}
 .pa-conf-row.is-active{background:#fff3e8}
 .pa-conf-row.is-active td:first-child{color:#ae4e18;font-weight:700}
-.pa-conf-row.is-pose0{background:#fdf8f4}
-.pa-conf-row.is-pose0.is-active{background:#ffebd9}
+.pa-conf-row.is-pose0{background:#f8f9fb}
+.pa-conf-row.is-pose0.is-active{background:#fff3e8}
 .pa-conf-tag-cell{font-family:var(--type);font-weight:560;max-width:190px;overflow:hidden;text-overflow:ellipsis}
 .pa-pop-cell{display:inline-flex;align-items:center;gap:6px}
 .pa-pop-bar{display:inline-block;width:42px;height:5px;border-radius:99px;background:#e4e7ee;overflow:hidden}
