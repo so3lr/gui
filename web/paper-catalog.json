@@ -28,7 +28,7 @@
   {
     "id": "buckycatcher-c60",
     "name": "C₆₀ @ C₆₀H₂₈ buckyball-catcher",
-    "section": "Small molecules & non-covalent",
+    "section": "Small organic & host–guest",
     "group": "S12L",
     "category": "Host–guest · S12L",
     "formula": "C120H28",
@@ -54,7 +54,7 @@
   {
     "id": "pd-oxidative-addition",
     "name": "Pd(PMe₃)₂ + Ph–I oxidative addition",
-    "section": "Metals, spin & catalysis",
+    "section": "Metals, catalysis & frameworks",
     "group": "Catalysis",
     "category": "Organometallic · Pd(0)/Pd(II)",
     "formula": "C12H23IP2Pd",
@@ -79,7 +79,7 @@
   {
     "id": "fe-bpy3-spin",
     "name": "[Fe(bpy)₃]²⁺ spin crossover",
-    "section": "Metals, spin & catalysis",
+    "section": "Metals, catalysis & frameworks",
     "group": "Spin crossover",
     "category": "Transition metal · Fe(II) d⁶",
     "formula": "C30H24FeN6",
@@ -195,7 +195,7 @@
   {
     "id": "zif8-co2-300",
     "name": "CO₂ in ZIF-8",
-    "section": "Condensed phase (periodic)",
+    "section": "Metals, catalysis & frameworks",
     "group": "MOF",
     "category": "MOF · Carbon capture",
     "formula": "C104H120N48O16Zn12",
@@ -226,7 +226,7 @@
   {
     "id": "lipf6-ec-dmc-420",
     "name": "1 M LiPF₆ in EC:DMC",
-    "section": "Condensed phase (periodic)",
+    "section": "Liquids, ions & electrolytes",
     "group": "Electrolyte",
     "category": "Battery electrolyte · 300 K",
     "formula": "C108H180F18Li3O108P3",
@@ -256,7 +256,7 @@
   {
     "id": "hcl-water-497",
     "name": "4 HCl in water (proton transfer)",
-    "section": "Condensed phase (periodic)",
+    "section": "Liquids, ions & electrolytes",
     "group": "Reactive solution",
     "category": "Acid ionization · 300 K",
     "formula": "Cl4H330O163",
@@ -315,7 +315,7 @@
   {
     "id": "chignolin-water-1514",
     "name": "Chignolin β-hairpin in water",
-    "section": "Condensed phase (periodic)",
+    "section": "Proteins & peptides",
     "group": "Solvated protein",
     "category": "β-hairpin · PDB 1UAO",
     "formula": "C48H977N11Na2O476",
@@ -339,6 +339,108 @@
       [25.0, 0.0, 0.0],
       [0.0, 25.0, 0.0],
       [0.0, 0.0, 25.0]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "rna-uucg-tetraloop",
+    "name": "RNA cUUCGg tetraloop in water",
+    "section": "Nucleic acids",
+    "group": "Solvated nucleic acid",
+    "category": "RNA hairpin · PDB 2KOC",
+    "formula": "C132H2175N51Na14O1112P14",
+    "atom_count": 3498,
+    "charge": 0,
+    "source": "Nozinovic et al. (NAR 2010) · PDB 2KOC",
+    "source_url": "https://www.rcsb.org/structure/2KOC",
+    "description": "14-nucleotide cUUCGg RNA tetraloop hairpin (5′-GGCACUUCGGUGCC-3′, q = −14) neutralized with 14 Na⁺ in 1,011 explicit periodic waters (3,498 atoms, 39.4 × 30.6 × 29.5 Å cell, ≥ 10.6 Å periodic water buffer, equilibrated 300 K NPT). Toggle Show water to inspect the RNA and Na⁺ counterions.",
+    "structure_file": "paper-data/rna-uucg-tetraloop.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "npt",
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "default_scope": "cell",
+    "focus_range": [0, 451],
+    "focus_label": "RNA tetraloop",
+    "periodic": true,
+    "cell": [
+      [39.4112, 0.0, 0.0],
+      [0.0, 30.5672, 0.0],
+      [0.0, 0.0, 29.5203]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "dmpc-bilayer-water",
+    "name": "DMPC lipid bilayer in water",
+    "section": "Lipids & carbohydrates",
+    "group": "Lipid membrane",
+    "category": "Phospholipid bilayer · 310 K",
+    "formula": "C576H1786N16O445P16",
+    "atom_count": 2839,
+    "charge": 0,
+    "source": "SO3LR Tauri · Hydrated DMPC (14:0/14:0) bilayer",
+    "description": "16 zwitterionic (R)-DMPC phospholipids (8 upper + 8 lower leaflet) hydrated by 317 explicit periodic waters (2,839 atoms, 22.1 × 22.1 × 57.8 Å cell, APL = 60.9 Å², P–P = 39.3 Å, equilibrated 310 K NPT in the fluid Lα phase). Toggle Show water to inspect the membrane.",
+    "structure_file": "paper-data/dmpc-bilayer-water.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "npt",
+    "default_temp": 310,
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "default_scope": "cell",
+    "focus_range": [0, 1888],
+    "focus_label": "DMPC bilayer",
+    "periodic": true,
+    "cell": [
+      [22.0689, 0.0, 0.0],
+      [0.0, 22.0689, 0.0],
+      [0.0, 0.0, 57.764]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "glycoprotein-calcitonin",
+    "name": "Glycoprotein (Man₆GlcNAc₂) in water",
+    "section": "Proteins & peptides",
+    "group": "Solvated glycoprotein",
+    "category": "N-linked glycoprotein · PDB 1BZB",
+    "formula": "C198H3613Cl2N45O1729S2",
+    "atom_count": 5589,
+    "charge": 0,
+    "source": "Hashimoto et al. (JBC 1999) · PDB 1BZB",
+    "source_url": "https://www.rcsb.org/structure/1BZB",
+    "description": "32-residue N-glycosylated calcitonin (Cys1–Cys7 disulfide + α-helix + branched 8-sugar high-mannose Man₆GlcNAc₂ N-glycan on Asn3, q = +2) neutralized with 2 Cl⁻ in 1,642 explicit periodic waters (5,589 atoms, 65.3 × 31.3 × 27.3 Å cell, ≥ 10.9 Å periodic water buffer, equilibrated 300 K NPT). Toggle Show water to focus on the protein and glycan.",
+    "structure_file": "paper-data/glycoprotein-calcitonin.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "npt",
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "default_scope": "cell",
+    "focus_range": [0, 661],
+    "focus_label": "Glycoprotein",
+    "periodic": true,
+    "cell": [
+      [65.3207, 0.0, 0.0],
+      [0.0, 31.2977, 0.0],
+      [0.0, 0.0, 27.329]
     ],
     "pbc": [
       true,

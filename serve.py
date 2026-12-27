@@ -173,7 +173,7 @@ def solve(elements, coordinates, charge, model, task, steps, fmax, device, md, p
             result = run_periodic(elements, coordinates, cell, model=model, precision=precision,
                                   task=task, steps=steps, fmax=fmax, progress=timed_progress, on_frame=on_frame)
         elif task == "md":
-            result = dynamics_result(elements, coordinates, charge, model, precision, steps, md, timed_progress, on_frame, multiplicity=multiplicity)
+            result = dynamics_result(elements, coordinates, charge, model, precision, steps, md, timed_progress, on_frame, multiplicity=multiplicity, target=target)
         else:
             atoms = Atoms(elements, positions=coordinates, pbc=False)
             atoms.info["charge"] = charge
@@ -218,10 +218,25 @@ class StopAtStep(Exception):
     """End an ASE driver from its sampled step callback."""
 
 
-def dynamics_result(elements, coords, charge, model, precision, steps, md, progress, on_frame, multiplicity=1):
+def dynamics_result(elements, coords, charge, model, precision, steps, md, progress, on_frame, multiplicity=1, target=None):
+    # Short 10-step L-BFGS pre-relaxation on fresh MD runs to relieve high-force contacts before thermalization.
+    pre_relax_steps = 0
+    if not md.get("start") and md.get("pre_relax", True) and steps > 0:
+        atoms_pre = Atoms(elements, positions=coords, pbc=False)
+        atoms_pre.info["charge"] = charge
+        atoms_pre.info["multiplicity"] = multiplicity
+        atoms_pre.calc = calculator(model, len(atoms_pre), target or jax.local_devices()[0], precision)
+        atoms_pre.calc.reset()
+        f0 = atoms_pre.get_forces()
+        if float(np.linalg.norm(f0, axis=1).max()) > 0.05:
+            opt = LBFGS(atoms_pre, logfile=None, maxstep=0.15)
+            opt.run(fmax=0.05, steps=10)
+            pre_relax_steps = int(opt.nsteps)
+            coords = atoms_pre.get_positions().tolist()
+    md_kwargs = {k: v for k, v in md.items() if k not in ("pre_relax",)}
     rows, frames = [], []
     for row in run_dynamics([atomic_numbers[el] for el in elements], coords, model=model, charge=charge,
-                            multiplicity=multiplicity, precision=precision, steps=steps, progress=progress, **md):
+                            multiplicity=multiplicity, precision=precision, steps=steps, progress=progress, **md_kwargs):
         rows.append(row)
         frames.append(row["positions"].tolist())
         if on_frame:
@@ -236,7 +251,8 @@ def dynamics_result(elements, coords, charge, model, precision, steps, md, progr
                 times_fs=[step * md["timestep"] for step in frame_steps],
                 partial_charges=[frame["partial_charges"].tolist() for frame in rows],
                 dipoles_debye=None if charge else [frame["dipole_debye"].tolist() for frame in rows],
-                md={**md, "steps": final["step"], "requested_steps": steps, "friction_per_fs": friction(md["timestep"]),
+                md={**md, "steps": final["step"], "requested_steps": steps, "pre_relax_steps": pre_relax_steps,
+                    "friction_per_fs": friction(md["timestep"]),
                     "engine": "jax", "integrator": "JAX BAOAB Langevin", "center_of_mass_fixed": True,
                     "force_backend": final["force_backend"]},
                 units=dict(coordinates="Å", energy="eV", forces="eV/Å", charge="e", dipole="D",

@@ -2233,7 +2233,7 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
   const mdSteps=byId('md-steps');
   // 20 ps under 100 atoms, 10 ps from 100 atoms on
   mdSteps.value=(config?.task==='md'?config.steps:null)??(entry.default_task!=='relax'?entry.default_steps:null)??(atomCount(entry)<100?20000:10000);
-  byId('md-temp').value=config?.temperature??300;
+  byId('md-temp').value=config?.temperature??entry.default_temp??300;
   byId('md-dt').value=config?.timestep??entry.default_dt??byId('md-dt').defaultValue;
   const defaultEns=entry.default_ensemble??(isPeriodicWater(entry)?'npt':'nvt');
   byId('md-ensemble').value=String(config?.ensemble??defaultEns).toLowerCase()==='npt'?'npt':'nvt';
@@ -3440,7 +3440,7 @@ function renderDesignBanner(audit) {
   relaxBtn.className = 'design-pill' + (!audit.isRelaxed && !solv ? ' primary' : audit.isRelaxed ? ' done' : '');
   relaxBtn.title = audit.isRelaxed && rel
     ? `Fmax ${rel.initialFmax.toFixed(2)} → ${rel.finalFmax.toFixed(2)} eV/Å · heavy RMSD ${rel.heavyRmsdA.toFixed(2)} Å`
-    : 'Relax RFD4 diffusion noise (L-BFGS) before binding & MD';
+    : 'Relax complex geometry (L-BFGS) before binding & MD';
 
   solvBtn.textContent = solv ? 'Solvated ✓' : 'Solvate + Ions';
   solvBtn.className = 'design-pill' + (audit.isRelaxed && !solv ? ' primary' : solv ? ' done' : '');
@@ -3646,7 +3646,7 @@ async function runAuditRelaxComplex() {
   lock(true);
   byId('action').textContent = 'Relaxing complex…';
   byId('view-status').hidden = false;
-  byId('view-status').textContent = 'Relaxing RFD4 diffusion noise (L-BFGS)…';
+  byId('view-status').textContent = 'Relaxing complex geometry (L-BFGS)…';
   byId('engine-note').textContent = 'Running GPU L-BFGS relaxation…';
   try {
     const model = document.querySelector('input[name=potential]:checked')?.value || 'so3lr-tauri-s';
@@ -5116,7 +5116,7 @@ function renderBenchRows(bench, systems, stateMap) {
     if (st.status === 'done' && Number.isFinite(st.cvPct)) {
       const badge = node(
         'span',
-        st.converged ? `✓ converged (CV ${st.cvPct.toFixed(1)}%)` : `±${st.cvPct.toFixed(1)}% (CV ${st.cvPct.toFixed(1)}%)`,
+        st.converged ? `✓ converged (CV ${st.cvPct.toFixed(1)}%)` : `CV ${st.cvPct.toFixed(1)}%`,
         'bench-conv' + (st.converged ? '' : ' warn'),
       );
       sub.append(badge);
@@ -5143,18 +5143,19 @@ function renderBenchRows(bench, systems, stateMap) {
 function renderBenchBars(bench, gpuName, summary) {
   const kpi = byId('bench-kpi'), kpiPace = byId('bench-kpi-pace'), kpiMeta = byId('bench-kpi-meta');
   const wrap = byId('bench-compare'), barsEl = byId('bench-bars'), speedEl = byId('bench-speedup');
-  if (!(summary.geoMeanSPerAtomStep > 0)) {
-    kpi.hidden = true;
-    wrap.hidden = true;
-    return;
-  }
-  kpi.hidden = false;
-  kpiPace.textContent = `Best pace: ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step`;
-  kpiMeta.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step · ~${summary.dftSpeedup.toLocaleString()}× vs 16-core CPU DFT`;
+  const hasYours = Boolean(summary && summary.geoMeanSPerAtomStep > 0);
   wrap.hidden = false;
-  speedEl.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`;
+  if (hasYours) {
+    kpi.hidden = false;
+    kpiPace.textContent = `Best pace: ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step`;
+    kpiMeta.textContent = `~${summary.dftSpeedup.toLocaleString()}× faster than 16-core CPU DFT`;
+    speedEl.textContent = `Average ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`;
+  } else {
+    kpi.hidden = true;
+    speedEl.textContent = benchRunning ? 'Measuring your GPU…' : 'Run benchmark to add your GPU';
+  }
 
-  const entries = bench.buildComparisonBars(gpuName, summary);
+  const entries = bench.buildComparisonBars(gpuName, hasYours ? summary : null);
   barsEl.replaceChildren(...entries.map(e => {
     const item = node('div', undefined, 'bench-bar-item');
     const lbl = node('div', undefined, 'bench-bar-label' + (e.kind === 'yours' ? ' yours' : ''));
@@ -5181,15 +5182,22 @@ async function openBenchmarkDialog(autoStart = false) {
         ...r,
       });
     }
+    byId('bench-rows').hidden = false;
+    byId('bench-idle-note').hidden = true;
     renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
     renderBenchBars(bench, benchLastReport.gpuName, benchLastReport.summary);
+    byId('bench-submit').hidden = false;
+    byId('bench-png').hidden = false;
+    byId('bench-copy').hidden = false;
+    byId('bench-run').replaceChildren(glyph('play'), node('span', 'Re-run'));
   } else {
-    renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
-    byId('bench-kpi').hidden = true;
-    byId('bench-compare').hidden = true;
+    byId('bench-rows').hidden = true;
+    byId('bench-idle-note').hidden = false;
+    renderBenchBars(bench, null, null);
     byId('bench-submit').hidden = true;
     byId('bench-png').hidden = true;
     byId('bench-copy').hidden = true;
+    byId('bench-run').replaceChildren(glyph('play'), node('span', 'Run benchmark'));
   }
   byId('bench-error').hidden = true;
   const fallbackGl = bench.detectWebGLRendererName();
@@ -5203,7 +5211,7 @@ async function openBenchmarkDialog(autoStart = false) {
   const activeGpuLabel = editInput?.value.trim() || resolvedGpu;
   byId('bench-gpu-info').textContent = activeGpuLabel
     ? `${activeGpuLabel} · SO3LR Tauri-M WebGPU steady-state gauntlet`
-    : 'SO3LR Tauri-M · WebGPU 4-system steady-state gauntlet (DHA → Ala15 → Water → Chignolin)';
+    : 'SO3LR Tauri-M · WebGPU 3-system steady-state gauntlet (Ala15 → Water → Chignolin)';
   byId('bench-dialog').showModal();
   if (autoStart) runBenchmarkGauntlet();
 }
@@ -5223,7 +5231,9 @@ async function runBenchmarkGauntlet() {
   byId('bench-png').hidden = true;
   byId('bench-copy').hidden = true;
   byId('bench-kpi').hidden = true;
-  byId('bench-compare').hidden = true;
+  byId('bench-rows').hidden = false;
+  byId('bench-idle-note').hidden = true;
+  renderBenchBars(bench, null, null);
 
   const stateMap = new Map();
   const collected = [];
@@ -5358,6 +5368,11 @@ async function runBenchmarkGauntlet() {
     byId('bench-run').disabled = false;
     byId('bench-run').replaceChildren(glyph('play'), node('span', benchLastReport ? 'Re-run' : 'Run benchmark'));
     byId('bench-stop').hidden = true;
+    if (!benchLastReport && !collected.length) {
+      byId('bench-rows').hidden = true;
+      byId('bench-idle-note').hidden = false;
+      renderBenchBars(bench, null, null);
+    }
   }
 }
 
@@ -5444,41 +5459,53 @@ async function initialize(){
     const items=exampleItems=allCatalogItems.filter(inCatalog);
     for(const item of items)item.default_model??='so3lr-tauri-m';
     items.sort((a,b)=>atomCount(a)-atomCount(b));
-    // Group examples by scientific category, smallest-first inside each group, while keeping the
-    // picker label "Examples" (the heading names the structure shown).
+    // Group examples by chemical/biological system type, smallest-first inside each group,
+    // while keeping the picker label "Examples" (the heading names the structure shown).
     const exampleSection = item => {
       if (item.section) return item.section;
-      if (isPeriodic(item)) return 'Condensed phase (periodic)';
-      if (['ala4', 'ala15_folded', 'ala15_lys_last', 'ala15_lys_first', 'polyala_trio', 'paper-test-lip', 'paper-test-sug'].includes(item.id)) return 'Peptides & biomolecules';
-      if (['stacked-gc', 'paper-test-dna', 'paper-test-ion'].includes(item.id)) return 'Nucleic acids & ions';
-      return 'Small molecules & non-covalent';
+      if (['ala4', 'ala15_folded', 'ala15_lys_last', 'ala15_lys_first', 'polyala_trio', 'chignolin-water-1514', 'glycoprotein-calcitonin'].includes(item.id)) return 'Proteins & peptides';
+      if (['stacked-gc', 'paper-test-dna', 'rna-uucg-tetraloop'].includes(item.id)) return 'Nucleic acids';
+      if (['paper-test-sug', 'paper-test-lip', 'dmpc-bilayer-water'].includes(item.id)) return 'Lipids & carbohydrates';
+      if (['paper-test-ion', 'water-box-501', 'lipf6-ec-dmc-420', 'hcl-water-497'].includes(item.id)) return 'Liquids, ions & electrolytes';
+      if (['pd-oxidative-addition', 'fe-bpy3-spin', 'zif8-co2-300'].includes(item.id)) return 'Metals, catalysis & frameworks';
+      return 'Small organic & host–guest';
     };
     const sectionOrder = [
-      'Small molecules & non-covalent',
-      'Metals, spin & catalysis',
-      'Peptides & biomolecules',
-      'Nucleic acids & ions',
-      'Condensed phase (periodic)',
+      'Proteins & peptides',
+      'Nucleic acids',
+      'Lipids & carbohydrates',
+      'Small organic & host–guest',
+      'Liquids, ions & electrolytes',
+      'Metals, catalysis & frameworks',
+    ];
+    const extraProteinEntries = [
+      {
+        sortCount: 546,
+        option: Object.assign(node('option', 'Streptavidin–Biotin (1STP · 121 res)'), { value: 'rfd4:1stp-biotin', title: 'Bundled RCSB PDB 1STP streptavidin β-barrel bound to biotin (auto-crops 6.5 Å pocket, 546 atoms, or toggle Full complex)' }),
+      },
+      {
+        sortCount: 977,
+        option: Object.assign(node('option', 'RFD4 2KL8 Miniprotein (59 res)'), { value: 'rfd4:2kl8', title: 'Bundled MIT-licensed RFD4-Proteina 2KL8 α/β miniprotein scaffold (59 res)' }),
+      },
     ];
     const picker=byId('example');
     const optGroups = sectionOrder.map(label => {
-      const members = items.filter(item => exampleSection(item) === label);
+      const members = items.filter(item => exampleSection(item) === label).map(item => ({
+        sortCount: atomCount(item),
+        option: Object.assign(
+          node('option', item.name + ' · ' + atomCount(item).toLocaleString() + ' atoms'),
+          { value: item.id, title: item.description || item.source || item.name },
+        ),
+      }));
+      if (label === 'Proteins & peptides') members.push(...extraProteinEntries);
       if (!members.length) return null;
+      members.sort((a, b) => a.sortCount - b.sortCount);
       const g = document.createElement('optgroup');
       g.label = label;
-      g.append(...members.map(item => Object.assign(
-        node('option', item.name + ' · ' + atomCount(item).toLocaleString() + ' atoms'),
-        { value: item.id, title: item.description || item.source || item.name },
-      )));
+      g.append(...members.map(m => m.option));
       return g;
     }).filter(Boolean);
-    const rfd4Group = document.createElement('optgroup');
-    rfd4Group.label = 'RFD4-Proteina Designs';
-    rfd4Group.append(
-      Object.assign(node('option', 'RFD4 Metalloenzyme (2 Zn²⁺ + Paraoxon)'), { value: 'rfd4:pte-design', title: 'Bundled MIT-licensed RFD4-Proteina metalloenzyme active site (2 Zn²⁺ + Paraoxon + KCX + H₂O · 19 res)' }),
-      Object.assign(node('option', 'RFD4 2KL8 Miniprotein (59 res)'), { value: 'rfd4:2kl8', title: 'Bundled MIT-licensed RFD4-Proteina 2KL8 α/β miniprotein scaffold (59 res)' }),
-    );
-    picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}), ...optGroups, rfd4Group);
+    picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}), ...optGroups);
     picker.onchange=async()=>{
       const val=picker.value;
       picker.value='';

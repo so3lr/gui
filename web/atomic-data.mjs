@@ -122,6 +122,8 @@ export function isCovalentBond(elA, elB, d2, rA, rB) {
   if (IONIC_METALS.has(elA) || IONIC_METALS.has(elB)) return false;
   if (elA === "H" && elB === "H") return d2 <= 0.81;      // H-H <= 0.90 Å (catches stretched H2, rejects H2O/CH2 H..H)
   if (elA === "F" && elB === "F") return d2 <= 2.4025;    // F-F <= 1.55 Å (catches F2 at 1.41 Å)
+  // Avoid spurious Zn-C sticks to bidentate carboxylate carbons (d ~ 2.33 Å) while keeping organozinc Zn-C (1.93-2.05 Å)
+  if ((elA === "Zn" && elB === "C") || (elA === "C" && elB === "Zn")) return d2 <= 4.7524;
   const cut = 1.19 * (rA + rB);
   return d2 <= cut * cut;
 }
