@@ -784,6 +784,9 @@ export async function resolveOmniboxQuery(
       || (norm === 'zif-8' && idNorm === 'zif8-co2-300')
       || (norm === 'zif8' && idNorm === 'zif8-co2-300')
       || (norm === 'chignolin' && idNorm === 'chignolin-water-1514')
+      || ((norm === 'rna' || norm === 'tetraloop' || norm === 'uucg' || norm === 'cuucgg') && idNorm === 'rna-uucg-tetraloop')
+      || ((norm === 'glycoprotein' || norm === 'glycan' || norm === 'calcitonin') && idNorm === 'glycoprotein-calcitonin')
+      || ((norm === 'dmpc' || norm === 'bilayer' || norm === 'lipid bilayer' || norm === 'membrane') && idNorm === 'dmpc-bilayer-water')
       || ((norm === 'lipf6' || norm === 'electrolyte') && idNorm === 'lipf6-ec-dmc-420')
       || ((norm === 'fe(bpy)3' || norm === 'febpy3') && idNorm === 'fe-bpy3-spin')
       || (norm === 'stacked gc' && idNorm === 'stacked-gc');

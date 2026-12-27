@@ -270,6 +270,47 @@ export async function simulate(structure, config, onFrame, control) {
     throw error;
   });
   if (config.task === 'md') {
+    // Short 10-step L-BFGS pre-relaxation on fresh MD runs to relieve high-force contacts
+    // before thermalization (skipped on continued runs and already-relaxed geometries).
+    let preRelaxStepsDone = 0;
+    const preRelaxCap = !config.start && config.preRelax !== false && config.steps > 0
+      ? Math.max(0, Math.min(20, Number.isFinite(Number(config.preRelaxSteps)) ? Math.round(Number(config.preRelaxSteps)) : 10))
+      : 0;
+    const preRelaxFmax = 0.05;
+    if (preRelaxCap > 0 && maxNorm(state.forces) > preRelaxFmax) {
+      const gpuPre = state.engine === 'webgpu' && config.gpuLoop !== false ? await evaluate.webgpu() : null;
+      let preOnGpu = false;
+      if (gpuPre?.optimize) {
+        try {
+          await gpuPre.optimize({
+            x,
+            forces: state.forces,
+            steps: preRelaxCap,
+            fmax: preRelaxFmax,
+            record: (s) => s === preRelaxCap,
+            ...control,
+          }, (frame) => {
+            x.set(frame.x);
+            preRelaxStepsDone = frame.step;
+          });
+          checkCancelled();
+          state = await evaluate(x);
+          preOnGpu = true;
+        } catch (error) {
+          if (wasCancelled(error) || /same position|Non-finite/.test(error.message)) throw error;
+          state = await evaluate(x);
+        }
+      }
+      if (!preOnGpu) {
+        const advancePre = lbfgsStep();
+        while (preRelaxStepsDone < preRelaxCap && maxNorm(state.forces) > preRelaxFmax) {
+          checkCancelled();
+          advancePre(x, state.forces);
+          state = await evaluate(x);
+          preRelaxStepsDone++;
+        }
+      }
+    }
     velocity = new Float64Array(x.length);
     const dt = config.timestep * fsInAseUnits,
       friction = frictionAt(config.timestep),
@@ -345,6 +386,7 @@ export async function simulate(structure, config, onFrame, control) {
         temperature: config.temperature,
         temperature_dof: x.length - 3,
         force_backend: result.force_backend,
+        ...(preRelaxStepsDone > 0 ? { pre_relax_steps: preRelaxStepsDone } : {}),
         ...(isNpt ? { barostat: 'C-rescale', pressure_bar: targetPressureBar, tau_p_fs: config.tau_p_fs ?? 1000 } : {}),
         ...(hmrCount > 0 ? { hmr_amu: hmrTarget, hmr_hydrogens: hmrCount } : {}),
       },

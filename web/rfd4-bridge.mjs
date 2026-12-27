@@ -1,7 +1,6 @@
 // RFD4-Proteina / AlphaFold 3 / Boltz-2 Design Physics Auditor & Cross-App Handoff Bridge.
-// Supports ?cif_url=..., #cif=<gzip-base64>, local .cif/.pdb drops, and bundled presets.
-// Bundled sample structures (rfd4-pte-design.cif, rfd4-2kl8.cif) are adapted from
-// https://github.com/sokrypton/rfd4-proteina-webgpu (MIT License).
+// Supports ?cif_url=..., #cif=<gzip-base64>, local .cif/.pdb drops, and bundled presets
+// (RCSB PDB 1STP streptavidin-biotin complex and rfd4-2kl8.cif from sokrypton/rfd4-proteina-webgpu, MIT).
 import {
   parseBiomolFile,
   protonateBiomol,
@@ -14,13 +13,14 @@ export const LARGE_COMPLEX_HEAVY_THRESHOLD = 400;
 
 export const RFD4_PRESETS = [
   {
-    id: 'pte-design',
-    title: 'RFD4 Metalloenzyme',
-    subtitle: '2 Zn²⁺ + Paraoxon (L:0) + KCX + H₂O · 19 res',
-    filename: 'rfd4-pte-design.cif',
-    path: './paper-data/rfd4-pte-design.cif',
-    displayName: 'RFD4 Metalloenzyme (2 Zn²⁺ + Paraoxon)',
-    ligandLabel: 'Paraoxon',
+    id: '1stp-biotin',
+    title: 'Streptavidin–Biotin (1STP)',
+    subtitle: 'β-barrel + Biotin (BTN⁻) · 121 res (6.5 Å pocket)',
+    filename: '1stp-streptavidin-biotin.cif',
+    path: './paper-data/1stp-streptavidin-biotin.cif',
+    displayName: 'Streptavidin–Biotin (1STP)',
+    ligandLabel: 'Biotin',
+    source: 'Bundled RCSB PDB 1STP preset (Weber et al., Science 1989)',
   },
   {
     id: '2kl8',
@@ -30,6 +30,7 @@ export const RFD4_PRESETS = [
     path: './paper-data/rfd4-2kl8.cif',
     displayName: 'RFD4 2KL8 Miniprotein',
     ligandLabel: null,
+    source: 'Bundled RFD4-Proteina preset (sokrypton/rfd4-proteina-webgpu, MIT)',
   },
 ];
 
@@ -113,7 +114,7 @@ export async function readCifHandoff(loc = typeof location !== 'undefined' ? loc
   return null;
 }
 
-export async function loadRfd4Preset(presetId = 'pte-design') {
+export async function loadRfd4Preset(presetId = '1stp-biotin') {
   const preset = RFD4_PRESETS.find((p) => p.id === presetId) ?? RFD4_PRESETS[0];
   const url = new URL(preset.path, import.meta.url);
   const resp = await fetch(url);
@@ -122,7 +123,7 @@ export async function loadRfd4Preset(presetId = 'pte-design') {
   return {
     ...preset,
     text,
-    source: 'Bundled RFD4-Proteina preset (sokrypton/rfd4-proteina-webgpu, MIT)',
+    source: preset.source || 'Bundled structure preset',
   };
 }
 

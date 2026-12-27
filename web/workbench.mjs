@@ -2233,7 +2233,7 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
   const mdSteps=byId('md-steps');
   // 20 ps under 100 atoms, 10 ps from 100 atoms on
   mdSteps.value=(config?.task==='md'?config.steps:null)??(entry.default_task!=='relax'?entry.default_steps:null)??(atomCount(entry)<100?20000:10000);
-  byId('md-temp').value=config?.temperature??300;
+  byId('md-temp').value=config?.temperature??entry.default_temp??300;
   byId('md-dt').value=config?.timestep??entry.default_dt??byId('md-dt').defaultValue;
   const defaultEns=entry.default_ensemble??(isPeriodicWater(entry)?'npt':'nvt');
   byId('md-ensemble').value=String(config?.ensemble??defaultEns).toLowerCase()==='npt'?'npt':'nvt';
@@ -3440,7 +3440,7 @@ function renderDesignBanner(audit) {
   relaxBtn.className = 'design-pill' + (!audit.isRelaxed && !solv ? ' primary' : audit.isRelaxed ? ' done' : '');
   relaxBtn.title = audit.isRelaxed && rel
     ? `Fmax ${rel.initialFmax.toFixed(2)} → ${rel.finalFmax.toFixed(2)} eV/Å · heavy RMSD ${rel.heavyRmsdA.toFixed(2)} Å`
-    : 'Relax RFD4 diffusion noise (L-BFGS) before binding & MD';
+    : 'Relax complex geometry (L-BFGS) before binding & MD';
 
   solvBtn.textContent = solv ? 'Solvated ✓' : 'Solvate + Ions';
   solvBtn.className = 'design-pill' + (audit.isRelaxed && !solv ? ' primary' : solv ? ' done' : '');
@@ -3646,7 +3646,7 @@ async function runAuditRelaxComplex() {
   lock(true);
   byId('action').textContent = 'Relaxing complex…';
   byId('view-status').hidden = false;
-  byId('view-status').textContent = 'Relaxing RFD4 diffusion noise (L-BFGS)…';
+  byId('view-status').textContent = 'Relaxing complex geometry (L-BFGS)…';
   byId('engine-note').textContent = 'Running GPU L-BFGS relaxation…';
   try {
     const model = document.querySelector('input[name=potential]:checked')?.value || 'so3lr-tauri-s';
@@ -5473,9 +5473,9 @@ async function initialize(){
       return g;
     }).filter(Boolean);
     const rfd4Group = document.createElement('optgroup');
-    rfd4Group.label = 'RFD4-Proteina Designs';
+    rfd4Group.label = 'Protein design & complexes';
     rfd4Group.append(
-      Object.assign(node('option', 'RFD4 Metalloenzyme (2 Zn²⁺ + Paraoxon)'), { value: 'rfd4:pte-design', title: 'Bundled MIT-licensed RFD4-Proteina metalloenzyme active site (2 Zn²⁺ + Paraoxon + KCX + H₂O · 19 res)' }),
+      Object.assign(node('option', 'Streptavidin–Biotin (1STP · 121 res)'), { value: 'rfd4:1stp-biotin', title: 'Bundled RCSB PDB 1STP streptavidin β-barrel bound to biotin (auto-crops 6.5 Å pocket, 546 atoms, or toggle Full complex)' }),
       Object.assign(node('option', 'RFD4 2KL8 Miniprotein (59 res)'), { value: 'rfd4:2kl8', title: 'Bundled MIT-licensed RFD4-Proteina 2KL8 α/β miniprotein scaffold (59 res)' }),
     );
     picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}), ...optGroups, rfd4Group);

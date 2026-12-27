@@ -345,5 +345,107 @@
       true,
       true
     ]
+  },
+  {
+    "id": "rna-uucg-tetraloop",
+    "name": "RNA cUUCGg tetraloop in water",
+    "section": "Condensed phase (periodic)",
+    "group": "Solvated nucleic acid",
+    "category": "RNA hairpin · PDB 2KOC",
+    "formula": "C132H1583N51Na14O816P14",
+    "atom_count": 2610,
+    "charge": 0,
+    "source": "Nozinovic et al. (NAR 2010) · PDB 2KOC",
+    "source_url": "https://www.rcsb.org/structure/2KOC",
+    "description": "14-nucleotide cUUCGg RNA tetraloop hairpin (5′-GGCACUUCGGUGCC-3′, q = −14) neutralized with 14 Na⁺ in 715 explicit periodic waters (2,610 atoms, 36.3 × 27.5 × 26.5 Å cell, equilibrated 300 K NPT). Toggle Show water to inspect the RNA and Na⁺ counterions.",
+    "structure_file": "paper-data/rna-uucg-tetraloop.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "npt",
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "default_scope": "cell",
+    "focus_range": [0, 451],
+    "focus_label": "RNA tetraloop",
+    "periodic": true,
+    "cell": [
+      [36.32, 0.0, 0.0],
+      [0.0, 27.5169, 0.0],
+      [0.0, 0.0, 26.4748]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "dmpc-bilayer-water",
+    "name": "DMPC lipid bilayer in water",
+    "section": "Condensed phase (periodic)",
+    "group": "Lipid membrane",
+    "category": "Phospholipid bilayer · 310 K",
+    "formula": "C576H1644N16O374P16",
+    "atom_count": 2626,
+    "charge": 0,
+    "source": "SO3LR Tauri · Hydrated DMPC (14:0/14:0) bilayer",
+    "description": "16 zwitterionic DMPC phospholipids (8 upper + 8 lower leaflet) hydrated by 246 explicit periodic waters (2,626 atoms, 22.0 × 22.0 × 54.9 Å cell, APL = 60.5 Å², P–P = 40.5 Å, equilibrated 310 K NPT in the fluid Lα phase). Toggle Show water to inspect the membrane.",
+    "structure_file": "paper-data/dmpc-bilayer-water.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "npt",
+    "default_temp": 310,
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "default_scope": "cell",
+    "focus_range": [0, 1888],
+    "focus_label": "DMPC bilayer",
+    "periodic": true,
+    "cell": [
+      [22.0062, 0.0, 0.0],
+      [0.0, 22.0062, 0.0],
+      [0.0, 0.0, 54.9216]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "id": "glycoprotein-calcitonin",
+    "name": "Glycoprotein (Man₆GlcNAc₂) in water",
+    "section": "Condensed phase (periodic)",
+    "group": "Solvated glycoprotein",
+    "category": "N-linked glycoprotein · PDB 1BZB",
+    "formula": "C198H2605Cl2N45O1225S2",
+    "atom_count": 4077,
+    "charge": 0,
+    "source": "Hashimoto et al. (JBC 1999) · PDB 1BZB",
+    "source_url": "https://www.rcsb.org/structure/1BZB",
+    "description": "32-residue N-glycosylated calcitonin (Cys1–Cys7 disulfide + α-helix + branched 8-sugar high-mannose Man₆GlcNAc₂ N-glycan on Asn3, q = +2) neutralized with 2 Cl⁻ in 1,138 explicit periodic waters (4,077 atoms, 61.9 × 27.8 × 23.8 Å cell, equilibrated 300 K NPT). Toggle Show water to focus on the protein and glycan.",
+    "structure_file": "paper-data/glycoprotein-calcitonin.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "npt",
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "default_scope": "cell",
+    "focus_range": [0, 661],
+    "focus_label": "Glycoprotein",
+    "periodic": true,
+    "cell": [
+      [61.8512, 0.0, 0.0],
+      [0.0, 27.7967, 0.0],
+      [0.0, 0.0, 23.8243]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
   }
 ]

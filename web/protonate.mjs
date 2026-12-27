@@ -645,7 +645,7 @@ export function parseBiomolFile(text, filename = '') {
   }
 
   const meanBfactor = bCount > 0 ? bSum / bCount : null;
-  const looksLikePlddt = meanBfactor !== null && meanBfactor >= 20 && meanBfactor <= 100 && raw.format === 'mmcif';
+  const looksLikePlddt = meanBfactor !== null && meanBfactor >= 50 && meanBfactor <= 100 && raw.format === 'mmcif';
   const needsProtonation = hydrogenCount === 0 || hydrogenCount < heavyAtomCount * 0.25;
 
   return {
@@ -1062,15 +1062,20 @@ function protonateSidechain(res, { pH, disulfide, checker, acceptors, histidineS
   let q = 0;
   const CA = g('CA'), N = g('N'), C = g('C'), CB = g('CB');
 
-  // Helper to place CH2 / CH3 / trigonal H safely when atoms exist
-  const h2 = (c, n1, n2, len = LEN_CH_SP3) => {
-    if (c && n1 && n2) for (const p of placeSp3TwoH(c, n1, n2, len, checker)) addH(p);
-  };
+  // Helper to place CH2 / CH3 / trigonal H safely when atoms exist.
+  // If an X-ray crystal sidechain is truncated (missing downstream heavy atom n2), cap with -CH3/-CH2
+  // instead of leaving a bare carbon radical.
   const h3 = (c, b, ref, len = LEN_CH_SP3) => {
     if (c && b) for (const p of placeSp3ThreeH(c, b, ref, len, checker)) addH(p);
   };
+  const h2 = (c, n1, n2, len = LEN_CH_SP3) => {
+    if (c && n1 && n2) for (const p of placeSp3TwoH(c, n1, n2, len, checker)) addH(p);
+    else if (c && n1 && !n2) h3(c, n1, CA ?? N, len);
+  };
   const h1tet = (c, n1, n2, n3, len = LEN_CH_SP3) => {
     if (c && n1 && n2 && n3) addH(placeSp3OneH(c, n1, n2, n3, len));
+    else if (c && n1 && (n2 || n3)) h2(c, n1, n2 ?? n3, len);
+    else if (c && n1) h3(c, n1, N, len);
   };
   const h1trig = (c, n1, n2, len = LEN_CH_SP2) => {
     if (c && n1 && n2) addH(placeTrigonalH(c, n1, n2, len));
@@ -1483,6 +1488,7 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
   };
 
   // 1. Apply explicit chemCompBonds if present in mmCIF
+  const explicitBondKeys = new Set();
   if (ligand.chemCompBonds?.length) {
     const byName = new Map(heavyAtoms.map((a, idx) => [a.atomName.toUpperCase(), idx]));
     for (const b of ligand.chemCompBonds) {
@@ -1490,6 +1496,7 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
       const j = byName.get(b.a2.toUpperCase());
       if (i != null && j != null) {
         addBond(i, j, b.order);
+        explicitBondKeys.add(bKey(i, j));
         if (b.aromatic || b.order === 1.5) {
           explicitArom[i] = 1;
           explicitArom[j] = 1;
@@ -1567,10 +1574,27 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
   for (let i = 0; i < n; i++) {
     const el = els[i], nbs = adj[i], deg = nbs.length;
     if (aromaticAtom[i]) { hyb[i] = 'sp2'; continue; }
+    // When explicit _chem_comp_bond records cover every heavy bond of atom i, derive hybridization
+    // directly from those bond orders instead of letting noisy X-ray angles misclassify sp3 methylenes.
+    if (deg > 0 && explicitBondKeys.size > 0 && nbs.every((j) => explicitBondKeys.has(bKey(i, j)))) {
+      let maxOrd = 1;
+      for (const j of nbs) {
+        const ord = bondOrder.get(bKey(i, j)) ?? 1;
+        if (ord > maxOrd) maxOrd = ord;
+      }
+      if (maxOrd >= 3) hyb[i] = 'sp';
+      else if (maxOrd >= 1.5) hyb[i] = 'sp2';
+      continue;
+    }
     if (deg === 2) {
       const ang = meanAngleAround(i, nbs, coords);
-      if (ang > 162) hyb[i] = 'sp';
-      else if (ang > 115.5) hyb[i] = 'sp2';
+      const hasPiBondLen = nbs.some((j) => {
+        const d = vDist(coords[i], coords[j]);
+        const ej = els[j];
+        return (el === 'S' || ej === 'S' || el === 'P' || ej === 'P') ? d < 1.70 : d < 1.43;
+      });
+      if (ang > 162 && hasPiBondLen) hyb[i] = 'sp';
+      else if (ang > 115.5 && hasPiBondLen) hyb[i] = 'sp2';
     } else if (deg === 3) {
       const sum = angleSumAround3(i, nbs, coords);
       if (sum > 348) hyb[i] = 'sp2';
@@ -2534,8 +2558,9 @@ export function protonateBiomol(parsed, options = {}) {
     }
   }
 
-  // 4. Catalytic / active-site waters (always neutral H2O, clash-free & metal-avoiding)
+  // 4. Catalytic / active-site waters and bridging hydroxides (respect explicit formalCharge = -1 for μ-OH⁻)
   let waterCount = 0;
+  let waterCharge = 0;
   const waterAtomIndices = [];
   const waterReports = [];
   if (doIncludeWaters) {
@@ -2545,17 +2570,36 @@ export function protonateBiomol(parsed, options = {}) {
       const oIdx = pushHeavy('O', oAtom.coord, true, `${w.resName}.${oAtom.atomName}`);
       waterAtomIndices.push(oIdx);
       const hAtoms = w.atoms.filter((a) => a.element === 'H');
-      let h1Idx, h2Idx;
-      if (keepExistingH && hAtoms.length >= 2) {
-        h1Idx = pushHeavy('H', hAtoms[0].coord, true, `${w.resName}.H1`);
-        h2Idx = pushHeavy('H', hAtoms[1].coord, true, `${w.resName}.H2`);
+      const isHydroxide = oAtom.formalCharge === -1 || w.resName === 'OH' || w.resName === 'OHX';
+      if (isHydroxide) {
+        let h1Idx;
+        if (keepExistingH && hAtoms.length >= 1) {
+          h1Idx = pushHeavy('H', hAtoms[0].coord, true, `${w.resName}.H1`);
+        } else {
+          // Orient OH⁻ hydrogen away from coordinating metals and towards H-bond acceptors
+          const [cand1, cand2] = placeWaterHydrogens(oAtom.coord, checker, acceptors, metalCoords);
+          const minMetalDist = (pt) => metalCoords.length
+            ? Math.min(...metalCoords.map((m) => vDist(pt, m)))
+            : 10;
+          const hBest = minMetalDist(cand1) >= minMetalDist(cand2) ? cand1 : cand2;
+          h1Idx = pushH(hBest, `${w.resName}.H1`);
+        }
+        waterAtomIndices.push(h1Idx);
+        waterCharge -= 1;
+        waterReports.push({ key: w.key, resName: w.resName, indices: [oIdx, h1Idx], charge: -1 });
       } else {
-        const [h1, h2] = placeWaterHydrogens(oAtom.coord, checker, acceptors, metalCoords);
-        h1Idx = pushH(h1, `${w.resName}.H1`);
-        h2Idx = pushH(h2, `${w.resName}.H2`);
+        let h1Idx, h2Idx;
+        if (keepExistingH && hAtoms.length >= 2) {
+          h1Idx = pushHeavy('H', hAtoms[0].coord, true, `${w.resName}.H1`);
+          h2Idx = pushHeavy('H', hAtoms[1].coord, true, `${w.resName}.H2`);
+        } else {
+          const [h1, h2] = placeWaterHydrogens(oAtom.coord, checker, acceptors, metalCoords);
+          h1Idx = pushH(h1, `${w.resName}.H1`);
+          h2Idx = pushH(h2, `${w.resName}.H2`);
+        }
+        waterAtomIndices.push(h1Idx, h2Idx);
+        waterReports.push({ key: w.key, resName: w.resName, indices: [oIdx, h1Idx, h2Idx], charge: 0 });
       }
-      waterAtomIndices.push(h1Idx, h2Idx);
-      waterReports.push({ key: w.key, resName: w.resName, indices: [oIdx, h1Idx, h2Idx], charge: 0 });
       waterCount++;
     }
   }
@@ -2585,7 +2629,7 @@ export function protonateBiomol(parsed, options = {}) {
   const geometryAudit = auditGeometry(elements, coordinates);
 
   const ligandCharge = ligandReports.reduce((s, l) => s + l.charge, 0);
-  const totalCharge = proteinCharge + ligandCharge + ionCharge;
+  const totalCharge = proteinCharge + ligandCharge + ionCharge + waterCharge;
   const formula = computeHillFormula(elements);
   const electrons = electronCount(elements, totalCharge);
   const multiplicity = defaultMultiplicity(elements, totalCharge);
@@ -2602,7 +2646,7 @@ export function protonateBiomol(parsed, options = {}) {
         idxA: primaryLigand.indices,
         idxB: receptorIndices,
         chargeA: primaryLigand.charge,
-        chargeB: proteinCharge + ionCharge,
+        chargeB: proteinCharge + ionCharge + waterCharge,
       }
     : null;
 
@@ -2636,6 +2680,7 @@ export function protonateBiomol(parsed, options = {}) {
         protein: proteinCharge,
         ligands: ligandCharge,
         ions: ionCharge,
+        ...(waterCharge ? { waters: waterCharge } : {}),
       },
       chainReports,
       ligandReports,
