@@ -370,9 +370,7 @@ textarea{width:100%;border:1px solid #c6ccd5;border-radius:6px;padding:9px;font:
 .bench-track{height:9px;border-radius:99px;background:#e6eaf0;overflow:hidden}
 .bench-fill{height:100%;border-radius:99px;background:#6b7688;transition:width .35s ease}
 .bench-fill.yours{background:linear-gradient(90deg,#ae4e18,#f59e0b)}
-.bench-fill.dft{background:#94a3b8}
 .bench-footnote{margin-top:8px;font:.68rem var(--mono);color:#6e7785}
-.bench-footnote a{color:#9a4414;text-decoration:underline;text-underline-offset:2px}
 .bench-idle-note{margin:4px 0 11px;font:.73rem var(--mono);color:#5c6472;line-height:1.45}
 .bench-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .bench-actions .action{flex:1 1 140px}

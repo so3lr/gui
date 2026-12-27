@@ -5129,7 +5129,7 @@ function renderBenchRows(bench, systems, stateMap) {
       : (st.status === 'running' ? '…' : '—');
     c1.append(node('b', 's/atom/step'), document.createTextNode(paceText));
     if (Number.isFinite(st.sPerAtomStep) && Number.isFinite(st.stdSPerAtomStep)) {
-      c1.title = `${bench.formatPace(st.sPerAtomStep, 3)} ± ${bench.formatPace(st.stdSPerAtomStep, 2)} s/atom/step across ${st.blocks}×${st.stepsPerBlock} steps`;
+      c1.title = `${bench.formatPace(st.sPerAtomStep, 3)} ± ${bench.formatPace(st.stdSPerAtomStep, 2)} s/atom/step`;
     }
     const c2 = node('div', undefined, 'bench-num');
     c2.append(node('b', 'ms/step'), document.createTextNode(Number.isFinite(st.msPerStep) ? st.msPerStep.toFixed(2) : '—'));
@@ -5148,8 +5148,8 @@ function renderBenchBars(bench, gpuName, summary) {
   if (hasYours) {
     kpi.hidden = false;
     kpiPace.textContent = `Best pace: ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step`;
-    kpiMeta.textContent = `~${summary.dftSpeedup.toLocaleString()}× faster than 16-core CPU DFT`;
-    speedEl.textContent = `Average ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`;
+    kpiMeta.textContent = `Average: ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`;
+    speedEl.textContent = '3-system average';
   } else {
     kpi.hidden = true;
     speedEl.textContent = benchRunning ? 'Measuring your GPU…' : 'Run benchmark to add your GPU';
@@ -5161,7 +5161,7 @@ function renderBenchBars(bench, gpuName, summary) {
     const lbl = node('div', undefined, 'bench-bar-label' + (e.kind === 'yours' ? ' yours' : ''));
     lbl.append(node('span', e.name), node('span', e.paceLabel));
     const track = node('div', undefined, 'bench-track');
-    const fill = node('div', undefined, 'bench-fill' + (e.kind === 'yours' ? ' yours' : e.kind === 'dft' ? ' dft' : ''));
+    const fill = node('div', undefined, 'bench-fill' + (e.kind === 'yours' ? ' yours' : ''));
     fill.style.width = (e.frac * 100).toFixed(1) + '%';
     track.append(fill);
     item.append(lbl, track);
@@ -5178,7 +5178,7 @@ async function openBenchmarkDialog(autoStart = false) {
     for (const r of benchLastReport.results) {
       stateMap.set(r.id, {
         status: 'done',
-        detail: `${r.atoms.toLocaleString()} atoms · ${r.periodic ? 'Periodic PME' : 'Isolated'} · ${r.blocks}×${r.stepsPerBlock.toLocaleString()} st`,
+        detail: `${r.atoms.toLocaleString()} atoms · ${r.periodic ? 'Periodic PME' : 'Isolated'}`,
         ...r,
       });
     }
@@ -5210,8 +5210,8 @@ async function openBenchmarkDialog(autoStart = false) {
   }
   const activeGpuLabel = editInput?.value.trim() || resolvedGpu;
   byId('bench-gpu-info').textContent = activeGpuLabel
-    ? `${activeGpuLabel} · SO3LR Tauri-M WebGPU steady-state gauntlet`
-    : 'SO3LR Tauri-M · WebGPU 3-system steady-state gauntlet (Ala15 → Water → Chignolin)';
+    ? `${activeGpuLabel} · SO3LR Tauri-M WebGPU`
+    : 'SO3LR Tauri-M · WebGPU 3-system benchmark';
   byId('bench-dialog').showModal();
   if (autoStart) runBenchmarkGauntlet();
 }
@@ -5310,7 +5310,7 @@ async function runBenchmarkGauntlet() {
       const editWrap = byId('bench-gpu-edit'), editInput = byId('bench-gpu-input');
       if (editWrap) editWrap.hidden = !bench.isGenericAdapterName(detectedName);
       const gpuName = editInput?.value.trim() || detectedName;
-      byId('bench-gpu-info').textContent = `${gpuName} · ${f16Flag ? 'shader-f16' : 'float32'}${sgFlag ? ' · subgroups-32' : ''}`;
+      byId('bench-gpu-info').textContent = `${gpuName} · SO3LR Tauri-M WebGPU`;
 
       const rec = {
         ...sys,
@@ -5328,7 +5328,7 @@ async function runBenchmarkGauntlet() {
       collected.push(rec);
       stateMap.set(sys.id, {
         status: 'done',
-        detail: `${res.atoms.toLocaleString()} atoms · ${sys.periodic ? 'Periodic PME' : 'Isolated'} · ${res.blocks}×${res.stepsPerBlock.toLocaleString()} st`,
+        detail: `${res.atoms.toLocaleString()} atoms · ${sys.periodic ? 'Periodic PME' : 'Isolated'}`,
         ...rec,
       });
       renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
@@ -5399,7 +5399,7 @@ byId('bench-gpu-input').oninput = async (e) => {
     benchLastReport.gpuName = nextName;
     renderBenchBars(bench, nextName, benchLastReport.summary);
   }
-  byId('bench-gpu-info').textContent = `${nextName} · ${gpuHasF16 ? 'shader-f16' : 'float32'}${gpuHasSubgroups ? ' · subgroups-32' : ''}`;
+  byId('bench-gpu-info').textContent = `${nextName} · SO3LR Tauri-M WebGPU`;
 };
 byId('bench-submit').onclick = async () => {
   if (!benchLastReport) return;
