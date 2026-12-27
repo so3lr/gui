@@ -382,8 +382,16 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
 </dialog>
 <dialog id="bench-dialog" aria-labelledby="bench-title">
   <div class="dialog-head">
-    <div><h2 id="bench-title">Quantum GPU Speedometer</h2><p id="bench-gpu-info" class="bench-sub">SO3LR Tauri-M · WebGPU 4-system steady-state gauntlet</p></div>
+    <div><h2 id="bench-title">Quantum GPU Speedometer</h2><p id="bench-gpu-info" class="bench-sub">SO3LR Tauri-M · WebGPU 3-system steady-state gauntlet</p></div>
     <button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button>
+  </div>
+  <div id="bench-compare" class="bench-compare">
+    <div class="bench-compare-head">
+      <strong>Hardware leaderboard</strong>
+      <span id="bench-speedup"></span>
+    </div>
+    <div id="bench-bars" class="bench-bars"></div>
+    <p class="bench-footnote">Lower s/atom/step is faster (bars show log 1 / pace). <a href="https://github.com/so3lr/gui/issues?q=label%3Abenchmark" target="_blank" rel="noopener">Community submissions</a></p>
   </div>
   <div id="bench-gpu-edit" class="bench-gpu-edit" hidden>
     <label for="bench-gpu-input">GPU label <input id="bench-gpu-input" type="text" placeholder="e.g. Apple M5 Pro (16-core)" spellcheck="false" autocomplete="off"></label>
@@ -393,15 +401,8 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
     <strong id="bench-kpi-pace"></strong>
     <span id="bench-kpi-meta"></span>
   </div>
-  <div id="bench-rows" class="bench-rows"></div>
-  <div id="bench-compare" class="bench-compare" hidden>
-    <div class="bench-compare-head">
-      <strong>Hardware comparison</strong>
-      <span id="bench-speedup"></span>
-    </div>
-    <div id="bench-bars" class="bench-bars"></div>
-    <p class="bench-footnote">Measured baseline &amp; ballpark CPU DFT reference · faster = longer bar (log scale of 1 / pace). Use Submit result to add your GPU.</p>
-  </div>
+  <div id="bench-rows" class="bench-rows" hidden></div>
+  <p id="bench-idle-note" class="bench-idle-note">3-system steady-state gauntlet: Ala15 (162) · Water (501) · Chignolin in water (1,514) · Tauri-M, 1 fs MD.</p>
   <p class="err" id="bench-error" role="alert" hidden></p>
   <div class="bench-actions">
     <button id="bench-run" class="action" type="button"><em data-glyph="play"></em><span>Run benchmark</span></button>

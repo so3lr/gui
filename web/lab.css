@@ -359,7 +359,7 @@ textarea{width:100%;border:1px solid #c6ccd5;border-radius:6px;padding:9px;font:
 .bench-num{text-align:right;font:.76rem var(--mono);font-variant-numeric:tabular-nums;color:#252c36;white-space:nowrap}
 .bench-num.pace{color:#9a4414;font-weight:650}
 .bench-num b{display:block;font-size:.64rem;font-weight:500;color:#6f7886;text-transform:uppercase}
-.bench-compare{margin:4px 0 13px;padding:11px 13px;border:1px solid #e1e5ec;border-radius:9px;background:#fafbfc}
+.bench-compare{margin:11px 0 10px;padding:11px 13px;border:1px solid #e1e5ec;border-radius:9px;background:#fafbfc}
 .bench-compare-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 8px;margin-bottom:9px;font-size:.8rem}
 #bench-speedup{font:.72rem var(--mono);font-weight:650;color:#9a4414}
 .bench-bars{display:grid;gap:7px}
@@ -372,6 +372,8 @@ textarea{width:100%;border:1px solid #c6ccd5;border-radius:6px;padding:9px;font:
 .bench-fill.yours{background:linear-gradient(90deg,#ae4e18,#f59e0b)}
 .bench-fill.dft{background:#94a3b8}
 .bench-footnote{margin-top:8px;font:.68rem var(--mono);color:#6e7785}
+.bench-footnote a{color:#9a4414;text-decoration:underline;text-underline-offset:2px}
+.bench-idle-note{margin:4px 0 11px;font:.73rem var(--mono);color:#5c6472;line-height:1.45}
 .bench-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .bench-actions .action{flex:1 1 140px}
 .bench-actions .outline{flex:0 1 auto}

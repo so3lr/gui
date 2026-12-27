@@ -5143,18 +5143,19 @@ function renderBenchRows(bench, systems, stateMap) {
 function renderBenchBars(bench, gpuName, summary) {
   const kpi = byId('bench-kpi'), kpiPace = byId('bench-kpi-pace'), kpiMeta = byId('bench-kpi-meta');
   const wrap = byId('bench-compare'), barsEl = byId('bench-bars'), speedEl = byId('bench-speedup');
-  if (!(summary.geoMeanSPerAtomStep > 0)) {
-    kpi.hidden = true;
-    wrap.hidden = true;
-    return;
-  }
-  kpi.hidden = false;
-  kpiPace.textContent = `Best pace: ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step`;
-  kpiMeta.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step · ~${summary.dftSpeedup.toLocaleString()}× vs 16-core CPU DFT`;
+  const hasYours = Boolean(summary && summary.geoMeanSPerAtomStep > 0);
   wrap.hidden = false;
-  speedEl.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`;
+  if (hasYours) {
+    kpi.hidden = false;
+    kpiPace.textContent = `Best pace: ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step`;
+    kpiMeta.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step · ~${summary.dftSpeedup.toLocaleString()}× vs 16-core CPU DFT`;
+    speedEl.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`;
+  } else {
+    kpi.hidden = true;
+    speedEl.textContent = benchRunning ? 'Measuring your GPU…' : 'Run benchmark to add your GPU';
+  }
 
-  const entries = bench.buildComparisonBars(gpuName, summary);
+  const entries = bench.buildComparisonBars(gpuName, hasYours ? summary : null);
   barsEl.replaceChildren(...entries.map(e => {
     const item = node('div', undefined, 'bench-bar-item');
     const lbl = node('div', undefined, 'bench-bar-label' + (e.kind === 'yours' ? ' yours' : ''));
@@ -5181,15 +5182,22 @@ async function openBenchmarkDialog(autoStart = false) {
         ...r,
       });
     }
+    byId('bench-rows').hidden = false;
+    byId('bench-idle-note').hidden = true;
     renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
     renderBenchBars(bench, benchLastReport.gpuName, benchLastReport.summary);
+    byId('bench-submit').hidden = false;
+    byId('bench-png').hidden = false;
+    byId('bench-copy').hidden = false;
+    byId('bench-run').replaceChildren(glyph('play'), node('span', 'Re-run'));
   } else {
-    renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
-    byId('bench-kpi').hidden = true;
-    byId('bench-compare').hidden = true;
+    byId('bench-rows').hidden = true;
+    byId('bench-idle-note').hidden = false;
+    renderBenchBars(bench, null, null);
     byId('bench-submit').hidden = true;
     byId('bench-png').hidden = true;
     byId('bench-copy').hidden = true;
+    byId('bench-run').replaceChildren(glyph('play'), node('span', 'Run benchmark'));
   }
   byId('bench-error').hidden = true;
   const fallbackGl = bench.detectWebGLRendererName();
@@ -5203,7 +5211,7 @@ async function openBenchmarkDialog(autoStart = false) {
   const activeGpuLabel = editInput?.value.trim() || resolvedGpu;
   byId('bench-gpu-info').textContent = activeGpuLabel
     ? `${activeGpuLabel} · SO3LR Tauri-M WebGPU steady-state gauntlet`
-    : 'SO3LR Tauri-M · WebGPU 4-system steady-state gauntlet (DHA → Ala15 → Water → Chignolin)';
+    : 'SO3LR Tauri-M · WebGPU 3-system steady-state gauntlet (Ala15 → Water → Chignolin)';
   byId('bench-dialog').showModal();
   if (autoStart) runBenchmarkGauntlet();
 }
@@ -5223,7 +5231,9 @@ async function runBenchmarkGauntlet() {
   byId('bench-png').hidden = true;
   byId('bench-copy').hidden = true;
   byId('bench-kpi').hidden = true;
-  byId('bench-compare').hidden = true;
+  byId('bench-rows').hidden = false;
+  byId('bench-idle-note').hidden = true;
+  renderBenchBars(bench, null, null);
 
   const stateMap = new Map();
   const collected = [];
@@ -5358,6 +5368,11 @@ async function runBenchmarkGauntlet() {
     byId('bench-run').disabled = false;
     byId('bench-run').replaceChildren(glyph('play'), node('span', benchLastReport ? 'Re-run' : 'Run benchmark'));
     byId('bench-stop').hidden = true;
+    if (!benchLastReport && !collected.length) {
+      byId('bench-rows').hidden = true;
+      byId('bench-idle-note').hidden = false;
+      renderBenchBars(bench, null, null);
+    }
   }
 }
 
