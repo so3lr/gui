@@ -51,7 +51,7 @@ export async function createKernelEvaluator(key, species, charge, unpaired = 0) 
   const z = module._malloc(4 * n);
   if (!z) throw Error('Out of WebAssembly memory while setting up SO3LR.');
   module.HEAP32.set(Int32Array.from(species), z / 4);
-  const system = module._so3lr_system(model, z, n, charge, unpaired);
+  let system = module._so3lr_system(model, z, n, charge, unpaired);
   module._free(z);
   if (!system) throw Error('Could not set up SO3LR: ' + module.UTF8ToString(module._so3lr_error()));
   const r = module._malloc(8 * 3 * n),
@@ -62,6 +62,9 @@ export async function createKernelEvaluator(key, species, charge, unpaired = 0) 
     module._so3lr_system_free(system);
     throw Error('Out of WebAssembly memory while allocating force buffers.');
   }
+  const speciesArr = Int32Array.from(species);
+  const totalElectrons = speciesArr.reduce((s, zi) => s + zi, 0) - charge;
+  let curUnpaired = unpaired;
   function evaluate(x) {
     // HEAPF64 is replaced when the memory grows: read it at every call
     module.HEAPF64.set(x, r / 8);
@@ -71,6 +74,25 @@ export async function createKernelEvaluator(key, species, charge, unpaired = 0) 
     return { energy: values[0], forces: Float64Array.from(values.subarray(1)) };
   }
   let freed = false;
+  evaluate.setSpinMultiplicity = (mult) => {
+    if (freed) return false;
+    const m = Math.round(Number(mult));
+    if (!Number.isInteger(m) || m < 1 || m > 11 || m - 1 > totalElectrons || ((totalElectrons - (m - 1)) & 1) !== 0) {
+      return false;
+    }
+    const nextUnpaired = m - 1;
+    if (nextUnpaired === curUnpaired) return true;
+    const zPtr = module._malloc(4 * n);
+    if (!zPtr) return false;
+    module.HEAP32.set(speciesArr, zPtr / 4);
+    const nextSystem = module._so3lr_system(model, zPtr, n, charge, nextUnpaired);
+    module._free(zPtr);
+    if (!nextSystem) return false;
+    module._so3lr_system_free(system);
+    system = nextSystem;
+    curUnpaired = nextUnpaired;
+    return true;
+  };
   evaluate.free = () => {
     if (freed) return;
     freed = true;

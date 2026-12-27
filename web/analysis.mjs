@@ -1,5 +1,11 @@
 import {secondaryClasses as classes} from './secondary.mjs';
 import {PROTON_COLORS,OH_COLOR} from './protons.mjs';
+import {
+  computeBoltzmannStats,
+  formatConformersCsv,
+  formatConformersExtxyz,
+  formatConformersSdf,
+} from './conformers.mjs';
 const svgNS = 'http://www.w3.org/2000/svg';
 
 // Ambient liquid water X-ray diffraction g_OO(r) at 295 K (APS sector 11-ID-C, Q_max = 20.8 Å^-1),
@@ -240,16 +246,19 @@ function chart(host, {axis,yRange,yTicks,series,name,onFrame,reference,eqEnd,ste
   const py=value=>bottom-(value-yRange[0])/(yRange[1]-yRange[0])*(bottom-top);
 
   function move(i) {
-    index=i;
-    if(!marker)return;
-    const x=px(xs[i]);marker.setAttribute('x1',x);marker.setAttribute('x2',x);
+    const k=Math.max(0,Math.min(n-1,i));
+    index=k;
+    if(!marker || !n)return;
+    const x=px(xs[k]);
+    if(!Number.isFinite(x))return;
+    marker.setAttribute('x1',x);marker.setAttribute('x2',x);
     for(const [point,line] of points){
-      const y=line.values[i];
+      const y=line.values[k];
       point.setAttribute('visibility',Number.isFinite(y)?'visible':'hidden');
       if(Number.isFinite(y)){point.setAttribute('cx',x);point.setAttribute('cy',py(y));}
     }
-    svg.setAttribute('aria-valuenow',i+1);
-    svg.setAttribute('aria-valuetext',axis.label+' '+numeric(xs[i])+' '+axis.unit);
+    svg.setAttribute('aria-valuenow',k+1);
+    svg.setAttribute('aria-valuetext',axis.label+' '+numeric(xs[k])+' '+axis.unit);
   }
   function render() {
     width=Math.max(150,Math.floor(host.clientWidth));end=width-12;
@@ -1066,7 +1075,7 @@ function pesChart(host, { scan, onFrame }) {
   return { move, render, svg, dispose };
 }
 
-export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMode, onHighlightHBond, onSelectPair, onSelectProtonHop } = {}) {
+export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMode, onHighlightHBond, onSelectPair, onSelectProtonHop, onGhostToggle, onSelectTautomer, onFindTs } = {}) {
   host.hidden = true;
   let graphs = [], data, peptides = [], axis, n, activeIndex = 0;
   let readouts = [], frameCallbacks = [];
@@ -1967,13 +1976,15 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
 
       if (res.components) {
         const c = res.components;
+        const shortKcal = Number.isFinite(c.short_kcal) ? c.short_kcal : (c.short_eV ?? 0) * KCAL_PER_EV;
+        const zblKcal = Number.isFinite(c.zbl_kcal) ? c.zbl_kcal : (c.zbl_eV ?? 0) * KCAL_PER_EV;
         const barSurface = element('div', 'pa-surface pa-scalar');
         outputWrap.append(barSurface);
         fragBarGraph = signedBarsChart(barSurface, () => [
           {
-            label: 'ΔE_SR+ZBL', shortLabel: 'SR+ZBL', color: '#6d598a', value: c.sr_zbl_kcal,
-            text: `${signed(c.sr_zbl_kcal, 2)} kcal/mol`,
-            title: `ΔE_SR+ZBL = ${signed(c.sr_zbl_kcal, 3)} kcal/mol (${signed(c.sr_zbl_eV, 5)} eV; short = ${signed(c.short_eV, 5)} eV, ZBL = ${signed(c.zbl_eV, 5)} eV)`,
+            label: 'ΔE_SR', shortLabel: 'SR', color: '#6d598a', value: shortKcal,
+            text: `${signed(shortKcal, 2)} kcal/mol`,
+            title: `ΔE_SR = ${signed(shortKcal, 3)} kcal/mol (${signed(c.short_eV, 5)} eV)`,
           },
           {
             label: 'ΔE_elec', shortLabel: 'Elec', color: '#2563eb', value: c.elec_kcal,
@@ -1985,7 +1996,12 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
             text: `${signed(c.disp_kcal, 2)} kcal/mol`,
             title: `ΔE_disp = ${signed(c.disp_kcal, 3)} kcal/mol (${signed(c.disp_eV, 5)} eV)`,
           },
-        ], { unit: 'kcal/mol', digits: 2, splitFirst: false, labelWidth: 86, valWidth: 120 });
+          {
+            label: 'ΔE_ZBL', shortLabel: 'ZBL', color: '#c2571a', value: zblKcal,
+            text: `${signed(zblKcal, 2)} kcal/mol`,
+            title: `ΔE_ZBL = ${signed(zblKcal, 3)} kcal/mol (${signed(c.zbl_eV, 5)} eV)`,
+          },
+        ], { unit: 'kcal/mol', digits: 2, splitFirst: false, labelWidth: 82, valWidth: 120 });
         graphs.push(fragBarGraph);
       }
 
@@ -2412,6 +2428,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     );
     const list = element('div', 'pa-bond-list');
     for (const ev of be.events) {
+      const wrap = element('div', 'pa-bond-row-wrap');
       const row = element('button', 'pa-bond-row');
       row.type = 'button';
       const tStr = Number.isFinite(ev.time_fs) ? `t = ${formatTime(ev.time_fs)}` : `Frame ${ev.frame + 1}`;
@@ -2425,8 +2442,19 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
         go(ev.frame);
         onSelectPair?.(ev.atoms);
       };
+      wrap.append(row);
+      if (onFindTs && result?.task === 'md') {
+        const tsBtn = element('button', 'pa-bond-ts-btn', 'Find Exact TS');
+        tsBtn.type = 'button';
+        tsBtn.title = `Launch CI-NEB + Dimer TS search bracketing ${ev.label} ${ev.type} at frame ${ev.frame + 1}`;
+        tsBtn.onclick = (e) => {
+          e.stopPropagation();
+          onFindTs(ev);
+        };
+        wrap.append(tsBtn);
+      }
       bondEventRows.push({ row, frame: ev.frame });
-      list.append(row);
+      list.append(wrap);
     }
     group.append(list);
     host.append(group);
@@ -2658,6 +2686,437 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     return group;
   }
 
+  function conformerAnalysis(result, structure) {
+    const conf = result.conformers;
+    if (!conf?.items?.length) return false;
+    const isTautomer = conf.mode === 'tautomer';
+    const isPoseAudit = conf.mode === 'pose-strain' && Boolean(conf.poseStrain);
+    const items = conf.items;
+    let currentT = Math.round(conf.temperatureK ?? 298);
+    let currentStats = computeBoltzmannStats(items, currentT);
+    const hasDipole = items.some((c) => Number.isFinite(c.dipole_mag));
+    let xAxisMode = isTautomer ? 'dipole' : 'rmsd';
+    let activeTautIdx = 0;
+
+    const section = element('section', 'pa-group pa-conf');
+    const head = element('div', 'pa-heading');
+    const headRight = element('div', 'pa-head-right');
+    const titleText = isTautomer
+      ? 'Tautomer / isomer ensemble'
+      : isPoseAudit
+        ? 'Bioactive pose-strain audit & Boltzmann ensemble'
+        : 'Boltzmann conformer ensemble';
+
+    let scatterSvg = null;
+    const slug = slugify((structure?.name || 'molecule') + '-' + (isTautomer ? 'tautomers' : 'conformers'));
+    const extxyzBtn = element('button', 'pa-export-btn', 'EXTXYZ');
+    extxyzBtn.type = 'button';
+    extxyzBtn.title = 'Download ranked multi-conformer .extxyz with Boltzmann weights';
+    extxyzBtn.onclick = () => triggerDownload(
+      slug + '.extxyz',
+      formatConformersExtxyz(structure ?? { elements: items[0].elements ?? [], charge: 0 }, conf, currentT),
+      'text/plain;charset=utf-8',
+    );
+    const sdfBtn = element('button', 'pa-export-btn', 'SDF');
+    sdfBtn.type = 'button';
+    sdfBtn.title = 'Download ranked multi-conformer V2000 .sdf with SO3LR properties';
+    sdfBtn.onclick = () => triggerDownload(
+      slug + '.sdf',
+      formatConformersSdf(structure ?? { elements: items[0].elements ?? [], charge: 0 }, conf, currentT),
+      'chemical/x-mdl-sdfile;charset=utf-8',
+    );
+    headRight.append(
+      exportButtons(slug, () => formatConformersCsv(conf, currentStats), () => scatterSvg, [extxyzBtn, sdfBtn]),
+    );
+    head.append(element('h3', '', titleText), headRight);
+    section.append(head);
+
+    const subText = isTautomer
+      ? `${items.length} isomers compared (${items[0].formula}, q = ${items[0].charge ?? 0} e) · ${conf.seedMethod}`
+      : `${items.length} unique conformers from ${conf.seedsEvaluated ?? items.length} seeds (${conf.seedMethod}) · Kabsch heavy-atom clustering (0.25 Å, 0.1 kcal/mol)`;
+    section.append(element('p', 'pa-sub', subText));
+
+    if (isPoseAudit) {
+      const ps = conf.poseStrain;
+      const banner = element('div', 'pa-strain-banner');
+      const left = element('div', 'pa-strain-summary');
+      const badge = element('span', 'pa-strain-badge', ps.label);
+      badge.style.color = ps.color;
+      badge.style.background = ps.bg;
+      badge.style.borderColor = ps.border;
+      badge.title = ps.detail;
+      const headline = element('div', 'pa-strain-headline');
+      headline.append(
+        badge,
+        element('strong', 'pa-strain-val', `ΔE_total = ${signed(ps.deltaE_global_kcal, 2)} kcal/mol`),
+        element('span', 'pa-strain-subval', `RMSD = ${ps.rmsd_global_A.toFixed(2)} Å`),
+      );
+      const dTors = Number.isFinite(ps.deltaE_torsion_kcal)
+        ? ps.deltaE_torsion_kcal
+        : Math.max(0, ps.deltaE_global_kcal - ps.deltaE_local_kcal);
+      const rmsdTors = Number.isFinite(ps.rmsd_local_to_global_A)
+        ? ` (${ps.rmsd_local_to_global_A.toFixed(2)} Å)`
+        : '';
+      const localLine = element('div', 'pa-strain-local');
+      localLine.textContent = `Diffusion bond/angle noise ΔE_local = ${signed(ps.deltaE_local_kcal, 2)} kcal/mol (${ps.rmsd_local_A.toFixed(2)} Å, Pose 0 → Local Min)`
+        + ` · Conformational torsional strain ΔE_torsion = ${signed(dTors, 2)} kcal/mol${rmsdTors} (Local → Global Min)`
+        + (ps.localDistortionWarning && dTors <= 6.0 ? ' · Tip: relax complex to remove diffusion noise' : '');
+      left.append(headline, localLine);
+
+      const actions = element('div', 'pa-strain-actions');
+      if (onGhostToggle) {
+        const ghostLabel = element('label', 'pa-ghost-toggle');
+        const ghostChk = document.createElement('input');
+        ghostChk.type = 'checkbox';
+        ghostChk.checked = true;
+        ghostChk.onchange = () => onGhostToggle(ghostChk.checked);
+        ghostLabel.append(ghostChk, element('span', '', '3D Ghost Pose 0'));
+        actions.append(ghostLabel);
+      }
+      const btnGlobal = element('button', 'pa-pill', 'Global Min');
+      btnGlobal.type = 'button';
+      btnGlobal.onclick = () => go(0);
+      const btnLocal = element('button', 'pa-pill', 'Local Min');
+      btnLocal.type = 'button';
+      btnLocal.onclick = () => go(ps.local_min_index ?? 0);
+      actions.append(btnGlobal, btnLocal);
+      if (conf.pose0FrameIndex != null) {
+        const btnPose0 = element('button', 'pa-pill', 'Pose 0');
+        btnPose0.type = 'button';
+        btnPose0.onclick = () => go(conf.pose0FrameIndex);
+        actions.append(btnPose0);
+      }
+      banner.append(left, actions);
+      section.append(banner);
+    }
+
+    const controlsRow = element('div', 'pa-conf-controls');
+    const tempWrap = element('label', 'pa-temp-slider');
+    const tempValOut = element('output', 'pa-temp-val', `${currentT} K`);
+    const tempInput = document.createElement('input');
+    tempInput.type = 'range';
+    tempInput.min = '100';
+    tempInput.max = '600';
+    tempInput.step = '5';
+    tempInput.value = String(Math.max(100, Math.min(600, currentT)));
+    tempInput.setAttribute('aria-label', 'Boltzmann temperature in Kelvin');
+    tempWrap.append(element('span', '', 'Temperature'), tempInput, tempValOut);
+    controlsRow.append(tempWrap);
+
+    if (!isTautomer && hasDipole) {
+      const seg = element('div', 'pa-seg');
+      const bRmsd = element('button', 'pa-seg-btn', 'vs RMSD');
+      const bDip = element('button', 'pa-seg-btn', 'vs Dipole');
+      bRmsd.type = bDip.type = 'button';
+      const syncAxisBtns = () => {
+        bRmsd.setAttribute('aria-pressed', String(xAxisMode === 'rmsd'));
+        bDip.setAttribute('aria-pressed', String(xAxisMode === 'dipole'));
+      };
+      bRmsd.onclick = () => { xAxisMode = 'rmsd'; syncAxisBtns(); renderScatter(); };
+      bDip.onclick = () => { xAxisMode = 'dipole'; syncAxisBtns(); renderScatter(); };
+      syncAxisBtns();
+      seg.append(bRmsd, bDip);
+      controlsRow.append(seg);
+    }
+    section.append(controlsRow);
+
+    const statsStrip = element('div', 'pa-conf-stats');
+    const statEls = {
+      neff: element('div', 'pa-conf-stat'),
+      sconf: element('div', 'pa-conf-stat'),
+      dip: element('div', 'pa-conf-stat'),
+      imhb: element('div', 'pa-conf-stat'),
+      spread: element('div', 'pa-conf-stat'),
+    };
+    statsStrip.append(statEls.neff, statEls.sconf, statEls.dip, statEls.imhb, statEls.spread);
+    section.append(statsStrip);
+
+    const chartHost = element('div', 'pa-surface pa-conf-chart-host');
+    section.append(chartHost);
+
+    const tableWrap = element('div', 'pa-conf-table-wrap');
+    const table = element('table', 'pa-conf-table');
+    const thead = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    const cols = isTautomer
+      ? ['Rank', 'Isomer / SMILES', 'ΔE (kcal/mol)', 'Pop. p(T)', 'μ (D)', 'IMHB', 'ΔE_SR / Elec / Disp']
+      : ['Rank', 'Tag', 'ΔE (kcal/mol)', 'Pop. p(T)', isPoseAudit ? 'RMSD₀ / G (Å)' : 'RMSD (Å)', 'μ (D)', 'IMHB', 'ΔE_SR / Elec / Disp'];
+    for (const c of cols) {
+      const th = document.createElement('th');
+      th.textContent = c;
+      headRow.append(th);
+    }
+    thead.append(headRow);
+    const tbody = document.createElement('tbody');
+    table.append(thead, tbody);
+    tableWrap.append(table);
+    section.append(tableWrap);
+
+    const rowRecords = [];
+
+    function updateStatsStrip() {
+      const s = currentStats;
+      const setStat = (el, label, strongText, sub) => {
+        el.replaceChildren(
+          element('small', '', label),
+          element('strong', '', strongText),
+          ...(sub ? [element('span', '', sub)] : []),
+        );
+      };
+      setStat(statEls.neff, isTautomer ? 'Isomers · N_eff' : 'Conformers · N_eff', `${items.length} · ${s.n_eff.toFixed(2)}`, `p₁ = ${(s.weights[0] * 100).toFixed(1)}%`);
+      setStat(statEls.sconf, 'Entropy S_conf', `${s.S_conf_cal_mol_K.toFixed(2)} cal/mol·K`, `T·S = ${s.TS_conf_kcal_mol.toFixed(2)} kcal/mol`);
+      setStat(statEls.dip, 'Boltzmann ⟨μ⟩_T', s.avg_dipole_debye != null ? `${s.avg_dipole_debye.toFixed(2)} D` : '—', s.avg_dipole_debye != null ? 'Charge-neutral dipole' : 'Charged system');
+      setStat(statEls.imhb, 'Intramol. ⟨H-bonds⟩', `${s.avg_imhb.toFixed(2)}`, `Max ${Math.max(...items.map((c) => c.imhb_count ?? 0))} IMHB`);
+      if (s.component_spread) {
+        const sp = s.component_spread;
+        setStat(
+          statEls.spread,
+          'Energy spread (kcal/mol)',
+          `SR ${sp.short.span.toFixed(1)} · El ${sp.elec.span.toFixed(1)}`,
+          `Disp ${sp.disp.span.toFixed(1)} · ZBL ${sp.zbl.span.toFixed(1)}`,
+        );
+      } else {
+        setStat(statEls.spread, 'Mean ⟨ΔE⟩_T', `${s.avg_energy_kcal.toFixed(2)} kcal/mol`, `T = ${Math.round(s.temperatureK)} K`);
+      }
+    }
+
+    function renderTable() {
+      tbody.replaceChildren();
+      rowRecords.length = 0;
+      const addRow = (idx, isPose0Row = false) => {
+        const tr = document.createElement('tr');
+        tr.className = 'pa-conf-row' + (isPose0Row ? ' is-pose0' : '');
+        tr.tabIndex = 0;
+        const activate = () => {
+          if (isTautomer) {
+            activeTautIdx = idx;
+            onSelectTautomer?.(items[idx], idx);
+            syncActiveVisuals();
+          } else {
+            go(isPose0Row ? conf.pose0FrameIndex : items[idx].frameIndex);
+          }
+        };
+        tr.onclick = activate;
+        tr.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); } };
+
+        if (isPose0Row) {
+          const ps = conf.poseStrain;
+          const cells = [
+            'Ref',
+            'Pose 0 (input)',
+            `+${ps.deltaE_global_kcal.toFixed(2)}`,
+            '—',
+            `${ps.rmsd_global_A.toFixed(2)} Å`,
+            ps.pose0_dipole_mag != null ? ps.pose0_dipole_mag.toFixed(2) : '—',
+            String(ps.pose0_imhb ?? 0),
+            'Reference input',
+          ];
+          for (const txt of cells) { const td = document.createElement('td'); td.textContent = txt; tr.append(td); }
+          rowRecords.push({ tr, frameIdx: conf.pose0FrameIndex, tautIdx: -1 });
+          tbody.append(tr);
+          return;
+        }
+
+        const c = items[idx];
+        const wPct = (currentStats.weights[idx] ?? 0) * 100;
+        const tag = isTautomer
+          ? (c.label || c.smiles || `Isomer ${c.rank}`)
+          : (c.rank === 1 ? (c.isLocalMin ? 'Global + Local Min' : 'Global Min') : (c.isLocalMin ? 'Local Min' : `Basin #${c.rank}${c.degeneracy > 1 ? ` (×${c.degeneracy})` : ''}`));
+        const rmsdStr = isPoseAudit
+          ? `${(c.rmsd_to_ref ?? 0).toFixed(2)} / ${(c.rmsd_to_global ?? 0).toFixed(2)}`
+          : `${(c.rmsd_to_global ?? 0).toFixed(2)}`;
+        const rc = c.rel_components_kcal;
+        const compStr = rc ? `${signed(rc.short, 1)} / ${signed(rc.elec, 1)} / ${signed(rc.disp, 1)}` : '—';
+
+        const tdRank = document.createElement('td'); tdRank.textContent = `#${c.rank}`;
+        const tdTag = document.createElement('td'); tdTag.textContent = tag; tdTag.className = 'pa-conf-tag-cell';
+        const tdE = document.createElement('td'); tdE.textContent = c.rel_kcal_mol < 0.005 ? '0.00' : `+${c.rel_kcal_mol.toFixed(2)}`;
+        const tdPop = document.createElement('td');
+        const popWrap = element('span', 'pa-pop-cell');
+        const bar = element('span', 'pa-pop-bar');
+        const fill = document.createElement('i');
+        fill.style.width = `${Math.max(1.5, Math.min(100, wPct)).toFixed(1)}%`;
+        bar.append(fill);
+        popWrap.append(element('span', '', `${wPct < 0.1 && wPct > 0 ? '<0.1' : wPct.toFixed(1)}%`), bar);
+        tdPop.append(popWrap);
+
+        tr.append(tdRank, tdTag, tdE, tdPop);
+        if (!isTautomer) {
+          const tdRmsd = document.createElement('td'); tdRmsd.textContent = rmsdStr; tr.append(tdRmsd);
+        }
+        const tdDip = document.createElement('td'); tdDip.textContent = Number.isFinite(c.dipole_mag) ? c.dipole_mag.toFixed(2) : '—';
+        const tdHb = document.createElement('td'); tdHb.textContent = String(c.imhb_count ?? 0);
+        const tdComp = document.createElement('td'); tdComp.textContent = compStr;
+        tr.append(tdDip, tdHb, tdComp);
+
+        rowRecords.push({ tr, frameIdx: c.frameIndex, tautIdx: idx });
+        tbody.append(tr);
+      };
+
+      for (let i = 0; i < items.length; i++) addRow(i, false);
+      if (isPoseAudit && conf.pose0FrameIndex != null) addRow(-1, true);
+      syncActiveVisuals();
+    }
+
+    function renderScatter() {
+      const width = Math.max(300, Math.round(chartHost.clientWidth || 560));
+      const height = 216;
+      const m = { top: 18, right: 20, bottom: 38, left: 54 };
+      const innerW = Math.max(120, width - m.left - m.right);
+      const innerH = Math.max(80, height - m.top - m.bottom);
+
+      const svg = vector('svg', {
+        class: 'pa-chart pa-conf-scatter',
+        viewBox: `0 0 ${width} ${height}`,
+        role: 'img',
+        'aria-label': isTautomer ? 'Relative energy of tautomers' : 'Conformer relative energy scatter plot',
+      });
+      scatterSvg = svg;
+
+      const pts = items.map((c, idx) => {
+        const xv = isTautomer
+          ? idx + 1
+          : (xAxisMode === 'dipole' ? (c.dipole_mag ?? 0) : (isPoseAudit ? (c.rmsd_to_ref ?? c.rmsd_to_global ?? 0) : (c.rmsd_to_global ?? 0)));
+        return {
+          idx,
+          frameIdx: c.frameIndex,
+          x: xv,
+          y: c.rel_kcal_mol,
+          weight: currentStats.weights[idx] ?? 0,
+          isGlobal: idx === 0,
+          isLocal: Boolean(c.isLocalMin),
+          label: isTautomer ? c.label : `#${c.rank}`,
+        };
+      });
+
+      let pose0Pt = null;
+      if (isPoseAudit && conf.poseStrain) {
+        const ps = conf.poseStrain;
+        pose0Pt = {
+          frameIdx: conf.pose0FrameIndex,
+          x: xAxisMode === 'dipole' ? (ps.pose0_dipole_mag ?? 0) : 0,
+          y: Math.max(0, ps.deltaE_global_kcal),
+          label: 'Pose 0 (input)',
+        };
+      }
+
+      const allX = [...pts.map((p) => p.x), ...(pose0Pt ? [pose0Pt.x] : [])];
+      const allY = [...pts.map((p) => p.y), ...(pose0Pt ? [pose0Pt.y] : [])];
+      const maxYVal = allY.length ? Math.max(...allY) : 2.0;
+      const xScale = isTautomer
+        ? { range: [0.5, items.length + 0.5], ticks: items.map((_, i) => i + 1) }
+        : niceScale(Math.min(0, ...allX), Math.max(0.5, ...allX), { zero: true, divs: 4, minSpan: 0.25 });
+      const yScale = niceScale(0, Math.max(2.0, maxYVal * 1.12), { zero: true, divs: 4, minSpan: 1.0 });
+
+      const sx = (v) => m.left + ((v - xScale.range[0]) / Math.max(1e-9, xScale.range[1] - xScale.range[0])) * innerW;
+      const sy = (v) => m.top + innerH - ((v - yScale.range[0]) / Math.max(1e-9, yScale.range[1] - yScale.range[0])) * innerH;
+
+      for (const yt of yScale.ticks) {
+        const py = sy(yt);
+        svg.append(vector('line', { class: 'pa-grid', x1: m.left, y1: py, x2: m.left + innerW, y2: py }));
+        svg.append(vector('text', { x: m.left - 8, y: py + 3.5, 'text-anchor': 'end' }, yt.toFixed(yt < 10 ? 1 : 0)));
+      }
+      if (yScale.range[1] >= 3.2) {
+        const py3 = sy(3.0);
+        svg.append(vector('line', { class: 'pa-reference', x1: m.left, y1: py3, x2: m.left + innerW, y2: py3 }));
+        svg.append(vector('text', { x: m.left + innerW - 3, y: py3 - 4, 'text-anchor': 'end', style: 'fill:#4a738a;font-size:9.5px' }, '3 kcal/mol'));
+      }
+      for (const xt of xScale.ticks) {
+        const px = sx(xt);
+        svg.append(vector('line', { class: 'pa-grid', x1: px, y1: m.top, x2: px, y2: m.top + innerH, opacity: '0.45' }));
+        const lbl = isTautomer ? `#${xt}` : xt.toFixed(xt < 10 ? 2 : 1).replace(/\.00$/, '');
+        svg.append(vector('text', { x: px, y: m.top + innerH + 15, 'text-anchor': 'middle' }, lbl));
+      }
+      const xTitle = isTautomer
+        ? 'Isomer rank'
+        : xAxisMode === 'dipole'
+          ? 'Dipole moment |μ| (D)'
+          : isPoseAudit ? 'Heavy-atom Kabsch RMSD to Pose 0 (Å)' : 'Heavy-atom Kabsch RMSD to Global Min (Å)';
+      svg.append(vector('text', { class: 'pa-axis-title', x: m.left + innerW / 2, y: height - 6, 'text-anchor': 'middle' }, xTitle));
+      svg.append(vector('text', {
+        class: 'pa-axis-title',
+        x: 15,
+        y: m.top + innerH / 2,
+        'text-anchor': 'middle',
+        transform: `rotate(-90 15 ${m.top + innerH / 2})`,
+      }, 'ΔE (kcal/mol)'));
+
+      for (const p of pts) {
+        const cx = sx(p.x), cy = sy(p.y);
+        const rad = 4.2 + 7.2 * Math.sqrt(Math.max(0, p.weight));
+        const isSel = isTautomer ? p.idx === activeTautIdx : p.frameIdx === activeIndex;
+        const fill = p.isGlobal ? '#1f7a53' : p.isLocal ? '#2879b3' : '#795d98';
+        const g = vector('g', { class: 'pa-conf-dot', style: 'cursor:pointer' });
+        if (isSel) {
+          g.append(vector('circle', { cx, cy, r: rad + 3.5, fill: 'none', stroke: '#ae4e18', 'stroke-width': 2.2 }));
+        }
+        g.append(vector('circle', {
+          cx, cy, r: rad,
+          fill,
+          'fill-opacity': isSel ? '0.92' : '0.72',
+          stroke: '#ffffff',
+          'stroke-width': 1.4,
+        }));
+        const tip = `${p.label}: ΔE = +${p.y.toFixed(2)} kcal/mol · p(${currentT} K) = ${(p.weight * 100).toFixed(1)}%`;
+        g.append(vector('title', {}, tip));
+        g.onclick = () => {
+          if (isTautomer) {
+            activeTautIdx = p.idx;
+            onSelectTautomer?.(items[p.idx], p.idx);
+            syncActiveVisuals();
+          } else {
+            go(p.frameIdx);
+          }
+        };
+        svg.append(g);
+      }
+
+      if (pose0Pt) {
+        const cx = sx(pose0Pt.x), cy = sy(pose0Pt.y);
+        const isSel = activeIndex === pose0Pt.frameIdx;
+        const dSize = 7.5;
+        const g = vector('g', { style: 'cursor:pointer' });
+        const polyPts = `${cx},${cy - dSize} ${cx + dSize},${cy} ${cx},${cy + dSize} ${cx - dSize},${cy}`;
+        g.append(vector('polygon', {
+          points: polyPts,
+          fill: '#c95715',
+          stroke: isSel ? '#202226' : '#ffffff',
+          'stroke-width': isSel ? 2.2 : 1.5,
+        }));
+        g.append(vector('text', { x: cx + 10, y: cy + 3.5, style: 'fill:#9a4312;font:600 10px var(--mono)' }, 'Pose 0'));
+        g.append(vector('title', {}, `Reference Pose 0: ΔE_global = +${pose0Pt.y.toFixed(2)} kcal/mol (click to inspect)`));
+        g.onclick = () => { if (pose0Pt.frameIdx != null) go(pose0Pt.frameIdx); };
+        svg.append(g);
+      }
+
+      chartHost.replaceChildren(svg);
+    }
+
+    function syncActiveVisuals() {
+      for (const r of rowRecords) {
+        const active = isTautomer ? r.tautIdx === activeTautIdx : r.frameIdx === activeIndex;
+        r.tr.classList.toggle('is-active', active);
+      }
+      renderScatter();
+    }
+
+    tempInput.oninput = () => {
+      currentT = Number(tempInput.value) || 298;
+      tempValOut.textContent = `${currentT} K`;
+      currentStats = computeBoltzmannStats(items, currentT);
+      updateStatsStrip();
+      renderTable();
+    };
+
+    updateStatsStrip();
+    renderTable();
+    const stopObs = observeWidth(chartHost, renderScatter);
+    graphs.push({ move: () => syncActiveVisuals(), dispose: stopObs });
+    frameCallbacks.push(() => syncActiveVisuals());
+    host.append(section);
+    return true;
+  }
+
   function addCvTrace(cv) {
     if (!cv || !Array.isArray(cv.values) || cv.values.length !== n || n < 2) return null;
     host.hidden = false;
@@ -2687,6 +3146,15 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
         for (const cv of trackedCvs) mountCvCard(cv);
       }
       frame(savedIdx != null ? Math.min(savedIdx, n - 1) : (scan.min_index ?? 0));
+      return;
+    }
+
+    if (result?.conformers?.items?.length) {
+      host.hidden = false;
+      conformerAnalysis(result, result._structure ?? null);
+      const hasDecompConf = Boolean(result.energy_components && DECOMP_TERMS.every((t) => result.energy_components[t.key]?.length === n && result.energy_components[t.key].every(Number.isFinite)));
+      if (hasDecompConf) energyDecompositionCard(host, result);
+      frame(savedIdx != null ? Math.min(savedIdx, n - 1) : 0);
       return;
     }
 

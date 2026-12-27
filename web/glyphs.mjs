@@ -29,7 +29,16 @@ const marks={
  camera:'<path d="M4 7h3l2-2h6l2 2h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13" r="3.5"/>',
  tug:'<circle cx="5.5" cy="18.5" r="2.7"/><path d="m7.7 16.3 2.5-2.5 1.8 1.8 2.8-2.8-1.8-1.8 2.6-2.6"/><path d="M13.5 5h5.5v5.5"/>',
  scan:'<path d="M3 18c3 0 4.5-11 9-11s6 11 9 11"/><circle cx="12" cy="7" r="1.7" fill="currentColor"/><path d="M3 20.5h18"/>',
- undo:'<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>'
+ undo:'<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
+ reel:'<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 9.5h19M7 5l2.5 4.5M13.5 5 16 9.5"/><path d="m10 12 4.5 2.5L10 17z" fill="currentColor" stroke-width="1"/>',
+ gauge:'<path d="M4.5 18a9 9 0 1 1 15 0"/><path d="m12 13 4.5-4.5"/><circle cx="12" cy="13.5" r="1.6" fill="currentColor"/>',
+ search:'<circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/>',
+ ghost:'<path d="M6 20V10a6 6 0 1 1 12 0v10l-2-1.5-2 1.5-2-1.5-2 1.5-2-1.5Z"/><circle cx="10" cy="10.5" r="1" fill="currentColor"/><circle cx="14" cy="10.5" r="1" fill="currentColor"/>',
+ protein:'<path d="M5 18c2.2-4.2 4.3-6 7-6s4.8-1.8 7-6M5 6c2.2 4.2 4.3 6 7 6s4.8 1.8 7 6"/><circle cx="12" cy="12" r="2.1"/>',
+ conformers:'<circle cx="5.5" cy="12" r="2.2"/><circle cx="18.5" cy="6" r="2.2"/><circle cx="18.5" cy="18" r="2.2"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><path d="M7.7 12h2.5m3.3-1 3.1-3.6m-3.1 5.6 3.1 3.6"/>',
+ flask:'<path d="M9 3h6m-5 0v5.5L4.5 18a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 8.5V3"/><path d="M6.8 14.5h10.4"/>',
+ spark:'<path d="M12 2.5 14.4 9.6 21.5 12l-7.1 2.4L12 21.5l-2.4-7.1L2.5 12l7.1-2.4Z"/>',
+ cloud:'<path d="M6.5 19h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 9.4 3.5 3.5 0 0 0 6.5 19Z"/>'
 };
 export function glyph(id){const fragment=document.createElement('template');fragment.innerHTML='<svg class="glyph" aria-hidden="true" viewBox="0 0 24 24">'+(marks[id]??'')+'</svg>';return fragment.content.firstChild;}
 export function mountGlyphs(){document.querySelectorAll('[data-glyph]').forEach(el=>el.replaceWith(glyph(el.dataset.glyph)));}

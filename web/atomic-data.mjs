@@ -125,3 +125,14 @@ export function isCovalentBond(elA, elB, d2, rA, rB) {
   const cut = 1.19 * (rA + rB);
   return d2 <= cut * cut;
 }
+
+// Hill system: carbon first, then hydrogen, then the rest alphabetically (plain alphabetical if no carbon).
+export function hillFormula(elements) {
+  const counts = new Map();
+  for (const el of elements) counts.set(el, (counts.get(el) ?? 0) + 1);
+  const alpha = [...counts.keys()].sort();
+  const order = counts.has('C')
+    ? ['C', ...alpha.filter((x) => x === 'H'), ...alpha.filter((x) => x !== 'C' && x !== 'H')]
+    : alpha;
+  return order.map((el) => el + (counts.get(el) > 1 ? counts.get(el) : '')).join('');
+}

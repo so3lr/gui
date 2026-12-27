@@ -10,7 +10,7 @@ const VENDOR = new URL('./vendor/openchemlib/', import.meta.url);
 let library;
 
 // Loaded on first use only: the library and its parameter tables are about 2 MB.
-function load() {
+export function loadOpenChemLib() {
   library ??= import(new URL('openchemlib.js', VENDOR).href).then(async OCL => {
     await OCL.Resources.registerFromUrl(new URL('resources.json', VENDOR).href);
     return OCL;
@@ -20,6 +20,7 @@ function load() {
   });
   return library;
 }
+const load = loadOpenChemLib;
 
 async function digest(text) {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
