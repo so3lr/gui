@@ -40,10 +40,9 @@ export const BENCHMARK_CONFIG = {
   convergedCvPct: 5.0,
 };
 
-// Verified baselines in s/atom/step (lower = faster; multi-system geomean).
+// Verified baselines in s/atom/step (lower = faster; multi-system average).
 // Community hardware entries are expanded from user-submitted benchmarks.
 export const REFERENCE_HARDWARE = [
-  { name: '16-core CPU DFT (ωB97M-D3BJ · ballpark)', sPerAtomStep: 8.3e-2, kind: 'dft' },
   { name: 'Apple M5 Pro (16-core · Chrome WebGPU · measured)', sPerAtomStep: 1.42e-6, kind: 'ref' },
 ];
 
@@ -173,20 +172,17 @@ export function summarizeBenchmark(results) {
     return {
       bestSPerAtomStep: NaN,
       geoMeanSPerAtomStep: NaN,
-      dftSpeedup: 0,
       meanCvPct: NaN,
       allConverged: false,
     };
   }
   const bestSPerAtomStep = Math.min(...valid.map(r => r.sPerAtomStep));
   const geoMeanSPerAtomStep = Math.exp(valid.reduce((s, r) => s + Math.log(r.sPerAtomStep), 0) / valid.length);
-  const dftRef = (REFERENCE_HARDWARE.find(h => h.kind === 'dft') ?? REFERENCE_HARDWARE[0]).sPerAtomStep;
   const cvs = valid.map(r => r.cvPct).filter(Number.isFinite);
   const meanCvPct = cvs.length ? cvs.reduce((a, b) => a + b, 0) / cvs.length : NaN;
   return {
     bestSPerAtomStep,
     geoMeanSPerAtomStep,
-    dftSpeedup: Math.round(dftRef / geoMeanSPerAtomStep),
     meanCvPct,
     allConverged: valid.every(r => Boolean(r.converged)),
   };
@@ -216,23 +212,21 @@ export function detectClientEnv(nav = typeof navigator !== 'undefined' ? navigat
   return { browser, os };
 }
 
-export function formatScoreForSocial({ gpuName, results, summary, f16 = false, subgroups = false }) {
-  const flags = [f16 ? 'f16' : 'f32', subgroups ? 'subgroups' : null].filter(Boolean).join(', ');
+export function formatScoreForSocial({ gpuName, results, summary }) {
   const lines = [
-    `SO3LR Tauri-M WebGPU Benchmark — ${gpuName} (${flags})`,
+    `SO3LR Tauri-M WebGPU Benchmark — ${gpuName}`,
     '',
   ];
   for (const r of results) {
     if (!r || r.error || !Number.isFinite(r.sPerAtomStep)) continue;
     const conv = Number.isFinite(r.cvPct) ? ` ± ${r.cvPct.toFixed(1)}%` : '';
-    const stepsNote = r.blocks && r.stepsPerBlock ? ` · ${r.blocks}×${r.stepsPerBlock} st` : '';
     lines.push(
-      `• ${r.label} (${r.atoms.toLocaleString()} atoms${r.periodic ? ', PME' : ''}): ${formatPace(r.sPerAtomStep)}${conv} s/atom/step · ${r.msPerStep.toFixed(2)} ms/step · ${formatNsPerDay(r.nsPerDay)} ns/day${stepsNote}`,
+      `• ${r.label} (${r.atoms.toLocaleString()} atoms${r.periodic ? ', PME' : ''}): ${formatPace(r.sPerAtomStep)}${conv} s/atom/step · ${r.msPerStep.toFixed(2)} ms/step · ${formatNsPerDay(r.nsPerDay)} ns/day`,
     );
   }
   lines.push('');
   lines.push(
-    `Best pace: ${formatPace(summary.bestSPerAtomStep)} s/atom/step · Average: ${formatPace(summary.geoMeanSPerAtomStep)} s/atom/step (~${summary.dftSpeedup.toLocaleString()}× vs 16-core ωB97M-D3BJ DFT)`,
+    `Best pace: ${formatPace(summary.bestSPerAtomStep)} s/atom/step · Average: ${formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`,
   );
   lines.push('Run in your browser: https://so3lr.github.io/gui/?bench=1');
   return lines.join('\n');
@@ -257,7 +251,6 @@ export function buildLeaderboardIssueUrl({
   const sum = summary && Number.isFinite(summary.geoMeanSPerAtomStep) ? summary : summarizeBenchmark(valid);
 
   const title = `[Benchmark] ${cleanGpu} — ${formatPace(sum.geoMeanSPerAtomStep)} s/atom/step (Tauri-M WebGPU)`;
-  const flags = [f16 ? '`shader-f16`' : '`float32`', subgroups ? '`subgroups-32`' : '`portable-wgsl`'].join(', ');
 
   const rows = valid.map(r => {
     const mode = r.periodic ? 'PME' : 'Isolated';
@@ -265,8 +258,7 @@ export function buildLeaderboardIssueUrl({
       ? `\`${formatPace(r.sPerAtomStep)} ± ${formatPace(r.stdSPerAtomStep, 1)}\``
       : `\`${formatPace(r.sPerAtomStep)}\``;
     const cvCell = Number.isFinite(r.cvPct) ? `${r.cvPct.toFixed(1)}%` : '—';
-    const stepsCell = r.blocks && r.stepsPerBlock ? `${r.blocks}×${r.stepsPerBlock}` : String(r.totalSteps || '—');
-    return `| ${r.label} | ${r.atoms} | ${mode} | ${paceCell} | ${cvCell} | ${r.msPerStep.toFixed(2)} | ${formatNsPerDay(r.nsPerDay)} | ${stepsCell} |`;
+    return `| ${r.label} | ${r.atoms} | ${mode} | ${paceCell} | ${cvCell} | ${r.msPerStep.toFixed(2)} | ${formatNsPerDay(r.nsPerDay)} |`;
   });
 
   const payload = {
@@ -280,7 +272,6 @@ export function buildLeaderboardIssueUrl({
     date: dateStr,
     best_s_per_atom_step: Number(sum.bestSPerAtomStep.toExponential(3)),
     geomean_s_per_atom_step: Number(sum.geoMeanSPerAtomStep.toExponential(3)),
-    dft_speedup: sum.dftSpeedup,
     systems: valid.map(r => ({
       id: r.id,
       atoms: r.atoms,
@@ -290,7 +281,6 @@ export function buildLeaderboardIssueUrl({
       cv_pct: Number.isFinite(r.cvPct) ? Number(r.cvPct.toFixed(2)) : null,
       ms_per_step: Number(r.msPerStep.toFixed(3)),
       ns_per_day: Number(r.nsPerDay.toFixed(2)),
-      steps: `${r.blocks ?? 3}x${r.stepsPerBlock ?? 0}`,
     })),
   };
 
@@ -298,15 +288,14 @@ export function buildLeaderboardIssueUrl({
     '### SO3LR Tauri-M WebGPU Benchmark',
     '',
     `- **GPU:** ${cleanGpu}`,
-    `- **Flags:** ${flags}`,
     `- **Browser / OS:** ${browserStr} / ${osStr}`,
     `- **Date:** ${dateStr}`,
     ...(includeSummaryLine ? [
-      `- **Summary:** Best \`${formatPace(sum.bestSPerAtomStep)} s/atom/step\` · Average \`${formatPace(sum.geoMeanSPerAtomStep)} s/atom/step\` (~${sum.dftSpeedup.toLocaleString()}× vs 16-core ωB97M-D3BJ DFT)`,
+      `- **Summary:** Best \`${formatPace(sum.bestSPerAtomStep)} s/atom/step\` · Average \`${formatPace(sum.geoMeanSPerAtomStep)} s/atom/step\``,
     ] : []),
     '',
-    '| System | Atoms | Mode | s/atom/step (mean ± std) | CV | ms/step | ns/day | Steps |',
-    '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |',
+    '| System | Atoms | Mode | s/atom/step (mean ± std) | CV | ms/step | ns/day |',
+    '| --- | ---: | --- | --- | ---: | ---: | ---: |',
     ...rows,
     '',
     '```json',
@@ -324,9 +313,9 @@ export function buildLeaderboardIssueUrl({
   if (url.length > 4000) {
     const compactBody = [
       '### SO3LR Tauri-M WebGPU Benchmark',
-      `- **GPU:** ${cleanGpu} · ${flags} · ${browserStr} / ${osStr}`,
-      '| System | Atoms | Mode | s/atom/step | CV | ms/step | ns/day | Steps |',
-      '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |',
+      `- **GPU:** ${cleanGpu} · ${browserStr} / ${osStr}`,
+      '| System | Atoms | Mode | s/atom/step | CV | ms/step | ns/day |',
+      '| --- | ---: | --- | --- | ---: | ---: | ---: |',
       ...rows,
     ].join('\n');
     url = encodeUrl(title.slice(0, 100), compactBody);
@@ -352,16 +341,15 @@ export function buildComparisonBars(gpuName, summary) {
     }] : []),
   ].sort((a, b) => b.rate - a.rate);
 
-  const logMin = Math.log10(Math.min(5, ...bars.map(b => b.rate * 0.5)));
-  const logMax = Math.log10(Math.max(1_500_000, ...bars.map(b => b.rate * 1.6)));
+  const maxRate = Math.max(...bars.map(b => b.rate), 1e-12);
   return bars.map(b => ({
     ...b,
-    frac: Math.max(0.04, Math.min(1, (Math.log10(Math.max(1, b.rate)) - logMin) / (logMax - logMin))),
+    frac: Math.max(0.08, Math.min(1, b.rate / maxRate)),
   }));
 }
 
 // High-DPI 1200×675 PNG hardware scorecard for sharing on X / HN / slides.
-export function renderScorecardPng({ gpuName, results, summary, f16 = false, subgroups = false }) {
+export function renderScorecardPng({ gpuName, results, summary }) {
   const W = 1200, H = 675;
   const cv = document.createElement('canvas');
   cv.width = W; cv.height = H;
@@ -393,9 +381,7 @@ export function renderScorecardPng({ gpuName, results, summary, f16 = false, sub
   ctx.fillText(titleGpu, 48, 96);
 
   const tags = [
-    f16 ? 'shader-f16' : 'float32',
-    subgroups ? 'subgroups-32' : 'portable-wgsl',
-    '1 fs MD · 3-block steady state',
+    'SO3LR Tauri-M · WebGPU · 1 fs MD',
   ];
   ctx.font = '600 13px "SFMono-Regular",Consolas,monospace';
   let tx = 48;
@@ -427,7 +413,7 @@ export function renderScorecardPng({ gpuName, results, summary, f16 = false, sub
   ctx.fillStyle = '#cbd5e1';
   ctx.font = '500 12.5px "SFMono-Regular",Consolas,monospace';
   ctx.fillText(
-    `Average ${formatPace(summary.geoMeanSPerAtomStep)} · ~${summary.dftSpeedup.toLocaleString()}× vs 16-core DFT`,
+    `Average ${formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`,
     kpiX + 20,
     120,
   );
@@ -462,8 +448,7 @@ export function renderScorecardPng({ gpuName, results, summary, f16 = false, sub
     const cvTag = Number.isFinite(r.cvPct)
       ? (r.converged ? ` · ✓ CV ${r.cvPct.toFixed(1)}%` : ` · CV ${r.cvPct.toFixed(1)}%`)
       : '';
-    const stTag = r.blocks && r.stepsPerBlock ? ` · ${r.blocks}×${r.stepsPerBlock}` : '';
-    ctx.fillText(`${r.atoms.toLocaleString()} at · ${r.periodic ? 'PME' : 'Isol.'}${stTag}${cvTag}`, leftX + 20, ry + 56);
+    ctx.fillText(`${r.atoms.toLocaleString()} at · ${r.periodic ? 'PME' : 'Isol.'}${cvTag}`, leftX + 20, ry + 56);
 
     ctx.fillStyle = '#ffae68';
     ctx.font = '700 14.5px "SFMono-Regular",Consolas,monospace';
@@ -474,7 +459,7 @@ export function renderScorecardPng({ gpuName, results, summary, f16 = false, sub
     ctx.fillText(formatNsPerDay(r.nsPerDay), leftX + 500, ry + 42);
   });
 
-  // Right panel: Hardware comparison log-scale bar chart (faster = longer bar, labeled in s/atom/step)
+  // Right panel: Hardware leaderboard bar chart (lower s/atom/step = faster = longer bar)
   const rightX = 646, rightY = 166, rightW = W - rightX - 48;
   ctx.fillStyle = 'rgba(255,255,255,0.04)';
   ctx.strokeStyle = 'rgba(255,255,255,0.10)';
@@ -484,7 +469,7 @@ export function renderScorecardPng({ gpuName, results, summary, f16 = false, sub
 
   ctx.fillStyle = '#94a3b8';
   ctx.font = '600 11.5px "SFMono-Regular",Consolas,monospace';
-  ctx.fillText('HARDWARE COMPARISON (LOG 1/PACE · FASTER = LONGER)', rightX + 20, rightY + 30);
+  ctx.fillText('HARDWARE LEADERBOARD (LOWER S/ATOM/STEP IS FASTER)', rightX + 20, rightY + 30);
 
   const bars = buildComparisonBars(gpuName, summary);
   const barMaxW = rightW - 44;
@@ -502,7 +487,7 @@ export function renderScorecardPng({ gpuName, results, summary, f16 = false, sub
     ctx.beginPath();
     if (ctx.roundRect) ctx.roundRect(rightX + 20, by + 22, barMaxW, 13, 6.5); else ctx.rect(rightX + 20, by + 22, barMaxW, 13);
     ctx.fill();
-    ctx.fillStyle = b.kind === 'yours' ? '#ffae68' : (b.kind === 'dft' ? '#64748b' : '#475569');
+    ctx.fillStyle = b.kind === 'yours' ? '#ffae68' : '#475569';
     ctx.beginPath();
     if (ctx.roundRect) ctx.roundRect(rightX + 20, by + 22, bw, 13, 6.5); else ctx.rect(rightX + 20, by + 22, bw, 13);
     ctx.fill();

@@ -382,7 +382,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
 </dialog>
 <dialog id="bench-dialog" aria-labelledby="bench-title">
   <div class="dialog-head">
-    <div><h2 id="bench-title">Quantum GPU Speedometer</h2><p id="bench-gpu-info" class="bench-sub">SO3LR Tauri-M · WebGPU 3-system steady-state gauntlet</p></div>
+    <div><h2 id="bench-title">Quantum GPU Speedometer</h2><p id="bench-gpu-info" class="bench-sub">SO3LR Tauri-M · WebGPU 3-system benchmark</p></div>
     <button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button>
   </div>
   <div id="bench-compare" class="bench-compare">
@@ -391,7 +391,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
       <span id="bench-speedup"></span>
     </div>
     <div id="bench-bars" class="bench-bars"></div>
-    <p class="bench-footnote">Lower s/atom/step is faster (bars show log 1 / pace). <a href="https://github.com/so3lr/gui/issues?q=label%3Abenchmark" target="_blank" rel="noopener">Community submissions</a></p>
+    <p class="bench-footnote">Lower s/atom/step is faster.</p>
   </div>
   <div id="bench-gpu-edit" class="bench-gpu-edit" hidden>
     <label for="bench-gpu-input">GPU label <input id="bench-gpu-input" type="text" placeholder="e.g. Apple M5 Pro (16-core)" spellcheck="false" autocomplete="off"></label>
