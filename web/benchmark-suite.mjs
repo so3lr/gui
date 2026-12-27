@@ -232,7 +232,7 @@ export function formatScoreForSocial({ gpuName, results, summary, f16 = false, s
   }
   lines.push('');
   lines.push(
-    `Best pace: ${formatPace(summary.bestSPerAtomStep)} s/atom/step · Geomean: ${formatPace(summary.geoMeanSPerAtomStep)} s/atom/step (~${summary.dftSpeedup.toLocaleString()}× vs 16-core ωB97M-D3BJ DFT)`,
+    `Best pace: ${formatPace(summary.bestSPerAtomStep)} s/atom/step · Average: ${formatPace(summary.geoMeanSPerAtomStep)} s/atom/step (~${summary.dftSpeedup.toLocaleString()}× vs 16-core ωB97M-D3BJ DFT)`,
   );
   lines.push('Run in your browser: https://so3lr.github.io/gui/?bench=1');
   return lines.join('\n');
@@ -302,7 +302,7 @@ export function buildLeaderboardIssueUrl({
     `- **Browser / OS:** ${browserStr} / ${osStr}`,
     `- **Date:** ${dateStr}`,
     ...(includeSummaryLine ? [
-      `- **Summary:** Best \`${formatPace(sum.bestSPerAtomStep)} s/atom/step\` · Geomean \`${formatPace(sum.geoMeanSPerAtomStep)} s/atom/step\` (~${sum.dftSpeedup.toLocaleString()}× vs 16-core ωB97M-D3BJ DFT)`,
+      `- **Summary:** Best \`${formatPace(sum.bestSPerAtomStep)} s/atom/step\` · Average \`${formatPace(sum.geoMeanSPerAtomStep)} s/atom/step\` (~${sum.dftSpeedup.toLocaleString()}× vs 16-core ωB97M-D3BJ DFT)`,
     ] : []),
     '',
     '| System | Atoms | Mode | s/atom/step (mean ± std) | CV | ms/step | ns/day | Steps |',
@@ -427,7 +427,7 @@ export function renderScorecardPng({ gpuName, results, summary, f16 = false, sub
   ctx.fillStyle = '#cbd5e1';
   ctx.font = '500 12.5px "SFMono-Regular",Consolas,monospace';
   ctx.fillText(
-    `Geomean ${formatPace(summary.geoMeanSPerAtomStep)} · ~${summary.dftSpeedup.toLocaleString()}× vs 16-core DFT`,
+    `Average ${formatPace(summary.geoMeanSPerAtomStep)} · ~${summary.dftSpeedup.toLocaleString()}× vs 16-core DFT`,
     kpiX + 20,
     120,
   );

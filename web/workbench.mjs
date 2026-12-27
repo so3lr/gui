@@ -5116,7 +5116,7 @@ function renderBenchRows(bench, systems, stateMap) {
     if (st.status === 'done' && Number.isFinite(st.cvPct)) {
       const badge = node(
         'span',
-        st.converged ? `✓ converged (CV ${st.cvPct.toFixed(1)}%)` : `±${st.cvPct.toFixed(1)}% (CV ${st.cvPct.toFixed(1)}%)`,
+        st.converged ? `✓ converged (CV ${st.cvPct.toFixed(1)}%)` : `CV ${st.cvPct.toFixed(1)}%`,
         'bench-conv' + (st.converged ? '' : ' warn'),
       );
       sub.append(badge);
@@ -5148,8 +5148,8 @@ function renderBenchBars(bench, gpuName, summary) {
   if (hasYours) {
     kpi.hidden = false;
     kpiPace.textContent = `Best pace: ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step`;
-    kpiMeta.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step · ~${summary.dftSpeedup.toLocaleString()}× vs 16-core CPU DFT`;
-    speedEl.textContent = `Geomean ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`;
+    kpiMeta.textContent = `~${summary.dftSpeedup.toLocaleString()}× faster than 16-core CPU DFT`;
+    speedEl.textContent = `Average ${bench.formatPace(summary.geoMeanSPerAtomStep)} s/atom/step`;
   } else {
     kpi.hidden = true;
     speedEl.textContent = benchRunning ? 'Measuring your GPU…' : 'Run benchmark to add your GPU';
