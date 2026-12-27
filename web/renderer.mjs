@@ -3,7 +3,7 @@ import {findBackbone,assignSecondary,assignSecondarySeries,loadDssp,cartoonClass
 import {elementHex,covalentRadii,vdwRadii,isCovalentBond} from './atomic-data.mjs';
 import {PROTON_COLORS,OH_COLOR,classifyWaterTopology,detectProtonDefects,createLiveProtonTracker} from './protons.mjs';
 
-export const LARGE_ATOM_LIMIT = 3000;
+export const LARGE_ATOM_LIMIT = 4500;
 const LARGE_SOLVATED_LIMIT = 12000;
 
 export function tint(symbol) {

@@ -5459,41 +5459,53 @@ async function initialize(){
     const items=exampleItems=allCatalogItems.filter(inCatalog);
     for(const item of items)item.default_model??='so3lr-tauri-m';
     items.sort((a,b)=>atomCount(a)-atomCount(b));
-    // Group examples by scientific category, smallest-first inside each group, while keeping the
-    // picker label "Examples" (the heading names the structure shown).
+    // Group examples by chemical/biological system type, smallest-first inside each group,
+    // while keeping the picker label "Examples" (the heading names the structure shown).
     const exampleSection = item => {
       if (item.section) return item.section;
-      if (isPeriodic(item)) return 'Condensed phase (periodic)';
-      if (['ala4', 'ala15_folded', 'ala15_lys_last', 'ala15_lys_first', 'polyala_trio', 'paper-test-lip', 'paper-test-sug'].includes(item.id)) return 'Peptides & biomolecules';
-      if (['stacked-gc', 'paper-test-dna', 'paper-test-ion'].includes(item.id)) return 'Nucleic acids & ions';
-      return 'Small molecules & non-covalent';
+      if (['ala4', 'ala15_folded', 'ala15_lys_last', 'ala15_lys_first', 'polyala_trio', 'chignolin-water-1514', 'glycoprotein-calcitonin'].includes(item.id)) return 'Proteins & peptides';
+      if (['stacked-gc', 'paper-test-dna', 'rna-uucg-tetraloop'].includes(item.id)) return 'Nucleic acids';
+      if (['paper-test-sug', 'paper-test-lip', 'dmpc-bilayer-water'].includes(item.id)) return 'Lipids & carbohydrates';
+      if (['paper-test-ion', 'water-box-501', 'lipf6-ec-dmc-420', 'hcl-water-497'].includes(item.id)) return 'Liquids, ions & electrolytes';
+      if (['pd-oxidative-addition', 'fe-bpy3-spin', 'zif8-co2-300'].includes(item.id)) return 'Metals, catalysis & frameworks';
+      return 'Small organic & host–guest';
     };
     const sectionOrder = [
-      'Small molecules & non-covalent',
-      'Metals, spin & catalysis',
-      'Peptides & biomolecules',
-      'Nucleic acids & ions',
-      'Condensed phase (periodic)',
+      'Proteins & peptides',
+      'Nucleic acids',
+      'Lipids & carbohydrates',
+      'Small organic & host–guest',
+      'Liquids, ions & electrolytes',
+      'Metals, catalysis & frameworks',
+    ];
+    const extraProteinEntries = [
+      {
+        sortCount: 546,
+        option: Object.assign(node('option', 'Streptavidin–Biotin (1STP · 121 res)'), { value: 'rfd4:1stp-biotin', title: 'Bundled RCSB PDB 1STP streptavidin β-barrel bound to biotin (auto-crops 6.5 Å pocket, 546 atoms, or toggle Full complex)' }),
+      },
+      {
+        sortCount: 977,
+        option: Object.assign(node('option', 'RFD4 2KL8 Miniprotein (59 res)'), { value: 'rfd4:2kl8', title: 'Bundled MIT-licensed RFD4-Proteina 2KL8 α/β miniprotein scaffold (59 res)' }),
+      },
     ];
     const picker=byId('example');
     const optGroups = sectionOrder.map(label => {
-      const members = items.filter(item => exampleSection(item) === label);
+      const members = items.filter(item => exampleSection(item) === label).map(item => ({
+        sortCount: atomCount(item),
+        option: Object.assign(
+          node('option', item.name + ' · ' + atomCount(item).toLocaleString() + ' atoms'),
+          { value: item.id, title: item.description || item.source || item.name },
+        ),
+      }));
+      if (label === 'Proteins & peptides') members.push(...extraProteinEntries);
       if (!members.length) return null;
+      members.sort((a, b) => a.sortCount - b.sortCount);
       const g = document.createElement('optgroup');
       g.label = label;
-      g.append(...members.map(item => Object.assign(
-        node('option', item.name + ' · ' + atomCount(item).toLocaleString() + ' atoms'),
-        { value: item.id, title: item.description || item.source || item.name },
-      )));
+      g.append(...members.map(m => m.option));
       return g;
     }).filter(Boolean);
-    const rfd4Group = document.createElement('optgroup');
-    rfd4Group.label = 'Protein design & complexes';
-    rfd4Group.append(
-      Object.assign(node('option', 'Streptavidin–Biotin (1STP · 121 res)'), { value: 'rfd4:1stp-biotin', title: 'Bundled RCSB PDB 1STP streptavidin β-barrel bound to biotin (auto-crops 6.5 Å pocket, 546 atoms, or toggle Full complex)' }),
-      Object.assign(node('option', 'RFD4 2KL8 Miniprotein (59 res)'), { value: 'rfd4:2kl8', title: 'Bundled MIT-licensed RFD4-Proteina 2KL8 α/β miniprotein scaffold (59 res)' }),
-    );
-    picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}), ...optGroups, rfd4Group);
+    picker.replaceChildren(Object.assign(node('option','Examples'),{value:'',hidden:true}), ...optGroups);
     picker.onchange=async()=>{
       const val=picker.value;
       picker.value='';
