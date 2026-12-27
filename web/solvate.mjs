@@ -8,6 +8,7 @@ import {
   masses,
   defaultMultiplicity,
   electronCount,
+  hillFormula as computeHillFormula,
 } from './atomic-data.mjs';
 
 const AVOGADRO_A3 = 0.602214076; // N_A * 1e-24 (converts amu / Å^3 -> g / cm^3)
@@ -16,16 +17,6 @@ const WATER_BOX_PATH = './paper-data/water-box-501.json';
 const RAD = Math.PI / 180;
 
 let cachedWaterTemplate = null;
-
-function computeHillFormula(elements) {
-  const counts = new Map();
-  for (const el of elements) counts.set(el, (counts.get(el) ?? 0) + 1);
-  const alpha = [...counts.keys()].sort();
-  const order = counts.has('C')
-    ? ['C', ...alpha.filter((x) => x === 'H'), ...alpha.filter((x) => x !== 'C' && x !== 'H')]
-    : alpha;
-  return order.map((el) => el + (counts.get(el) > 1 ? counts.get(el) : '')).join('');
-}
 
 // ---- Exact 3x3 Symmetric Jacobi Eigendecomposition ----
 function jacobiEigen3x3(symMat) {

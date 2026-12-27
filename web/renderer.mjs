@@ -4,6 +4,7 @@ import {elementHex,covalentRadii,vdwRadii,isCovalentBond} from './atomic-data.mj
 import {PROTON_COLORS,OH_COLOR,classifyWaterTopology,detectProtonDefects,createLiveProtonTracker} from './protons.mjs';
 
 export const LARGE_ATOM_LIMIT = 3000;
+const LARGE_SOLVATED_LIMIT = 12000;
 
 export function tint(symbol) {
   return elementHex[symbol] ?? '#a0a0a0';
@@ -416,8 +417,8 @@ function buildRamp(stops, bins = PHYSICS_BINS) {
 export const CHARGE_STOPS = [[0, '#1d4ed8'], [0.25, '#60a5fa'], [0.5, '#eef1f6'], [0.75, '#f87171'], [1, '#b91c1c']];
 export const HIRSHFELD_STOPS = [[0, '#0f766e'], [0.3, '#4db6ac'], [0.55, '#f3ebd8'], [0.8, '#f59e0b'], [1, '#b45309']];
 export const FORCE_STOPS = [[0, '#e2e8f0'], [0.32, '#fdba74'], [0.68, '#ea580c'], [1, '#991b1b']];
-export const DELTA_Q_STOPS = [[0, '#1d4ed8'], [0.25, '#60a5fa'], [0.5, '#eef1f6'], [0.75, '#f87171'], [1, '#b91c1c']];
-export const FUKUI_STOPS = [[0, '#1d4ed8'], [0.25, '#60a5fa'], [0.5, '#eef1f6'], [0.75, '#f87171'], [1, '#b91c1c']];
+export const DELTA_Q_STOPS = CHARGE_STOPS;
+export const FUKUI_STOPS = CHARGE_STOPS;
 const chargeTable = buildRamp(CHARGE_STOPS);
 const hirshfeldTable = buildRamp(HIRSHFELD_STOPS);
 const forceTable = buildRamp(FORCE_STOPS);
@@ -1746,7 +1747,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
           const p = coords[i], dst = shiftedBuf[i];
           dst[0] = p[0] + tx; dst[1] = p[1] + ty; dst[2] = p[2] + tz;
         }
-        const view = cellGeometry(cell, shiftedBuf, elements, bondRadius, elements.length <= (isBackboneDrawn() ? 10000 : LARGE_ATOM_LIMIT), isCovalentBond);
+        const view = cellGeometry(cell, shiftedBuf, elements, bondRadius, elements.length <= (isBackboneDrawn() ? LARGE_SOLVATED_LIMIT : LARGE_ATOM_LIMIT), isCovalentBond);
         sketch = view.points.map(convert);
         corners = view.corners.map(convert);
         links = view.links;
@@ -2677,6 +2678,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       if (styleName !== 'space') for (const [i, j] of bonds) {
         const a = dots[i], b = dots[j];
         if (!a || !b) continue;
+        if (cell && elements.length > LARGE_ATOM_LIMIT) {
+          const pi = sketch[i], pj = sketch[j];
+          const dx = pi[0] - pj[0], dy = pi[1] - pj[1], dz = pi[2] - pj[2];
+          if (dx * dx + dy * dy + dz * dz > 12.25) continue;
+        }
         const dim = isSpectatorBond(i, j);
         const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, mz = (a.z + b.z) / 2;
         for (const end of [a, b]) {
@@ -3181,6 +3187,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     const getJoint = i => (atomJoints[i] || (atomJoints[i] = jointSeq++));
     for (const [i, j] of activeBonds) {
       if (!shown(i) || !shown(j)) continue;
+      if (cell && elements.length > LARGE_ATOM_LIMIT) {
+        const pi = sketch[i], pj = sketch[j];
+        const dx = pi[0] - pj[0], dy = pi[1] - pj[1], dz = pi[2] - pj[2];
+        if (dx * dx + dy * dy + dz * dz > 12.25) continue;
+      }
       deg[i]++; deg[j]++;
       const dim = Boolean(protonRole && protonRole[i] === 1 && protonRole[j] === 1);
       const A = turn(camera, sketch[i]), B = turn(camera, sketch[j]);
@@ -4188,7 +4199,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     if (cell) origin = lattice(cell).cart([0.5, 0.5, 0.5]);
     let initView = null;
     if (cell) {
-      if (elements.length <= 12000) {
+      if (elements.length <= LARGE_SOLVATED_LIMIT) {
         initView = cellGeometry(cell, coords, elements, bondRadius, true, isCovalentBond);
         topology = initView.links.slice();
         if (initView.outside.length) {
@@ -4526,7 +4537,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
   }
   function hasSolvatedWater() {
     if (!protonTopo?.hasWater) return false;
-    return Boolean(protein || (elements.length - protonTopo.waterO.length * 3 >= 10));
+    if (protein) return true;
+    if (protonTopo.waterO.length < 4) return false;
+    for (let i = 0; i < elements.length; i++) {
+      if (elements[i] !== 'O' && elements[i] !== 'H') return true;
+    }
+    return false;
   }
   function setShowWater(next) {
     const want = Boolean(next);

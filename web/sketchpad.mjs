@@ -4,29 +4,16 @@ import {
   covalentRadii,
   defaultMultiplicity,
   elementName,
-  isCovalentBond,
+  hillFormula,
   symbols,
   validateMultiplicity,
 } from './atomic-data.mjs';
 import { alignedView } from './alignment.mjs';
+import { buildAdjacency, EV_TO_KCAL_MOL } from './pes-scan.mjs';
+import { loadOpenChemLib } from './smiles-browser.mjs';
 
-export const EV_TO_KCAL_MOL = 23.06054783061903;
+export { EV_TO_KCAL_MOL, loadOpenChemLib };
 const SEED = 20261119;
-let oclPromise = null;
-
-export function loadOpenChemLib() {
-  const vendor = new URL('./vendor/openchemlib/', import.meta.url);
-  oclPromise ??= import(new URL('openchemlib.js', vendor).href)
-    .then(async (OCL) => {
-      await OCL.Resources.registerFromUrl(new URL('resources.json', vendor).href);
-      return OCL;
-    })
-    .catch((err) => {
-      oclPromise = null;
-      throw new Error('Could not load OpenChemLib 2D sketcher: ' + (err?.message || err));
-    });
-  return oclPromise;
-}
 
 // Local-frame substituent templates grafted along unit bond axis u = (1, 0, 0),
 // with v = (0, 1, 0), w = (0, 0, 1) rotated by optimal torsion phi around u.
@@ -182,35 +169,6 @@ function dot3(a, b) {
 
 function dist3(a, b) {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-}
-
-function buildAdjacency(elements, coords) {
-  const n = elements.length;
-  const adj = Array.from({ length: n }, () => []);
-  const rad = elements.map((el) => covalentRadii[el] ?? 0.88);
-  for (let i = 0; i < n; i++) {
-    const pi = coords[i], ri = rad[i], ei = elements[i];
-    for (let j = i + 1; j < n; j++) {
-      const pj = coords[j];
-      const dx = pi[0] - pj[0], dy = pi[1] - pj[1], dz = pi[2] - pj[2];
-      const d2 = dx * dx + dy * dy + dz * dz;
-      if (isCovalentBond(ei, elements[j], d2, ri, rad[j])) {
-        adj[i].push(j);
-        adj[j].push(i);
-      }
-    }
-  }
-  return adj;
-}
-
-function hillFormula(elements) {
-  const counts = new Map();
-  for (const el of elements) counts.set(el, (counts.get(el) ?? 0) + 1);
-  const alpha = [...counts.keys()].sort();
-  const order = counts.has('C')
-    ? ['C', ...alpha.filter((x) => x === 'H'), ...alpha.filter((x) => x !== 'C' && x !== 'H')]
-    : alpha;
-  return order.map((el) => el + (counts.get(el) > 1 ? counts.get(el) : '')).join('');
 }
 
 function orthonormalFrame(u) {
@@ -419,7 +377,12 @@ export function mutateStructure(structure, atomIndex, mutation) {
     const u = unit3([pH[0] - pA[0], pH[1] - pA[1], pH[2] - pA[2]]);
     const [, v0, w0] = orthonormalFrame(u);
     const r0 = tpl.bondLen(elements[anchor]);
-    const localAtoms = tpl.build ? tpl.build(r0) : [{ el: tpl.atoms[0].el, pos: [r0, 0, 0] }];
+    const localAtoms = tpl.build
+      ? tpl.build(r0)
+      : tpl.atoms.map((a, idx) => ({
+        el: a.el,
+        pos: idx === 0 ? [r0, 0, 0] : [r0 + (a.pos?.[0] ?? 0), a.pos?.[1] ?? 0, a.pos?.[2] ?? 0],
+      }));
 
     // Sweep 24 torsion angles around bond axis `u` to maximize clearance from scaffold
     let bestPlaced = null;

@@ -120,7 +120,6 @@
 .lab-color-key{display:inline-flex;align-items:center;gap:6px;color:#2b313a;font-weight:560}
 .lab-color-key small{font-weight:450;color:var(--soft)}
 
-.lab-sub{font-size:.79rem;color:var(--soft);line-height:1.42}
 .lab-status{padding:8px 12px;border-radius:7px;border:1px solid #e7d1bf;background:#fff8f2;color:#8f3f13;font:.77rem var(--mono);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .lab-status.is-error{border-color:#e5beb9;background:#fff5f4;color:#9d382d}
 .lab-status.is-done{border-color:#c2e2d2;background:#f3fbf7;color:#186a44}

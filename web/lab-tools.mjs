@@ -33,10 +33,8 @@ import {
   spinLabel,
 } from './electronic.mjs';
 import {
-  analyzeMofPores,
   exportGaussianCube,
   exportWidomCsv,
-  extractMofFramework,
   GUEST_PROBES,
   parseCIF,
 } from './widom.mjs';
@@ -1066,6 +1064,7 @@ export function createLabTools(api) {
   }
 
   function launchFromBondEvent(ev) {
+    if (nebState.running || activeLabRun) { flash('Wait for the current workflow to finish, or click Stop first.'); return; }
     const shown = getShown();
     const mol = getMolecule();
     if (!shown?.result?.frames?.length || !mol) return;
@@ -1955,7 +1954,12 @@ export function createLabTools(api) {
         const regimeNote = liic.regime === 'inverted-high' || liic.regime === 'inverted-low'
           ? ' · Marcus inverted regime'
           : '';
-        addM('Spin Crossing', `${nameA} × ${nameB}`, mecp.converged ? `Converged · gap ${Math.abs(mecp.dE_eV).toExponential(1)} eV` : `${mecp.steps} steps`);
+        const crossingNote = mecp.converged
+          ? `Converged · gap ${Math.abs(mecp.dE_eV).toExponential(1)} eV`
+          : (mecp.bracketFound === false
+            ? `No 1D crossing bracketed · gap ${Math.abs(mecp.dE_eV).toExponential(1)} eV`
+            : `${Math.abs(mecp.dE_eV) < 0.01 ? '' : 'Not converged · '}${mecp.steps} steps · gap ${Math.abs(mecp.dE_eV).toExponential(1)} eV`);
+        addM('Spin Crossing', `${nameA} × ${nameB}`, crossingNote);
         addM(`Barrier from ${nameA}`, `${liic.barrierFromA_kcal.toFixed(1)} kcal/mol`, `From ${nameB}: ${liic.barrierFromB_kcal.toFixed(1)} kcal/mol`);
         if (mecp.metalLigand) {
           const mlRange = stA?.metalLigand && stB?.metalLigand

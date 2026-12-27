@@ -1,5 +1,5 @@
 import {createScene,tint,neighbors,LARGE_ATOM_LIMIT,CHARGE_STOPS,HIRSHFELD_STOPS,FORCE_STOPS,DELTA_Q_STOPS,FUKUI_STOPS} from './renderer.mjs';
-import {defaultMultiplicity,electronCount,elementName,symbols,validateMultiplicity} from './atomic-data.mjs';
+import {defaultMultiplicity,electronCount,elementName,hillFormula,symbols,validateMultiplicity} from './atomic-data.mjs';
 import {lattice} from './cell.mjs';
 import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,chainColor,MOBILITY_STOPS,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
@@ -37,7 +37,7 @@ function announce(text) {
 const sourceFrames = new Map();
 const journal = [];
 let activeJob=null;
-let cancelBrowserRun=null, toggleBrowserPause=null, runPaused=false, discardPausedRun=null;
+let cancelBrowserRun=null, toggleBrowserPause=null, runPaused=false, discardPausedRun=null, calcRunSeq=0;
 let molecule, engine = false, working = false, shown = null, shownPhysicsScale = null;
 // Browser forces: SO3LR on the GPU through WebGPU where it can run, else the so3lr CPU engine's
 // kernels (browser-force.mjs); ?engine=kernels picks the CPU kernels.
@@ -700,13 +700,6 @@ async function dispatchSnapshotProbe(phys, seq) {
       renderColorLegend();
     }
   }
-}
-function hillFormula(elements) {
-  const counts = new Map();
-  for (const el of elements) counts.set(el, (counts.get(el) ?? 0) + 1);
-  const alpha = [...counts.keys()].sort();
-  const order = counts.has('C') ? ['C', ...alpha.filter(x => x === 'H'), ...alpha.filter(x => x !== 'C' && x !== 'H')] : alpha;
-  return order.map(el => el + (counts.get(el) > 1 ? counts.get(el) : '')).join('');
 }
 function detectFragments(structure, coords, totalCharge = 0, partialCharges = null) {
   if (!structure || structure.cell || structure.parts?.length > 1 || !coords?.length || structure.elements.length < 2) return null;
@@ -2656,11 +2649,19 @@ function runButtons(pausable=true) {
 async function monitor(job) {
   activeJob=job;remember(job);
   const pausable=job.config.task!=='energy', {cancel,pause}=runButtons(pausable);
-  let localDiscarded=false;
+  let localDiscarded=false, wakePoll=null, pollTimer=0, resolveDone=null;
+  const monitorDone=new Promise(resolve=>{resolveDone=resolve;});
+  const waitPoll=ms=>new Promise(resolve=>{
+    if(localDiscarded){resolve();return;}
+    wakePoll=()=>{clearTimeout(pollTimer);pollTimer=0;wakePoll=null;resolve();};
+    pollTimer=setTimeout(()=>{pollTimer=0;wakePoll=null;resolve();},ms);
+  });
   discardPausedRun=async()=>{
     localDiscarded=true;
     remember(null);
+    wakePoll?.();
     try{await post(jobRoute(job.id,'cancel'),{});}catch{}
+    await monitorDone;
   };
   try{
     let retries=0, lastPreviewStep=-1, firstLiveFrame=true;
@@ -2672,7 +2673,7 @@ async function monitor(job) {
         if(localDiscarded) return;
         if(error instanceof TypeError && ++retries<8){
           byId('engine-note').textContent='Reconnecting to local engine…';
-          await new Promise(resolve=>setTimeout(resolve,2000));continue;
+          await waitPoll(2000);continue;
         }
         if(error instanceof TypeError)throw Error('Connection lost. Reload this tab with the local server running to reconnect.');
         remember(null);throw error;
@@ -2708,10 +2709,15 @@ async function monitor(job) {
         byId('view-status').textContent=(job.config.task==='md'?'Dynamics':'Optimization')+(isPaused?' (paused)':'')+' · Step '+shownStep.toLocaleString()+time+(timing?' · '+timing:'');
       }
       byId('engine-note').textContent=state.status==='cancelling'?'Stopping at the next step…':state.status==='queued'?'Waiting for engine':isPaused?'Paused'+(p?' · Step '+p.step.toLocaleString()+' / '+p.total.toLocaleString()+(timing?' · '+timing:''):''):p?'Step '+p.step.toLocaleString()+' / '+p.total.toLocaleString()+(timing?' · '+timing:''):'Running '+resultModel(job.config);
-      await new Promise(resolve=>setTimeout(resolve,state.status==='queued'?700:300));
+      await waitPoll(state.status==='queued'?700:300);
     }
-  }finally{activeJob=null;discardPausedRun=null;runPaused=false;cancel.hidden=true;pause.hidden=true;
-    if(!shown && !localDiscarded){byId('view-status').hidden=true;displayStructure(job.structure);}
+  }finally{
+    clearTimeout(pollTimer);pollTimer=0;wakePoll=null;
+    if(activeJob===job){
+      activeJob=null;discardPausedRun=null;runPaused=false;cancel.hidden=true;pause.hidden=true;
+      if(!shown && !localDiscarded){byId('view-status').hidden=true;displayStructure(job.structure);}
+    }
+    resolveDone?.();
   }
 }
 byId('pause-job').onclick=async()=>{
@@ -2906,8 +2912,10 @@ function runInBrowser(structure,config,start) {
       clearTimeout(cancelTimer);
       if(config.task==='md')document.removeEventListener('visibilitychange',keepAwake);
       wake?.release().catch(()=>{});wake=null;
-      cancel.hidden=true;pause.hidden=true;
-      cancelBrowserRun=null;toggleBrowserPause=null;discardPausedRun=null;runPaused=false;
+      if(browserRunId===runId){
+        cancel.hidden=true;pause.hidden=true;
+        cancelBrowserRun=null;toggleBrowserPause=null;discardPausedRun=null;runPaused=false;
+      }
     });
 }
 async function runScanPes() {
@@ -3064,6 +3072,7 @@ async function calculate(event) {
     return;
   }
   if(!canCalculate(molecule)||runParts(molecule))return;
+  const myCalcSeq=++calcRunSeq;
   labTools.closePanel();
   resetSculptState({notifyWorker:false});
   clearOutput();displayStructure(molecule);lock(true);
@@ -3084,8 +3093,8 @@ async function calculate(event) {
       revealResult();
       tellStopped(result);
     }
-  }catch(e){clearOutput();displayStructure(molecule);showSnapshotPreview(molecule);showError(e);}
-  finally{lock(false);}
+  }catch(e){if(myCalcSeq===calcRunSeq){clearOutput();displayStructure(molecule);showSnapshotPreview(molecule);showError(e);}}
+  finally{if(myCalcSeq===calcRunSeq)lock(false);}
 }
 function isPeriodicCrystalCif(text) {
   const s = String(text || '');

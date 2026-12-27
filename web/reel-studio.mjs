@@ -485,17 +485,29 @@ export function startLiveReelCapture({ canvas, scene, format, pillText = '', get
     throw new Error('Video recording (MediaRecorder) is unavailable in this browser — choose Animated GIF instead.');
   }
   const stream = comp.captureStream(fps);
-  const recorder = new MediaRecorder(stream, {
-    ...(mimeInfo.mime ? { mimeType: mimeInfo.mime } : {}),
-    videoBitsPerSecond: 6_000_000,
-  });
+  let recorder;
+  try {
+    recorder = new MediaRecorder(stream, {
+      ...(mimeInfo.mime ? { mimeType: mimeInfo.mime } : {}),
+      videoBitsPerSecond: 6_000_000,
+    });
+  } catch (err) {
+    stream.getTracks().forEach(t => t.stop());
+    throw err;
+  }
   const chunks = [];
   recorder.ondataavailable = (e) => { if (e.data?.size) chunks.push(e.data); };
   const donePromise = new Promise((resolve, reject) => {
     recorder.onstop = () => resolve();
     recorder.onerror = (e) => reject(e.error || new Error('Video recording failed.'));
   });
-  recorder.start(250);
+  donePromise.catch(() => {});
+  try {
+    recorder.start(250);
+  } catch (err) {
+    stream.getTracks().forEach(t => t.stop());
+    throw err;
+  }
   let frameCount = 0;
   const loop = () => {
     if (stopped) return;

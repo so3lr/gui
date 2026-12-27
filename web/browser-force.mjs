@@ -23,8 +23,9 @@ export function createForceEvaluator(model, species, charge, options = {}) {
   if (!key) throw Error('Unknown SO3LR model.');
   const requested = options.engine ?? 'webgpu';
   if (!['webgpu', 'kernels'].includes(requested)) throw Error('Unknown force engine.');
-  const unpaired = (options.multiplicity ?? 1) - 1;
+  let unpaired = (options.multiplicity ?? 1) - 1;
   if (!Number.isInteger(unpaired) || unpaired < 0) throw Error('Choose a multiplicity of 1 or more.');
+  const totalElectrons = species.reduce((s, zi) => s + zi, 0) - charge;
   const pbcCell = options.cell ?? null;
   if (pbcCell && requested !== 'webgpu')
     throw Error('Periodic cells in the browser require a GPU with WebGPU.');
@@ -78,6 +79,32 @@ export function createForceEvaluator(model, species, charge, options = {}) {
   };
   // the WebGPU evaluator while WebGPU serves this system (its md runs whole MD runs on the GPU), else null
   evaluate.webgpu = async () => (engine === 'webgpu' && gpu ? gpu.catch(() => null) : null);
+  // live vertical Franck-Condon spin multiplicity update across both WebGPU and CPU/WASM engines
+  evaluate.setSpinMultiplicity = async (mult) => {
+    if (pbcCell) return false;
+    const m = Math.round(Number(mult));
+    if (!Number.isInteger(m) || m < 1 || m > 11 || m - 1 > totalElectrons || ((totalElectrons - (m - 1)) & 1) !== 0) {
+      return false;
+    }
+    if (engine === 'webgpu' && gpu) {
+      const g = await gpu.catch(() => null);
+      if (g?.setSpinMultiplicity) {
+        const ok = g.setSpinMultiplicity(m);
+        if (ok) unpaired = m - 1;
+        return ok;
+      }
+    }
+    if (kernels) {
+      const k = await kernels.catch(() => null);
+      if (k?.setSpinMultiplicity) {
+        const ok = k.setSpinMultiplicity(m);
+        if (ok) unpaired = m - 1;
+        return ok;
+      }
+    }
+    unpaired = m - 1;
+    return true;
+  };
   // the CPU kernels' memory for this system, given back now (else when the evaluator is collected)
   evaluate.free = async () => {
     (await gpu?.catch(() => null))?.free();

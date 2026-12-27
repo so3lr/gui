@@ -14,10 +14,11 @@ import { buildAdjacency, partitionSubtree, EV_TO_KCAL_MOL } from './pes-scan.mjs
 const E_ANG_TO_DEBYE = 4.803204712570263;
 const R_KCAL_MOL_K = 0.00198720425864083;
 const R_CAL_MOL_K = 1.98720425864083;
-const KB_EV_K = 8.617330337217213e-5;
+const KB_EV_K = 8.617333262e-5;
 const FS_IN_ASE = 0.09822694788464063;
 const RAD = Math.PI / 180;
 const DEG = 180 / Math.PI;
+const finiteOr = (v, fb) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v))) ? Number(v) : fb;
 const BACKENDS = {
   webgpu: 'SO3LR WebGPU kernels (GPU)',
   kernels: 'so3lr CPU-engine kernels (WebAssembly)',
@@ -768,7 +769,7 @@ export function clusterConformers(candidates, elements, {
 
 // ---- Exact Boltzmann Statistical Mechanics ----
 export function computeBoltzmannStats(conformers, temperatureK = 298.15) {
-  const T = Math.max(10, Math.min(2000, Number(temperatureK) || 298.15));
+  const T = Math.max(10, Math.min(2000, finiteOr(temperatureK, 298.15)));
   if (!conformers?.length) {
     return {
       temperatureK: T,
@@ -908,8 +909,8 @@ export async function runConformerSearch(structure, config = {}, onProgress = nu
   const stage1Steps = Math.max(8, Math.min(40, Number(config.stage1Steps) || 22));
   const stage2Steps = Math.max(20, Math.min(120, Number(config.stage2Steps) || 75));
   const stage2MaxKeep = Math.max(6, Math.min(24, Number(config.stage2MaxKeep) || 14));
-  const temperatureK = Number(config.temperature) || 298.15;
-  const seed = Number(config.seed) || 20261119;
+  const temperatureK = finiteOr(config.temperature, 298.15);
+  const seed = finiteOr(config.seed, 20261119);
 
   // Resolve source structure & initial seeds
   let workStructure = structure;
@@ -1206,8 +1207,8 @@ export async function runTautomerComparison(smilesList, config = {}, onProgress 
   const model = config.model ?? 'so3lr-tauri-m';
   const engine = config.engine ?? 'webgpu';
   const perTautomerConfs = Math.max(3, Math.min(12, Number(config.perTautomerConfs) || 6));
-  const temperatureK = Number(config.temperature) || 298.15;
-  const seed = Number(config.seed) || 20261119;
+  const temperatureK = finiteOr(config.temperature, 298.15);
+  const seed = finiteOr(config.seed, 20261119);
 
   const built = [];
   for (let i = 0; i < cleanList.length; i++) {

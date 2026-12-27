@@ -10,8 +10,9 @@ import {
   validateMultiplicity,
 } from './atomic-data.mjs';
 import { alignedView } from './alignment.mjs';
+import { EV_TO_KCAL_MOL } from './pes-scan.mjs';
 
-export const EV_TO_KCAL_MOL = 23.06054783061903;
+export { EV_TO_KCAL_MOL };
 
 const TRANSITION_METALS = new Set([
   'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu', 'Zn',
@@ -717,8 +718,10 @@ export async function runElectronicWorkbench(config, onProgress, control) {
   if (mode === 'mecp' && statesOut.length >= 2) {
     const mA = mecpStateA && statesOut.some((s) => s.multiplicity === mecpStateA)
       ? mecpStateA : statesOut[0].multiplicity;
-    const mB = mecpStateB && statesOut.some((s) => s.multiplicity === mecpStateB) && mecpStateB !== mA
-      ? mecpStateB : statesOut.at(-1).multiplicity;
+    const mBFallback = [...statesOut].reverse().find((s) => s.multiplicity !== mA)?.multiplicity ?? null;
+    const mB = (mecpStateB && statesOut.some((s) => s.multiplicity === mecpStateB) && mecpStateB !== mA)
+      ? mecpStateB : mBFallback;
+    if (mB != null && mB !== mA) {
     const stAObj = statesOut.find((s) => s.multiplicity === mA);
     const stBObj = statesOut.find((s) => s.multiplicity === mB);
     const coordsA = stAObj.coordinates;
@@ -733,7 +736,7 @@ export async function runElectronicWorkbench(config, onProgress, control) {
     const evA = makeEval(charge, mA);
     const evB = makeEval(charge, mB);
     try {
-      // Fast 1D crossing bracket along R(t) = (1 - t) R_A + t R_B (including Marcus inverted extrapolations t > 1 or t < 0)
+      // Fast 1D crossing bracket along R(t) = (1 - t) R_A + t R_B (including symmetric Marcus inverted extrapolations t < 0 and t > 1.7)
       const probeTs = [0.0, 0.35, 0.70, 1.0, 1.35, 1.70];
       const probeGaps = [];
       for (const t of probeTs) {
@@ -742,25 +745,48 @@ export async function runElectronicWorkbench(config, onProgress, control) {
         const [rA, rB] = [await evA(xt), await evB(xt)];
         probeGaps.push(rA.energy - rB.energy);
       }
-      // If gap is decreasing toward t < 0 without a root in [0, 1.7], also probe negative extrapolations
-      if (probeGaps.every((g) => g > 0) || probeGaps.every((g) => g < 0)) {
-        if (Math.abs(probeGaps[0]) < Math.abs(probeGaps[3])) {
-          for (const t of [-0.35, -0.70]) {
+      const sameSign = (arr) => arr.every((g) => g > 0) || arr.every((g) => g < 0);
+      if (sameSign(probeGaps)) {
+        if (Math.abs(probeGaps[0]) < Math.abs(probeGaps.at(-1))) {
+          for (const t of [-0.35, -0.70, -1.05]) {
             checkCancel();
             const xt = flatten(interp(coordsA, coordsB, t));
             const [rA, rB] = [await evA(xt), await evB(xt)];
+            const g = rA.energy - rB.energy;
+            const crossed = g * probeGaps[0] <= 0;
             probeTs.unshift(t);
-            probeGaps.unshift(rA.energy - rB.energy);
+            probeGaps.unshift(g);
+            if (crossed) break;
+          }
+        } else if (Math.abs(probeGaps.at(-1)) < Math.abs(probeGaps[0])) {
+          for (const t of [2.05, 2.40, 2.75]) {
+            checkCancel();
+            const xt = flatten(interp(coordsA, coordsB, t));
+            const [rA, rB] = [await evA(xt), await evB(xt)];
+            const g = rA.energy - rB.energy;
+            const crossed = g * probeGaps.at(-1) <= 0;
+            probeTs.push(t);
+            probeGaps.push(g);
+            if (crossed) break;
           }
         }
       }
       let tInit = 0.5;
+      let bracketFound = false;
       for (let k = 0; k < probeTs.length - 1; k++) {
         if (probeGaps[k] * probeGaps[k + 1] <= 0) {
           const frac = Math.abs(probeGaps[k]) / Math.max(1e-12, Math.abs(probeGaps[k]) + Math.abs(probeGaps[k + 1]));
           tInit = probeTs[k] + frac * (probeTs[k + 1] - probeTs[k]);
+          bracketFound = true;
           break;
         }
+      }
+      if (!bracketFound) {
+        let bestK = 0;
+        for (let k = 1; k < probeGaps.length; k++) {
+          if (Math.abs(probeGaps[k]) < Math.abs(probeGaps[bestK])) bestK = k;
+        }
+        tInit = probeTs[bestK];
       }
       const startCoords = interp(coordsA, coordsB, tInit);
 
@@ -771,6 +797,7 @@ export async function runElectronicWorkbench(config, onProgress, control) {
         onProgress,
         checkCancel,
       });
+      mecp.bracketFound = bracketFound;
       mecp.multA = mA;
       mecp.multB = mB;
       mecp.labelA = spinLabel(mA);
@@ -877,6 +904,7 @@ export async function runElectronicWorkbench(config, onProgress, control) {
     } finally {
       await evA.free().catch(() => {});
       await evB.free().catch(() => {});
+    }
     }
   }
 

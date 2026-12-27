@@ -7,9 +7,10 @@ import {
   isCovalentBond,
   defaultMultiplicity,
   electronCount,
+  hillFormula as computeHillFormula,
 } from './atomic-data.mjs';
+import { EV_TO_KCAL_MOL } from './pes-scan.mjs';
 
-const EV_TO_KCAL_MOL = 23.06054783061903;
 const SUPPORTED_SET = new Set(symbols.slice(1));
 const RAD = Math.PI / 180;
 const DEG = 180 / Math.PI;
@@ -327,8 +328,8 @@ function parseMmCif(text) {
         else if (m !== firstModel) continue;
       }
     }
-    const alt = iAlt >= 0 ? row[iAlt] : '';
-    if (alt && alt !== '.' && alt !== '?' && alt !== 'A' && alt !== '1') continue;
+    const rawAlt = iAlt >= 0 ? row[iAlt] : '';
+    const altLoc = rawAlt && rawAlt !== '.' && rawAlt !== '?' ? rawAlt : '';
     const x = Number(row[iX]), y = Number(row[iY]), z = Number(row[iZ]);
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
     const groupPDB = (iGroup >= 0 ? row[iGroup] : 'ATOM').toUpperCase();
@@ -344,7 +345,7 @@ function parseMmCif(text) {
     const formalCharge = iChg >= 0 ? parseFormalChargeStr(row[iChg]) : null;
     const serial = iId >= 0 && Number.isFinite(Number(row[iId])) ? Number(row[iId]) : rawAtoms.length + 1;
     rawAtoms.push({
-      serial, groupPDB, atomName, resName, chainId, seqId: seqNum, insCode,
+      serial, groupPDB, atomName, resName, chainId, seqId: seqNum, insCode, altLoc,
       element, coord: [x, y, z], bFactor, formalCharge,
     });
   }
@@ -381,7 +382,21 @@ function parseMmCif(text) {
     Number(scalars.get('_cell.angle_gamma')),
   );
 
-  return { format: 'mmcif', blockName: dataBlockName, rawAtoms, conect: new Map(), chemCompBonds, cell };
+  return { format: 'mmcif', blockName: dataBlockName, rawAtoms: filterAltLocations(rawAtoms), conect: new Map(), chemCompBonds, cell };
+}
+
+function filterAltLocations(rawAtoms) {
+  // Per residue, prefer altLoc 'A' or '1' if present; otherwise keep the first non-blank altLoc encountered.
+  const resAlts = new Map();
+  for (const a of rawAtoms) {
+    if (!a.altLoc) continue;
+    const rk = `${a.chainId}:${a.seqId}:${a.insCode}`;
+    const cur = resAlts.get(rk);
+    if (!cur || (cur !== 'A' && cur !== '1' && (a.altLoc === 'A' || a.altLoc === '1'))) {
+      resAlts.set(rk, a.altLoc);
+    }
+  }
+  return rawAtoms.filter((a) => !a.altLoc || a.altLoc === resAlts.get(`${a.chainId}:${a.seqId}:${a.insCode}`));
 }
 
 // ---- PDB Parser ----
@@ -406,8 +421,8 @@ function parsePdb(text) {
       const al = Number(line.slice(33, 40)), be = Number(line.slice(40, 47)), ga = Number(line.slice(47, 54));
       cell = cellVectorsFromParams(a, b, c, al, be, ga);
     } else if (rec === 'ATOM' || rec === 'HETATM') {
-      const alt = line[16] ?? ' ';
-      if (alt !== ' ' && alt !== '' && alt !== 'A' && alt !== '1') continue;
+      const rawAlt = (line[16] ?? ' ').trim();
+      const altLoc = rawAlt && rawAlt !== '.' && rawAlt !== '?' ? rawAlt : '';
       const x = Number(line.slice(30, 38));
       const y = Number(line.slice(38, 46));
       const z = Number(line.slice(46, 54));
@@ -427,7 +442,7 @@ function parsePdb(text) {
       const element = normalizeElement(elemRaw, atomName, resName, isHet);
       const formalCharge = parseFormalChargeStr(chgRaw);
       rawAtoms.push({
-        serial, groupPDB: rec, atomName, resName, chainId, seqId, insCode,
+        serial, groupPDB: rec, atomName, resName, chainId, seqId, insCode, altLoc,
         element, coord: [x, y, z], bFactor, formalCharge,
       });
     } else if (rec === 'CONECT') {
@@ -443,7 +458,7 @@ function parsePdb(text) {
   if (!rawAtoms.length) {
     throw new Error('No ATOM or HETATM records found in this PDB file.');
   }
-  return { format: 'pdb', blockName: title, rawAtoms, conect, chemCompBonds: new Map(), cell };
+  return { format: 'pdb', blockName: title, rawAtoms: filterAltLocations(rawAtoms), conect, chemCompBonds: new Map(), cell };
 }
 
 export function detectBiomolFormat(text, filename = '') {
@@ -606,7 +621,7 @@ export function parseBiomolFile(text, filename = '') {
 
   const chains = [];
   for (const [chainId, rMap] of chainMap.entries()) {
-    const residues = [...rMap.values()];
+    const residues = [...rMap.values()].sort((a, b) => (a.seqId - b.seqId) || String(a.insCode || '').localeCompare(String(b.insCode || '')));
     const seq = residues
       .filter((r) => !CAP_RESNAMES.has(r.resName))
       .map((r) => AA_1LETTER[r.resName] ?? 'X')
@@ -2073,10 +2088,21 @@ export function cropActiveSitePocket(parsed, ligandKey = null, radiusA = 6.5) {
   const keptIons = parsed.ions.filter((ion) =>
     ligHeavy.some((lp) => vDist2(ion.atom.coord, lp) <= r2)
   );
-  const keptWaters = parsed.waters.filter((w) => {
-    const oAtom = w.atoms.find((a) => a.element === 'O');
-    return oAtom && ligHeavy.some((lp) => vDist2(oAtom.coord, lp) <= r2);
-  }).slice(0, 20);
+  const keptWaters = parsed.waters
+    .map((w) => {
+      const oAtom = w.atoms.find((a) => a.element === 'O');
+      if (!oAtom) return null;
+      let bestD2 = Infinity;
+      for (const lp of ligHeavy) {
+        const d2 = vDist2(oAtom.coord, lp);
+        if (d2 < bestD2) bestD2 = d2;
+      }
+      return bestD2 <= r2 ? { w, d2: bestD2 } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.d2 - b.d2)
+    .slice(0, 20)
+    .map((entry) => entry.w);
 
   const heavyAtomCount = croppedChains.reduce((s, c) => s + c.heavyCount, 0)
     + lig.heavyCount
@@ -2101,17 +2127,6 @@ export function cropActiveSitePocket(parsed, ligandKey = null, radiusA = 6.5) {
     keptResidues,
     totalResidues,
   };
-}
-
-// ---- Hill Formula Helper ----
-function computeHillFormula(elements) {
-  const counts = new Map();
-  for (const el of elements) counts.set(el, (counts.get(el) ?? 0) + 1);
-  const alpha = [...counts.keys()].sort();
-  const order = counts.has('C')
-    ? ['C', ...alpha.filter((x) => x === 'H'), ...alpha.filter((x) => x !== 'C' && x !== 'H')]
-    : alpha;
-  return order.map((el) => el + (counts.get(el) > 1 ? counts.get(el) : '')).join('');
 }
 
 // ---- Fast Spatial Geometry / Clash Audit & Metal Coordination Helper ----
@@ -2228,19 +2243,23 @@ export function protonateBiomol(parsed, options = {}) {
   }
   const disulfideSet = new Set();
   const disulfideBonds = [];
+  const disulfidePairs = [];
   for (let i = 0; i < cysSGs.length; i++) {
     for (let j = i + 1; j < cysSGs.length; j++) {
       const d2 = vDist2(cysSGs[i].coord, cysSGs[j].coord);
-      if (d2 < 2.30 * 2.30) {
-        disulfideSet.add(cysSGs[i].res);
-        disulfideSet.add(cysSGs[j].res);
-        disulfideBonds.push({
-          a: `${cysSGs[i].res.chainId}:${cysSGs[i].res.resName}${cysSGs[i].res.seqId}`,
-          b: `${cysSGs[j].res.chainId}:${cysSGs[j].res.resName}${cysSGs[j].res.seqId}`,
-          distA: Math.sqrt(d2),
-        });
-      }
+      if (d2 < 2.30 * 2.30) disulfidePairs.push({ i, j, d2 });
     }
+  }
+  disulfidePairs.sort((a, b) => a.d2 - b.d2);
+  for (const { i, j, d2 } of disulfidePairs) {
+    if (disulfideSet.has(cysSGs[i].res) || disulfideSet.has(cysSGs[j].res)) continue;
+    disulfideSet.add(cysSGs[i].res);
+    disulfideSet.add(cysSGs[j].res);
+    disulfideBonds.push({
+      a: `${cysSGs[i].res.chainId}:${cysSGs[i].res.resName}${cysSGs[i].res.seqId}`,
+      b: `${cysSGs[j].res.chainId}:${cysSGs[j].res.resName}${cysSGs[j].res.seqId}`,
+      distA: Math.sqrt(d2),
+    });
   }
 
   const elements = [];

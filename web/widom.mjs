@@ -6,15 +6,18 @@
 // - Top-3 distinct binding site relaxation (rigid/flexible host) + Gaussian .cube & CSV exports
 import {
   covalentRadii,
+  hillFormula,
   isCovalentBond,
   masses,
   symbols,
   vdwRadii,
 } from './atomic-data.mjs';
 import { cellGeometry, lattice } from './cell.mjs';
+import { EV_TO_KCAL_MOL } from './pes-scan.mjs';
+import { parseCIF as parseOmniboxCIF } from './omnibox.mjs';
 
+export { EV_TO_KCAL_MOL };
 export const EV_TO_KJ_MOL = 96.48533212331001;
-export const EV_TO_KCAL_MOL = 23.06054783061903;
 const KB_EV_K = 8.617333262e-5;
 const R_KJ_MOL_K = 8.314462618e-3;
 const R_J_MOL_K = 8.314462618;
@@ -111,205 +114,9 @@ export const GUEST_PROBES = {
   },
 };
 
-function hillFormula(elements) {
-  const counts = new Map();
-  for (const el of elements) counts.set(el, (counts.get(el) ?? 0) + 1);
-  const alpha = [...counts.keys()].sort();
-  const order = counts.has('C')
-    ? ['C', ...alpha.filter((x) => x === 'H'), ...alpha.filter((x) => x !== 'C' && x !== 'H')]
-    : alpha;
-  return order.map((el) => el + (counts.get(el) > 1 ? counts.get(el) : '')).join('');
-}
-
-function cellParametersToMatrix(a, b, c, alphaDeg, betaDeg, gammaDeg) {
-  const deg = Math.PI / 180;
-  const al = alphaDeg * deg, be = betaDeg * deg, ga = gammaDeg * deg;
-  const ca = Math.cos(al), cb = Math.cos(be), cg = Math.cos(ga), sg = Math.sin(ga);
-  const ax = a, ay = 0, az = 0;
-  const bx = b * cg, by = b * sg, bz = 0;
-  const cx = c * cb;
-  const cy = (c * (ca - cb * cg)) / sg;
-  const cz = Math.sqrt(Math.max(0, c * c - cx * cx - cy * cy));
-  return [
-    [ax, ay, az],
-    [bx, by, bz],
-    [cx, cy, cz],
-  ];
-}
-
-function cleanCifNum(raw) {
-  if (raw == null) return NaN;
-  const s = String(raw).trim().replace(/\([^)]*\)$/, '');
-  return Number(s);
-}
-
-function cleanElementSymbol(raw) {
-  if (!raw) return null;
-  const m = String(raw).trim().match(/^([A-Za-z]{1,2})/);
-  if (!m) return null;
-  const cand2 = m[1].length === 2 ? m[1][0].toUpperCase() + m[1][1].toLowerCase() : null;
-  if (cand2 && symbols.includes(cand2)) return cand2;
-  const cand1 = m[1][0].toUpperCase();
-  if (symbols.includes(cand1)) return cand1;
-  return null;
-}
-
-function evalSymOp(expr, x, y, z) {
-  const clean = expr.toLowerCase().replace(/\s+/g, '');
-  let val = 0;
-  const terms = clean.match(/[+-]?[^+-]+/g) || [];
-  for (const t of terms) {
-    let sign = 1;
-    let body = t;
-    if (body.startsWith('+')) body = body.slice(1);
-    else if (body.startsWith('-')) { sign = -1; body = body.slice(1); }
-    if (body === 'x') val += sign * x;
-    else if (body === 'y') val += sign * y;
-    else if (body === 'z') val += sign * z;
-    else if (body.includes('/')) {
-      const [num, den] = body.split('/').map(Number);
-      if (Number.isFinite(num) && Number.isFinite(den) && den !== 0) val += (sign * num) / den;
-    } else {
-      const num = Number(body);
-      if (Number.isFinite(num)) val += sign * num;
-    }
-  }
-  return val - Math.floor(val);
-}
-
-function tokenizeCifLine(line) {
-  const tokens = [];
-  const re = /'([^']*)'|"([^"]*)"|(\S+)/g;
-  let m;
-  while ((m = re.exec(line))) tokens.push(m[1] ?? m[2] ?? m[3]);
-  return tokens;
-}
-
-// Lightweight crystallographic .cif parser supporting triclinic cells & symmetry expansion.
+// Delegate crystallographic .cif parsing to the shared token-stream CIF importer (with symmetry expansion & atom-count cap).
 export function parseCIF(text, name = 'Uploaded MOF') {
-  if (typeof text !== 'string' || !text.trim()) throw new Error('CIF file is empty.');
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  const scalars = {};
-  const symOps = [];
-  const atomRows = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i].trim();
-    if (!raw || raw.startsWith('#')) continue;
-    if (raw.startsWith('loop_')) {
-      const headers = [];
-      let j = i + 1;
-      while (j < lines.length) {
-        const l = lines[j].trim();
-        if (!l || l.startsWith('#')) { j++; continue; }
-        if (l.startsWith('_')) { headers.push(l.split(/\s+/)[0].toLowerCase()); j++; }
-        else break;
-      }
-      const isAtomLoop = headers.some((h) => h.startsWith('_atom_site_'));
-      const isSymLoop = headers.some((h) => h.includes('equiv_pos_as_xyz') || h.includes('symop_operation_xyz'));
-      const rows = [];
-      while (j < lines.length) {
-        const l = lines[j].trim();
-        if (!l || l.startsWith('#')) { j++; continue; }
-        if (l.startsWith('loop_') || l.startsWith('_') || l.startsWith('data_')) break;
-        const toks = tokenizeCifLine(l);
-        if (toks.length >= headers.length) rows.push(toks);
-        j++;
-      }
-      if (isSymLoop) {
-        const idx = headers.findIndex((h) => h.includes('equiv_pos_as_xyz') || h.includes('symop_operation_xyz'));
-        for (const r of rows) if (r[idx]) symOps.push(r[idx]);
-      } else if (isAtomLoop) {
-        const col = (cands) => cands.map((c) => headers.indexOf(c)).find((k) => k >= 0) ?? -1;
-        const cSym = col(['_atom_site_type_symbol', '_atom_site_label']);
-        const cFx = col(['_atom_site_fract_x']);
-        const cFy = col(['_atom_site_fract_y']);
-        const cFz = col(['_atom_site_fract_z']);
-        const cCx = col(['_atom_site_cartn_x']);
-        const cCy = col(['_atom_site_cartn_y']);
-        const cCz = col(['_atom_site_cartn_z']);
-        for (const r of rows) {
-          const el = cleanElementSymbol(r[cSym]);
-          if (!el) continue;
-          if (cFx >= 0 && cFy >= 0 && cFz >= 0) {
-            const fx = cleanCifNum(r[cFx]), fy = cleanCifNum(r[cFy]), fz = cleanCifNum(r[cFz]);
-            if (Number.isFinite(fx) && Number.isFinite(fy) && Number.isFinite(fz)) {
-              atomRows.push({ el, frac: [fx, fy, fz] });
-            }
-          } else if (cCx >= 0 && cCy >= 0 && cCz >= 0) {
-            const cx = cleanCifNum(r[cCx]), cy = cleanCifNum(r[cCy]), cz = cleanCifNum(r[cCz]);
-            if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(cz)) {
-              atomRows.push({ el, cart: [cx, cy, cz] });
-            }
-          }
-        }
-      }
-      i = j - 1;
-    } else if (raw.startsWith('_')) {
-      const toks = tokenizeCifLine(raw);
-      if (toks.length >= 2) scalars[toks[0].toLowerCase()] = toks[1];
-    }
-  }
-
-  const a = cleanCifNum(scalars['_cell_length_a']);
-  const b = cleanCifNum(scalars['_cell_length_b']);
-  const c = cleanCifNum(scalars['_cell_length_c']);
-  const al = cleanCifNum(scalars['_cell_angle_alpha'] ?? 90);
-  const be = cleanCifNum(scalars['_cell_angle_beta'] ?? 90);
-  const ga = cleanCifNum(scalars['_cell_angle_gamma'] ?? 90);
-  if (!(a > 0 && b > 0 && c > 0 && Number.isFinite(al) && Number.isFinite(be) && Number.isFinite(ga))) {
-    throw new Error('CIF is missing valid _cell_length_{a,b,c} or _cell_angle parameters.');
-  }
-  const cell = cellParametersToMatrix(a, b, c, al, be, ga);
-  const lat = lattice(cell);
-
-  if (!atomRows.length) throw new Error('No valid _atom_site coordinates found in CIF.');
-
-  const ops = symOps.length ? symOps : ['x,y,z'];
-  const expanded = [];
-  const elements = [];
-  const coordinates = [];
-  const dedup2 = 0.25 * 0.25;
-
-  for (const row of atomRows) {
-    const baseFrac = row.frac ?? lat.fractions(row.cart);
-    for (const op of ops) {
-      const parts = op.split(',');
-      if (parts.length !== 3) continue;
-      const fx = evalSymOp(parts[0], baseFrac[0], baseFrac[1], baseFrac[2]);
-      const fy = evalSymOp(parts[1], baseFrac[0], baseFrac[1], baseFrac[2]);
-      const fz = evalSymOp(parts[2], baseFrac[0], baseFrac[1], baseFrac[2]);
-      const p = lat.cart([fx, fy, fz]);
-      let dup = false;
-      for (let k = 0; k < expanded.length; k++) {
-        let dfx = fx - expanded[k][0]; dfx -= Math.round(dfx);
-        let dfy = fy - expanded[k][1]; dfy -= Math.round(dfy);
-        let dfz = fz - expanded[k][2]; dfz -= Math.round(dfz);
-        const dp = lat.cart([dfx, dfy, dfz]);
-        if (dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2] < dedup2) { dup = true; break; }
-      }
-      if (!dup) {
-        expanded.push([fx, fy, fz]);
-        elements.push(row.el);
-        coordinates.push(p);
-      }
-    }
-  }
-
-  if (elements.length < 2) throw new Error('CIF yielded fewer than 2 atoms.');
-  return {
-    id: 'cif-' + Date.now().toString(36),
-    name,
-    formula: hillFormula(elements),
-    charge: 0,
-    multiplicity: 1,
-    elements,
-    coordinates,
-    cell,
-    pbc: [true, true, true],
-    periodic: true,
-    source: `Imported periodic CIF (${elements.length} atoms, ${ops.length} symop${ops.length === 1 ? '' : 's'}).`,
-  };
+  return parseOmniboxCIF(text, name);
 }
 
 // ============================================================================

@@ -5,6 +5,7 @@
 import {
   covalentRadii,
   defaultMultiplicity,
+  hillFormula,
   isCovalentBond,
   masses,
   symbols,
@@ -12,8 +13,9 @@ import {
 } from './atomic-data.mjs';
 import { lattice } from './cell.mjs';
 import { alignedView } from './alignment.mjs';
+import { EV_TO_KCAL_MOL } from './pes-scan.mjs';
 
-export const EV_TO_KCAL_MOL = 23.06054783061903;
+export { EV_TO_KCAL_MOL };
 // Imaginary frequency conversion: sqrt(eV / (Å² · amu)) -> cm⁻¹
 // sqrt(1.602176634e-19 / (1e-20 * 1.6605390666e-27)) / (2 * pi * 2.99792458e10) = 521.47083...
 const FREQ_CONV_CM1 = 521.4708346;
@@ -91,16 +93,6 @@ function buildAdjacency(elements, coords, lat = null) {
     }
   }
   return adj;
-}
-
-function hillFormula(elements) {
-  const counts = new Map();
-  for (const el of elements) counts.set(el, (counts.get(el) ?? 0) + 1);
-  const alpha = [...counts.keys()].sort();
-  const order = counts.has('C')
-    ? ['C', ...alpha.filter((x) => x === 'H'), ...alpha.filter((x) => x !== 'C' && x !== 'H')]
-    : alpha;
-  return order.map((el) => el + (counts.get(el) > 1 ? counts.get(el) : '')).join('');
 }
 
 // Remove rigid COM translation from a 3N displacement vector (for isolated systems).
@@ -924,6 +916,7 @@ export async function runDimerTs(evaluate, initCoords, initMode, {
 // ============================================================================
 export async function runIrcCheck(evaluate, tsCoords, modeFlat, elements, coordsR, coordsP, {
   cell = null,
+  tsEnergy_eV = NaN,
   initDisp = 0.04,
   stepsPerSide = 14,
   stepSize = 0.10,
@@ -1015,7 +1008,15 @@ export async function runIrcCheck(evaluate, tsCoords, modeFlat, elements, coords
   const tsDistP = rmsdPair(tsCoords, coordsP);
   const rEndDist = orientForward ? dMinusR : dPlusR;
   const pEndDist = orientForward ? dPlusP : dMinusP;
-  const connectsRP = (rEndDist < tsDistR + 0.05) && (pEndDist < tsDistP + 0.05);
+  const swappedSum = orientForward ? (dPlusR + dMinusP) : (dMinusR + dPlusP);
+  const rEndE = rBranch.energies.at(-1);
+  const pEndE = pBranch.energies.at(-1);
+  const rMovedCloser = rEndDist < tsDistR - Math.min(0.03, 0.15 * tsDistR);
+  const pMovedCloser = pEndDist < tsDistP - Math.min(0.03, 0.15 * tsDistP);
+  const rLowerE = !Number.isFinite(tsEnergy_eV) || (Number.isFinite(rEndE) && rEndE < tsEnergy_eV - 1e-4);
+  const pLowerE = !Number.isFinite(tsEnergy_eV) || (Number.isFinite(pEndE) && pEndE < tsEnergy_eV - 1e-4);
+  const distinctBasins = (rEndDist + pEndDist) < swappedSum - 0.02;
+  const connectsRP = rMovedCloser && pMovedCloser && rLowerE && pLowerE && distinctBasins;
 
   return {
     connectsRP,
@@ -1408,11 +1409,12 @@ export async function runNebWorkbench(config, onProgress, control) {
       });
     }
 
-    // Splice refined Dimer TS into the MEP band at peakIdx if it improved saddle convergence
+    // Splice refined Dimer TS into the MEP band at peakIdx only if it converged to a genuine saddle
     const finalImages = neb.images.map((im) => im.map((p) => [...p]));
     const finalEnergies = neb.energies.slice();
     const finalStates = neb.states.slice();
-    if (dimer) {
+    const dimerSpliced = Boolean(dimer && dimer.converged && dimer.curvature < 0);
+    if (dimerSpliced) {
       finalImages[neb.peakIdx] = dimer.coordinates;
       finalEnergies[neb.peakIdx] = dimer.energy;
       finalStates[neb.peakIdx] = {
@@ -1425,10 +1427,11 @@ export async function runNebWorkbench(config, onProgress, control) {
     }
 
     let irc = null;
-    if (runIrc && dimer && dimer.curvature < 0) {
+    if (runIrc && dimerSpliced) {
       onProgress?.({ phase: 'irc', message: 'Verifying bidirectional mass-weighted IRC…' });
       irc = await runIrcCheck(evaluate, dimer.coordinates, dimer.modeFlat, elements, rCoords, pCoords, {
         cell,
+        tsEnergy_eV: dimer.energy,
         stepsPerSide: 22,
         fmax: 0.03,
         checkCancel,
@@ -1521,6 +1524,7 @@ export async function runNebWorkbench(config, onProgress, control) {
         climbing: neb.climbing,
       },
       dimer,
+      dimerSpliced,
       irc,
       components,
       asm,
@@ -1536,9 +1540,9 @@ export async function runNebWorkbench(config, onProgress, control) {
 // 9. Exporters: TS .xyz, MEP .extxyz, ORCA OptTS, PySCF OptTS
 // ============================================================================
 export function exportTsXyz(nebResult) {
-  const { elements, images, peakIdx, dimer, barrierFwd_kcal, charge, multiplicity } = nebResult;
-  const coords = dimer?.coordinates ?? images[peakIdx];
-  const nuStr = dimer?.imagFreq_cm1 > 0 ? ` imag_freq_cm1=${dimer.imagFreq_cm1.toFixed(1)}i` : '';
+  const { elements, images, peakIdx, dimer, dimerSpliced, barrierFwd_kcal, charge, multiplicity } = nebResult;
+  const coords = images?.[peakIdx] ?? dimer?.coordinates;
+  const nuStr = dimerSpliced && dimer?.imagFreq_cm1 > 0 ? ` imag_freq_cm1=${dimer.imagFreq_cm1.toFixed(1)}i` : '';
   const comment = `SO3LR TS charge=${charge} multiplicity=${multiplicity} barrier_kcal_mol=${barrierFwd_kcal.toFixed(3)}${nuStr}`;
   const rows = elements.map((el, i) => `${el} ${coords[i].map((v) => v.toFixed(6)).join(' ')}`);
   return `${elements.length}\n${comment}\n${rows.join('\n')}\n`;
@@ -1570,12 +1574,12 @@ export function exportMepExtxyz(nebResult) {
 }
 
 export function exportOrcaOptTs(nebResult, { functional = 'wB97X-D3', basis = 'def2-TZVP' } = {}) {
-  const { elements, images, peakIdx, dimer, charge, multiplicity, barrierFwd_kcal } = nebResult;
-  const coords = dimer?.coordinates ?? images[peakIdx];
+  const { elements, images, peakIdx, dimer, dimerSpliced, charge, multiplicity, barrierFwd_kcal } = nebResult;
+  const coords = images?.[peakIdx] ?? dimer?.coordinates;
   const atomLines = elements
     .map((el, i) => `  ${el.padEnd(2)} ${coords[i].map((v) => v.toFixed(6).padStart(12)).join(' ')}`)
     .join('\n');
-  return `# Generated by SO3LR Transition-State Workbench (barrier ≈ ${barrierFwd_kcal.toFixed(2)} kcal/mol${dimer?.imagFreq_cm1 ? `, ν‡ ≈ ${dimer.imagFreq_cm1.toFixed(0)}i cm⁻¹` : ''})
+  return `# Generated by SO3LR Transition-State Workbench (barrier ≈ ${barrierFwd_kcal.toFixed(2)} kcal/mol${dimerSpliced && dimer?.imagFreq_cm1 ? `, ν‡ ≈ ${dimer.imagFreq_cm1.toFixed(0)}i cm⁻¹` : ''})
 ! ${functional} ${basis} OptTS Freq TightSCF
 
 %geom
@@ -1592,7 +1596,7 @@ ${atomLines}
 
 export function exportPyscfOptTs(nebResult, { xc = 'wb97x-v', basis = 'def2-tzvp' } = {}) {
   const { elements, images, peakIdx, dimer, charge, multiplicity } = nebResult;
-  const coords = dimer?.coordinates ?? images[peakIdx];
+  const coords = images?.[peakIdx] ?? dimer?.coordinates;
   const atomSpec = elements
     .map((el, i) => `    ("${el}", (${coords[i].map((v) => v.toFixed(6)).join(', ')})),`)
     .join('\n');

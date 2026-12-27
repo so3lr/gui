@@ -412,11 +412,17 @@ export async function simulate(structure, config, onFrame, control) {
       }
     }
     if (from < config.steps) applyPullBias(state.forces, x, velocity);
+    let liveMult = config.multiplicity ?? 1;
     for (step = from + 1; step <= config.steps; step++) {
       const lp = control?.getLiveParams?.();
       const tempScale = Number.isFinite(lp?.temperature) && config.temperature > 0
         ? Math.sqrt(Math.max(1, Math.min(2000, lp.temperature)) / config.temperature)
         : 1;
+      if (!currentCell && Number.isInteger(lp?.multiplicity) && lp.multiplicity !== liveMult) {
+        if (await evaluate.setSpinMultiplicity?.(lp.multiplicity)) {
+          liveMult = lp.multiplicity;
+        }
+      }
       kick();
       draw(noise, tempScale);
       for (let i = 0; i < x.length; i++) {

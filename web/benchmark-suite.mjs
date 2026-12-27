@@ -188,7 +188,7 @@ export function summarizeBenchmark(results) {
   }
   const bestSPerAtomStep = Math.min(...valid.map(r => r.sPerAtomStep));
   const geoMeanSPerAtomStep = Math.exp(valid.reduce((s, r) => s + Math.log(r.sPerAtomStep), 0) / valid.length);
-  const dftRef = REFERENCE_HARDWARE[0].sPerAtomStep;
+  const dftRef = (REFERENCE_HARDWARE.find(h => h.kind === 'dft') ?? REFERENCE_HARDWARE[0]).sPerAtomStep;
   const cvs = valid.map(r => r.cvPct).filter(Number.isFinite);
   const meanCvPct = cvs.length ? cvs.reduce((a, b) => a + b, 0) / cvs.length : NaN;
   return {
@@ -329,6 +329,16 @@ export function buildLeaderboardIssueUrl({
   if (url.length > 4000) {
     url = encodeUrl(title.slice(0, 100), makeBody(false));
   }
+  if (url.length > 4000) {
+    const compactBody = [
+      '### SO3LR Tauri-M WebGPU Benchmark',
+      `- **GPU:** ${cleanGpu} · ${flags} · ${browserStr} / ${osStr}`,
+      '| System | Atoms | Mode | s/atom/step | CV | ms/step | ns/day | Steps |',
+      '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |',
+      ...rows,
+    ].join('\n');
+    url = encodeUrl(title.slice(0, 100), compactBody);
+  }
   return url;
 }
 
@@ -445,8 +455,10 @@ export function renderScorecardPng({ gpuName, results, summary, f16 = false, sub
   ctx.fillText('MS/STEP', leftX + 422, leftY + 30);
   ctx.fillText('NS/DAY', leftX + 500, leftY + 30);
 
-  results.forEach((r, idx) => {
-    const ry = leftY + 50 + idx * 88;
+  const displayedResults = results.slice(0, 4);
+  const rowPitch = displayedResults.length > 0 ? Math.min(88, Math.floor(360 / displayedResults.length)) : 88;
+  displayedResults.forEach((r, idx) => {
+    const ry = leftY + 50 + idx * rowPitch;
     ctx.strokeStyle = 'rgba(255,255,255,0.08)';
     ctx.beginPath(); ctx.moveTo(leftX + 16, ry); ctx.lineTo(leftX + leftW - 16, ry); ctx.stroke();
     ctx.fillStyle = '#f8fafc';
