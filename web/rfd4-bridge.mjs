@@ -140,7 +140,8 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
 } = {}) {
   const parsed = parseBiomolFile(text, filename);
   if (displayName) parsed.name = displayName;
-  const hasLigand = parsed.ligands.length > 0;
+  const NUCLEIC_RES = new Set(['DA', 'DT', 'DG', 'DC', 'DI', 'DU', 'A', 'U', 'G', 'C', 'I']);
+  const hasLigand = parsed.ligands.some((l) => !NUCLEIC_RES.has(String(l.resName || '').toUpperCase()));
   const isLargeComplex = parsed.heavyAtomCount > LARGE_COMPLEX_HEAVY_THRESHOLD;
   const shouldCrop = hasLigand && (cropPocket === true || (cropPocket === 'auto' && isLargeComplex));
   const workingParsed = shouldCrop
@@ -153,10 +154,14 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
     includeWaters,
   });
 
-  // Also prepare a cropped pocket preview if the complex is NOT yet cropped and has a ligand
-  const primaryLigand = structure.biomol.ligandReports.length
-    ? [...structure.biomol.ligandReports].sort((a, b) => b.heavyAtoms - a.heavyAtoms)[0]
+  // Exclude canonical DNA/RNA nucleotides from small-molecule ligand reports / strain audits
+  const isNucleicRes = (r) => NUCLEIC_RES.has(String(r?.resName || '').toUpperCase());
+  const nucleicReports = structure.biomol.ligandReports.filter(isNucleicRes);
+  const nonNucleicLigands = structure.biomol.ligandReports.filter((l) => !isNucleicRes(l));
+  const primaryLigand = nonNucleicLigands.length
+    ? [...nonNucleicLigands].sort((a, b) => b.heavyAtoms - a.heavyAtoms)[0]
     : null;
+  const fragmentSplit = nonNucleicLigands.length ? structure.biomol.fragmentSplit : null;
 
   return {
     rawText: text,
@@ -177,14 +182,15 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
     isCropped: shouldCrop,
     pocketRadiusA,
     primaryLigand,
-    fragmentSplit: structure.biomol.fragmentSplit,
+    fragmentSplit,
     summary: {
       name: structure.name,
       format: parsed.format.toUpperCase(),
       chainCount: parsed.chains.length,
       totalResidues: parsed.chains.reduce((s, c) => s + c.residueCount, 0),
       keptResidues: workingParsed.isCroppedPocket ? workingParsed.keptResidues : parsed.chains.reduce((s, c) => s + c.residueCount, 0),
-      ligandCount: parsed.ligands.length,
+      nucleicCount: nucleicReports.length,
+      ligandCount: nonNucleicLigands.length,
       ionCount: parsed.ions.length,
       waterCount: structure.biomol.waterCount,
       originalHeavyCount: parsed.heavyAtomCount,
@@ -203,7 +209,7 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
       looksLikePlddt: parsed.looksLikePlddt,
       meanBfactor: parsed.meanBfactor,
       chainReports: structure.biomol.chainReports,
-      ligandReports: structure.biomol.ligandReports,
+      ligandReports: nonNucleicLigands,
       ionReports: structure.biomol.ionReports,
       waterReports: structure.biomol.waterReports,
     },
