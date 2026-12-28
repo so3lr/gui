@@ -14,8 +14,8 @@
 # The kernels' widths are compile-time: features, heads, degree columns and the spherical
 # filters' hidden width (S and M: 128 4 24 32, one build; L: 256 8 48 64). The jaxlib XLA FFI
 # headers assert 64-bit pointers in code the kernels never use; the wasm32 build takes a copy
-# without those two asserts. heads.cc and proj.cc take their register tile from a macro (as
-# post.cc does) and the WebAssembly builds use two rows a tile (the native ones the engine's own):
+# without those two asserts. dense.h takes its register tile from POST_MR (used by post, proj,
+# and heads); the WebAssembly builds use two rows a tile (the native ones the engine's own):
 # 9-18% faster in V8, the same bits.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -44,18 +44,7 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   (cd "$K" && shasum -a 256 -c --quiet "$HERE/KERNELS.sha256") || { echo "the kernels are not those of $COMMIT"; exit 1; }
 fi
-"$PY" - "$K" <<'EOF'
-import pathlib, re, sys
-k = pathlib.Path(sys.argv[1])
-for fn, macro, var in (("heads.cc", "HEADS_MR", "HMR"), ("proj.cc", "PROJ_MR", "PMR")):
-    p = k / fn
-    pat = re.compile(rf"^([ \t]*)(constexpr int {var} = )6, ", re.MULTILINE)
-    txt = p.read_text()
-    new, count = pat.subn(rf"#ifndef {macro}\n#define {macro} 6\n#endif\n\1\g<2>{macro}, ", txt, count=1)
-    assert count == 1, f"tile patch no longer applies to {fn}"
-    p.write_text(new)
-EOF
-SRC=("$HERE/engine.cc" "$K/attn.cc" "$K/attn_none.cc" "$K/terms.cc" "$K/rows.cc" "$K/post.cc" "$K/proj.cc" "$K/heads.cc" "$K/serial.cc")
+SRC=("$HERE/engine.cc" "$K/attn.cc" "$K/terms.cc" "$K/rows.cc" "$K/post.cc")
 
 # ---- the XLA FFI headers (jaxlib's) -----------------------------------------------------------------
 INC=${FFI_INCLUDE:-$("$PY" -c "import jax.ffi; print(jax.ffi.include_dir())")}
@@ -76,7 +65,7 @@ COMMON=(-O3 -std=c++17 -DNDEBUG -fno-exceptions -fno-rtti -fno-math-errno -fno-t
 WEB_MATH=(-fno-signed-zeros -freciprocal-math)
 widths() { case $1 in sm) echo -DVF=128 -DVNH=4 -DVM=24 -DVSH=32;; l) echo -DVF=256 -DVNH=8 -DVM=48 -DVSH=64;; esac; }
 init_mem() { case $1 in sm) echo "32MB";; l) echo "64MB";; esac; }
-TILE=(-DPOST_MR=2 -DHEADS_MR=2 -DPROJ_MR=2)
+TILE=(-DPOST_MR=2)
 EMXX="${EMSDK:-}/upstream/emscripten/em++"
 EXPORTS='["_malloc","_free","_so3lr_model_load","_so3lr_model_free","_so3lr_model_info","_so3lr_system","_so3lr_system_free","_so3lr_evaluate","_so3lr_system_info","_so3lr_error"]'
 pids=()
@@ -101,8 +90,10 @@ for v in sm l; do
   case $WHAT in native|all)
     g++ "${COMMON[@]}" "${WFLAGS[@]}" -I"$INC" -march=native "${SRC[@]}" "$HERE/check.cc" -o "$B/check-$v-native" \
       >"$B/log_native_$v.txt" 2>&1 & pids+=($!)
-    g++ "${COMMON[@]}" "${WFLAGS[@]}" -I"$INC" -march=native -mno-avx -mno-avx2 -mno-fma "${SRC[@]}" "$HERE/check.cc" \
-      -o "$B/check-$v-generic" >"$B/log_generic_$v.txt" 2>&1 & pids+=($!);;
+    if [ "$(uname -m)" = "x86_64" ]; then
+      g++ "${COMMON[@]}" "${WFLAGS[@]}" -I"$INC" -march=native -mno-avx -mno-avx2 -mno-fma "${SRC[@]}" "$HERE/check.cc" \
+        -o "$B/check-$v-generic" >"$B/log_generic_$v.txt" 2>&1 & pids+=($!)
+    fi;;
   esac
 done
 status=0
