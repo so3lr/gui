@@ -469,7 +469,7 @@ export function createLabTools(api) {
 
       const head = el('div', 'sketch-drawer-head');
       const title = el('h3');
-      title.append(glyph('pencil'), document.createTextNode('Edit in 2D'));
+      title.append(glyph('sketch2d'), document.createTextNode('Edit in 2D'));
       const closeBtn = el('button', 'close');
       closeBtn.type = 'button';
       closeBtn.setAttribute('aria-label', 'Close 2D editor');
