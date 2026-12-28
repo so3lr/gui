@@ -2,7 +2,7 @@ import { simulate } from './browser-simulation.mjs';
 import { createForceEvaluator } from './browser-force.mjs';
 import { atomLimits, validate } from './chemistry.mjs';
 import { symbols, defaultMultiplicity, validateMultiplicity } from './atomic-data.mjs';
-import { EV_TO_KCAL_MOL, pickSculptAnchors, runPesScan, sculptStep } from './pes-scan.mjs';
+import { EV_TO_KCAL_MOL, runPesScan } from './pes-scan.mjs';
 import { runConformerSearch, runTautomerComparison } from './conformers.mjs';
 import { relaxHydrogensConstrained, relaxDesignStructure } from './protonate.mjs';
 
@@ -17,12 +17,6 @@ function triples(v) {
   const out = new Array(n);
   for (let i = 0; i < n; i++) out[i] = [v[3 * i], v[3 * i + 1], v[3 * i + 2]];
   return out;
-}
-
-function sameCoords(a, b) {
-  if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
 }
 
 function computeDipole(charges, x, charge) {
@@ -42,15 +36,8 @@ function createRunControl() {
   let waitingAt = 0;
   let totalPausedMs = 0;
   let resumeWaiter = null;
-  let pullState = null;
   let liveParams = {};
-  const biasListeners = new Set();
   const liveListeners = new Set();
-  const notifyBias = () => {
-    for (const fn of biasListeners) {
-      try { fn(pullState); } catch {}
-    }
-  };
   const notifyLive = () => {
     for (const fn of liveListeners) {
       try { fn(liveParams); } catch {}
@@ -60,21 +47,6 @@ function createRunControl() {
     isPaused: () => paused,
     isCancelled: () => cancelled,
     pausedMs: () => totalPausedMs + (waitingAt > 0 ? performance.now() - waitingAt : 0),
-    getPull: () => pullState,
-    setPull(next) {
-      pullState = next ? {
-        atom: next.atom,
-        target: Array.isArray(next.target) ? [next.target[0], next.target[1], next.target[2]] : null,
-        k: next.k,
-        fmax: next.fmax,
-        damp: next.damp,
-      } : null;
-      notifyBias();
-    },
-    onBiasChange(fn) {
-      biasListeners.add(fn);
-      return () => biasListeners.delete(fn);
-    },
     getLiveParams: () => liveParams,
     setLiveParams(patch) {
       if (!patch || typeof patch !== 'object') return;
@@ -105,8 +77,6 @@ function createRunControl() {
     },
     cancel() {
       cancelled = true;
-      pullState = null;
-      notifyBias();
       this.resume();
     },
     async waitIfPaused(onSettled) {
@@ -148,249 +118,13 @@ async function releaseSnapEvaluator() {
   await prev.evaluate.free().catch(() => {});
 }
 
-// Warm evaluator session for interactive Neural Sculpting outside MD, with request coalescing
-// so rapid pointer drags always run only the latest target without queueing stale frames.
-let sculptSession = null;
-let sculptRunning = false;
-let pendingSculpt = null;
-
-async function freeSculptSession() {
-  pendingSculpt = null;
-  const s = sculptSession;
-  sculptSession = null;
-  if (s?.evaluator) await s.evaluator.free().catch(() => {});
-}
-
-async function ensureSculptSession({ structure, model, charge, multiplicity, engine, baseCoords, startCoords, resetBase }) {
-  const z = structure.elements.map((el) => symbols.indexOf(el));
-  const effCharge = charge ?? 0;
-  const effMult = multiplicity ?? defaultMultiplicity(structure.elements, effCharge);
-  const effEngine = engine ?? 'webgpu';
-  const key = JSON.stringify({ model, z, charge: effCharge, multiplicity: effMult, engine: effEngine });
-  let coordsChanged = false;
-  if (!sculptSession || sculptSession.key !== key) {
-    if (sculptSession?.evaluator) await sculptSession.evaluator.free().catch(() => {});
-    const evaluator = createForceEvaluator(model, z, effCharge, {
-      engine: effEngine,
-      multiplicity: effMult,
-      task: 'sculpt',
-    });
-    const restX = Float64Array.from((baseCoords ?? structure.coordinates).flat());
-    const restOut = await evaluator(restX);
-    const gpu = restOut.engine === 'webgpu' ? await evaluator.webgpu() : null;
-    const startX = Float64Array.from((startCoords ?? structure.coordinates).flat());
-    const sameAsRest = sameCoords(startX, restX);
-    sculptSession = {
-      key,
-      model,
-      charge: effCharge,
-      multiplicity: effMult,
-      engine: restOut.engine,
-      evaluator,
-      gpu,
-      baseEnergy: restOut.energy,
-      baseX: restX,
-      x: startX,
-      lastState: sameAsRest ? { energy: restOut.energy, forces: restOut.forces } : null,
-      onGpu: false,
-      dragAtom: -1,
-      anchors: [],
-      anchorCoords: [],
-    };
-    coordsChanged = true;
-  } else {
-    if (resetBase && baseCoords) {
-      const nextBaseX = Float64Array.from(baseCoords.flat());
-      if (!sameCoords(sculptSession.baseX, nextBaseX)) {
-        const restOut = await sculptSession.evaluator(nextBaseX);
-        sculptSession.baseX = nextBaseX;
-        sculptSession.baseEnergy = restOut.energy;
-        sculptSession.onGpu = false;
-        if (sameCoords(sculptSession.x, nextBaseX)) {
-          sculptSession.lastState = { energy: restOut.energy, forces: restOut.forces };
-        }
-      }
-    }
-    if (startCoords) {
-      const nextX = Float64Array.from(startCoords.flat());
-      if (!sameCoords(sculptSession.x, nextX)) {
-        sculptSession.x = nextX;
-        sculptSession.lastState = null;
-        sculptSession.onGpu = false;
-        coordsChanged = true;
-      }
-    }
-  }
-  return coordsChanged;
-}
-
-async function processSculptQueue() {
-  if (sculptRunning) return;
-  sculptRunning = true;
-  try {
-    while (pendingSculpt) {
-      if (activeControl || pendingControls.size) {
-        pendingSculpt = null;
-        break;
-      }
-      const req = pendingSculpt;
-      pendingSculpt = null;
-      await inTurn(async () => {
-        if (activeControl || pendingControls.size) return;
-        await releaseProbeEvaluator();
-        await releaseSnapEvaluator();
-        const { reqId, structure, model, charge, multiplicity, engine, atom, target, startCoords, baseCoords, resetBase, steps } = req;
-        try {
-          const coordsChanged = await ensureSculptSession({
-            structure,
-            model,
-            charge,
-            multiplicity,
-            engine,
-            baseCoords,
-            startCoords,
-            resetBase,
-          });
-
-          if (req.newDrag || sculptSession.dragAtom !== atom) {
-            const curTriples = triples(sculptSession.x);
-            sculptSession.dragAtom = atom;
-            sculptSession.anchors = pickSculptAnchors(structure.elements, curTriples, atom);
-            sculptSession.anchorCoords = sculptSession.anchors.map((idx) => [...curTriples[idx]]);
-          }
-
-          let out = null;
-          if (sculptSession.gpu?.sculpt) {
-            try {
-              out = await sculptSession.gpu.sculpt({
-                x: sculptSession.x,
-                atom,
-                target,
-                anchors: sculptSession.anchors,
-                anchorCoords: sculptSession.anchorCoords,
-                kPull: 36.0,
-                fmaxPull: 60.0,
-                kAnchor: 0.4,
-                fmaxAnchor: 5.0,
-                steps: steps ?? 16,
-                resetCoords: Boolean(startCoords) || coordsChanged || !sculptSession.onGpu,
-              });
-              sculptSession.x = out.x;
-              sculptSession.onGpu = true;
-              sculptSession.lastState = { energy: out.energy, forces: out.forces };
-            } catch (gpuErr) {
-              if (/same position|Non-finite|Invalid sculpt/i.test(gpuErr.message)) throw gpuErr;
-              console.warn('SO3LR: GPU sculpt fell back to CPU kernels (' + gpuErr.message + ').');
-              sculptSession.gpu = null;
-              sculptSession.onGpu = false;
-              sculptSession.lastState = null;
-            }
-          }
-          if (!out) {
-            out = await sculptStep(sculptSession.evaluator, sculptSession.x, {
-              atom,
-              target,
-              anchors: sculptSession.anchors,
-              anchorCoords: sculptSession.anchorCoords,
-              maxSteps: steps ?? 8,
-              timeBudgetMs: 42,
-              initState: sculptSession.lastState,
-            });
-            sculptSession.lastState = { energy: out.energy, forces: out.forces };
-          }
-
-          const partial_charges = out.partial_charges ? Array.from(out.partial_charges) : null;
-          const hirshfeld_ratios = out.hirshfeld_ratios ? Array.from(out.hirshfeld_ratios) : null;
-          const forces = out.forces ? triples(out.forces) : null;
-          const dipole_debye = computeDipole(partial_charges, sculptSession.x, sculptSession.charge);
-          const deltaKcal = (out.energy - sculptSession.baseEnergy) * EV_TO_KCAL_MOL;
-          postMessage({
-            sculptResult: true,
-            reqId,
-            atom,
-            coordinates: triples(sculptSession.x),
-            energy: out.energy,
-            baseEnergy: sculptSession.baseEnergy,
-            delta_kcal_mol: deltaKcal,
-            fpull_eV_A: out.fpull_eV_A,
-            ...(partial_charges ? { partial_charges } : {}),
-            ...(hirshfeld_ratios ? { hirshfeld_ratios } : {}),
-            ...(forces ? { forces } : {}),
-            ...(out.energy_components ? { energy_components: out.energy_components } : {}),
-            ...(dipole_debye ? { dipole_debye } : {}),
-            model: sculptSession.model,
-            charge: sculptSession.charge,
-            multiplicity: sculptSession.multiplicity,
-            engine: sculptSession.engine,
-          });
-        } catch (error) {
-          if (sculptSession) {
-            sculptSession.onGpu = false;
-            sculptSession.lastState = null;
-          }
-          postMessage({ sculptResult: true, reqId, error: error.message });
-        }
-      });
-    }
-  } finally {
-    sculptRunning = false;
-  }
-}
-
 self.onmessage = async ({ data }) => {
   if (data?.control) {
     const target = data.runId != null ? pendingControls.get(data.runId) : activeControl;
     if (data.control === 'pause') target?.pause();
     else if (data.control === 'resume') target?.resume();
     else if (data.control === 'cancel') target?.cancel();
-    else if (data.control === 'pull') target?.setPull({ atom: data.atom, target: data.target, k: data.k, fmax: data.fmax, damp: data.damp });
-    else if (data.control === 'release') target?.setPull(null);
     else if (data.control === 'liveParams') target?.setLiveParams(data.params);
-    return;
-  }
-  if (data?.sculptReset) {
-    inTurn(() => freeSculptSession());
-    return;
-  }
-  if (data?.sculptWarmup) {
-    const req = data.sculptWarmup;
-    if (activeControl || pendingControls.size || sculptRunning || pendingSculpt) return;
-    inTurn(async () => {
-      if (activeControl || pendingControls.size || sculptRunning || pendingSculpt || latestProbeId > handledProbeId) return;
-      try {
-        const s = req.structure;
-        if (!s?.elements?.length || s.cell || s.elements.length > atomLimits.browser) return;
-        const effCharge = req.charge ?? s.charge ?? 0;
-        const effMult = req.multiplicity ?? defaultMultiplicity(s.elements, effCharge);
-        validate({ ...s, charge: effCharge }, atomLimits.browser);
-        validateMultiplicity(s.elements, effCharge, effMult, false);
-        await releaseProbeEvaluator();
-        await releaseSnapEvaluator();
-        await ensureSculptSession({
-          structure: s,
-          model: req.model,
-          charge: effCharge,
-          multiplicity: effMult,
-          engine: req.engine,
-          baseCoords: s.coordinates,
-          startCoords: s.coordinates,
-          resetBase: true,
-        });
-      } catch {}
-    });
-    return;
-  }
-  if (data?.sculpt) {
-    const prev = pendingSculpt;
-    const next = data.sculpt;
-    pendingSculpt = prev ? {
-      ...next,
-      newDrag: Boolean(prev.newDrag || next.newDrag),
-      resetBase: Boolean(prev.resetBase || next.resetBase),
-      startCoords: next.startCoords ?? prev.startCoords,
-      baseCoords: next.baseCoords ?? prev.baseCoords,
-    } : next;
-    processSculptQueue();
     return;
   }
   if (data?.releaseProbe) {
@@ -400,7 +134,6 @@ self.onmessage = async ({ data }) => {
   if (data?.quickSnap) {
     const req = data.quickSnap;
     inTurn(async () => {
-      await freeSculptSession();
       await releaseProbeEvaluator();
       const started = performance.now();
       try {
@@ -522,7 +255,6 @@ self.onmessage = async ({ data }) => {
     if (runId != null) pendingControls.set(runId, control);
     const tag = { labTool: kind, runId };
     inTurn(async () => {
-      await freeSculptSession();
       await releaseProbeEvaluator();
       await releaseSnapEvaluator();
       if (control.isCancelled()) {
@@ -565,7 +297,6 @@ self.onmessage = async ({ data }) => {
   if (data?.fragmentInteraction) {
     const req = data.fragmentInteraction;
     inTurn(async () => {
-      await freeSculptSession();
       await releaseProbeEvaluator();
       await releaseSnapEvaluator();
       try {
@@ -649,7 +380,6 @@ self.onmessage = async ({ data }) => {
   if (data?.relaxH) {
     const { reqId, structure, config } = data.relaxH;
     inTurn(async () => {
-      await freeSculptSession();
       await releaseProbeEvaluator();
       await releaseSnapEvaluator();
       try {
@@ -667,7 +397,6 @@ self.onmessage = async ({ data }) => {
   if (data?.relaxDesign) {
     const { reqId, structure, config } = data.relaxDesign;
     inTurn(async () => {
-      await freeSculptSession();
       await releaseProbeEvaluator();
       await releaseSnapEvaluator();
       try {
@@ -688,7 +417,6 @@ self.onmessage = async ({ data }) => {
     if (runId != null) pendingControls.set(runId, control);
     const tag = runId !== undefined ? { runId } : {};
     inTurn(async () => {
-      await freeSculptSession();
       if (control.isCancelled()) {
         postMessage({ ...tag, cancelled: true });
         if (runId != null) pendingControls.delete(runId);
@@ -719,7 +447,6 @@ self.onmessage = async ({ data }) => {
     if (runId != null) pendingControls.set(runId, control);
     const tag = runId !== undefined ? { runId } : {};
     inTurn(async () => {
-      await freeSculptSession();
       if (control.isCancelled()) {
         postMessage({ ...tag, cancelled: true });
         if (runId != null) pendingControls.delete(runId);
@@ -760,7 +487,6 @@ self.onmessage = async ({ data }) => {
     const control = createRunControl();
     if (runId != null) pendingControls.set(runId, control);
     inTurn(async () => {
-      await freeSculptSession();
       await releaseProbeEvaluator();
       await releaseSnapEvaluator();
       if (control.isCancelled()) {
@@ -1084,14 +810,14 @@ self.onmessage = async ({ data }) => {
   if (probe && typeof probe === 'object') {
     const { probeId, structure: s, config: cfg } = probe;
     latestProbeId = Math.max(latestProbeId, probeId ?? 0);
-    if (activeControl || pendingControls.size > 0 || sculptRunning || pendingSculpt) {
+    if (activeControl || pendingControls.size > 0) {
       handledProbeId = Math.max(handledProbeId, probeId ?? 0);
       postMessage({ probeSnapshot: true, probeId, skipped: true, reason: 'busy' });
       return;
     }
     inTurn(async () => {
       handledProbeId = Math.max(handledProbeId, probeId ?? 0);
-      if (activeControl || pendingControls.size > 0 || sculptRunning || pendingSculpt) {
+      if (activeControl || pendingControls.size > 0) {
         postMessage({ probeSnapshot: true, probeId, skipped: true, reason: 'busy' });
         return;
       }
@@ -1099,7 +825,6 @@ self.onmessage = async ({ data }) => {
         postMessage({ probeSnapshot: true, probeId, skipped: true, reason: 'superseded' });
         return;
       }
-      await freeSculptSession();
       await releaseSnapEvaluator();
       try {
         const model = cfg?.model || 'so3lr-tauri-m';
@@ -1198,7 +923,7 @@ self.onmessage = async ({ data }) => {
       await m.loadWebGPUModel(key);
       // (a run or cached probe already owns the GPU buffers: skip duplicating a second large system)
       if (elements && !pendingControls.size) await inTurn(async () => {
-        if (pendingControls.size || activeControl || latestProbeId > handledProbeId || cachedProbeEval || cachedSnapEval || sculptSession || sculptRunning || pendingSculpt) return;
+        if (pendingControls.size || activeControl || latestProbeId > handledProbeId || cachedProbeEval || cachedSnapEval) return;
         (await m.createWebGPUEvaluator(key, elements.map((el) => symbols.indexOf(el)), 0, 0, { task, cell, barostat })).free();
       });
     }).catch(() => {});
@@ -1208,7 +933,6 @@ self.onmessage = async ({ data }) => {
   if (runId != null) pendingControls.set(runId, control);
   const tag = runId !== undefined ? { runId } : {};
   inTurn(async () => {
-    await freeSculptSession();
     if (control.isCancelled()) {
       postMessage({ ...tag, cancelled: true });
       if (runId != null) pendingControls.delete(runId);

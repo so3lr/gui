@@ -1,6 +1,5 @@
 // Universal mmCIF & PDB parser (RFD4-Proteina, AlphaFold 3, Boltz-2, RCSB PDB),
-// pure-JS pH 7.4 protein & ligand protonator, active-site pocket cropper, and
-// constrained H-only SO3LR relaxation helper.
+// pure-JS pH 7.4 protein & ligand protonator, and constrained H-only SO3LR relaxation helper.
 import {
   symbols,
   covalentRadii,
@@ -531,10 +530,6 @@ export function parseBiomolFile(text, filename = '') {
           atoms: [],
           byName: new Map(),
           chemCompBonds: raw.chemCompBonds.get(resUp) ?? [],
-          capN: false,
-          capC: false,
-          prevCapGeom: null,
-          nextCapGeom: null,
         });
       }
       const res = rMap.get(resKey);
@@ -662,8 +657,6 @@ export function parseBiomolFile(text, filename = '') {
     needsProtonation,
     meanBfactor,
     looksLikePlddt,
-    isCroppedPocket: false,
-    pocketRadiusA: null,
   };
 }
 
@@ -1012,46 +1005,6 @@ function synthesizeOXT(cCoord, caCoord, oCoord) {
   const uO = vUnit(vSub(oCoord, cCoord));
   const dir = vUnit(vScale(vAdd(uCA, uO), -1));
   return vAdd(cCoord, vScale(dir, 1.25));
-}
-
-// Synthesize ideal ACE cap (C, O, CH3) attached to N when neighbor coordinates aren't available
-function synthesizeACE(nCoord, caCoord, cCoord) {
-  const uCA = vUnit(vSub(caCoord, nCoord));
-  let planeV;
-  if (cCoord) {
-    const r = vSub(cCoord, caCoord);
-    const proj = vSub(r, vScale(uCA, vDot(r, uCA)));
-    planeV = vLen(proj) > 1e-5 ? vUnit(proj) : orthogonalUnit(uCA);
-  } else {
-    planeV = orthogonalUnit(uCA);
-  }
-  // C_ace at C-N-CA = 121°
-  const dirC = vAdd(vScale(uCA, Math.cos(121 * RAD)), vScale(planeV, Math.sin(121 * RAD)));
-  const cAce = vAdd(nCoord, vScale(vUnit(dirC), 1.33));
-  const uNC = vUnit(vSub(nCoord, cAce));
-  // O_ace cis to H (trans to CA), C=O = 1.23 Å, N-C-O = 123°
-  const projCA = vSub(vSub(caCoord, nCoord), vScale(uNC, vDot(vSub(caCoord, nCoord), uNC)));
-  const pOut = vLen(projCA) > 1e-5 ? vUnit(projCA) : orthogonalUnit(uNC);
-  const dirO = vAdd(vScale(uNC, Math.cos(123 * RAD)), vScale(pOut, -Math.sin(123 * RAD)));
-  const dirCH3 = vAdd(vScale(uNC, Math.cos(116 * RAD)), vScale(pOut, Math.sin(116 * RAD)));
-  const oAce = vAdd(cAce, vScale(vUnit(dirO), 1.23));
-  const ch3Ace = vAdd(cAce, vScale(vUnit(dirCH3), 1.51));
-  return { C: cAce, O: oAce, CH3: ch3Ace };
-}
-
-// Synthesize ideal NME cap (N, CH3) attached to C when neighbor coordinates aren't available
-function synthesizeNME(cCoord, caCoord, oCoord) {
-  const uCA = vUnit(vSub(caCoord, cCoord));
-  const uO = vUnit(vSub(oCoord, cCoord));
-  const dirN = vUnit(vScale(vAdd(uCA, uO), -1));
-  const nNme = vAdd(cCoord, vScale(dirN, 1.33));
-  const uCN = vUnit(vSub(cCoord, nNme));
-  // Trans peptide: CH3 trans to O (same side as CA)
-  const projO = vSub(vSub(oCoord, cCoord), vScale(uCN, vDot(vSub(oCoord, cCoord), uCN)));
-  const pOut = vLen(projO) > 1e-5 ? vUnit(projO) : orthogonalUnit(uCN);
-  const dirCH3 = vAdd(vScale(uCN, Math.cos(121 * RAD)), vScale(pOut, -Math.sin(121 * RAD)));
-  const ch3Nme = vAdd(nNme, vScale(vUnit(dirCH3), 1.46));
-  return { N: nNme, CH3: ch3Nme };
 }
 
 // ---- Sidechain Protonation Engine (All 20 Standard Amino Acids + KCX & Modified Residues) ----
@@ -1996,7 +1949,7 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
   };
 }
 
-// ---- Segment Splitting & Active-Site Pocket Cropping ----
+// ---- Chain Segment Splitting ----
 function splitChainSegments(chain) {
   const segments = [];
   let cur = [];
@@ -2016,141 +1969,6 @@ function splitChainSegments(chain) {
   }
   if (cur.length) segments.push(cur);
   return segments;
-}
-
-export function cropActiveSitePocket(parsed, ligandKey = null, radiusA = 6.5) {
-  if (!parsed?.ligands?.length) {
-    throw new Error('No bound ligand detected to crop an active-site pocket around.');
-  }
-  const lig = ligandKey
-    ? parsed.ligands.find((l) => l.key === ligandKey)
-    : [...parsed.ligands].sort((a, b) => b.heavyCount - a.heavyCount)[0];
-  if (!lig) throw new Error(`Ligand "${ligandKey}" not found.`);
-
-  const ligHeavy = lig.atoms.filter((a) => a.element !== 'H').map((a) => a.coord);
-  const r2 = radiusA * radiusA;
-  const rBridge2 = (radiusA + 2.0) * (radiusA + 2.0);
-  const minLigDist2 = (res) => {
-    let best = Infinity;
-    for (const a of res.atoms) {
-      if (a.element === 'H') continue;
-      for (const lp of ligHeavy) {
-        const d2 = vDist2(a.coord, lp);
-        if (d2 < best) best = d2;
-      }
-    }
-    return best;
-  };
-
-  let totalResidues = 0;
-  let keptResidues = 0;
-  const croppedChains = [];
-
-  for (const chain of parsed.chains) {
-    const resList = chain.residues;
-    totalResidues += chain.residueCount;
-    const dists2 = resList.map(minLigDist2);
-    const keep = dists2.map((d2) => d2 <= r2);
-    // Always bridge 1-residue covalently bonded gaps so adjacent NME and ACE caps can never collide on the same CA
-    for (let i = 1; i < resList.length - 1; i++) {
-      if (!keep[i] && keep[i - 1] && keep[i + 1]) {
-        const pC = resList[i - 1].byName.get('C')?.coord;
-        const cN = resList[i].byName.get('N')?.coord;
-        const cC = resList[i].byName.get('C')?.coord;
-        const nN = resList[i + 1].byName.get('N')?.coord;
-        const covalentlyBridged = pC && cN && cC && nN && vDist(pC, cN) < 2.2 && vDist(cC, nN) < 2.2;
-        if (covalentlyBridged || dists2[i] <= rBridge2) {
-          keep[i] = true;
-        }
-      }
-    }
-    const kept = [];
-    for (let i = 0; i < resList.length; i++) {
-      if (!keep[i]) continue;
-      const r = resList[i];
-      const prevWasCut = i > 0 && !keep[i - 1] && !CAP_RESNAMES.has(r.resName);
-      const nextWasCut = i < resList.length - 1 && !keep[i + 1] && !CAP_RESNAMES.has(r.resName);
-      // Borrow real adjacent backbone coords from original protein for clash-free ACE / NME caps!
-      let prevCapGeom = null;
-      if (prevWasCut) {
-        const pr = resList[i - 1];
-        const pC = pr.byName.get('C')?.coord, pO = pr.byName.get('O')?.coord, pCA = pr.byName.get('CA')?.coord;
-        const rN = r.byName.get('N')?.coord;
-        if (pC && pO && pCA && rN && vDist(pC, rN) < 2.25) {
-          prevCapGeom = { C: [...pC], O: [...pO], CH3: [...pCA] };
-        }
-      }
-      let nextCapGeom = null;
-      if (nextWasCut) {
-        const nr = resList[i + 1];
-        const nN = nr.byName.get('N')?.coord, nCA = nr.byName.get('CA')?.coord;
-        const rC = r.byName.get('C')?.coord;
-        if (nN && nCA && rC && vDist(rC, nN) < 2.25) {
-          nextCapGeom = { N: [...nN], CH3: [...nCA] };
-        }
-      }
-      kept.push({
-        ...r,
-        capN: prevWasCut,
-        capC: nextWasCut,
-        prevCapGeom,
-        nextCapGeom,
-      });
-      if (!CAP_RESNAMES.has(r.resName)) keptResidues++;
-    }
-    if (kept.length) {
-      croppedChains.push({
-        ...chain,
-        residues: kept,
-        residueCount: kept.filter((r) => !CAP_RESNAMES.has(r.resName)).length,
-        heavyCount: kept.reduce((s, r) => s + r.atoms.filter((a) => a.element !== 'H').length, 0),
-      });
-    }
-  }
-
-  // Keep ions and catalytic waters within radiusA of the ligand
-  const keptIons = parsed.ions.filter((ion) =>
-    ligHeavy.some((lp) => vDist2(ion.atom.coord, lp) <= r2)
-  );
-  const keptWaters = parsed.waters
-    .map((w) => {
-      const oAtom = w.atoms.find((a) => a.element === 'O');
-      if (!oAtom) return null;
-      let bestD2 = Infinity;
-      for (const lp of ligHeavy) {
-        const d2 = vDist2(oAtom.coord, lp);
-        if (d2 < bestD2) bestD2 = d2;
-      }
-      return bestD2 <= r2 ? { w, d2: bestD2 } : null;
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.d2 - b.d2)
-    .slice(0, 20)
-    .map((entry) => entry.w);
-
-  const heavyAtomCount = croppedChains.reduce((s, c) => s + c.heavyCount, 0)
-    + lig.heavyCount
-    + keptIons.length
-    + keptWaters.length;
-
-  return {
-    ...parsed,
-    name: `${parsed.name} (${radiusA.toFixed(1)} Å pocket)`,
-    chains: croppedChains,
-    ligands: [lig],
-    ions: keptIons,
-    waters: keptWaters,
-    cell: null,
-    heavyAtomCount,
-    hydrogenCount: 0,
-    totalAtomCount: heavyAtomCount,
-    needsProtonation: true,
-    isCroppedPocket: true,
-    pocketRadiusA: radiusA,
-    ligandKey: lig.key,
-    keptResidues,
-    totalResidues,
-  };
 }
 
 // ---- Fast Spatial Geometry / Clash Audit & Metal Coordination Helper ----
@@ -2207,7 +2025,6 @@ export function measureMetalCoordinations(coordinates, metalCoordinations = []) 
 export function protonateBiomol(parsed, options = {}) {
   const {
     pH = 7.4,
-    capCropped = Boolean(parsed.isCroppedPocket),
     neutralInternalBreaks = true,
     includeWaters = 'auto',
     includeIons = true,
@@ -2377,18 +2194,8 @@ export function protonateBiomol(parsed, options = {}) {
 
         // N-terminal / internal chain-break / backbone amide handling
         const isInternalNBreak = isFirst && sIdx > 0;
-        const wantCapN = isFirst && (res.capN || (capCropped && sIdx > 0));
         if (isFirst && N && CA) {
-          if (wantCapN) {
-            const ace = res.prevCapGeom ?? synthesizeACE(N, CA, C);
-            pushHeavy('C', ace.C, false, `${resTag}.ACE_C`);
-            pushHeavy('O', ace.O, false, `${resTag}.ACE_O`);
-            pushHeavy('C', ace.CH3, false, `${resTag}.ACE_CH3`);
-            for (const p of placeSp3ThreeH(ace.CH3, ace.C, ace.O, LEN_CH_SP3, checker)) pushH(p);
-            if (res.resName !== 'PRO') {
-              pushH(placeTrigonalH(N, ace.C, CA, LEN_NH));
-            }
-          } else if (isInternalNBreak && neutralInternalBreaks) {
+          if (isInternalNBreak && neutralInternalBreaks) {
             // Internal chain break: cap neutrally (-NH2 or Pro -NH-) so no spurious +1 NH3+ appears inside a fold/active site
             if (res.resName === 'PRO') {
               const CD = res.byName.get('CD')?.coord;
@@ -2453,15 +2260,8 @@ export function protonateBiomol(parsed, options = {}) {
 
         // C-terminal / internal chain-break handling
         const isInternalCBreak = isLast && sIdx < segments.length - 1;
-        const wantCapC = isLast && (res.capC || (capCropped && sIdx < segments.length - 1));
         if (isLast && C && CA && O) {
-          if (wantCapC) {
-            const nme = res.nextCapGeom ?? synthesizeNME(C, CA, O);
-            pushHeavy('N', nme.N, false, `${resTag}.NME_N`);
-            pushHeavy('C', nme.CH3, false, `${resTag}.NME_CH3`);
-            pushH(placeTrigonalH(nme.N, C, nme.CH3, LEN_NH));
-            for (const p of placeSp3ThreeH(nme.CH3, nme.N, C, LEN_CH_SP3, checker)) pushH(p);
-          } else if (isInternalCBreak && neutralInternalBreaks && !OXT) {
+          if (isInternalCBreak && neutralInternalBreaks && !OXT) {
             // Internal chain break: neutral aldehyde -C(=O)H (zero spurious COO- charge, zero extra OXT clash)
             pushH(placeTrigonalH(C, CA, O, LEN_CH_SP2));
           } else {
@@ -2664,22 +2464,6 @@ export function protonateBiomol(parsed, options = {}) {
   const electrons = electronCount(elements, totalCharge);
   const multiplicity = defaultMultiplicity(elements, totalCharge);
 
-  // Fragment split metadata for instant Pocket Binding Energy (primary ligand vs holo receptor+ions+catalytic waters)
-  const primaryLigand = ligandReports.length
-    ? [...ligandReports].sort((a, b) => b.heavyAtoms - a.heavyAtoms)[0]
-    : null;
-  const receptorIndices = [...proteinAtomIndices, ...ionAtomIndices, ...waterAtomIndices];
-  const fragmentSplit = primaryLigand && receptorIndices.length > 0
-    ? {
-        ligandKey: primaryLigand.key,
-        ligandName: primaryLigand.resName,
-        idxA: primaryLigand.indices,
-        idxB: receptorIndices,
-        chargeA: primaryLigand.charge,
-        chargeB: proteinCharge + ionCharge + waterCharge,
-      }
-    : null;
-
   return {
     id: `biomol-${parsed.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'design'}`,
     name: parsed.name,
@@ -2688,14 +2472,10 @@ export function protonateBiomol(parsed, options = {}) {
     multiplicity,
     elements,
     coordinates,
-    source: `${parsed.format.toUpperCase()} design (${parsed.chains.length} chain${parsed.chains.length === 1 ? '' : 's'}, ${parsed.ligands.length} ligand${parsed.ligands.length === 1 ? '' : 's'}) protonated in browser at pH ${pH} (+${addedHydrogenCount} H${addedHeavyCount ? `, +${addedHeavyCount} cap/OXT heavy atoms` : ''}, Q = ${totalCharge >= 0 ? '+' : ''}${totalCharge} e).`,
+    source: `${parsed.format.toUpperCase()} design (${parsed.chains.length} chain${parsed.chains.length === 1 ? '' : 's'}, ${parsed.ligands.length} ligand${parsed.ligands.length === 1 ? '' : 's'}) protonated in browser at pH ${pH} (+${addedHydrogenCount} H${addedHeavyCount ? `, +${addedHeavyCount} OXT atoms` : ''}, Q = ${totalCharge > 0 ? '+' : ''}${totalCharge} e).`,
     biomol: {
       format: parsed.format,
       pH,
-      isCroppedPocket: Boolean(parsed.isCroppedPocket),
-      pocketRadiusA: parsed.pocketRadiusA ?? null,
-      keptResidues: parsed.keptResidues ?? null,
-      totalResidues: parsed.totalResidues ?? null,
       originalHeavyCount: parsed.heavyAtomCount,
       addedHydrogenCount,
       addedHeavyCount,
@@ -2720,7 +2500,6 @@ export function protonateBiomol(parsed, options = {}) {
       proteinAtomIndices,
       ionAtomIndices,
       waterAtomIndices,
-      fragmentSplit,
       meanBfactor: parsed.meanBfactor,
       looksLikePlddt: parsed.looksLikePlddt,
     },

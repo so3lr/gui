@@ -15,7 +15,7 @@ import {
   postBwdWGSL, postFwdWGSL,
   lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
   postOffsets, saveOffsets, subgroupCheckWGSL, rowsWGSL,
-  pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, biasSpringWGSL, sculptBiasWGSL, lbfgsWGSL, stageFrameWGSL,
+  pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
 import { evictWeights, fetchWeights } from './download.mjs';
 import { lattice } from './cell.mjs';
@@ -145,7 +145,6 @@ const cellKernels = (gc, lc) => ({
   rows: () => rowsWGSL(gc),
   pairs: () => pairsWGSL(gc), assemble: () => assembleWGSL(lc.pbc),
   mdA: () => mdWGSL('A', VERLET_SKIN, lc.pbc, gc.rc), mdB: () => mdWGSL('B', VERLET_SKIN, lc.pbc, gc.rc),
-  biasSpring: () => biasSpringWGSL(lc.pbc),
 });
 
 // Pipelines by name, compiled when first asked for (needPipes(names)) and then in pipes. specs: a
@@ -399,7 +398,6 @@ async function buildModel(key) {
     }).map(([k, make]) => [k + S + 'x' + A, make]))),
     lrPrep: () => lrPrepWGSL(), lrFinish: () => lrFinishWGSL(),
     lbfgsCheck: () => lbfgsWGSL('check', VERLET_SKIN), lbfgsStep: () => lbfgsWGSL('step', VERLET_SKIN),
-    sculptBias: () => sculptBiasWGSL(),
     stageFrameMd: () => stageFrameWGSL(true), stageFrameOpt: () => stageFrameWGSL(false),
     ewaldStruct: () => ewaldStructWGSL(KE), ewaldForce: () => ewaldForceWGSL(KE),
     ...cellKernels(gc, lc),
@@ -740,13 +738,13 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const rowsApart = share <= A || model.forceApart;
   const task = evalOptions.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
-  const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB', 'biasSpring'] : [])];
+  const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : [])];
   const pairKernels = (from) => layers.flatMap((_, li) => (li < from ? [] : ['pairFwd' + team + '_' + li, 'pairBwd' + team + '_' + li]));
   const needModel = [
     ...(L > 2 || !wantPairs ? ['postFwd' + tile] : []), ...(wantPairs ? ['postFwdTables' + tile] : []), 'postFwdEnd' + tile, 'postBwd' + tile, ...(useLrSym ? ['lrPrep', 'lrFinish', 'postBwdEnd' + tile] : ['postBwdLr' + tile]),
     'pairStarts', ...(rowsApart ? ['rowBwd'] : []), ...pairKernels(wantPairs ? 1 : 0),
     wantPairs ? 'pairForce0' : 'pairForce',
-    ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : task === 'sculpt' ? ['lbfgsCheck', 'lbfgsStep', 'sculptBias'] : []),
+    ...(task === 'md' ? ['stageFrameMd'] : task === 'relax' ? ['lbfgsCheck', 'lbfgsStep', 'stageFrameOpt'] : []),
     ...(ewaldNk > 0 ? ['ewaldStruct', 'ewaldForce'] : []),
   ];
   // Compile only the exact pipelines this system needs, overlapped with host setup & uploads.
@@ -795,7 +793,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     XL: keep(zeros(device, n * 4)), POS_REF: keep(zeros(device, n * 4)),
     FE: keep(zeros(device, n * 4)), ZB: keep(upload(device, Uint32Array.from(z))),
     ST: keep(zeros(device, 8)), V: keep(zeros(device, n * 4)), VF: keep(zeros(device, n * 4)), AM: keep(zeros(device, n * 4)),
-    MU: constants(Array(8).fill(0)), VU: constants([0, 0, 0, 0]), BIAS: constants([0, 0], [0, 0, 0, 0, 0, 0]),
+    MU: constants(Array(8).fill(0)), VU: constants([0, 0, 0, 0]),
     // layer 0 by element pairs
     XE: keep(upload(device, XE)), EL: keep(upload(device, Uint32Array.from({ length: 2 * n }, (_, k) => (k % 2 ? elem[k >> 1] : elem[k >> 1] * NT)))),
     PT0: null,
@@ -841,7 +839,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
 
   // the rows of width K, and room for np pairs and per layer from 1 (0 without its tables) their two
   // filters (TAB) and scores (S); without the headroom where a buffer of filters cannot hold it
-  let K = 0, KV = 0, np = 0, R = null, steps = null, sculptBuf = null;
+  let K = 0, KV = 0, np = 0, R = null, steps = null;
   let most = 0, count = 0;      // the most neighbours of an atom yet, and the pairs when last counted
   const rowWidth = (m, headroom) =>
     Math.min(Math.max(ROW_MULTIPLE, Math.ceil((Math.max(m, 1) * headroom) / ROW_MULTIPLE) * ROW_MULTIPLE),
@@ -865,7 +863,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     };
     for (const { U } of per) write(U, new Uint32Array([K]), 4);
     write(buf.VU, new Uint32Array([n, K, KV, 0]));
-    if (sculptBuf) sculptBuf.needsRows = true;
     steps = makeSteps();
   };
   // a kernel's dispatch. own: one that depends on the cell, from its bundle and with the extra buffers
@@ -967,7 +964,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   function applyOrder(newPerm) {
     if (!perm && !newPerm) return;
     perm = newPerm;
-    if (sculptBuf) { sculptBuf.onGpu = false; sculptBuf.needsRows = true; }
     const order = Array.from({ length: n }, (_, i) => at(i));
     write(buf.PA, Float32Array.from({ length: 8 * n }, (_, k) => pa[8 * order[k >> 3] + (k & 7)]));
     write(buf.ZB, Uint32Array.from(order, (i) => z[i]));
@@ -1010,7 +1006,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       if (!x.every(Number.isFinite)) throw Error('Non-finite coordinates.');
       if (debug) { if (perm) applyOrder(null); }
       else if (!perm && n >= 64) applyOrder(compactOrder(x));
-      if (sculptBuf) { sculptBuf.onGpu = false; sculptBuf.needsRows = true; }
       if (pbc) write(buf.PBCS, packPbcState(pbc, minCellScale));
       putPositions(x, pbc ? [0, 0, 0] : centroid(x), Boolean(pbc));
       let energy = offsetSum, virial, energy_components;
@@ -1033,7 +1028,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const st = new Uint32Array(mapped, 16 * n, 8);
         const [widest, faults, , twice] = st;
         if (faults & 1) { feRead.unmap(); throw Error(FAULT_SAME); }
-        if (!sized || faults & 2) { feRead.unmap(); sizeRows(widest, twice / 2, task === 'sculpt' ? MD_HEADROOM : ROW_HEADROOM); continue; }
+        if (!sized || faults & 2) { feRead.unmap(); sizeRows(widest, twice / 2, ROW_HEADROOM); continue; }
         most = Math.max(most, widest);
         const fe = new Float32Array(mapped, 0, 4 * n);
         const qa = new Float32Array(mapped, 16 * n + 32, 4 * n);
@@ -1122,21 +1117,19 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const checkCancel = () => { if (cancelled()) throw Object.assign(Error('Run cancelled.'), { cancelled: true }); };
     try {
       const keepName = velocities ? 'stageFrameMd' : 'stageFrameOpt';
-      const ready = Promise.all([model.needPipes([keepName, ...kernels]), field.needPipes(velocities ? ['mdA', 'mdB', 'biasSpring'] : [])]);
+      const ready = Promise.all([model.needPipes([keepName, ...kernels]), field.needPipes(velocities ? ['mdA', 'mdB'] : [])]);
       const x0 = Float64Array.from(settings.x);
       if (options.mdRows) sizeRows(options.mdRows, count, 1);
       else if (K < rowWidth(most, MD_HEADROOM) || np < Math.min((n * K) / 2, 64 * Math.ceil((count * MD_HEADROOM) / 64 + 1), pairLimit))
         sizeRows(most, count, MD_HEADROOM);
       if (n >= 64) applyOrder(compactOrder(x0));
-      if (sculptBuf) { sculptBuf.onGpu = false; sculptBuf.needsRows = true; }
       const c = pbc ? pbc.cart(pbc.fractions(centroid(x0)).map(Math.round)) : centroid(x0);
       putPositions(x0, c);
       if (pbc) write(buf.PBCS, packPbcState(pbc, minCellScale, settings.barostat));
       clearStatus(settings.from ?? 0);
       await ready;
       checkCancel();
-      const { after, move, bias = null, each = true, syncBias = null, syncLive = null, cleanup = null } = start(mine, { c });
-      let lastCellScale = 1;
+      const { after, move, each = true, syncLive = null, cleanup = null } = start(mine);
       const frameBytes = (velocities ? 96 : 80) * n + 32;
       const frameU = mine(upload(device, new Uint32Array([n, frameBytes >> 4]), UNIFORM)), frameMeta = mine(zeros(device, 4));
       let gpuStage = null, keepFrame = null;
@@ -1147,7 +1140,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const x = new Float64Array(3 * n), v = new Float64Array(3 * n), forces = new Float64Array(3 * n);
         const partial_charges = new Float64Array(n), hirshfeld_ratios = new Float64Array(n);
         const cellScale = pbc && velocities ? (st[5] + st[6] || 1) : 1;
-        lastCellScale = cellScale;
         let energy = offsetSum, eShort = offsetSum, eZbl = 0, eElec = 0, eDisp = 0;
         for (let i = 0; i < n; i++) {
           const oi = at(i);
@@ -1178,10 +1170,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       let liveDirtyAt = 0;
       const offLive = settings.onLiveParamsChange?.(() => { liveDirtyAt = performance.now(); });
       const submit = () => {
-        const pulling = Boolean(settings.getPull?.());
         const liveHot = performance.now() - liveDirtyAt < 400;
-        const batchPer = (pulling || liveHot) ? Math.min(per, Math.max(4, Math.round(14 / (rate ?? took ?? guess)))) : per;
-        syncBias?.(settings.getPull?.(), lastCellScale);
+        const batchPer = liveHot ? Math.min(per, Math.max(4, Math.round(14 / (rate ?? took ?? guess)))) : per;
         syncLive?.(settings.getLiveParams?.());
         const b = { first: next, end: Math.min(to, next + batchPer - 1), frames: [] };
         for (let s = b.first; s <= b.end; s++) if (s > (settings.from ?? 0) && (s === to || settings.record(s))) b.frames.push(s);
@@ -1199,7 +1189,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         if (moveFirst) { dispatch(pass, move); moveFirst = false; }
         for (let s = b.first, f = 0; s <= b.end; s++) {
           for (const item of steps) dispatch(pass, item);
-          if (bias) dispatch(pass, bias);
           const kept = s === b.frames[f] || s === b.end;
           if (each || kept) dispatch(pass, after);
           if (kept) { dispatch(pass, keepFrame); f++; }
@@ -1220,7 +1209,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           if (cancelled()) break;
           since = performance.now();
         }
-        const maxFlight = (settings.getPull?.() || (performance.now() - liveDirtyAt < 400)) ? 1 : 2;
+        const maxFlight = (performance.now() - liveDirtyAt < 400) ? 1 : 2;
         while (flight.length < maxFlight && next <= to && !paused() && !cancelled()) submit();
         if (!flight.length) continue;
         const b = flight.shift();
@@ -1283,7 +1272,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // About 28 ms per submission with a live preview (35 a second), else 50 ms.
   const md = (settings, onFrame, onProgress) => runSteps(settings, {
     velocities: true, first: settings.from, to: settings.to, target: onProgress ? 28 : 50, maxPer: 2000, guess: 10, onFrame, onProgress,
-    start(_mine, { c }) {
+    start(_mine) {
       const v = new Float32Array(4 * n), am = new Float32Array(4 * n), ids = new Uint32Array(am.buffer);
       let massSum = 0;
       for (let i = 0; i < n; i++) {
@@ -1315,40 +1304,13 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         }
       };
       syncLive(settings.getLiveParams?.());
-      let curScale = 1;
-      const syncBias = (pullState, cellScale = curScale) => {
-        curScale = cellScale || 1;
-        if (!pullState || !Number.isInteger(pullState.atom) || pullState.atom < 0 || pullState.atom >= n || !Array.isArray(pullState.target)) {
-          write(buf.BIAS, uniform([0, 0], [0, 0, 0, 0, 0, 0]));
-          return;
-        }
-        const gpuAtom = perm ? perm.indexOf(pullState.atom) : pullState.atom;
-        if (gpuAtom < 0) {
-          write(buf.BIAS, uniform([0, 0], [0, 0, 0, 0, 0, 0]));
-          return;
-        }
-        const k = Number.isFinite(pullState.k) ? Math.max(0, pullState.k) : 6.0;
-        const fmax = Number.isFinite(pullState.fmax) ? Math.max(0.1, pullState.fmax) : 18.0;
-        const damp = Number.isFinite(pullState.damp) ? Math.max(0.1, Math.min(1.0, pullState.damp)) : 0.92;
-        const [tx, ty, tz] = pullState.target;
-        write(buf.BIAS, uniform(
-          [gpuAtom, 1],
-          [k, fmax, tx - c[0] * curScale, ty - c[1] * curScale, tz - c[2] * curScale, damp],
-        ));
-      };
-      syncBias(settings.getPull?.(), 1);
-      const offBias = settings.onBiasChange?.((p) => syncBias(p, curScale));
       const state = [buf.MU, buf.POS, buf.XL, buf.V, buf.FE, buf.AM, buf.ST];
       return {
-        bias: own('biasSpring', [buf.BIAS, buf.POS, buf.XL, buf.V, buf.FE, buf.ST], one),
         after: own('mdB', state.with(1, buf.VF).with(2, null), one, [buf.VIR, buf.PBCS]),
         move: own('mdA', [...state, buf.POS_REF], one),
         each: Boolean(settings.barostat),
-        syncBias,
         syncLive,
         cleanup() {
-          offBias?.();
-          syncBias(null, 1);
           if (!pbc && curMultiplicity !== baseMult) setSpinMultiplicity(baseMult);
         },
       };
@@ -1370,212 +1332,9 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     },
   });
 
-  // On-GPU batched Neural Sculpting for isolated molecules: runs `steps` biased L-BFGS iterations
-  // followed by 1 exact unbiased SO3LR force evaluation in ONE compute pass and ONE mapAsync read.
-  const sculpt = async (opts) => {
-    if (pbc) throw Error('Neural sculpting supports isolated (non-periodic) molecules.');
-    if (!R) await evaluate(opts.x);
-    const unlock = await lock();
-    try {
-      const xStart = Float64Array.from(opts.x);
-      if (xStart.length !== 3 * n || !xStart.every(Number.isFinite)) throw Error('Non-finite coordinates.');
-      const atom = opts.atom;
-      if (!Number.isInteger(atom) || atom < 0 || atom >= n) throw Error('Invalid sculpt atom.');
-      const target = opts.target;
-      if (!Array.isArray(target) || target.length !== 3 || !target.every(Number.isFinite)) throw Error('Invalid sculpt target.');
-
-      const ready = model.needPipes(['lbfgsCheck', 'lbfgsStep', 'sculptBias']);
-      if (!perm && n >= 64) applyOrder(compactOrder(xStart));
-      if (K < rowWidth(most, MD_HEADROOM) || np < Math.min((n * K) / 2, 64 * Math.ceil((count * MD_HEADROOM) / 64 + 1), pairLimit)) {
-        sizeRows(most, count, MD_HEADROOM);
-      }
-      await ready;
-
-      if (!sculptBuf) {
-        const initFmax = Number.isFinite(opts.fmax) ? Math.max(1e-4, opts.fmax) : 0.04;
-        const initFmax2 = initFmax * initFmax;
-        const SCULPT_U = keep(device.createBuffer({ size: 96, usage: UNIFORM }));
-        const OPT_U = constants([n, 0], [initFmax2, 0]);
-        const SY = keep(zeros(device, 40 * n * 4));
-        const DOTS = keep(zeros(device, 800));
-        const AT = keep(zeros(device, 4));
-        const SCULPT_READ = keep(device.createBuffer({ size: 80 * n + 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
-        const optState = [OPT_U, buf.FE, buf.ST];
-        sculptBuf = {
-          SCULPT_U, OPT_U, SY, DOTS, AT, SCULPT_READ,
-          c: centroid(xStart),
-          onGpu: false,
-          needsRows: true,
-          fmax2: initFmax2,
-          biasStep: run('sculptBias', [SCULPT_U, buf.POS, buf.XL, buf.FE, buf.ST], one),
-          checkStep: run('lbfgsCheck', optState, one),
-          moveStep: run('lbfgsStep', [...optState, buf.POS, buf.XL, buf.POS_REF, SY, DOTS, AT], one),
-        };
-      }
-
-      const fmax = Number.isFinite(opts.fmax) ? Math.max(1e-4, opts.fmax) : 0.04;
-      const fmax2 = fmax * fmax;
-      if (sculptBuf.fmax2 !== fmax2) {
-        sculptBuf.fmax2 = fmax2;
-        write(sculptBuf.OPT_U, uniform([n, 0], [fmax2, 0]));
-      }
-
-      const kPull = Number.isFinite(opts.kPull) ? Math.max(0, opts.kPull) : 36.0;
-      const fmaxPull = Number.isFinite(opts.fmaxPull) ? Math.max(0.1, opts.fmaxPull) : 60.0;
-      const kAnchor = Number.isFinite(opts.kAnchor) ? Math.max(0, opts.kAnchor) : 0.4;
-      const fmaxAnchor = Number.isFinite(opts.fmaxAnchor) ? Math.max(0.1, opts.fmaxAnchor) : 5.0;
-      const numSteps = Math.max(1, Math.min(64, Math.round(opts.steps ?? 16)));
-
-      const gpuAtom = perm ? perm.indexOf(atom) : atom;
-      const rawAnchors = opts.anchors ?? [];
-      const rawAnchorCoords = opts.anchorCoords ?? [];
-      const validAnchors = [];
-      for (let i = 0; i < rawAnchors.length && validAnchors.length < 3; i++) {
-        const aIdx = rawAnchors[i], ac = rawAnchorCoords[i];
-        if (!Number.isInteger(aIdx) || aIdx < 0 || aIdx >= n || aIdx === atom || !ac) continue;
-        const gIdx = perm ? perm.indexOf(aIdx) : aIdx;
-        if (gIdx < 0) continue;
-        validAnchors.push([gIdx, ac]);
-      }
-
-      let forceUpload = Boolean(opts.resetCoords) || !sculptBuf.onGpu;
-      for (let attempt = 0; attempt < 8; attempt++) {
-        let rebuildRows = sculptBuf.needsRows;
-        if (forceUpload) {
-          sculptBuf.c = centroid(xStart);
-          putPositions(xStart, sculptBuf.c);
-          rebuildRows = true;
-          sculptBuf.onGpu = true;
-        }
-        const c = sculptBuf.c;
-        const suBuf = new ArrayBuffer(96);
-        const suU32 = new Uint32Array(suBuf);
-        const suF32 = new Float32Array(suBuf);
-        suU32[0] = gpuAtom;
-        suU32[1] = validAnchors[0]?.[0] ?? 0xffffffff;
-        suU32[2] = validAnchors[1]?.[0] ?? 0xffffffff;
-        suU32[3] = validAnchors[2]?.[0] ?? 0xffffffff;
-        suF32[4] = kPull;
-        suF32[5] = fmaxPull;
-        suF32[6] = kAnchor;
-        suF32[7] = fmaxAnchor;
-        suF32[8] = target[0] - c[0];
-        suF32[9] = target[1] - c[1];
-        suF32[10] = target[2] - c[2];
-        suF32[11] = validAnchors.length;
-        for (let k = 0; k < 3; k++) {
-          const ac = validAnchors[k]?.[1];
-          suF32[12 + 4 * k] = ac ? ac[0] - c[0] : 0;
-          suF32[13 + 4 * k] = ac ? ac[1] - c[1] : 0;
-          suF32[14 + 4 * k] = ac ? ac[2] - c[2] : 0;
-          suF32[15 + 4 * k] = 0;
-        }
-        write(sculptBuf.SCULPT_U, suBuf);
-        write(buf.ST, new Uint32Array([0, 0, 0, 0, rebuildRows ? 1 : 0, 0x3f800000, 0, 0]));
-
-        const enc = device.createCommandEncoder();
-        enc.clearBuffer(sculptBuf.AT, 0, 16);
-        const pass = enc.beginComputePass();
-        for (let s = 0; s < numSteps; s++) {
-          for (const item of steps) dispatch(pass, item);
-          dispatch(pass, sculptBuf.biasStep);
-          dispatch(pass, sculptBuf.checkStep);
-          dispatch(pass, sculptBuf.moveStep);
-        }
-        // Final unbiased pass: steps never skip on ST[1] & 8, so FE, QA, EC hold exact unbiased values.
-        for (const item of steps) dispatch(pass, item);
-        pass.end();
-        enc.copyBufferToBuffer(buf.POS, 0, sculptBuf.SCULPT_READ, 0, 16 * n);
-        enc.copyBufferToBuffer(buf.XL, 0, sculptBuf.SCULPT_READ, 16 * n, 16 * n);
-        enc.copyBufferToBuffer(buf.FE, 0, sculptBuf.SCULPT_READ, 32 * n, 16 * n);
-        enc.copyBufferToBuffer(buf.QA, 0, sculptBuf.SCULPT_READ, 48 * n, 16 * n);
-        enc.copyBufferToBuffer(buf.EC, 0, sculptBuf.SCULPT_READ, 64 * n, 16 * n);
-        enc.copyBufferToBuffer(buf.ST, 0, sculptBuf.SCULPT_READ, 80 * n, 32);
-        device.queue.submit([enc.finish()]);
-
-        await sculptBuf.SCULPT_READ.mapAsync(GPUMapMode.READ);
-        if (device.so3lrFault) sculptBuf.SCULPT_READ.unmap();
-        checkFault();
-        const mapped = sculptBuf.SCULPT_READ.getMappedRange();
-        const st = new Uint32Array(mapped, 80 * n, 8);
-        const [widest, faults] = st;
-        if (faults & 2) {
-          sculptBuf.SCULPT_READ.unmap();
-          sizeRows(Math.max(most, widest), 64 * (faults >>> 8), MD_HEADROOM);
-          forceUpload = true;
-          continue;
-        }
-        if (faults & 1) {
-          sculptBuf.SCULPT_READ.unmap();
-          putPositions(xStart, sculptBuf.c);
-          sculptBuf.needsRows = true;
-          throw Error(FAULT_SAME);
-        }
-        if (faults & 4) {
-          sculptBuf.SCULPT_READ.unmap();
-          putPositions(xStart, sculptBuf.c);
-          sculptBuf.needsRows = true;
-          throw Error(FAULT_NAN);
-        }
-
-        most = Math.max(most, widest);
-        sculptBuf.needsRows = false;
-        const hi = new Float32Array(mapped, 0, 4 * n);
-        const lo = new Float32Array(mapped, 16 * n, 4 * n);
-        const fe = new Float32Array(mapped, 32 * n, 4 * n);
-        const qa = new Float32Array(mapped, 48 * n, 4 * n);
-        const ec = new Float32Array(mapped, 64 * n, 4 * n);
-        const x = new Float64Array(3 * n), forces = new Float64Array(3 * n);
-        const partial_charges = new Float64Array(n), hirshfeld_ratios = new Float64Array(n);
-        let energy = offsetSum, eShort = offsetSum, eZbl = 0, eElec = 0, eDisp = 0;
-        let ok = true;
-        for (let i = 0; i < n; i++) {
-          const oi = at(i);
-          energy += fe[4 * i + 3];
-          eShort += ec[4 * i];
-          eZbl += ec[4 * i + 1];
-          eElec += ec[4 * i + 2];
-          eDisp += ec[4 * i + 3];
-          partial_charges[oi] = qa[4 * i];
-          hirshfeld_ratios[oi] = qa[4 * i + 1] / pa[8 * oi + 3];
-          for (let a = 0; a < 3; a++) {
-            const xv = hi[4 * i + a] + lo[4 * i + a] + c[a];
-            const fv = fe[4 * i + a];
-            if (!Number.isFinite(xv) || !Number.isFinite(fv)) ok = false;
-            x[3 * oi + a] = xv;
-            forces[3 * oi + a] = fv;
-          }
-        }
-        const converged = (faults & 8) !== 0;
-        sculptBuf.SCULPT_READ.unmap();
-        if (!ok || !Number.isFinite(energy)) {
-          putPositions(xStart, sculptBuf.c);
-          sculptBuf.needsRows = true;
-          throw Error(FAULT_NAN);
-        }
-        const oa = 3 * atom;
-        const fpull_eV_A = Math.min(fmaxPull, kPull * Math.hypot(target[0] - x[oa], target[1] - x[oa + 1], target[2] - x[oa + 2]));
-        return {
-          x, energy, forces, partial_charges, hirshfeld_ratios,
-          energy_components: { short: eShort, zbl: eZbl, elec: eElec, disp: eDisp },
-          fpull_eV_A, converged,
-        };
-      }
-      putPositions(xStart, sculptBuf.c);
-      sculptBuf.needsRows = true;
-      throw Error('The neighbour rows keep outgrowing their width.');
-    } catch (err) {
-      if (sculptBuf) { sculptBuf.onGpu = false; sculptBuf.needsRows = true; }
-      throw err;
-    } finally {
-      unlock();
-    }
-  };
-
-  evaluate.free = () => { for (const b of B) b.destroy(); B.length = 0; sculptBuf = null; };
+  evaluate.free = () => { for (const b of B) b.destroy(); B.length = 0; };
   evaluate.md = md;
   evaluate.optimize = optimize;
-  evaluate.sculpt = sculpt;
   evaluate.setSpinMultiplicity = setSpinMultiplicity;
   evaluate.model = model;
   return evaluate;

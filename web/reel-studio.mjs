@@ -446,7 +446,7 @@ export async function exportDeterministicReel({
   }
 }
 
-// Real-time live action capture (while running MD, tugging atoms, or flipping dispersion/E-field).
+// Real-time live action capture while running MD.
 export function startLiveReelCapture({ canvas, scene, format, pillText = '', getDark = () => false, onTick = () => {} }) {
   const { width, height } = exportDimensions(canvas, format);
   const comp = canvas.ownerDocument.createElement('canvas');
