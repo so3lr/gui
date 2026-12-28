@@ -2261,7 +2261,8 @@ function displayStructure(entry,fresh=false){
   }else{
     scene.setShowHBonds(byId('hbond-toggle').checked);
   }
-  const canProtons=scene.hasProtonWater();
+  const hasTrajProtons=Boolean(!focusIndices && shown?.result?.analysis?.protons?.tracks?.length);
+  const canProtons=scene.hasProtonWater() && (Boolean(entry.default_protons) || startupProtons===true || hasTrajProtons || scene.hasProtonDefects());
   byId('proton-control').hidden=!canProtons;
   if(!canProtons){
     byId('proton-toggle').checked=false;
@@ -2534,6 +2535,7 @@ async function enrichShown(entry){
   }
   const cur=+byId('scrub').value;
   scene.setProtonTrajectory(!focusIndices ? (enriched.protons ?? null) : null, cur);
+  if(!focusIndices && enriched.protons?.tracks?.length && scene.hasProtonWater())byId('proton-control').hidden=false;
   analysis.load(r,{preserveCvs:true});
   analysis.frame(cur);
   byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
