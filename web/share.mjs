@@ -205,7 +205,7 @@ function compactStructure(s, omitCoords = false) {
   if (!omitCoords && s.coordinates) {
     keep.coordinates = s.coordinates.map(p => p.map(v => Math.round(v * 1000) / 1000));
   }
-  for (const key of ['multiplicity', 'cell', 'pbc', 'periodic', 'description', 'source', 'source_url', 'view',
+  for (const key of ['display_formula', 'multiplicity', 'cell', 'pbc', 'periodic', 'description', 'source', 'source_url', 'view',
     'cartoon_coil', 'focus_range', 'focus_indices', 'focus_images', 'focus_label']) {
     if (s[key] !== undefined) keep[key] = s[key];
   }
@@ -610,9 +610,20 @@ button{cursor:pointer}
 .foot-toggle input{accent-color:#ae4e18;cursor:pointer}
 .view-heading{position:absolute;inset:14px 16px auto;z-index:2;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;pointer-events:none}
 .view-heading h1{margin:0;font-size:1.35rem;line-height:1.18;letter-spacing:-.03em;color:#1b2028}
-.formula-line{margin-top:3px;font:.8rem var(--mono);color:#5c636f;display:flex;gap:7px;flex-wrap:wrap}
+.formula-line{margin-top:3px;font:500 .8125rem/1.35 var(--type);color:#5c636f;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.chem-formula{color:#3d4450;letter-spacing:.005em;font-variant-numeric:tabular-nums}
+.chem-coef{font-weight:400;color:#59606a}
+.chem-formula sub,.chem-formula sup{font-size:.72em;line-height:0;position:relative;vertical-align:baseline;font-weight:500;font-variant-numeric:tabular-nums}
+.chem-formula sub{bottom:-.22em;padding:0 .06em 0 .015em}
+.chem-formula sup{top:-.44em;padding-left:.03em}
+.chem-formula sub+sup{margin-left:-.06em}
+.chem-dot{margin:0 .3em;color:#6c7482;font-weight:700}
+.formula-sep{width:1px;height:11px;background:#c2c9d4;flex:none}
+.atom-count{font:400 .75rem var(--type);color:#6c7482;font-variant-numeric:tabular-nums}
 .viewfield.dark .view-heading h1{color:#f3f4f6}
-.viewfield.dark .formula-line{color:#c3c9d1}
+.viewfield.dark .formula-line,.viewfield.dark .chem-coef,.viewfield.dark .chem-dot,.viewfield.dark .atom-count{color:#c3c9d1}
+.viewfield.dark .chem-formula{color:#eef1f6}
+.viewfield.dark .formula-sep{background:#505c70}
 .view-options{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;pointer-events:auto}
 .selectbox{position:relative;display:inline-flex;align-items:center}
 .selectbox>.glyph:first-child{position:absolute;left:9px;width:14px;pointer-events:none;opacity:.85}
@@ -666,7 +677,7 @@ ${safeCss}
         <div class="view-options">
           <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="cartoon">Cartoon</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
           <label class="selectbox shading"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="rmsf" disabled>Mobility (RMSF)</option><option value="element">Element</option></select><em data-glyph="down"></em></label>
-          <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false"><em data-glyph="pencil"></em><span>Draw</span></button>
+          <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false"><em data-glyph="brush"></em><span>Draw</span></button>
         </div>
       </div>
       <canvas id="structure" tabindex="0"></canvas>
@@ -714,7 +725,34 @@ const { glyph, mountGlyphs } = __glyphs;
 
 mountGlyphs();
 const byId = id => document.getElementById(id);
-const prettyFormula = t => String(t || '').replace(/\\d/g, n => '₀₁₂₃₄₅₆₇₈₉'[n]);
+const renderChemFormula = (str, charge = 0) => {
+  const wrap = document.createElement('span');
+  wrap.className = 'chem-formula';
+  const full = str || '';
+  const hasExplicitCharge = /\\^\\d*[+-]$|[A-Za-z)\\]]\\d*[+-]$/.test(full);
+  const q = (!hasExplicitCharge && Number.isInteger(charge) && charge !== 0)
+    ? '^' + (Math.abs(charge) > 1 ? Math.abs(charge) : '') + (charge > 0 ? '+' : '-')
+    : '';
+  const terms = String(full + q).split(/\\s*·\\s*/).filter(Boolean);
+  terms.forEach((term, idx) => {
+    if (idx > 0) { const dot = document.createElement('span'); dot.className = 'chem-dot'; dot.textContent = '·'; wrap.append(dot); }
+    let rest = term.trim();
+    const coef = /^(\\d[\\d,]*)\\s+(.+)$/.exec(rest);
+    if (coef) { const c = document.createElement('span'); c.className = 'chem-coef'; c.textContent = coef[1] + '\\u2009'; wrap.append(c); rest = coef[2]; }
+    let chargeText = '';
+    const expQ = /\\^(\\d*[+-])$/.exec(rest);
+    if (expQ) { chargeText = expQ[1]; rest = rest.slice(0, expQ.index); }
+    else if (/[A-Za-z)\\]](\\d*[+-])$/.test(rest)) { const b = /(\\d*[+-])$/.exec(rest); chargeText = b[1]; rest = rest.slice(0, b.index); }
+    const re = /([A-Za-z()[\\]–]+)|(\\d+)/g;
+    let m;
+    while ((m = re.exec(rest)) !== null) {
+      if (m[1]) wrap.append(document.createTextNode(m[1]));
+      else if (m[2]) { const sub = document.createElement('sub'); sub.textContent = m[2]; wrap.append(sub); }
+    }
+    if (chargeText) { const sup = document.createElement('sup'); sup.textContent = chargeText.replace('-', '−'); wrap.append(sup); }
+  });
+  return wrap;
+};
 
 // the decoder of share.mjs
 const MAX_DECOMPRESSED_BYTES = ${MAX_DECOMPRESSED_BYTES};
@@ -724,7 +762,11 @@ const { structure: s, result: r, config: c = {}, view = {}, dsspCodes = null } =
 if (typeof doc.openUrl === 'string' && (doc.openUrl.startsWith('https://') || doc.openUrl.startsWith('http://'))) byId('open-workbench').href = doc.openUrl;
 if (doc.note) { byId('note-box').hidden = false; byId('note-text').textContent = doc.note; }
 if (doc.createdAt) byId('timestamp').textContent = new Date(doc.createdAt).toLocaleString();
-byId('molecular-info').textContent = [prettyFormula(s.formula), s.elements.length + ' atoms'].filter(Boolean).join(' · ');
+{
+  const sep = document.createElement('span'); sep.className = 'formula-sep'; sep.setAttribute('aria-hidden', 'true');
+  const cnt = document.createElement('span'); cnt.className = 'atom-count'; cnt.textContent = s.elements.length.toLocaleString('en-US') + ' atoms';
+  byId('molecular-info').replaceChildren(renderChemFormula(s.display_formula || s.formula, s.display_formula ? 0 : (s.charge ?? 0)), sep, cnt);
+}
 byId('provenance').textContent = [doc.provenance, c.model, Number.isInteger(c.multiplicity) && c.multiplicity > 1 ? '2S+1 = ' + c.multiplicity : '', r.md?.integrator, r.optimizer].filter(Boolean).join(' · ');
 if (s.cell) { byId('cell-info').hidden = false; byId('cell-info').textContent = 'Unit cell · periodic in 3D'; }
 

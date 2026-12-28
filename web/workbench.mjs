@@ -74,8 +74,108 @@ function elementRangeLabel(elements) {
   for (let i = 1; i < zs.length; i++) if (zs[i] !== zs[i - 1] + 1) { contiguous = false; break; }
   return contiguous ? `${symbols[zs[0]]}–${symbols[zs[zs.length - 1]]}` : `${zs.length} elements`;
 }
-function displayFormula(entry) {
-  return elementRangeLabel(entry?.elements) ?? prettyFormula(entry?.formula || '');
+const ION_CHARGES = { Na: 1, K: 1, Li: 1, Mg: 2, Ca: 2, Cl: -1, Br: -1, F: -1, I: -1 };
+const ION_ORDER = ['Na', 'K', 'Li', 'Mg', 'Ca', 'Cl', 'Br', 'F', 'I'];
+function chargeSuffix(q) {
+  if (!Number.isInteger(q) || q === 0) return '';
+  const abs = Math.abs(q);
+  return '^' + (abs > 1 ? String(abs) : '') + (q > 0 ? '+' : '-');
+}
+function factorEnvIonsAndWater(envElements) {
+  const counts = {};
+  for (const el of envElements) counts[el] = (counts[el] ?? 0) + 1;
+  const nO = counts.O ?? 0, nH = counts.H ?? 0;
+  if (nH !== 2 * nO) return null;
+  let ionCharge = 0;
+  const ionTerms = [];
+  for (const sym of Object.keys(counts)) {
+    if (sym === 'O' || sym === 'H') continue;
+    if (!(sym in ION_CHARGES)) return null;
+  }
+  for (const sym of ION_ORDER) {
+    const cnt = counts[sym] ?? 0;
+    if (!cnt) continue;
+    const q = ION_CHARGES[sym];
+    ionCharge += cnt * q;
+    ionTerms.push(`${cnt > 1 ? cnt.toLocaleString('en-US') + ' ' : ''}${sym}${chargeSuffix(q)}`);
+  }
+  return { ionTerms, ionCharge, nWaters: nO };
+}
+function resolveChemFormula(entry) {
+  const range = elementRangeLabel(entry?.elements);
+  if (range) return range;
+  if (entry?.display_formula) return entry.display_formula;
+  const els = entry?.elements;
+  const totalQ = Number.isInteger(entry?.charge) ? entry.charge : 0;
+  if (els?.length) {
+    if (Array.isArray(entry.focus_range) && entry.focus_range.length === 2) {
+      const [s0, s1] = entry.focus_range;
+      if (s0 >= 0 && s1 > s0 && s1 < els.length) {
+        const env = els.slice(0, s0).concat(els.slice(s1));
+        const factored = factorEnvIonsAndWater(env);
+        if (factored && (factored.nWaters > 0 || factored.ionTerms.length > 0)) {
+          const solFormula = hillFormula(els.slice(s0, s1));
+          const solQ = totalQ - factored.ionCharge;
+          const terms = [solFormula + chargeSuffix(solQ), ...factored.ionTerms];
+          if (factored.nWaters > 0) terms.push(`${factored.nWaters > 1 ? factored.nWaters.toLocaleString('en-US') + ' ' : ''}H2O`);
+          return terms.join(' · ');
+        }
+      }
+    }
+    const pureEnv = factorEnvIonsAndWater(els);
+    if (pureEnv && pureEnv.nWaters >= 2 && pureEnv.ionCharge === totalQ) {
+      return [...pureEnv.ionTerms, `${pureEnv.nWaters.toLocaleString('en-US')} H2O`].join(' · ');
+    }
+  }
+  const raw = entry?.formula || (els?.length ? hillFormula(els) : '');
+  const normalized = raw === 'H3N' ? 'NH3' : raw;
+  return normalized ? normalized + chargeSuffix(totalQ) : '';
+}
+function renderChemFormulaNode(str) {
+  const wrap = node('span', undefined, 'chem-formula');
+  if (!str) return wrap;
+  const terms = String(str).split(/\s*·\s*/).filter(Boolean);
+  terms.forEach((term, idx) => {
+    if (idx > 0) wrap.append(node('span', '·', 'chem-dot'));
+    let rest = term.trim();
+    const coef = /^(\d[\d,]*)\s+(.+)$/.exec(rest);
+    if (coef) {
+      wrap.append(node('span', coef[1] + '\u2009', 'chem-coef'));
+      rest = coef[2];
+    }
+    let chargeText = '';
+    const expQ = /\^(\d*[+-])$/.exec(rest);
+    if (expQ) {
+      chargeText = expQ[1];
+      rest = rest.slice(0, expQ.index);
+    } else if (/[A-Za-z)\]](\d*[+-])$/.test(rest)) {
+      const bareQ = /(\d*[+-])$/.exec(rest);
+      chargeText = bareQ[1];
+      rest = rest.slice(0, bareQ.index);
+    }
+    if (/^[A-Z][a-z]?–[A-Z][a-z]?$/.test(rest) || /^\d+\s+elements$/.test(rest)) {
+      wrap.append(document.createTextNode(rest));
+    } else {
+      const re = /([A-Za-z()[\]–]+)|(\d+)/g;
+      let m;
+      while ((m = re.exec(rest)) !== null) {
+        if (m[1]) wrap.append(document.createTextNode(m[1]));
+        else if (m[2]) wrap.append(node('sub', m[2]));
+      }
+    }
+    if (chargeText) wrap.append(node('sup', chargeText.replace('-', '−')));
+  });
+  return wrap;
+}
+function renderMolecularInfo(entry) {
+  const nAtoms = entry?.elements?.length ?? 0;
+  const sep = node('span', undefined, 'formula-sep');
+  sep.setAttribute('aria-hidden', 'true');
+  byId('molecular-info').replaceChildren(
+    renderChemFormulaNode(resolveChemFormula(entry)),
+    sep,
+    node('span', nAtoms.toLocaleString('en-US') + (nAtoms === 1 ? ' atom' : ' atoms'), 'atom-count'),
+  );
 }
 function flash(text) {
   clearTimeout(toastTimeout);
@@ -998,7 +1098,7 @@ const analysis=createAnalysis(byId('trajectory-analysis'),{
       multiplicity: item.multiplicity ?? 1,
     };
     byId('structure-title').textContent=molecule.name;
-    byId('molecular-info').replaceChildren(document.createTextNode(displayFormula(molecule)),node('span','·'),document.createTextNode(molecule.elements.length+' atoms'));
+    renderMolecularInfo(molecule);
     displayStructure(molecule,false);
     scene.setPhysics({
       charges: item.partial_charges ?? null,
@@ -2336,7 +2436,7 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
       byId('source-count').textContent='of '+entry.conformer_count;
     }
   }
-  byId('molecular-info').replaceChildren(document.createTextNode(displayFormula(entry)),node('span','·'),document.createTextNode(entry.elements.length+' atoms'));
+  renderMolecularInfo(entry);
   const initCharge=config?.charge??entry.charge??0;
   byId('charge').value=initCharge;
   byId('multiplicity').value=entry.cell?1:(config?.multiplicity??entry.multiplicity??defaultMultiplicity(entry.elements,initCharge));
