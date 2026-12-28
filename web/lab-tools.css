@@ -86,7 +86,6 @@
   .lab-panel{flex:0 0 480px;max-width:46vw;height:100%;overflow-y:auto;margin:0;border:0;border-left:1px solid var(--border);border-radius:0;background:var(--surface);box-shadow:none}
   .lab-metrics,.lab-metrics.lab-metrics-3{grid-template-columns:repeat(auto-fit,minmax(132px,1fr))}
 }
-.viewer.expanded .lab-panel{flex:0 0 480px;max-width:46vw;height:100%;overflow-y:auto;margin:0;border:0;border-left:1px solid var(--border);border-radius:0;background:var(--surface);box-shadow:none}
 
 .lab-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
 .lab-btn{display:inline-flex;align-items:center;gap:6px;padding:0 var(--space-3);border:1px solid var(--border);border-radius:var(--radius-md);background:var(--surface);color:var(--ink-strong);font-size:var(--text-sm);font-weight:var(--weight-medium);height:var(--ctrl-sm);min-height:var(--ctrl-sm);white-space:nowrap;box-shadow:var(--shadow-xs)}

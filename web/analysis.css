@@ -10,7 +10,6 @@
 .result button.pa-legend-item:hover{color:var(--ink-strong,#1b2028)}
 .result .pa-export-btn{border-color:transparent;background:transparent;color:var(--ink-muted,#6c7482);padding:2px 6px}
 .result .pa-export-btn:hover{border-color:var(--border-subtle,#e6e9ef);background:var(--surface-muted,#f2f4f7);color:var(--ink-strong,#1b2028)}
-.result .pa-export-btn[aria-pressed="true"]{border-color:var(--accent-border,#c66a2b);background:var(--accent-soft,#fff4ec);color:var(--accent-text,#9a4312)}
 .pa-heading,.pa-legend,.pa-legend-item,.pa-head-right{display:flex;align-items:center}
 .pa-heading h3{margin:0}
 .pa-heading{justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:var(--space-1,4px) var(--space-3,12px)}

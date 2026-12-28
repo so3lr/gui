@@ -275,6 +275,8 @@ export function createLabTools(api) {
     selectMethod,
     onWorkflowBusy,
     onSidebarChange,
+    onPanelChange,
+    onSwitchToRun,
     setCustomLens,
     clearCustomLens,
     flash,
@@ -392,23 +394,40 @@ export function createLabTools(api) {
   // PANEL VISIBILITY (SHOWS ONLY THE ACTIVE WORKFLOW'S CRISP RESULTS CARD)
   // ==========================================================================
   let activePanelMode = null; // null | 'neb' | 'electronic' | 'widom'
+  let lastPanelMode = null;
   let sketchOpen = false;
 
   function openPanel(mode, { scroll = true } = {}) {
     stopModeAnim();
     if (mode !== 'widom') getScene().setAdsorptionCloud(null);
     activePanelMode = mode;
+    lastPanelMode = mode;
     panelEl.hidden = false;
+    if (mode === 'widom' && widomState.cloudOn && widomState.result) {
+      showCloudForGas(widomState.activeCloudGas || widomState.result.gases[0]);
+    }
     renderPanel();
-    if (scroll) panelEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    onPanelChange?.(true, mode);
+    if (scroll && window.innerWidth <= 820) panelEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    else panelEl.scrollTop = 0;
   }
 
-  function closePanel() {
+  function closePanel({ clear = false } = {}) {
     stopModeAnim();
     activePanelMode = null;
     panelEl.hidden = true;
+    if (clear) {
+      lastPanelMode = null;
+      panelEl.replaceChildren();
+    }
     getScene().setAdsorptionCloud(null);
     getScene().setModeVectors(null);
+    onPanelChange?.(false, lastPanelMode);
+  }
+
+  function togglePanel() {
+    if (activePanelMode) closePanel();
+    else if (lastPanelMode && panelEl.childElementCount > 0) openPanel(lastPanelMode, { scroll: false });
   }
 
   // ==========================================================================
@@ -418,6 +437,7 @@ export function createLabTools(api) {
   let oclEditor = null;
   let sketchDebounce = 0;
   let sketchSyncing = false;
+  let from2DSketch = false;
   let sketchSnapToken = 0;
   let sketchBaselineMol = null;
   let mmffGhostState = null; // { aligned, rmsd, heavyRmsd, dE_kcal, on }
@@ -644,7 +664,12 @@ export function createLabTools(api) {
         rippleOn: false,
       };
 
-      loadMolecule(snappedStruct, { charge: snappedStruct.charge, multiplicity: snappedStruct.multiplicity }, { preselect: false });
+      from2DSketch = true;
+      try {
+        loadMolecule(snappedStruct, { charge: snappedStruct.charge, multiplicity: snappedStruct.multiplicity }, { preselect: false });
+      } finally {
+        from2DSketch = false;
+      }
       if (wasGhostOn) {
         getScene().setGhostPositions(kabsch.aligned, { color: '#0284c7', alpha: 0.44 });
       }
@@ -707,7 +732,12 @@ export function createLabTools(api) {
       mutationContext.deltaQInfo = dqInfo;
       mutationContext.rippleOn = Boolean(dqInfo);
 
-      loadMolecule(snappedStruct, { charge: snappedStruct.charge, multiplicity: snappedStruct.multiplicity }, { preselect: false });
+      from2DSketch = true;
+      try {
+        loadMolecule(snappedStruct, { charge: snappedStruct.charge, multiplicity: snappedStruct.multiplicity }, { preselect: false });
+      } finally {
+        from2DSketch = false;
+      }
       if (dqInfo) {
         setCustomLens('deltaq', dqInfo.deltaQ, {
           maxAbs: dqInfo.maxAbs,
@@ -1592,7 +1622,7 @@ export function createLabTools(api) {
       if (nebState.coordsR && nebState.coordsP) {
         tsStat.textContent = `Ready: ${nebState.name || 'custom reaction'} (${nebState.elements?.length ?? 0} atoms).`;
       } else if (nebState.coordsR) {
-        tsStat.textContent = `Reactant set (${nebState.elements?.length ?? 0} atoms). Edit into product with Tug, then click Capture product.`;
+        tsStat.textContent = `Reactant set (${nebState.elements?.length ?? 0} atoms). Edit into product in 2D, then click Capture product.`;
       } else {
         tsStat.textContent = 'Capture the current geometry as reactant, edit into product, or upload two XYZ files.';
       }
@@ -1721,7 +1751,7 @@ export function createLabTools(api) {
     runBtn.append(glyph('panel'), el('span', '', 'Run'));
     runBtn.onclick = () => {
       closePanel();
-      document.body.classList.remove('sidebar-collapsed');
+      onSwitchToRun?.();
     };
     headActions.append(runBtn);
     const closeBtn = el('button', 'close');
@@ -2267,8 +2297,11 @@ export function createLabTools(api) {
       mmffGhostState.on = false;
     }
     if (!preserveWorkflow && !activeLabRun) {
-      closePanel();
-      panelEl.replaceChildren();
+      closePanel({ clear: true });
+    }
+    if (sketchOpen && oclEditor && !from2DSketch && !sketchSyncing) {
+      if (nextMol && !needsSmallMolecule(nextMol)) sketchBaselineMol = cloneStructure(nextMol);
+      syncCurrentMoleculeTo2D();
     }
     widomState.poreSourceId = null;
     syncSidebarState();
@@ -2287,10 +2320,13 @@ export function createLabTools(api) {
     syncSidebarState,
     runSidebarWorkflow,
     hasCustomTsReady: () => Boolean(nebState.coordsR && nebState.coordsP && nebState.elements),
+    hasPanelContent: () => Boolean(lastPanelMode && panelEl.childElementCount > 0),
+    isPanelOpen: () => Boolean(activePanelMode && !panelEl.hidden),
     isRunning: () => Boolean(activeLabRun),
     cancelActiveRun: cancelLabWorkerRun,
     openPanel,
     closePanel,
+    togglePanel,
     toggleSketchDrawer,
   };
 }

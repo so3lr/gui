@@ -1,7 +1,7 @@
 import {createScene,tint,neighbors,LARGE_ATOM_LIMIT,CHARGE_STOPS,HIRSHFELD_STOPS,FORCE_STOPS,DELTA_Q_STOPS,FUKUI_STOPS} from './renderer.mjs';
 import {defaultMultiplicity,electronCount,elementName,hillFormula,symbols,validateMultiplicity} from './atomic-data.mjs';
 import {lattice} from './cell.mjs';
-import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,chainColor,MOBILITY_STOPS,smoothSecondary,loadDssp} from './secondary.mjs';
+import {secondaryClasses,cartoonClasses,cartoonClass,cartoonColor,chainColor,MOBILITY_STOPS,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
@@ -47,7 +47,7 @@ let focusIndices=null;
 let exampleItems=[], allCatalogItems=[];
 let selectedAtom = null, currentMeasure = null, measureIsAuto = false, settingAutoMeasure = false, lastAtomPickText = '', lastAtomPickSig = '', playback = 0, toastTimeout = 0;
 let trajectoryRequest = null, hostStatus = null, engineCheck;
-let tugEnabled = false, pesRelaxed = true;
+let pesRelaxed = true;
 let liveMdPull = null, pullThrottleTimer = 0;
 let sculptState = null, sculptReqSeq = 0;
 let activeDesignAudit = null, showGhostPose0 = true;
@@ -234,10 +234,10 @@ async function loadRecording(route) {
 }
 mountGlyphs();
 const MIN_CARTOON_RESIDUES = 10;
-const backboneModes = new Set(['tube','richardson','ribbon','3d','cartoon']);
-const ribbonOnlyModes = new Set(['richardson','ribbon','3d','cartoon']);
-const drawModes = new Set(['tube','richardson','ribbon','3d','illustrative']);
-const normalizeColorParam = c => ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto',mobility:'rmsf'}[c] ?? c);
+const backboneModes = new Set(['tube','richardson','3d']);
+const ribbonOnlyModes = new Set(['richardson','3d']);
+const drawModes = new Set(['tube','richardson','3d','illustrative']);
+const normalizeColorParam = c => ({so3lr:'auto',mobility:'rmsf'}[c] ?? c);
 const initParams = new URLSearchParams(location.search);
 const isEmbedMode = ['1', 'true'].includes(initParams.get('embed'));
 if (isEmbedMode) {
@@ -256,11 +256,11 @@ if (initColor && [...byId('color-mode').options].some(o => o.value === initColor
   byId('color-mode').value = initColor;
 }
 let currentResidues = 0, currentChains = 0, lastSecondaryCodes = null;
-// '3d' defaults to black (#000000) and classic 'cartoon' defaults to SO3LR's starry slate backdrop; all other looks sit on white paper (#ffffff).
-const isPaperActive = () => paperOverride !== null ? paperOverride : !['3d','cartoon'].includes(byId('mode').value);
+// '3d' defaults to black (#000000); all other looks sit on white paper (#ffffff).
+const isPaperActive = () => paperOverride !== null ? paperOverride : byId('mode').value !== '3d';
 const activeSsePalette = () => {
   const c = byId('color-mode').value;
-  return c === 'auto' || c === 'so3lr' ? 'so3lr' : (c === 'pymol' || c === 'jmol' ? c : null);
+  return c === 'auto' || c === 'so3lr' ? 'so3lr' : null;
 };
 
 function formatProtonLabel(info) {
@@ -289,11 +289,10 @@ const scene = createScene(byId('structure'),{
     const lbl=byId('proton-label');
     if(lbl)lbl.textContent=byId('proton-toggle')?.checked?formatProtonLabel(info):'H⁺';
   },
-  onDrawDone(){byId('draw-sketch')?.setAttribute('aria-pressed','false');},
   onPullStart:handlePullStart,
   onPullMove:handlePullMove,
   onPullEnd:handlePullEnd,
-  // the heading (title, formula, display options, legends), floating bottom dock, and open right drawers lie over the canvas edges
+  // the heading (title, formula, display options, legends) and floating bottom dock lie over the canvas edges
   insets(){
     const c=byId('structure').getBoundingClientRect(), box=el=>el?el.getBoundingClientRect():{top:c.top,bottom:c.top,left:c.right,right:c.right,height:0};
     const leg=document.querySelector('.view-legends');
@@ -306,7 +305,7 @@ const scene = createScene(byId('structure'),{
     const cam=box(document.querySelector('.camera'));
     const hasDock=Boolean(document.querySelector('.studio-dock > *:not([hidden])'));
     const bottomEdge=bar && bar.offsetHeight>0 ? Math.max(0,c.bottom-box(bar).top) : Math.max(0,c.bottom-cam.top);
-    return {top:top+6,bottom:bottomEdge+8,right:0,camWidth:hasDock?c.width:Math.max(0,c.right-cam.left)+8};
+    return {top:top+6,bottom:bottomEdge+8,camWidth:hasDock?c.width:Math.max(0,c.right-cam.left)+8};
   }});
 // Residues in each secondary-structure class (and active py2Dmol colour legend) of the frame shown.
 let lastSecondaryLegendKey='';
@@ -328,15 +327,11 @@ function showSecondary(codes){
     if(count!==undefined)item.append(' ',node('b',String(count)));
     items.push(item);
   };
-  if(pal && pal!=='so3lr'){
-    for(const [k,n] of [['H',(counts.H??0)+(counts.G??0)+(counts.I??0)],...(counts.E>0?[['E',counts.E]]:[]),['C',counts.C??0]])add(swatch(cartoonColor(k,pal)),cartoonLabels[k],n);
-  }else{
-    if(!pal && colorVal==='chain' && currentChains>1){
-      const partNames=molecule?.parts?.length===currentChains?molecule.parts.map(p=>p.name):null;
-      for(let c=0;c<Math.min(currentChains,6);c++)add(swatch(chainColor(c)),partNames?.[c]??'Chain '+String.fromCharCode(65+c));
-    }else if(!pal && colorVal==='rainbow')add(node('i',undefined,'rainbow-bar'),'N → C');
-    for(const k of listed)add(pal&&swatch(cartoonColor(k,'so3lr')),secondaryClasses[k].name,counts[k]??0);
-  }
+  if(!pal && colorVal==='chain' && currentChains>1){
+    const partNames=molecule?.parts?.length===currentChains?molecule.parts.map(p=>p.name):null;
+    for(let c=0;c<Math.min(currentChains,6);c++)add(swatch(chainColor(c)),partNames?.[c]??'Chain '+String.fromCharCode(65+c));
+  }else if(!pal && colorVal==='rainbow')add(node('i',undefined,'rainbow-bar'),'N → C');
+  for(const k of listed)add(pal&&swatch(cartoonColor(k,'so3lr')),secondaryClasses[k].name,counts[k]??0);
   byId('secondary').replaceChildren(...items);
 }
 // The cartoon's classes for each frame of the trajectory shown, smoothed so that playback does
@@ -357,9 +352,8 @@ async function smoothShown(entry){
 }
 let otherElements=null;
 function syncBackdrop(){
-  const onPaper=isPaperActive(), style=byId('mode').value, vf=document.querySelector('.viewfield');
+  const onPaper=isPaperActive(), vf=document.querySelector('.viewfield');
   vf.classList.toggle('dark',!onPaper);
-  vf.classList.toggle('slate',!onPaper && style==='cartoon');
   scene.setPaper(onPaper);
   for(const span of byId('elements').children){
     if(span.dataset.symbol)span.querySelector('i').style.background=tint(span.dataset.symbol);
@@ -1118,6 +1112,7 @@ const analysis=createAnalysis(byId('trajectory-analysis'),{
     shown=savedShown;
   },
   onFindTs(ev){labTools.launchFromBondEvent(ev);},
+  onCvRemoved(){syncAnalysisDisclosure();},
 });
 
 function syncGhostOverlay(frameIdx){
@@ -1177,6 +1172,11 @@ const labTools = createLabTools({
     }
   },
   onSidebarChange:()=>updateAction(),
+  onPanelChange:(open)=>{
+    if(open && analysisExpanded)syncAnalysisDisclosure({ expand: false });
+    syncWorkflowDockToggle();
+  },
+  onSwitchToRun:()=>setSidebarCollapsed(false),
   setCustomLens,
   clearCustomLens,
   flash,
@@ -1308,7 +1308,7 @@ function classifyAnalysisCard(card) {
   const h3 = card.querySelector('h3')?.textContent?.trim() || '';
   if (/RMSF|flexibility/i.test(h3)) return { id: 'rmsf', label: 'RMSF' };
   if (/Hydrogen bond|H-bond/i.test(h3)) return { id: 'hbonds', label: 'H-bonds' };
-  if (/\b(RDF|MSD)\b|Radial distribution|g\(r\)|Mean-squared|Diffusion|Tetrahedral|Coordination/i.test(h3)) return { id: 'rdf', label: 'g(r) & RDF' };
+  if (/\b(RDF|MSD)\b|Radial distribution|g\(r\)|Mean-squared|Diffusion|Tetrahedral|Coordination/i.test(h3)) return { id: 'rdf', label: 'g(r) & MSD' };
   return { id: 'series', label: 'Time series' };
 }
 
@@ -1402,17 +1402,14 @@ function syncAnalysisDisclosure({ expand = null, snapshot = null, preferTab = nu
     activeAnalysisTab = null;
     toggle.hidden = true;
     result.classList.add('drawer-closed');
-    byId('view-analysis').hidden = true;
     syncInspectorSlot();
     scene.refreshInsets();
     return;
   }
-  if (analysisExpanded) {
-    const lab = byId('lab-panel');
-    if (lab && !lab.hidden) { lab.hidden = true; syncWorkflowDockToggle(); }
+  if (analysisExpanded && labTools.isPanelOpen()) {
+    labTools.closePanel();
   }
   toggle.hidden = false;
-  byId('view-analysis').hidden = false;
   result.classList.toggle('drawer-closed', !analysisExpanded);
   toggle.setAttribute('aria-expanded', String(analysisExpanded));
   byId('analysis-toggle-title').textContent = analysisIsSnapshot ? 'Snapshot' : (hasCards ? 'Analysis' : 'Results');
@@ -1443,10 +1440,10 @@ function syncWorkflowDockToggle() {
   const lab = byId('lab-panel');
   const btn = byId('workflow-toggle');
   if (!lab || !btn) return;
-  const hasContent = lab.childElementCount > 0;
+  const hasContent = labTools.hasPanelContent();
   btn.hidden = !hasContent;
   if (hasContent) {
-    const isOpen = !lab.hidden;
+    const isOpen = labTools.isPanelOpen();
     btn.setAttribute('aria-expanded', String(isOpen));
     const h2 = lab.querySelector('.lab-panel-title h2')?.textContent?.trim();
     byId('workflow-toggle-title').textContent = h2 ? h2.split(' (')[0] : 'Workflow';
@@ -1455,24 +1452,8 @@ function syncWorkflowDockToggle() {
   scene.refreshInsets();
 }
 byId('workflow-toggle')?.addEventListener('click', () => {
-  const lab = byId('lab-panel');
-  if (!lab || !lab.childElementCount) return;
-  const opening = lab.hidden;
-  if (opening && analysisExpanded) syncAnalysisDisclosure({ expand: false });
-  lab.hidden = !opening;
-  syncWorkflowDockToggle();
+  labTools.togglePanel();
 });
-{
-  const lab = byId('lab-panel');
-  if (lab && typeof MutationObserver !== 'undefined') {
-    new MutationObserver(() => {
-      if (!lab.hidden && lab.childElementCount > 0 && analysisExpanded) {
-        syncAnalysisDisclosure({ expand: false });
-      }
-      syncWorkflowDockToggle();
-    }).observe(lab, { attributes: true, attributeFilter: ['hidden'], childList: true });
-  }
-}
 
 byId('analysis-toggle').onclick = () => {
   syncAnalysisDisclosure({ expand: !analysisExpanded });
@@ -1480,10 +1461,6 @@ byId('analysis-toggle').onclick = () => {
 byId('close-result')?.addEventListener('click', () => {
   syncAnalysisDisclosure({ expand: false });
 });
-byId('view-analysis').onclick = (e) => {
-  e.preventDefault();
-  syncAnalysisDisclosure({ expand: true });
-};
 
 function trackMeasuredCv() {
   if(!shown || !molecule || !(currentMeasure?.atoms?.length>=2) || !(shown.result?.frames?.length>1))return;
@@ -2545,8 +2522,7 @@ function displayStructure(entry,fresh=false){
   for(const option of mode.options)option.disabled=ribbonOnlyModes.has(option.value)?residues<MIN_CARTOON_RESIDUES:(option.value==='tube'?(large && residues<MIN_CARTOON_RESIDUES):(large && option.value!=='points'));
   const colorPicker=byId('color-mode');
   for(const option of colorPicker.options){
-    if(['pymol','jmol'].includes(option.value))option.disabled=residues<MIN_CARTOON_RESIDUES;
-    else if(option.value==='rmsf')option.disabled=!(shown?.result?.analysis?.rmsf?.per_residue_flat?.length && residues===shown.result.analysis.rmsf.per_residue_flat.length);
+    if(option.value==='rmsf')option.disabled=!(shown?.result?.analysis?.rmsf?.per_residue_flat?.length && residues===shown.result.analysis.rmsf.per_residue_flat.length);
   }
   if(colorPicker.selectedOptions[0]?.disabled)colorPicker.value='auto';
   if(startupExplicitStyle && [...mode.options].some(o=>o.value===startupExplicitStyle && !o.disabled)){
@@ -2556,8 +2532,6 @@ function displayStructure(entry,fresh=false){
   }
   if(mode.selectedOptions[0]?.disabled)mode.value=residues>=MIN_CARTOON_RESIDUES?preferredBackboneStyle:(large?'points':preferredAtomStyle);
   if(mode.selectedOptions[0]?.disabled)mode.value=large?'points':'illustrative';
-  const drawBtn=byId('draw-sketch');
-  if(drawBtn)drawBtn.disabled=large && residues<MIN_CARTOON_RESIDUES;
   const counts=[...new Set(elements)].sort();
   if(counts.length>16){
     const range=elementRangeLabel(elements);
@@ -3043,6 +3017,11 @@ function changeFrame(index, drawScene = true, probeMode = 'immediate') {
   else if(probeMode==='immediate')scheduleSnapshotProbe({immediate:true});
 }
 function revealResult() {
+  if(innerWidth>820){
+    const res=byId('result');
+    if(res)res.scrollTop=0;
+    return;
+  }
   const behavior=scrollBehavior();
   if(innerWidth<=650){byId('viewer').scrollIntoView({block:'start',behavior});return;}
   const target=byId('measurements').hidden?byId('result'):byId('measurements');
@@ -4678,6 +4657,7 @@ byId('setup').oninput=event=>{
       return;
     }
     if(event.target.id==='multiplicity' && !molecule.cell){
+      syncAdvancedSummary();
       const m=byId('multiplicity').valueAsNumber;
       const q=Number.isInteger(byId('charge').valueAsNumber)?byId('charge').valueAsNumber:(molecule.charge??0);
       const defM=defaultMultiplicity(molecule.elements,q);
@@ -4710,6 +4690,10 @@ byId('setup').addEventListener('change',event=>{
   }
   if(event.target.name==='potential' || event.target.id==='charge' || event.target.id==='multiplicity')onPhysicsParamChange(true);
 });
+byId('setup').addEventListener('invalid', (e) => {
+  const det = e.target?.closest?.('details');
+  if (det && !det.open) det.open = true;
+}, true);
 byId('python').onclick=saveScript;
 byId('dipole-toggle').onchange=()=>{
   syncDisplayBadge();
@@ -4756,29 +4740,6 @@ byId('color-mode').onchange=()=>{
   scheduleSnapshotProbe({immediate:true});
   syncEmbedBar();
 };
-const tugBtnEl=byId('tug-mode');
-if(tugBtnEl)tugBtnEl.onclick=()=>{
-  tugEnabled=!tugEnabled;
-  tugBtnEl.setAttribute('aria-pressed',String(tugEnabled));
-  scene.setTugMode(tugEnabled);
-  syncEmbedBar();
-  if(tugEnabled && molecule && !working && !liveMdPull && !isPeriodic(molecule) && molecule.calculation_allowed!==false && atomCount(molecule)>=2 && atomCount(molecule)<=atomLimits.browser && !runParts(molecule)){
-    const {model,charge,multiplicity}=snapshotProbeParams(molecule,null);
-    const warmCoords=shown?.result?.frames?.length && !isSculptedActive()
-      ? frameView(shown.result,+byId('scrub').value).positions
-      : molecule.coordinates;
-    getBrowserWorker().postMessage({
-      sculptWarmup:{
-        structure:{id:molecule.id,elements:molecule.elements,coordinates:warmCoords},
-        model,
-        charge,
-        multiplicity,
-        engine:browserForces,
-      },
-    });
-  }
-  announce(tugEnabled?'Molecular tweezers active. Drag an atom to steer MD or sculpt geometry.':'Molecular tweezers off.');
-};
 byId('reset-geometry').onclick=()=>{
   if(working || !molecule || !sculptState)return;
   const orig=sculptState.originalCoords.map(p=>[...p]);
@@ -4788,25 +4749,6 @@ byId('reset-geometry').onclick=()=>{
   if(shown)changeFrame(+byId('scrub').value,true,'immediate');
   else{displayStructure(molecule);applyResolvedPhysics({redraw:true,updateDipole:true});scheduleSnapshotProbe({immediate:true});}
   flash('Restored original geometry.');
-};
-const drawSketchEl=byId('draw-sketch');
-if(drawSketchEl)drawSketchEl.onclick=()=>{
-  setDisplayMenuOpen(false);
-  if(scene.isDrawing()){scene.stopDraw(true);return;}
-  scene.cancelTug(true);
-  if(playback)haltPlayback();
-  const modeSelect=byId('mode');
-  if(!drawModes.has(modeSelect.value)){
-    const target=currentResidues>=MIN_CARTOON_RESIDUES?'richardson':'illustrative';
-    if([...modeSelect.options].some(o=>o.value===target && !o.disabled)){
-      modeSelect.value=target;
-      if(backboneModes.has(target))preferredBackboneStyle=target;
-      else preferredAtomStyle=target;
-      showStyle();
-    }
-  }
-  drawSketchEl.setAttribute('aria-pressed','true');
-  scene.animateDraw();
 };
 byId('larger').onclick=()=>scene.zoom(1.18);byId('smaller').onclick=()=>scene.zoom(1/1.18);
 byId('reset').onclick=()=>scene.reset();
@@ -5178,7 +5120,7 @@ byId('copy-notebook-code').onclick = () => sharing(async ({ context, share, link
 });
 byId('share-open-reel').onclick = () => {
   byId('share-dialog').close();
-  byId('open-reel').click();
+  openReelDialog();
 };
 
 async function restoreSharedDoc(doc) {
@@ -5275,31 +5217,19 @@ function formatRepoCount(n){
   return !(n>=0)?'':n>=1000?(n/1000).toFixed(n>=10000?0:1).replace(/\.0$/,'')+'k':String(n);
 }
 function applyRepoFacts(facts){
-  if(!facts)return;
-  if(facts.version && byId('repo-version'))byId('repo-version').textContent=facts.version.startsWith('v')?facts.version:'v'+facts.version;
-  if(Number.isFinite(facts.stars) && byId('repo-stars'))byId('repo-stars').textContent=formatRepoCount(facts.stars);
-  if(Number.isFinite(facts.forks) && byId('repo-forks'))byId('repo-forks').textContent=formatRepoCount(facts.forks);
+  if(Number.isFinite(facts?.stars) && byId('repo-stars'))byId('repo-stars').textContent=formatRepoCount(facts.stars);
 }
 async function refreshRepoFacts(){
-  if(!byId('repo-stars') && !byId('repo-version'))return;
+  if(!byId('repo-stars'))return;
   let cached=null;
   try{cached=JSON.parse(localStorage.getItem(repoFactsKey));}catch{}
   if(cached)applyRepoFacts(cached);
   if(navigator.webdriver || (cached?.ts && Date.now()-cached.ts<3600_000))return;
   try{
-    const base='https://api.github.com/repos/general-molecular-simulations/so3lr';
-    const [repoRes,relRes]=await Promise.all([fetch(base),fetch(base+'/releases/latest')]);
+    const repoRes=await fetch('https://api.github.com/repos/general-molecular-simulations/so3lr');
     if(!repoRes.ok)return;
     const repo=await repoRes.json();
-    let version=cached?.version||'v0.2.0';
-    if(relRes.ok){
-      const rel=await relRes.json();
-      if(rel?.tag_name)version=rel.tag_name;
-    }else{
-      const tagsRes=await fetch(base+'/tags?per_page=1');
-      if(tagsRes.ok){const tags=await tagsRes.json();if(tags?.[0]?.name)version=tags[0].name;}
-    }
-    const next={version,stars:repo.stargazers_count,forks:repo.forks_count,ts:Date.now()};
+    const next={stars:repo.stargazers_count,ts:Date.now()};
     applyRepoFacts(next);
     try{localStorage.setItem(repoFactsKey,JSON.stringify(next));}catch{}
   }catch{}
@@ -5499,7 +5429,6 @@ function syncEmbedBar() {
   if (!bar) return;
   bar.hidden = false;
   const playBtn = byId('embed-play');
-  const tugBtn = byId('embed-tug');
   const colorSel = byId('embed-color');
   const openLink = byId('embed-open');
 
@@ -5512,7 +5441,6 @@ function syncEmbedBar() {
     playBtn.replaceChildren(glyph(showPause ? 'pause' : 'play'), node('span', showPause ? 'Pause' : (hasTraj ? 'Play' : 'Run MD')));
     playBtn.disabled = !hasTraj && !toggleBrowserPause && (!molecule || !canCalculate(molecule) || Boolean(runParts(molecule)));
   }
-  if (tugBtn) tugBtn.setAttribute('aria-pressed', String(tugEnabled));
   if (colorSel) {
     const src = byId('color-mode');
     colorSel.replaceChildren(...Array.from(src.options, o => {
@@ -5539,7 +5467,6 @@ byId('embed-play').onclick = () => {
     byId('setup').requestSubmit(byId('action'));
   }
 };
-if(byId('embed-tug'))byId('embed-tug').onclick = () => byId('tug-mode')?.click();
 byId('embed-color').onchange = (e) => {
   byId('color-mode').value = e.target.value;
   byId('color-mode').onchange();
@@ -5573,30 +5500,34 @@ for (const el of document.querySelectorAll('input[name=reel-preset],input[name=r
   el.onchange = syncReelDialogUi;
 }
 
-byId('open-reel').onclick = async () => {
-  if (activeLiveReel) {
-    const rec = activeLiveReel;
-    activeLiveReel = null;
-    byId('open-reel').classList.remove('recording');
-    byId('open-reel').hidden = true;
-    byId('open-reel').title = 'Stop live recording';
-    try {
-      flash('Finalizing recording…');
-      const out = await rec.stop();
-      download((molecule?.id || 'so3lr') + '-live.' + out.ext, out.blob, out.mime);
-      flash(`Recording saved (.${out.ext}).`);
-    } catch (e) {
-      flash('Could not finish recording: ' + e.message);
-    }
-    return;
-  }
+function openReelDialog() {
   if (!molecule) return;
+  if (activeLiveReel) { flash('Stop the active live recording first.'); return; }
   byId('reel-error').hidden = true;
   byId('reel-progress-wrap').hidden = true;
   byId('reel-cancel').hidden = true;
   byId('reel-start').disabled = false;
   syncReelDialogUi();
   byId('reel-dialog').showModal();
+}
+
+byId('open-reel').onclick = async () => {
+  if (!activeLiveReel) { openReelDialog(); return; }
+  const rec = activeLiveReel;
+  activeLiveReel = null;
+  const btn = byId('open-reel');
+  btn.hidden = true;
+  btn.title = 'Stop live recording';
+  const sp = btn.querySelector('span');
+  if (sp) sp.textContent = 'Stop recording';
+  try {
+    flash('Finalizing recording…');
+    const out = await rec.stop();
+    download((molecule?.id || 'so3lr') + '-live.' + out.ext, out.blob, out.mime);
+    flash(`Recording saved (.${out.ext}).`);
+  } catch (e) {
+    flash('Could not finish recording: ' + e.message);
+  }
 };
 byId('reel-cancel').onclick = () => reelAbort?.abort();
 byId('reel-dialog').addEventListener('close', () => reelAbort?.abort());
@@ -5632,7 +5563,6 @@ byId('reel-start').onclick = async () => {
         },
       });
       byId('open-reel').hidden = false;
-      byId('open-reel').classList.add('recording');
       flash('Recording viewport. Click Stop recording at the bottom to save.');
       return;
     }
@@ -6227,7 +6157,7 @@ async function initialize(){
       liveLabParams.temperature=wantTemp;
       syncLiveLabUi(false);
     }
-    if(query.get('draw')==='1' && !reducedMotion())byId('draw-sketch')?.click();
+    if(query.get('draw')==='1' && !reducedMotion() && drawModes.has(byId('mode').value))scene.animateDraw();
     setupDevices(online,byId('device').value);updateAction();
     syncEmbedBar();
     if(wantBench && !isEmbedMode){

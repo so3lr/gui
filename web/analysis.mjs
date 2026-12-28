@@ -1075,7 +1075,7 @@ function pesChart(host, { scan, onFrame }) {
   return { move, render, svg, dispose };
 }
 
-export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMode, onHighlightHBond, onSelectPair, onSelectProtonHop, onGhostToggle, onSelectTautomer, onFindTs } = {}) {
+export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMode, onHighlightHBond, onSelectPair, onSelectProtonHop, onGhostToggle, onSelectTautomer, onFindTs, onCvRemoved } = {}) {
   host.hidden = true;
   let graphs = [], data, peptides = [], axis, n, activeIndex = 0;
   let readouts = [], frameCallbacks = [];
@@ -2682,6 +2682,7 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
       trackedCvs = trackedCvs.filter((c) => c.id !== cv.id);
       group.remove();
       if (cvHost && !cvHost.children.length) { cvHost.remove(); cvHost = null; }
+      onCvRemoved?.();
     };
     return group;
   }

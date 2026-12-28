@@ -594,18 +594,37 @@ export function kabschAlignAndRmsd(coordsA, coordsB, elements = null) {
 }
 
 const NEUTRAL_VALENCE = { H: 1, B: 3, C: 4, N: 3, O: 2, F: 1, Si: 4, P: 3, S: 2, Cl: 1, Br: 1, I: 1 };
+const HALIDE_SET = new Set(['F', 'Cl', 'Br', 'I']);
 
-// Perceive Kekulé bond orders from all-atom 3D XYZ coordinates using valence deficits
-// (explicit hydrogens give exact sp/sp2/sp3 hybridization) + MRV backtracking matching
-// prioritized by normalized bond shortness so aromatic rings Kekulize cleanly without
-// creating spurious stereocenters.
+// Perceive Kekulé bond orders and formal charges from all-atom 3D XYZ coordinates using
+// organic valence deficits (excluding dative metal bonds), hypervalent S/P & carboxylate/nitro
+// recognition, and MRV backtracking matching prioritized by normalized bond shortness.
 function inferBondOrdersFrom3D(elements, coordinates, adj) {
   const n = elements.length;
   const need = new Int8Array(n);
   const charges = new Int8Array(n);
+  const orgAdj = Array.from({ length: n }, () => []);
   for (let i = 0; i < n; i++) {
-    const v = NEUTRAL_VALENCE[elements[i]];
-    if (v != null) need[i] = Math.max(0, v - (adj[i]?.length ?? 0));
+    for (const j of adj[i]) {
+      if (NEUTRAL_VALENCE[elements[j]] != null) orgAdj[i].push(j);
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    const el = elements[i];
+    const v = NEUTRAL_VALENCE[el];
+    if (v == null) continue;
+    const deg = orgAdj[i].length;
+    if (HALIDE_SET.has(el) && deg === 0) {
+      charges[i] = -1;
+    } else if (el === 'N' && deg === 4) {
+      charges[i] = 1;
+    } else if (el === 'O' && deg === 3) {
+      charges[i] = 1;
+    } else if (el === 'B' && deg === 4) {
+      charges[i] = -1;
+    } else {
+      need[i] = Math.max(0, v - deg);
+    }
   }
 
   const edges = [];
@@ -621,23 +640,62 @@ function inferBondOrdersFrom3D(elements, coordinates, adj) {
     }
   }
   const getEdge = (a, b) => edges[edgeIndex.get(a < b ? `${a}:${b}` : `${b}:${a}`)];
+  const byShortness = (center, list) => list.slice().sort((a, b) => (getEdge(center, a)?.ratio ?? 9) - (getEdge(center, b)?.ratio ?? 9));
 
-  // 1. Handle nitro groups (-NO2: N bonded to 2 terminal O's -> one N=O, one N(+)-O(-)).
+  // 1. Multi-oxygen functional groups: nitro (-NO2), nitrate (NO3-), carboxylate (-COO-),
+  //    hypervalent sulfur (sulfoxide/sulfone/sulfonate/sulfate), and phosphorus (P=O/phosphate).
   for (let i = 0; i < n; i++) {
-    if (elements[i] !== 'N' || adj[i].length !== 3) continue;
-    const termOs = adj[i].filter((j) => elements[j] === 'O' && adj[j].length === 1);
-    if (termOs.length === 2) {
-      const e0 = getEdge(i, termOs[0]);
-      if (e0) { e0.order = 2; need[termOs[0]] = 0; }
+    const el = elements[i];
+    const deg = orgAdj[i].length;
+    const termOs = orgAdj[i].filter((j) => elements[j] === 'O' && orgAdj[j].length === 1);
+    if (!termOs.length) continue;
+
+    if (el === 'N' && deg === 3 && termOs.length >= 2) {
+      const sorted = byShortness(i, termOs);
+      const e0 = getEdge(i, sorted[0]);
+      if (e0) { e0.order = 2; need[sorted[0]] = 0; }
       charges[i] = 1;
-      charges[termOs[1]] = -1;
-      need[termOs[1]] = 0;
+      need[i] = 0;
+      for (let k = 1; k < sorted.length; k++) {
+        charges[sorted[k]] = -1;
+        need[sorted[k]] = 0;
+      }
+    } else if (el === 'C' && deg === 3 && termOs.length === 2) {
+      const sorted = byShortness(i, termOs);
+      const e0 = getEdge(i, sorted[0]);
+      if (e0) { e0.order = 2; need[sorted[0]] = 0; }
+      charges[sorted[1]] = -1;
+      need[sorted[1]] = 0;
+      need[i] = 0;
+    } else if (el === 'S' && (deg === 3 || deg === 4)) {
+      const sorted = byShortness(i, termOs);
+      const maxDoubles = deg === 4 ? 2 : 1;
+      const nDoubles = Math.min(maxDoubles, sorted.length);
+      for (let k = 0; k < nDoubles; k++) {
+        const e = getEdge(i, sorted[k]);
+        if (e) { e.order = 2; need[sorted[k]] = 0; }
+      }
+      for (let k = nDoubles; k < sorted.length; k++) {
+        charges[sorted[k]] = -1;
+        need[sorted[k]] = 0;
+      }
+      need[i] = 0;
+    } else if (el === 'P' && deg === 4) {
+      const sorted = byShortness(i, termOs);
+      const e0 = getEdge(i, sorted[0]);
+      if (e0) { e0.order = 2; need[sorted[0]] = 0; }
+      for (let k = 1; k < sorted.length; k++) {
+        charges[sorted[k]] = -1;
+        need[sorted[k]] = 0;
+      }
       need[i] = 0;
     }
   }
 
+  const sortedEdges = edges.slice().sort((a, b) => a.ratio - b.ratio);
+
   // 2. Unambiguous triple bonds (alkynes C#C, nitriles C#N, N#N) with need >= 2 and short distance.
-  for (const e of edges) {
+  for (const e of sortedEdges) {
     if (e.order !== 1) continue;
     if (need[e.i] >= 2 && need[e.j] >= 2 && e.ratio < 0.84) {
       e.order = 3;
@@ -646,16 +704,22 @@ function inferBondOrdersFrom3D(elements, coordinates, adj) {
     }
   }
 
-  // 3. Unambiguous terminal double bonds (C=O, C=S, C=NH, S=O, P=O) and carboxylate resonance.
-  for (const e of edges) {
+  // 3. Unambiguous terminal double bonds (C=O, C=S, C=NH), shortest first; avoid breaking
+  //    aromatic rings on phenoxides (C-O- ratio ~0.92-0.94 vs carbonyl C=O ~0.85-0.87).
+  for (const e of sortedEdges) {
     if (e.order !== 1) continue;
-    const termI = adj[e.i].length === 1 && need[e.i] === 1;
-    const termJ = adj[e.j].length === 1 && need[e.j] === 1;
-    if ((termI && need[e.j] >= 1) || (termJ && need[e.i] >= 1)) {
-      e.order = 2;
-      need[e.i] = Math.max(0, need[e.i] - 1);
-      need[e.j] = Math.max(0, need[e.j] - 1);
+    const termI = orgAdj[e.i].length === 1 && need[e.i] === 1;
+    const termJ = orgAdj[e.j].length === 1 && need[e.j] === 1;
+    if (!((termI && need[e.j] >= 1) || (termJ && need[e.i] >= 1))) continue;
+    const term = termI ? e.i : e.j;
+    const host = termI ? e.j : e.i;
+    if ((elements[term] === 'O' || elements[term] === 'S') && elements[host] === 'C') {
+      const unsatHeavyNbs = orgAdj[host].filter((nb) => nb !== term && need[nb] > 0).length;
+      if (unsatHeavyNbs >= 2 && e.ratio >= 0.90) continue;
     }
+    e.order = 2;
+    need[e.i] = Math.max(0, need[e.i] - 1);
+    need[e.j] = Math.max(0, need[e.j] - 1);
   }
 
   // 4. Connected components of remaining unsaturated heavy atoms -> exact Kekulé matching.
@@ -685,7 +749,8 @@ function inferBondOrdersFrom3D(elements, coordinates, adj) {
     if (comp.length <= 36) {
       // Exact backtracking with MRV (minimum remaining degree) prefers shortest bonds first.
       const rem = new Int8Array(n);
-      for (const u of comp) rem[u] = need[u];
+      let totalNeed = 0;
+      for (const u of comp) { rem[u] = need[u]; totalNeed += need[u]; }
       const chosen = [];
       let bestChosen = [];
       let bestScore = Infinity;
@@ -725,7 +790,7 @@ function inferBondOrdersFrom3D(elements, coordinates, adj) {
           chosen.pop();
           rem[pick]++;
           rem[nb.to]++;
-          if (bestChosen.length * 2 === comp.length && steps > 512) return;
+          if (bestChosen.length * 2 === totalNeed && steps > 512) return;
         }
       };
       dfs(0);
@@ -748,6 +813,14 @@ function inferBondOrdersFrom3D(elements, coordinates, adj) {
           need[e.j]--;
         }
       }
+    }
+  }
+
+  // 5. Assign formal negative charges to residual 1-coordinate O/S (alkoxides, phenoxides, thiolates).
+  for (let i = 0; i < n; i++) {
+    if (need[i] === 1 && charges[i] === 0 && (elements[i] === 'O' || elements[i] === 'S') && orgAdj[i].length === 1) {
+      charges[i] = -1;
+      need[i] = 0;
     }
   }
 

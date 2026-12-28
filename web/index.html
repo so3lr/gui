@@ -125,19 +125,18 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
               <input id="scrub" aria-label="Trajectory frame" type="range" min="0" max="1" value="0">
               <span id="frame-index" aria-hidden="true"></span>
               <span id="trajectory-name" class="sr-only"></span>
-              <a id="view-analysis" href="#trajectory-analysis" hidden>Analysis</a>
               <button id="share-result" type="button" aria-haspopup="dialog" title="Share interactive HTML report, link, PNG, or video"><em data-glyph="share"></em><span class="sr-only">Share</span></button>
               <button id="save-trajectory" type="button" title="Save trajectory" aria-label="Save trajectory"><em data-glyph="save"></em></button>
             </div>
             <button type="button" id="replay-peptide" class="dock-pill" hidden>Open recording</button>
-            <button id="analysis-toggle" class="dock-pill analysis-dock-btn" type="button" aria-expanded="false" aria-controls="result" hidden>
+            <button id="analysis-toggle" class="dock-pill" type="button" aria-expanded="false" aria-controls="result" hidden>
               <em data-glyph="chart"></em>
               <span id="analysis-toggle-title">Analysis</span>
               <span id="analysis-toggle-count" class="dock-badge" hidden></span>
               <span id="analysis-toggle-summary" class="sr-only"></span>
               <span id="analysis-toggle-verb" class="sr-only">Show</span>
             </button>
-            <button id="workflow-toggle" class="dock-pill analysis-dock-btn" type="button" aria-expanded="false" aria-controls="lab-panel" hidden>
+            <button id="workflow-toggle" class="dock-pill" type="button" aria-expanded="false" aria-controls="lab-panel" hidden>
               <em data-glyph="spark"></em>
               <span id="workflow-toggle-title">Workflow</span>
             </button>

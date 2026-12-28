@@ -2602,21 +2602,19 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       const pad = boundPadCached();
       box = {left: span.left - pad, right: span.right + pad, bottom: span.bottom - pad, top: span.top + pad};
     }
-    edges ??= insets?.() ?? {top: 0, bottom: 0, right: 0, camWidth: 0};
+    edges ??= insets?.() ?? {top: 0, bottom: 0, camWidth: 0};
     const boxW = Math.max(1e-3, box.right - box.left), boxH = Math.max(1e-3, box.top - box.bottom);
     const above = interactive ? Math.min(edges.top, h * 0.3) : 0;
-    const rightPad = interactive ? Math.min(edges.right ?? 0, w * 0.56) : 0;
-    const availW = Math.max(120, w - rightPad);
     const floorPad = interactive ? 6 : 0, camBelow = interactive ? Math.min(edges.bottom, h * 0.3) : 0;
     const fillW = 0.94, fillH = interactive ? 0.98 : 0.84;
-    let baseSize = Math.min(65, availW * fillW / boxW, Math.max(1, h - above - floorPad) * fillH / boxH);
+    let baseSize = Math.min(65, w * fillW / boxW, Math.max(1, h - above - floorPad) * fillH / boxH);
     let below = floorPad;
-    if (interactive && edges.camWidth > 0 && availW / 2 + 0.5 * boxW * baseSize > w - edges.camWidth) {
+    if (interactive && edges.camWidth > 0 && w / 2 + 0.5 * boxW * baseSize > w - edges.camWidth) {
       below = camBelow;
-      baseSize = Math.min(65, availW * fillW / boxW, Math.max(1, h - above - below) * fillH / boxH);
+      baseSize = Math.min(65, w * fillW / boxW, Math.max(1, h - above - below) * fillH / boxH);
     }
     const size = factor * baseSize, room = h - above - below;
-    const ox = availW / 2 + panX - (box.left + box.right) * size / 2, oy = above + room / 2 + panY + (box.bottom + box.top) * size / 2;
+    const ox = w / 2 + panX - (box.left + box.right) * size / 2, oy = above + room / 2 + panY + (box.bottom + box.top) * size / 2;
     const zoomW = Math.max(0.35, Math.min(1.5, factor));
     viewProj = { ox, oy, size, focal };
 
@@ -2624,7 +2622,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     sketch.forEach((p, i) => {
       if (!shown(i)) return;
       const [x, y, z] = turn(camera, p), pe = focal / Math.max(focal * 0.18, focal - z), f = size * pe, r = radiusAt(i);
-      dots[i] = {x: ox + x * f, y: oy - y * f, z, pe, r: r * f, f, i, depth: z + 0.4 * r, u: chainLayout.drawU[i] ?? 0};
+      dots[i] = {x: ox + x * f, y: oy - y * f, z, pe, r: r * f, f, i, depth: z + 0.4 * r, u: chainLayout.drawU[i] ?? 0, slabAlpha: 1};
     });
     // ChimeraX-style zoom-responsive depth slabbing & surrounding-atom fade:
     // inactive at default overview zoom (factor <= 1.25) or on tiny molecules, smoothly fades foreground
@@ -2635,6 +2633,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       const t = clamp01((x - e0) / (e1 - e0));
       return t * t * (3 - 2 * t);
     };
+    const isPinnedAtom = idx => idx != null && (idx === picked || measured.includes(idx));
     const pickedDot = picked != null ? dots[picked] : null;
     const pickedPos = picked != null && sketch[picked] ? sketch[picked] : null;
     const zFocus = pickedDot ? pickedDot.z : 0;
@@ -2643,24 +2642,29 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     const frontEnd = frontStart + Math.max(2.4, halfSlab * 0.72);
     const backStart = zFocus - Math.max(2.8, halfSlab * 0.68);
     const backEnd = backStart - Math.max(3.2, halfSlab * 1.05);
-    const nearAlpha = z => slabZoom > 0.005 ? 1 - slabZoom * 0.88 * smoothstep(frontStart, frontEnd, z) : 1;
-    const farAlpha = z => slabZoom > 0.005 ? 1 - slabZoom * 0.66 * smoothstep(backStart, backEnd, z) : 1;
+    const nearAlpha = (z, idx = null) => (slabZoom > 0.005 && !isPinnedAtom(idx)) ? 1 - slabZoom * 0.88 * smoothstep(frontStart, frontEnd, z) : 1;
+    const farAlpha = (z, idx = null) => (slabZoom > 0.005 && !isPinnedAtom(idx)) ? 1 - slabZoom * 0.66 * smoothstep(backStart, backEnd, z) : 1;
     const focusAlpha = idx => {
-      if (!pickedPos || slabZoom <= 0.02 || idx == null || idx === picked || measured.includes(idx)) return 1;
+      if (!pickedPos || slabZoom <= 0.02 || idx == null || isPinnedAtom(idx)) return 1;
       const p = sketch[idx];
       if (!p) return 1;
       const d = Math.hypot(p[0] - pickedPos[0], p[1] - pickedPos[1], p[2] - pickedPos[2]);
       return 1 - slabZoom * 0.56 * smoothstep(5.5, 12.5, d);
     };
     const slabAlpha = (z, idx = null) => {
-      if (slabZoom <= 0.005) return 1;
-      if (idx != null && (idx === picked || measured.includes(idx))) return 1;
-      return Math.max(0.08, Math.min(nearAlpha(z), farAlpha(z)) * focusAlpha(idx));
+      if (slabZoom <= 0.005 || isPinnedAtom(idx)) return 1;
+      return Math.max(0.08, Math.min(nearAlpha(z, idx), farAlpha(z, idx)) * focusAlpha(idx));
     };
     const depthSlab = slabZoom > 0.005 ? { active: true, zoom: slabZoom, nearAlpha, farAlpha, focusAlpha, slabAlpha } : null;
-    const classicFade = z => {
+    if (depthSlab) {
+      for (const d of dots) {
+        if (!d) continue;
+        d.slabAlpha = isPy2d ? slabAlpha(d.z, d.i) : (isPinnedAtom(d.i) ? 1 : Math.max(0.08, nearAlpha(d.z, d.i) * focusAlpha(d.i)));
+      }
+    }
+    const classicFade = (z, idx = null) => {
       const base = deepest * clamp01((extent - z) / (2 * extent)) ** (styleName === 'cartoon' ? 1.4 : 1.35);
-      if (slabZoom <= 0.005) return base;
+      if (slabZoom <= 0.005 || isPinnedAtom(idx)) return base;
       const extra = 0.72 * slabZoom * smoothstep(backStart, backEnd, z);
       return Math.min(0.84, base + (1 - base) * extra);
     };
@@ -2702,11 +2706,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         if (d.kind?.startsWith('proton-')) { drawProtonPrimitive(ctx, d, dark); continue; }
         const r = Math.max(1.1, d.r);
         const dim = isSpectatorAtom(d.i);
-        const a = (dim ? 0.28 : 1) * (depthSlab ? Math.max(0.08, nearAlpha(d.z) * focusAlpha(d.i)) : 1);
+        const a = (dim ? 0.28 : 1) * d.slabAlpha;
         if (a < 0.06) continue;
-        if (a < 0.99) { ctx.save(); ctx.globalAlpha = a; }
-        ctx.drawImage(fogged(owner, atomColor(d.i), classicFade(d.z), fog, r > 6 ? 64 : 24), d.x - r, d.y - r, 2 * r, 2 * r);
-        if (a < 0.99) ctx.restore();
+        if (a < 0.99) ctx.globalAlpha = a;
+        ctx.drawImage(fogged(owner, atomColor(d.i), classicFade(d.z, d.i), fog, r > 6 ? 64 : 24), d.x - r, d.y - r, 2 * r, 2 * r);
+        if (a < 0.99) ctx.globalAlpha = 1;
       }
       if (picked != null && dots[picked]) {
         ctx.strokeStyle = dark ? '#f3d084' : '#c45719'; ctx.beginPath(); ctx.arc(dots[picked].x, dots[picked].y, 5, 0, 2 * Math.PI); ctx.stroke();
@@ -2792,40 +2796,44 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         if (item.poly) {
           const a = depthSlab ? nearAlpha(item.depth) : 1;
           if (a < 0.06) continue;
-          if (a < 0.99) { ctx.save(); ctx.globalAlpha = a; }
+          if (a < 0.99) ctx.globalAlpha = a;
           const q = item.poly;
           ctx.beginPath(); ctx.moveTo(q[0], q[1]);
           for (let k = 2; k < q.length; k += 2) ctx.lineTo(q[k], q[k + 1]);
           ctx.closePath();
           ctx.fillStyle = ctx.strokeStyle = item.fill; ctx.lineWidth = 0.7; ctx.fill(); ctx.stroke();
-          if (a < 0.99) ctx.restore();
+          if (a < 0.99) ctx.globalAlpha = 1;
           continue;
         }
         if (item.i === undefined) {
-          const a = (item.dim ? waterAlpha : 1) * (depthSlab ? Math.max(0.08, nearAlpha(item.depth) * focusAlpha(item.atomI)) : 1);
+          const a = (item.dim ? waterAlpha : 1) * (depthSlab ? Math.max(0.08, nearAlpha(item.depth, item.atomI) * focusAlpha(item.atomI)) : 1);
           if (a < 0.06) continue;
-          if (a < 0.99) { ctx.save(); ctx.globalAlpha = a; rod(ctx, item.a, item.b, item.width, item.color, classicFade(item.depth), fogRGB); ctx.restore(); }
-          else rod(ctx, item.a, item.b, item.width, item.color, classicFade(item.depth), fogRGB);
+          if (a < 0.99) ctx.globalAlpha = a;
+          rod(ctx, item.a, item.b, item.width, item.color, classicFade(item.depth, item.atomI), fogRGB);
+          if (a < 0.99) ctx.globalAlpha = 1;
           continue;
         }
         const {x, y, r, i} = item;
         const dim = isSpectatorAtom(i);
-        const a = (dim ? waterAlpha : 1) * (depthSlab ? Math.max(0.08, nearAlpha(item.z) * focusAlpha(i)) : 1);
+        const a = (dim ? waterAlpha : 1) * item.slabAlpha;
         if (a < 0.06) continue;
-        if (i === picked || i === hover) {
+        if (i === picked || (i === hover && item.slabAlpha >= 0.35)) {
+          const ringA = i === picked ? 1 : item.slabAlpha;
+          if (ringA < 0.99) ctx.globalAlpha = ringA;
           ctx.beginPath(); ctx.arc(x, y, r + 3, 0, 2 * Math.PI);
           ctx.strokeStyle = i === picked ? (dark ? '#f3d084' : '#c45719') : (dark ? 'rgba(236,238,244,.78)' : 'rgba(32,38,48,.55)');
           ctx.lineWidth = i === picked ? 2 : 1; ctx.stroke();
+          if (ringA < 0.99) ctx.globalAlpha = 1;
         }
         const shadow = !dim && a > 0.7 && interactive && styleName !== 'wire' && styleName !== 'cartoon' && elements.length <= 256;
-        if (a < 0.99) { ctx.save(); ctx.globalAlpha = a; }
+        if (a < 0.99) ctx.globalAlpha = a;
         if (shadow) {
           ctx.shadowColor = dark ? 'rgba(3,5,9,.24)' : 'rgba(20,25,35,.18)';
           ctx.shadowBlur = r * 0.14; ctx.shadowOffsetX = r * 0.05; ctx.shadowOffsetY = r * 0.10;
         }
-        ctx.drawImage(fogged(owner, atomColor(i), classicFade(item.z), fog, r > 12 ? 160 : 64), x - r, y - r, r * 2, r * 2);
+        ctx.drawImage(fogged(owner, atomColor(i), classicFade(item.z, i), fog, r > 12 ? 160 : 64), x - r, y - r, r * 2, r * 2);
         if (shadow) { ctx.shadowColor = 'transparent'; ctx.shadowBlur = ctx.shadowOffsetX = ctx.shadowOffsetY = 0; }
-        if (a < 0.99) ctx.restore();
+        if (a < 0.99) ctx.globalAlpha = 1;
       }
     } else if (lookKey === 'tube') {
       // Exact py2Dmol Tube painter (src/core/mol.js _paintTubeSegments + src/parts/shadow.js).
@@ -3317,7 +3325,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       if (!anim) {
         const segAlpha = (s.dim ? dimAlpha : 1) * (depthSlab ? depthSlab.slabAlpha(s.mz, s.atomI ?? null) : 1);
         if (segAlpha < 0.06) continue;
-        if (segAlpha < 0.99) { targetCtx.save(); targetCtx.globalAlpha = segAlpha; }
+        if (segAlpha < 0.99) targetCtx.globalAlpha = segAlpha;
         const disc = (x, y, r, style) => {
           targetCtx.fillStyle = style;
           targetCtx.beginPath(); targetCtx.arc(x, y, r, 0, Math.PI * 2); targetCtx.fill();
@@ -3336,7 +3344,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
           if (round(s.term1, s.j1)) disc(x2, y2, totalOutW * 0.5, outCss);
           line(lw, 'round', fillCss);
         }
-        if (segAlpha < 0.99) targetCtx.restore();
+        if (segAlpha < 0.99) targetCtx.globalAlpha = 1;
       } else {
         if (hasWash) {
           if (s.dim) { targetCtx.save(); targetCtx.globalAlpha = dimAlpha; }
@@ -3371,10 +3379,14 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     for (const i of [picked, hover]) {
       if (i == null || !dots[i]) continue;
       const d = dots[i];
+      if (i !== picked && d.slabAlpha < 0.35) continue;
+      const ringA = i === picked ? 1 : d.slabAlpha;
+      if (ringA < 0.99) targetCtx.globalAlpha = ringA;
       targetCtx.beginPath(); targetCtx.arc(d.x, d.y, Math.max(5, d.r + 3), 0, Math.PI * 2);
       targetCtx.strokeStyle = i === picked ? 'rgb(255, 190, 0)' : (dark ? 'rgba(238,238,244,0.6)' : 'rgba(40,42,55,0.55)');
       targetCtx.lineWidth = i === picked ? 2.4 : 1.4;
       targetCtx.stroke();
+      if (ringA < 0.99) targetCtx.globalAlpha = 1;
     }
   }
 
@@ -3662,16 +3674,20 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
       if (g.kind === 'atom') {
         const sz = g.r > 12 ? 128 : 64;
-        const a = (g.dim ? dimAlpha : 1) * (!anim && depthSlab ? depthSlab.slabAlpha(g.z, g.i) : 1);
+        const sa = !anim && depthSlab ? depthSlab.slabAlpha(g.z, g.i) : 1;
+        const a = (g.dim ? dimAlpha : 1) * sa;
         if (a < 0.06) continue;
-        if (a < 0.99) { pCtx.save(); pCtx.globalAlpha = a; }
+        if (a < 0.99) pCtx.globalAlpha = a;
         pCtx.drawImage(py2dAtomSprite(owner, g.color, lookKey, !anim, dark, sz), g.x - g.r, g.y - g.r, g.r * 2, g.r * 2);
-        if (a < 0.99) pCtx.restore();
-        if (!anim && (g.i === picked || g.i === hover)) {
+        if (a < 0.99) pCtx.globalAlpha = 1;
+        if (!anim && (g.i === picked || (g.i === hover && sa >= 0.35))) {
+          const ringA = g.i === picked ? 1 : sa;
+          if (ringA < 0.99) pCtx.globalAlpha = ringA;
           pCtx.beginPath(); pCtx.arc(g.x, g.y, g.r + 3.2, 0, Math.PI * 2);
           pCtx.strokeStyle = g.i === picked ? 'rgb(255, 190, 0)' : (dark ? 'rgba(238,238,244,0.75)' : 'rgba(40,42,55,0.55)');
           pCtx.lineWidth = g.i === picked ? 2.2 : 1.2;
           pCtx.stroke();
+          if (ringA < 0.99) pCtx.globalAlpha = 1;
         }
         continue;
       }
@@ -3679,9 +3695,9 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       if (g.kind === 'bond') {
         const a = (g.dim ? dimAlpha : 1) * (!anim && depthSlab ? depthSlab.slabAlpha(g.z, g.atomI ?? null) : 1);
         if (a < 0.06) continue;
-        if (a < 0.99) { pCtx.save(); pCtx.globalAlpha = a; }
+        if (a < 0.99) pCtx.globalAlpha = a;
         py2dHalfBond(pCtx, g, look, dark, zoomW, anim ? 'fill' : 'both', null);
-        if (a < 0.99) pCtx.restore();
+        if (a < 0.99) pCtx.globalAlpha = 1;
         continue;
       }
 
@@ -3970,7 +3986,9 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
             const strokeCss = py2dInkColor(segCol, look.outlineTint, dark);
             let aBucket = 1;
             if (depthSlab) {
-              const sa = depthSlab.slabAlpha((pts[s][2] + pts[s + 1][2]) * 0.5);
+              const midZ = (pts[s][2] + pts[s + 1][2]) * 0.5;
+              if (depthSlab.nearAlpha(midZ) < 0.45) continue;
+              const sa = depthSlab.slabAlpha(midZ);
               if (sa < 0.14) continue;
               aBucket = sa >= 0.85 ? 1 : (sa >= 0.58 ? 0.72 : (sa >= 0.34 ? 0.44 : 0.22));
             }
@@ -4730,6 +4748,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     let index = null, nearest = -Infinity;
     for (const p of dots) {
       if (!p) continue;
+      if (p.slabAlpha < 0.35 && p.i !== picked && !measured.includes(p.i)) continue;
       const inside = p.r * p.r - (x - p.x) ** 2 - (y - p.y) ** 2;
       if (inside < 0) continue;
       const front = p.z + Math.sqrt(inside) / p.f;
