@@ -32,23 +32,23 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
 <body>
 <header id="top"><div class="shell mast">
   <a class="brand" href="#top" aria-label="SO3LR workbench"><img src="so3lr-mark.png" alt="" width="128" height="128"><strong>SO3LR</strong></a>
-  <nav aria-label="Runs"><button id="runs" type="button" aria-haspopup="dialog"><em data-glyph="clock"></em>Run history</button><button id="open-bench" type="button" aria-haspopup="dialog" title="Run SO3LR speedtest on this device"><em data-glyph="gauge"></em>Speedtest</button></nav>
-  <div class="references"><a href="https://so3lr.github.io/" target="_blank" rel="noopener" aria-label="SO3LR documentation"><em data-glyph="book"></em><span>Docs</span></a><a id="github-repo" class="repo-link" href="https://github.com/general-molecular-simulations/so3lr" target="_blank" rel="noopener" aria-label="SO3LR on GitHub"><em data-glyph="github"></em><span class="repo-facts"><span class="repo-fact" title="Latest SO3LR release"><em data-glyph="tag"></em><b id="repo-version">v0.2.0</b></span><span class="repo-fact" title="GitHub stars"><em data-glyph="star"></em><b id="repo-stars">310</b></span><span class="repo-fact" title="GitHub forks"><em data-glyph="fork"></em><b id="repo-forks">47</b></span></span></a></div>
+  <div class="input-bar">
+    <label class="examples"><select id="example" aria-label="Examples"></select><em data-glyph="down"></em></label>
+    <form id="omnibox-form" class="omnibox" role="search" aria-label="Search molecule, PDB ID, COD ID, or SMILES">
+      <em data-glyph="search"></em>
+      <input id="omnibox-input" type="search" placeholder="Search cubane, 1L2Y, SMILES…" autocomplete="off" spellcheck="false" aria-label="Search molecule name, PDB ID, or SMILES">
+      <button id="toggle-2d-sketch" class="omnibox-2d" type="button" aria-pressed="false" title="Edit structure in 2D"><em data-glyph="sketch2d"></em><span>2D</span></button>
+    </form>
+    <button id="open-file-btn" class="ghost-btn" type="button" aria-haspopup="dialog" title="Open XYZ, extXYZ, SDF/MOL, PDB, CIF, POSCAR, or trajectory">Open…</button>
+    <button id="share-structure" class="ghost-btn" type="button" aria-haspopup="dialog" title="Share report, link, PNG, video, or embed"><em data-glyph="share"></em><span>Share</span></button>
+  </div>
+  <nav aria-label="Runs"><button id="runs" type="button" aria-haspopup="dialog" title="Run history"><em data-glyph="clock"></em><span>History</span></button><button id="open-bench" type="button" aria-haspopup="dialog" title="Run SO3LR speedtest on this device"><em data-glyph="gauge"></em><span>Speedtest</span></button></nav>
+  <div class="references"><a href="https://so3lr.github.io/" target="_blank" rel="noopener" aria-label="SO3LR documentation"><em data-glyph="book"></em><span>Docs</span></a><a id="github-repo" class="repo-link" href="https://github.com/general-molecular-simulations/so3lr" target="_blank" rel="noopener" aria-label="SO3LR on GitHub"><em data-glyph="github"></em><span class="repo-facts"><span class="repo-fact" title="GitHub stars"><em data-glyph="star"></em><b id="repo-stars">320</b></span></span></a></div>
 </div></header>
 <main class="shell">
-  <div id="shared-note" class="shared-note" role="region" aria-label="Shared collaborator note" hidden><div><strong>Collaborator note</strong><p id="shared-note-text"></p></div><button id="dismiss-shared-note" class="close" type="button" aria-label="Dismiss note"><em data-glyph="x"></em></button></div>
   <div class="desk">
     <section class="viewer" id="viewer" aria-labelledby="structure-title">
-      <div class="input-bar">
-        <label class="examples"><select id="example" aria-label="Examples"></select><em data-glyph="down"></em></label>
-        <form id="omnibox-form" class="omnibox" role="search" aria-label="Search molecule, PDB ID, COD ID, or SMILES">
-          <em data-glyph="search"></em>
-          <input id="omnibox-input" type="search" placeholder="Search cubane, 1L2Y, or SMILES…" autocomplete="off" spellcheck="false" aria-label="Search molecule name, PDB ID, or SMILES">
-          <button id="toggle-2d-sketch" class="omnibox-2d" type="button" aria-pressed="false" title="Edit structure in 2D"><em data-glyph="sketch2d"></em><span>2D</span></button>
-        </form>
-        <button id="open-file-btn" type="button" aria-haspopup="dialog" title="Open XYZ, extXYZ, SDF/MOL, PDB, CIF, POSCAR, or trajectory">Open…</button>
-        <button id="share-structure" type="button" aria-haspopup="dialog" title="Share report, link, embed, or animation"><em data-glyph="share"></em>Share</button>
-      </div>
+      <div id="shared-note" class="shared-note" role="region" aria-label="Shared collaborator note" hidden><div><strong>Collaborator note</strong><p id="shared-note-text"></p></div><button id="dismiss-shared-note" class="close" type="button" aria-label="Dismiss note"><em data-glyph="x"></em></button></div>
       <div id="design-banner" class="design-banner" role="region" aria-label="Structure preparation" hidden>
         <div class="design-banner-info"><strong id="design-banner-title">Structure preparation</strong><span id="design-banner-meta"></span></div>
         <div class="design-banner-actions">
@@ -63,92 +63,148 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
       <div class="viewer-stage">
       <aside id="sketch-drawer" class="sketch-drawer" aria-label="Edit in 2D" hidden></aside>
       <div class="viewfield">
-        <div class="view-heading"><div><h1 id="structure-title" aria-live="polite">Ala15, Ala15‑LysH⁺ and LysH⁺‑Ala15</h1><div class="formula-line" id="molecular-info"></div><div class="status-row"><p id="view-status" hidden></p><button id="reset-geometry" class="reset-geom" type="button" hidden><em data-glyph="undo"></em><span>Reset geometry</span></button></div></div>
+        <div class="view-heading">
+          <div class="view-heading-left">
+            <h1 id="structure-title" aria-live="polite">Ala15, Ala15‑LysH⁺ and LysH⁺‑Ala15</h1>
+            <div class="formula-line" id="molecular-info"></div>
+            <div class="status-row"><p id="view-status" hidden></p><button id="reset-geometry" class="reset-geom" type="button" hidden><em data-glyph="undo"></em><span>Reset geometry</span></button></div>
+            <div class="view-legends">
+              <div id="color-legend" class="color-legend" aria-label="Color scale" hidden></div>
+              <div id="secondary" class="elements secondary" aria-label="Secondary structure (DSSP)" title="Secondary structure of this frame (DSSP)" hidden></div>
+            </div>
+          </div>
           <div class="view-options">
-            <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="cartoon">Cartoon</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
-            <label class="selectbox shading color-select"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme" title="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="rmsf" disabled>Mobility (RMSF)</option><option value="element">Element</option><option value="charge">Partial charge (q)</option><option value="hirshfeld">Hirshfeld (α/α⁰)</option><option value="force">Force (|F|)</option><option value="deltaq" hidden>Charge shift (Δq)</option><option value="fukui" hidden>Fukui index (Δf)</option></select><em data-glyph="down"></em></label>
-            <button id="tug-mode" class="view-pill" type="button" aria-pressed="false" title="Drag an atom during MD to steer it, or outside MD to relax interactively (Alt+drag)"><em data-glyph="tug"></em><span>Tug</span></button>
-            <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false" title="Animate line-and-wash rendering"><em data-glyph="brush"></em><span>Draw</span></button>
+            <div class="view-capsule">
+              <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="richardson" selected>Richardson</option><option value="tube">Tube</option><option value="3d">3D</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
+              <span class="capsule-sep" aria-hidden="true"></span>
+              <label class="selectbox shading color-select"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme" title="Color scheme"><option value="auto" selected>Auto</option><option value="element">Element</option><option value="chain">Chain</option><option value="rainbow">Rainbow</option><option value="rmsf" disabled>Mobility (RMSF)</option><option value="charge">Partial charge (q)</option><option value="hirshfeld">Hirshfeld (α/α⁰)</option><option value="force">Force (|F|)</option><option value="deltaq" hidden>Charge shift (Δq)</option><option value="fukui" hidden>Fukui index (Δf)</option></select><em data-glyph="down"></em></label>
+              <span class="capsule-sep" aria-hidden="true"></span>
+              <div class="display-menu-wrap">
+                <button id="display-menu-btn" class="capsule-btn" type="button" aria-expanded="false" aria-controls="display-popover" title="Overlays, element key, and structure source"><em data-glyph="sliders"></em><span>Display</span><i id="display-badge" class="display-dot" hidden></i></button>
+                <div id="display-popover" class="display-popover" role="region" aria-label="Display options" hidden>
+                  <div class="display-section" id="display-overlays-section">
+                    <span class="display-section-title">Overlays</span>
+                    <div class="display-toggles">
+                      <label id="h-toggle-control" class="foot-toggle" hidden><input id="h-toggle" type="checkbox" checked><span>Show H</span></label>
+                      <label id="water-control" class="foot-toggle" hidden><input id="water-toggle" type="checkbox" checked><span>Show water</span></label>
+                      <label id="hbond-control" class="foot-toggle" hidden><input id="hbond-toggle" type="checkbox"><span id="hbond-label">H-bonds</span></label>
+                      <label id="proton-control" class="foot-toggle" hidden><input id="proton-toggle" type="checkbox"><span id="proton-label">H⁺</span></label>
+                      <label id="forces-control" class="foot-toggle" hidden><input id="forces-toggle" type="checkbox"><span>Forces</span></label>
+                      <label id="dipole-control" class="foot-toggle" hidden><input id="dipole-toggle" type="checkbox"><span id="dipole-label">Dipole</span></label>
+                    </div>
+                  </div>
+                  <div class="display-section display-view-row" id="display-view-section">
+                    <label class="scope-picker" id="scope-control" hidden>Show <select id="structure-scope"><option value="solute">Solute</option><option value="cell">Full cell</option></select></label>
+                  </div>
+                  <div class="display-section" id="display-elements-section">
+                    <span class="display-section-title">Structure</span>
+                    <div id="elements" class="elements"></div>
+                    <span id="cell-info" hidden></span>
+                  </div>
+                  <div class="display-section source-bar" id="source-bar" hidden>
+                    <span class="display-section-title">Source</span>
+                    <label id="frame-picker" for="starting-frame" hidden>Geometry <select id="starting-frame"></select><span id="source-count"></span></label>
+                    <div class="source-links">
+                      <a id="dataset-source" target="_blank" rel="noopener" hidden>Dataset source</a>
+                      <a id="source-xyz" download><em data-glyph="save"></em>Source XYZ</a>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <button id="toggle-sidebar" class="view-pill sidebar-toggle-btn" type="button" aria-expanded="true" title="Show Run panel"><em data-glyph="panel"></em><span>Run</span></button>
           </div>
         </div>
-        <canvas id="structure" tabindex="0" aria-label="Interactive molecule. Drag or use arrow keys to rotate, Shift-drag or right-drag to pan, scroll or press plus and minus to zoom, Home to reset, click an atom to inspect, Alt-drag or toggle Tug to pull or sculpt atoms, and Shift-click 2 to 4 atoms to measure or run a 1D PES scan."></canvas>
+        <canvas id="structure" tabindex="0" aria-label="Interactive molecule. Drag or use arrow keys to rotate, Shift-drag or right-drag to pan, scroll or press plus and minus to zoom, Home to reset, click an atom to inspect, and Shift-click 2 to 4 atoms to measure or run a 1D PES scan."></canvas>
         <div class="atom-pick" id="atom-pick" role="status" hidden></div>
-        <div class="camera">
-          <button title="Zoom out" aria-label="Zoom out" id="smaller" type="button"><em data-glyph="minus"></em></button><button title="Zoom in" aria-label="Zoom in" id="larger" type="button"><em data-glyph="plus"></em></button><b></b><button title="Reset camera" aria-label="Reset camera" id="reset" type="button"><em data-glyph="fit"></em></button><button title="Save PNG snapshot" aria-label="Save PNG snapshot" id="snapshot-png" type="button"><em data-glyph="camera"></em></button><button title="Export video or GIF" aria-label="Export video or GIF" id="open-reel" type="button" aria-haspopup="dialog"><em data-glyph="reel"></em></button><button title="Expand viewer" aria-label="Expand viewer" id="expand" type="button" aria-pressed="false"><em data-glyph="fullscreen"></em></button>
+        <div class="studio-bottom-bar">
+          <div class="studio-dock">
+            <div class="viewport-player" id="viewport-player" role="group" aria-labelledby="trajectory-name" hidden>
+              <button id="animate" type="button" aria-label="Play trajectory" title="Play trajectory"><em data-glyph="play"></em></button>
+              <select id="playback-speed" aria-label="Playback speed" title="Playback speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+              <input id="scrub" aria-label="Trajectory frame" type="range" min="0" max="1" value="0">
+              <span id="frame-index" aria-hidden="true"></span>
+              <span id="trajectory-name" class="sr-only"></span>
+              <button id="share-result" type="button" aria-haspopup="dialog" title="Share interactive HTML report, link, PNG, or video"><em data-glyph="share"></em><span class="sr-only">Share</span></button>
+              <button id="save-trajectory" type="button" title="Save trajectory" aria-label="Save trajectory"><em data-glyph="save"></em></button>
+            </div>
+            <button type="button" id="replay-peptide" class="dock-pill" hidden>Open recording</button>
+            <button id="analysis-toggle" class="dock-pill" type="button" aria-expanded="false" aria-controls="result" hidden>
+              <em data-glyph="chart"></em>
+              <span id="analysis-toggle-title">Analysis</span>
+              <span id="analysis-toggle-count" class="dock-badge" hidden></span>
+              <span id="analysis-toggle-summary" class="sr-only"></span>
+              <span id="analysis-toggle-verb" class="sr-only">Show</span>
+            </button>
+            <button id="workflow-toggle" class="dock-pill" type="button" aria-expanded="false" aria-controls="lab-panel" hidden>
+              <em data-glyph="spark"></em>
+              <span id="workflow-toggle-title">Workflow</span>
+            </button>
+            <button id="open-reel" class="dock-pill reel-live-stop" type="button" hidden title="Stop live recording"><em data-glyph="reel"></em><span>Stop recording</span></button>
+          </div>
+          <div class="camera">
+            <button title="Zoom out" aria-label="Zoom out" id="smaller" type="button"><em data-glyph="minus"></em></button><button title="Zoom in" aria-label="Zoom in" id="larger" type="button"><em data-glyph="plus"></em></button><b></b><button title="Reset camera" aria-label="Reset camera" id="reset" type="button"><em data-glyph="fit"></em></button><button title="Expand viewer" aria-label="Expand viewer" id="expand" type="button" aria-pressed="false"><em data-glyph="fullscreen"></em></button>
+          </div>
         </div>
         <div id="embed-bar" class="embed-bar" hidden>
           <button id="embed-play" type="button" title="Play or pause"><em data-glyph="play"></em><span>Play</span></button>
-          <button id="embed-tug" type="button" aria-pressed="false" title="Toggle interactive steering"><em data-glyph="tug"></em><span>Tug</span></button>
           <select id="embed-color" aria-label="Color scheme"></select>
           <a id="embed-open" href="./" target="_blank" rel="noopener">Open in SO3LR<em data-glyph="external"></em></a>
         </div>
       </div>
-      </div>
-      <div class="view-foot">
-        <div id="elements" class="elements"></div>
-        <div id="color-legend" class="color-legend" aria-label="Color scale" hidden></div>
-        <div id="secondary" class="elements secondary" aria-label="Secondary structure (DSSP)" title="Secondary structure of this frame (DSSP)" hidden></div>
-        <label class="scope-picker" id="scope-control" hidden>Show <select id="structure-scope"><option value="solute">Solute</option><option value="cell">Full cell</option></select></label>
-        <span id="cell-info" hidden></span>
-        <label id="h-toggle-control" class="foot-toggle" hidden><input id="h-toggle" type="checkbox" checked><span>Show H</span></label>
-        <label id="water-control" class="foot-toggle" hidden><input id="water-toggle" type="checkbox" checked><span>Show water</span></label>
-        <label id="hbond-control" class="foot-toggle" hidden><input id="hbond-toggle" type="checkbox"><span id="hbond-label">H-bonds</span></label>
-        <label id="proton-control" class="foot-toggle" hidden><input id="proton-toggle" type="checkbox"><span id="proton-label">H⁺</span></label>
-        <label id="forces-control" class="foot-toggle" hidden><input id="forces-toggle" type="checkbox"><span>Forces</span></label>
-        <label id="dipole-control" hidden><input id="dipole-toggle" type="checkbox"><span id="dipole-label">Dipole</span></label>
-      </div>
-      <div class="source-bar" id="source-bar" hidden>
-        <label id="frame-picker" for="starting-frame" hidden>Starting geometry <select id="starting-frame"></select><span id="source-count"></span></label>
-        <a id="dataset-source" target="_blank" rel="noopener" hidden>Dataset source</a><button type="button" id="replay-peptide" hidden>Open recording</button><a id="source-xyz" download><em data-glyph="save"></em>Source XYZ</a>
-      </div>
-      <div class="viewport-player" id="viewport-player" role="group" aria-labelledby="trajectory-name" hidden>
-        <div class="trajectory-tools">
-          <span id="trajectory-name"></span>
-          <a id="view-analysis" href="#trajectory-analysis" hidden>View analysis</a>
-          <button id="share-result" type="button" aria-haspopup="dialog" title="Share interactive HTML report, link, or notebook embed"><em data-glyph="share"></em>Share</button>
-          <button id="save-trajectory" type="button"><em data-glyph="save"></em>Save trajectory</button>
+      <section id="lab-panel" class="lab-panel" hidden aria-label="Workflow results"></section>
+      <section id="result" class="result" hidden aria-label="Calculation results">
+        <div class="row-head" id="result-heading">
+          <div class="result-head-text"><div id="provenance" class="result-meta"></div><h2 id="result-title">Analysis</h2></div>
+          <div class="result-head-actions">
+            <button id="result-to-run" class="inspector-switch-btn" type="button" title="Back to Run settings"><em data-glyph="panel"></em><span>Run</span></button>
+            <button id="share-single" class="outline share-single" type="button" aria-haspopup="dialog" hidden><em data-glyph="share"></em>Share</button>
+            <button id="close-result" class="close" type="button" aria-label="Close analysis panel" title="Close analysis panel"><em data-glyph="x"></em></button>
+          </div>
         </div>
-        <div class="timeline">
-          <button id="animate" type="button" aria-label="Play trajectory" title="Play trajectory"><em data-glyph="play"></em></button>
-          <select id="playback-speed" aria-label="Playback speed" title="Playback speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
-          <input id="scrub" aria-label="Trajectory frame" type="range" min="0" max="1" value="0"><span id="frame-index" aria-hidden="true"></span>
-        </div>
+        <div class="measurements" id="measurements"></div>
+        <div id="analysis-tabs" class="analysis-tabs" role="tablist" aria-label="Analysis plots" hidden></div>
+        <section id="trajectory-analysis" hidden aria-label="Trajectory analysis"></section>
+      </section>
       </div>
     </section>
     <section class="settings" aria-labelledby="setup-title">
-      <div class="card-heading"><h2 id="setup-title">Run a calculation</h2></div><p id="example-description" hidden></p>
+      <div class="card-heading"><h2 id="setup-title">Run a calculation</h2><button id="close-sidebar" class="close sidebar-close-btn" type="button" aria-label="Hide Run panel" title="Hide Run panel"><em data-glyph="x"></em></button></div><p id="example-description" hidden></p>
       <form id="setup">
-        <label class="field-title" for="method">Calculation type</label>
-        <div class="selectbox white"><em data-glyph="wave"></em><select id="method">
-          <optgroup label="Core">
-            <option value="md" selected>Molecular dynamics</option>
-            <option value="relax">Geometry optimization</option>
-            <option value="energy">Single-point energy</option>
-          </optgroup>
-          <optgroup label="Workflows">
-            <option value="conformers">Conformer &amp; strain audit</option>
-            <option value="ts">Reaction barrier (TS)</option>
-            <option value="reactivity">Reactivity &amp; spin crossing</option>
-            <option value="mof">Gas adsorption (MOF)</option>
-          </optgroup>
-        </select><em data-glyph="down"></em></div>
+        <div class="task-bar" role="group" aria-label="Calculation type">
+          <button type="button" class="task-seg" data-task="md" aria-pressed="true">MD</button>
+          <button type="button" class="task-seg" data-task="relax" aria-pressed="false">Optimize</button>
+          <button type="button" class="task-seg" data-task="energy" aria-pressed="false">Energy</button>
+          <label class="task-more" title="More workflows">
+            <span id="task-more-label">More</span>
+            <select id="method" aria-label="Calculation type">
+              <optgroup label="Core">
+                <option value="md" selected>Molecular dynamics</option>
+                <option value="relax">Geometry optimization</option>
+                <option value="energy">Single-point energy</option>
+              </optgroup>
+              <optgroup label="Workflows">
+                <option value="conformers">Conformer &amp; strain audit</option>
+                <option value="ts">Reaction barrier (TS)</option>
+                <option value="reactivity">Reactivity &amp; spin crossing</option>
+                <option value="mof">Gas adsorption (MOF)</option>
+              </optgroup>
+            </select>
+            <em data-glyph="down"></em>
+          </label>
+        </div>
         
         <div class="extra calculation-inputs">
           <label data-method="relax" hidden>Force tolerance (eV/Å)<input id="force-limit" type="number" value="0.01" min="0.001" max="1" step="any" required></label>
           <label data-method="relax" hidden>Maximum steps<input id="max-steps" type="number" value="100" min="1" max="2000" step="1" required></label>
           <label data-method="md">Temperature (K)<input id="md-temp" type="number" min="1" max="2000" step="any" value="300" required></label>
-          <label data-method="md">Time step (fs)<input id="md-dt" type="number" min="0.05" max="1.5" step="any" value="1.0" required></label>
-          <label data-method="md" class="span-2">MD steps<input id="md-steps" type="number" min="1" max="1000000" step="1" value="10000" required></label>
+          <label data-method="md">MD steps<input id="md-steps" type="number" min="1" max="1000000" step="1" value="10000" required></label>
           <label data-method="conformers" class="span-2" hidden>Audit mode<select id="conf-mode"><option value="pose-strain" selected>Pose-strain audit (keep input pose)</option><option value="ensemble">Conformer ensemble</option><option value="tautomer">Tautomers / isomers (SMILES)</option></select></label>
           <label id="conf-count-field" data-method="conformers" hidden>Candidates<select id="conf-count"><option value="16">16</option><option value="24">24</option><option value="32" selected>32</option><option value="48">48</option><option value="64">64</option></select></label>
           <label data-method="conformers" hidden>Temperature (K)<input id="conf-temp" type="number" min="100" max="600" step="any" value="298.15" required></label>
           <label data-method="ts" class="span-2" hidden>Reaction<select id="ts-preset"><option value="sn2" selected>Cl⁻ + CH₃Cl (Sₙ2)</option><option value="formic">(HCOOH)₂ double proton transfer</option><option value="custom">Custom reactant &amp; product</option></select></label>
           <label data-method="reactivity" class="span-2" hidden>Mode<select id="reactivity-mode"><option value="fukui" selected>Fukui reactivity (Δf)</option><option value="mecp">Spin crossing ([Fe(bpy)₃]²⁺)</option></select></label>
           <label data-method="mof" class="span-2" hidden>Framework<select id="mof-target"><option value="zif8" selected>ZIF-8 (CO₂ / N₂)</option><option value="current">Current periodic structure</option></select></label>
-          <label id="charge-field">Total charge (e)<input id="charge" type="number" step="1" min="-10" max="10" value="0" required></label>
-          <label id="multiplicity-field">Spin multiplicity<input id="multiplicity" type="number" step="1" min="1" max="11" value="1" required></label>
-          <label id="ensemble-field" hidden>Ensemble<select id="md-ensemble"><option value="nvt" selected>NVT (fixed cell)</option><option value="npt">NPT (isobaric)</option></select></label>
-          <label id="pressure-field" hidden>Pressure (bar)<input id="md-pressure" type="number" min="-1000" max="50000" step="any" value="1.0" required></label>
         </div>
         <div id="md-settings" data-method="md">
           <div class="md-duration"><span>Simulated time</span><output id="duration" for="md-dt md-steps">10 ps</output></div>
@@ -163,6 +219,16 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
             <span id="live-rmsd" class="live-rmsd" hidden>ΔRMSD 0.00 Å</span>
           </div>
         </div>
+        <details id="advanced-settings" class="adv-details">
+          <summary><span>Advanced</span><span id="advanced-summary" class="adv-summary"></span></summary>
+          <div class="extra adv-grid">
+            <label id="md-dt-field" data-method="md">Time step (fs)<input id="md-dt" type="number" min="0.05" max="1.5" step="any" value="1.0" required></label>
+            <label id="ensemble-field" hidden>Ensemble<select id="md-ensemble"><option value="nvt" selected>NVT (fixed cell)</option><option value="npt">NPT (isobaric)</option></select></label>
+            <label id="pressure-field" hidden>Pressure (bar)<input id="md-pressure" type="number" min="-1000" max="50000" step="any" value="1.0" required></label>
+            <label id="charge-field">Total charge (e)<input id="charge" type="number" step="1" min="-10" max="10" value="0" required></label>
+            <label id="multiplicity-field">Spin multiplicity<input id="multiplicity" type="number" step="1" min="1" max="11" value="1" required></label>
+          </div>
+        </details>
         <div id="conf-extra" class="conf-extra" data-method="conformers" hidden>
           <div id="conf-smiles-wrap" hidden>
             <label class="conf-field-label" for="conf-smiles">SMILES (optional — blank samples current molecule)</label>
@@ -248,8 +314,6 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         </div></fieldset>
         <div class="property device-row" hidden><label for="precision">Model precision</label><div class="device-choice selectbox"><select id="precision"><option value="mixed">Mixed</option><option value="float32">Float32</option></select><em data-glyph="down"></em></div></div>
         <div class="property device-row" hidden><label for="device">Compute device</label><div class="device-choice selectbox"><select id="device"><option value="auto">Automatic</option></select><em data-glyph="down"></em></div></div>
-        
-        <div class="property" hidden><span>Environment</span><span class="env"><em data-glyph="orbit"></em><span id="environment">Periodic cell</span></span></div>
         <div class="execute">
           <p id="run-input-note" hidden>Starts from the input geometry.</p>
           <button id="action" class="action" type="submit" disabled><em data-glyph="play"></em><span>Loading structure</span></button>
@@ -260,16 +324,10 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
           <p id="job-error" role="alert" hidden></p>
         </div>
       </form>
+      <p id="page-ref" class="page-ref" hidden aria-label="Structure reference"></p>
+      <footer><img src="so3lr-wordmark.png" alt="SO3LR" width="264" height="68" loading="lazy"><a href="browser-engine/NOTICE.txt" target="_blank" rel="noopener">Model license</a><a href="https://arxiv.org/abs/2611.06237" target="_blank" rel="noopener">Model paper<em data-glyph="external"></em></a></footer>
     </section>
   </div>
-  <section id="lab-panel" class="lab-panel" hidden aria-label="Workflow results"></section>
-  <section id="result" class="result" hidden aria-label="Calculation results">
-    <div class="row-head" id="result-heading"><div><div id="provenance" class="result-meta"></div><h2 id="result-title">Calculation result</h2></div><button id="share-single" class="outline share-single" type="button" aria-haspopup="dialog" hidden><em data-glyph="share"></em>Share</button></div>
-    <div class="measurements" id="measurements"></div>
-    <section id="trajectory-analysis" hidden aria-label="Trajectory analysis"></section>
-  </section>
-  <p id="page-ref" class="page-ref" hidden aria-label="Structure reference"></p>
-  <footer><img src="so3lr-wordmark.png" alt="SO3LR" width="264" height="68" loading="lazy"><a href="browser-engine/NOTICE.txt" target="_blank" rel="noopener">Model license</a><a href="https://arxiv.org/abs/2611.06237" target="_blank" rel="noopener">Model paper<em data-glyph="external"></em></a></footer>
 </main>
 <dialog id="importer" aria-labelledby="import-title">
   <div class="dialog-head"><h2 id="import-title">Open file</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
@@ -337,8 +395,8 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   <div class="dialog-head"><h2 id="journal-title">Run history</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div><div id="entries"></div>
 </dialog>
 <dialog id="share-dialog" aria-labelledby="share-title">
-  <div class="dialog-head"><h2 id="share-title">Share</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
-  <p class="input-help">Download a standalone HTML report, copy a shareable link, or export an animation.</p>
+  <div class="dialog-head"><h2 id="share-title">Share &amp; export</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
+  <p class="input-help">Download a standalone HTML report, save a PNG or animation, or copy a link.</p>
   <label class="field-title" for="share-note">Note (optional)</label>
   <textarea id="share-note" rows="3" maxlength="600" placeholder="Optional note shown at the top of the shared view"></textarea>
   <div class="share-actions">
@@ -348,7 +406,10 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
       <button id="copy-embed-code" class="outline" type="button"><em data-glyph="code"></em><span>Embed &lt;iframe&gt;</span></button>
       <button id="copy-notebook-code" class="outline" type="button"><em data-glyph="copy"></em><span>Jupyter / Marimo</span></button>
     </div>
-    <button id="share-open-reel" class="outline" type="button"><em data-glyph="reel"></em><span>Export video or GIF</span></button>
+    <div class="share-media-row">
+      <button id="snapshot-png" class="outline" type="button"><em data-glyph="camera"></em><span>Save PNG</span></button>
+      <button id="share-open-reel" class="outline" type="button"><em data-glyph="reel"></em><span>Export video or GIF</span></button>
+    </div>
   </div>
   <p id="share-hint" class="input-help share-hint" role="status"></p>
 </dialog>

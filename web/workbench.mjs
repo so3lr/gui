@@ -1,7 +1,7 @@
 import {createScene,tint,neighbors,LARGE_ATOM_LIMIT,CHARGE_STOPS,HIRSHFELD_STOPS,FORCE_STOPS,DELTA_Q_STOPS,FUKUI_STOPS} from './renderer.mjs';
 import {defaultMultiplicity,electronCount,elementName,hillFormula,symbols,validateMultiplicity} from './atomic-data.mjs';
 import {lattice} from './cell.mjs';
-import {secondaryClasses,cartoonClasses,cartoonLabels,cartoonClass,cartoonColor,chainColor,MOBILITY_STOPS,smoothSecondary,loadDssp} from './secondary.mjs';
+import {secondaryClasses,cartoonClasses,cartoonClass,cartoonColor,chainColor,MOBILITY_STOPS,smoothSecondary,loadDssp} from './secondary.mjs';
 import {alignedView} from './alignment.mjs';
 import {createAnalysis,formatTime} from './analysis.mjs';
 import {glyph,mountGlyphs} from './glyphs.mjs';
@@ -47,7 +47,7 @@ let focusIndices=null;
 let exampleItems=[], allCatalogItems=[];
 let selectedAtom = null, currentMeasure = null, measureIsAuto = false, settingAutoMeasure = false, lastAtomPickText = '', lastAtomPickSig = '', playback = 0, toastTimeout = 0;
 let trajectoryRequest = null, hostStatus = null, engineCheck;
-let tugEnabled = false, pesRelaxed = true;
+let pesRelaxed = true;
 let liveMdPull = null, pullThrottleTimer = 0;
 let sculptState = null, sculptReqSeq = 0;
 let activeDesignAudit = null, showGhostPose0 = true;
@@ -234,10 +234,10 @@ async function loadRecording(route) {
 }
 mountGlyphs();
 const MIN_CARTOON_RESIDUES = 10;
-const backboneModes = new Set(['tube','richardson','ribbon','3d','cartoon']);
-const ribbonOnlyModes = new Set(['richardson','ribbon','3d','cartoon']);
-const drawModes = new Set(['tube','richardson','ribbon','3d','illustrative']);
-const normalizeColorParam = c => ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto',mobility:'rmsf'}[c] ?? c);
+const backboneModes = new Set(['tube','richardson','3d']);
+const ribbonOnlyModes = new Set(['richardson','3d']);
+const drawModes = new Set(['tube','richardson','3d','illustrative']);
+const normalizeColorParam = c => ({so3lr:'auto',mobility:'rmsf'}[c] ?? c);
 const initParams = new URLSearchParams(location.search);
 const isEmbedMode = ['1', 'true'].includes(initParams.get('embed'));
 if (isEmbedMode) {
@@ -256,11 +256,11 @@ if (initColor && [...byId('color-mode').options].some(o => o.value === initColor
   byId('color-mode').value = initColor;
 }
 let currentResidues = 0, currentChains = 0, lastSecondaryCodes = null;
-// '3d' defaults to black (#000000) and classic 'cartoon' defaults to SO3LR's starry slate backdrop; all other looks sit on white paper (#ffffff).
-const isPaperActive = () => paperOverride !== null ? paperOverride : !['3d','cartoon'].includes(byId('mode').value);
+// '3d' defaults to black (#000000); all other looks sit on white paper (#ffffff).
+const isPaperActive = () => paperOverride !== null ? paperOverride : byId('mode').value !== '3d';
 const activeSsePalette = () => {
   const c = byId('color-mode').value;
-  return c === 'auto' || c === 'so3lr' ? 'so3lr' : (c === 'pymol' || c === 'jmol' ? c : null);
+  return c === 'auto' || c === 'so3lr' ? 'so3lr' : null;
 };
 
 function formatProtonLabel(info) {
@@ -289,17 +289,23 @@ const scene = createScene(byId('structure'),{
     const lbl=byId('proton-label');
     if(lbl)lbl.textContent=byId('proton-toggle')?.checked?formatProtonLabel(info):'H⁺';
   },
-  onDrawDone(){byId('draw-sketch').setAttribute('aria-pressed','false');},
   onPullStart:handlePullStart,
   onPullMove:handlePullMove,
   onPullEnd:handlePullEnd,
-  // the heading (title, formula, display options) and the camera buttons lie over the canvas edges
+  // the heading (title, formula, display options, legends) and floating bottom dock lie over the canvas edges
   insets(){
-    const c=byId('structure').getBoundingClientRect(), box=el=>el.getBoundingClientRect();
-    const top=Math.max(0,box(byId('structure-title')).bottom-c.top,box(byId('molecular-info')).bottom-c.top,
-      box(document.querySelector('.view-options')).bottom-c.top);
+    const c=byId('structure').getBoundingClientRect(), box=el=>el?el.getBoundingClientRect():{top:c.top,bottom:c.top,left:c.right,right:c.right,height:0};
+    const leg=document.querySelector('.view-legends');
+    const top=Math.max(0,
+      box(byId('structure-title')).bottom-c.top,
+      box(byId('molecular-info')).bottom-c.top,
+      box(document.querySelector('.view-options')).bottom-c.top,
+      leg && leg.offsetHeight>0 ? box(leg).bottom-c.top : 0);
+    const bar=document.querySelector('.studio-bottom-bar');
     const cam=box(document.querySelector('.camera'));
-    return {top:top+4,bottom:Math.max(0,c.bottom-cam.top)+6,camWidth:Math.max(0,c.right-cam.left)+8};
+    const hasDock=Boolean(document.querySelector('.studio-dock > *:not([hidden])'));
+    const bottomEdge=bar && bar.offsetHeight>0 ? Math.max(0,c.bottom-box(bar).top) : Math.max(0,c.bottom-cam.top);
+    return {top:top+6,bottom:bottomEdge+8,camWidth:hasDock?c.width:Math.max(0,c.right-cam.left)+8};
   }});
 // Residues in each secondary-structure class (and active py2Dmol colour legend) of the frame shown.
 let lastSecondaryLegendKey='';
@@ -321,15 +327,11 @@ function showSecondary(codes){
     if(count!==undefined)item.append(' ',node('b',String(count)));
     items.push(item);
   };
-  if(pal && pal!=='so3lr'){
-    for(const [k,n] of [['H',(counts.H??0)+(counts.G??0)+(counts.I??0)],...(counts.E>0?[['E',counts.E]]:[]),['C',counts.C??0]])add(swatch(cartoonColor(k,pal)),cartoonLabels[k],n);
-  }else{
-    if(!pal && colorVal==='chain' && currentChains>1){
-      const partNames=molecule?.parts?.length===currentChains?molecule.parts.map(p=>p.name):null;
-      for(let c=0;c<Math.min(currentChains,6);c++)add(swatch(chainColor(c)),partNames?.[c]??'Chain '+String.fromCharCode(65+c));
-    }else if(!pal && colorVal==='rainbow')add(node('i',undefined,'rainbow-bar'),'N → C');
-    for(const k of listed)add(pal&&swatch(cartoonColor(k,'so3lr')),secondaryClasses[k].name,counts[k]??0);
-  }
+  if(!pal && colorVal==='chain' && currentChains>1){
+    const partNames=molecule?.parts?.length===currentChains?molecule.parts.map(p=>p.name):null;
+    for(let c=0;c<Math.min(currentChains,6);c++)add(swatch(chainColor(c)),partNames?.[c]??'Chain '+String.fromCharCode(65+c));
+  }else if(!pal && colorVal==='rainbow')add(node('i',undefined,'rainbow-bar'),'N → C');
+  for(const k of listed)add(pal&&swatch(cartoonColor(k,'so3lr')),secondaryClasses[k].name,counts[k]??0);
   byId('secondary').replaceChildren(...items);
 }
 // The cartoon's classes for each frame of the trajectory shown, smoothed so that playback does
@@ -350,9 +352,8 @@ async function smoothShown(entry){
 }
 let otherElements=null;
 function syncBackdrop(){
-  const onPaper=isPaperActive(), style=byId('mode').value, vf=document.querySelector('.viewfield');
+  const onPaper=isPaperActive(), vf=document.querySelector('.viewfield');
   vf.classList.toggle('dark',!onPaper);
-  vf.classList.toggle('slate',!onPaper && style==='cartoon');
   scene.setPaper(onPaper);
   for(const span of byId('elements').children){
     if(span.dataset.symbol)span.querySelector('i').style.background=tint(span.dataset.symbol);
@@ -1025,6 +1026,7 @@ function syncPhysicsControls(frameIdx = activeFrameIndex(), phys = null) {
   const key = [...byId('elements').children];
   if (hidesElements) byId('elements').hidden = true;
   else byId('elements').hidden = key.every(span => span.style.display === 'none');
+  syncDisplayBadge();
 }
 function showStyle(){
   const style=byId('mode').value, color=byId('color-mode').value;
@@ -1042,6 +1044,7 @@ function showStyle(){
   const hasVisibleH = key.some(span => span.dataset.symbol === 'H' && span.style.display !== 'none');
   byId('h-toggle-control').hidden = !hasVisibleH;
   renderColorLegend();
+  syncDisplayBadge();
 }
 
 const analysis=createAnalysis(byId('trajectory-analysis'),{
@@ -1109,6 +1112,7 @@ const analysis=createAnalysis(byId('trajectory-analysis'),{
     shown=savedShown;
   },
   onFindTs(ev){labTools.launchFromBondEvent(ev);},
+  onCvRemoved(){syncAnalysisDisclosure();},
 });
 
 function syncGhostOverlay(frameIdx){
@@ -1168,6 +1172,11 @@ const labTools = createLabTools({
     }
   },
   onSidebarChange:()=>updateAction(),
+  onPanelChange:(open)=>{
+    if(open && analysisExpanded)syncAnalysisDisclosure({ expand: false });
+    syncWorkflowDockToggle();
+  },
+  onSwitchToRun:()=>setSidebarCollapsed(false),
   setCustomLens,
   clearCustomLens,
   flash,
@@ -1228,6 +1237,231 @@ function computeCvSeries(frames, cells, defaultCell, atoms) {
   return values;
 }
 
+// ---- Studio Shell Controls (Sidebar Drawer, Display Popover, Floating Analysis & Workflow Drawers) ----
+let analysisExpanded = false;
+let analysisIsSnapshot = false;
+let activeAnalysisTab = null;
+
+function syncInspectorSlot() {
+  const result = byId('result');
+  const lab = byId('lab-panel');
+  const resultOpen = Boolean(result && !result.hidden && !result.classList.contains('drawer-closed'));
+  const labOpen = Boolean(lab && !lab.hidden && lab.childElementCount > 0);
+  document.body.classList.toggle('inspector-open', resultOpen || labOpen);
+}
+function setSidebarCollapsed(collapsed) {
+  document.body.classList.toggle('sidebar-collapsed', collapsed);
+  const btn = byId('toggle-sidebar');
+  if (btn) {
+    btn.setAttribute('aria-expanded', String(!collapsed));
+    btn.title = collapsed ? 'Show Run panel' : 'Hide Run panel';
+  }
+}
+byId('toggle-sidebar')?.addEventListener('click', () => {
+  setSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'));
+});
+byId('close-sidebar')?.addEventListener('click', () => setSidebarCollapsed(true));
+byId('result-to-run')?.addEventListener('click', () => {
+  syncAnalysisDisclosure({ expand: false });
+  setSidebarCollapsed(false);
+});
+
+function setDisplayMenuOpen(open) {
+  const btn = byId('display-menu-btn'), pop = byId('display-popover');
+  if (!btn || !pop) return;
+  pop.hidden = !open;
+  btn.setAttribute('aria-expanded', String(open));
+}
+function syncDisplayBadge() {
+  const dot = byId('display-badge');
+  if (!dot) return;
+  const active =
+    (!byId('hbond-control')?.hidden && byId('hbond-toggle')?.checked) ||
+    (!byId('proton-control')?.hidden && byId('proton-toggle')?.checked) ||
+    (!byId('forces-control')?.hidden && byId('forces-toggle')?.checked) ||
+    (!byId('dipole-control')?.hidden && byId('dipole-toggle')?.checked) ||
+    (!byId('h-toggle-control')?.hidden && !byId('h-toggle')?.checked) ||
+    (!byId('water-control')?.hidden && !byId('water-toggle')?.checked);
+  dot.hidden = !active;
+}
+byId('display-menu-btn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const pop = byId('display-popover');
+  setDisplayMenuOpen(Boolean(pop?.hidden));
+});
+document.addEventListener('pointerdown', (e) => {
+  const pop = byId('display-popover');
+  if (!pop || pop.hidden) return;
+  if (!e.target?.closest?.('.display-menu-wrap')) setDisplayMenuOpen(false);
+});
+
+function classifyAnalysisCard(card) {
+  if (card.classList.contains('pa-population')) return { id: 'ss', label: 'Secondary' };
+  if (card.classList.contains('pa-rama-card')) return { id: 'rama', label: 'Ramachandran' };
+  if (card.classList.contains('pa-protons')) return { id: 'protons', label: 'Protons' };
+  if (card.classList.contains('pa-bond-events')) return { id: 'bonds', label: 'Bond events' };
+  if (card.classList.contains('pa-pes')) return { id: 'pes', label: 'PES' };
+  if (card.classList.contains('pa-conf')) return { id: 'conf', label: 'Conformers' };
+  if (card.classList.contains('pa-cv-card')) return { id: 'cv', label: 'Tracked CVs' };
+  if (card.classList.contains('pa-decomp') || card.classList.contains('pa-frag')) return { id: 'physics', label: 'Physics' };
+  if (card.classList.contains('pa-water-rdf') || card.classList.contains('pa-water-msd')) return { id: 'rdf', label: 'g(r) & MSD' };
+  const h3 = card.querySelector('h3')?.textContent?.trim() || '';
+  if (/RMSF|flexibility/i.test(h3)) return { id: 'rmsf', label: 'RMSF' };
+  if (/Hydrogen bond|H-bond/i.test(h3)) return { id: 'hbonds', label: 'H-bonds' };
+  if (/\b(RDF|MSD)\b|Radial distribution|g\(r\)|Mean-squared|Diffusion|Tetrahedral|Coordination/i.test(h3)) return { id: 'rdf', label: 'g(r) & MSD' };
+  return { id: 'series', label: 'Time series' };
+}
+
+function applyAnalysisTab(tabId) {
+  const root = byId('trajectory-analysis');
+  const tabsEl = byId('analysis-tabs');
+  if (!root) return;
+  activeAnalysisTab = tabId;
+  if (tabsEl) {
+    for (const btn of tabsEl.querySelectorAll('.analysis-tab')) {
+      btn.setAttribute('aria-selected', String(btn.dataset.tab === tabId));
+    }
+  }
+  const showAll = !tabId || tabId === 'all';
+  let firstShown = false;
+  for (const card of root.querySelectorAll('.pa-group')) {
+    const hide = !showAll && card.dataset.paTab !== tabId;
+    card.classList.toggle('pa-tab-hidden', hide);
+    card.classList.toggle('pa-first-visible', !hide && !firstShown);
+    if (!hide) firstShown = true;
+  }
+  for (const wrap of root.querySelectorAll('.pa-plots, .pa-cv-section')) {
+    const anyVisible = Array.from(wrap.querySelectorAll('.pa-group')).some(c => !c.classList.contains('pa-tab-hidden'));
+    wrap.classList.toggle('pa-tab-hidden', !anyVisible);
+  }
+  for (const lbl of root.querySelectorAll('.pa-section-label')) {
+    lbl.classList.toggle('pa-tab-hidden', !showAll && tabId !== 'series');
+  }
+  if (shown) analysis.frame(activeFrameIndex());
+}
+
+function rebuildAnalysisTabs({ preferTab = null } = {}) {
+  const root = byId('trajectory-analysis');
+  const tabsEl = byId('analysis-tabs');
+  if (!root || root.hidden || !tabsEl) return { tabCount: 0, cardCount: 0, labels: [] };
+  const cards = Array.from(root.querySelectorAll('.pa-group'));
+  if (!cards.length) {
+    tabsEl.hidden = true;
+    tabsEl.replaceChildren();
+    return { tabCount: 0, cardCount: 0, labels: [] };
+  }
+  const bucketMap = new Map();
+  for (const card of cards) {
+    const { id, label } = classifyAnalysisCard(card);
+    card.dataset.paTab = id;
+    if (!bucketMap.has(id)) bucketMap.set(id, { id, label, count: 0 });
+    bucketMap.get(id).count++;
+  }
+  const buckets = Array.from(bucketMap.values());
+  if (buckets.length <= 1) {
+    tabsEl.hidden = true;
+    tabsEl.replaceChildren();
+    applyAnalysisTab('all');
+    return { tabCount: buckets.length, cardCount: cards.length, labels: buckets.map(b => b.label) };
+  }
+  const chosen = (preferTab && bucketMap.has(preferTab)) ? preferTab
+    : (activeAnalysisTab && (activeAnalysisTab === 'all' || bucketMap.has(activeAnalysisTab))) ? activeAnalysisTab
+    : buckets[0].id;
+  const allTabs = [...buckets, { id: 'all', label: 'All', count: cards.length }];
+  tabsEl.replaceChildren(...allTabs.map((t) => {
+    const btn = node('button', t.label, 'analysis-tab');
+    btn.type = 'button';
+    btn.role = 'tab';
+    btn.dataset.tab = t.id;
+    btn.setAttribute('aria-selected', String(t.id === chosen));
+    btn.onclick = () => applyAnalysisTab(t.id);
+    return btn;
+  }));
+  tabsEl.hidden = false;
+  applyAnalysisTab(chosen);
+  return { tabCount: buckets.length, cardCount: cards.length, labels: buckets.map(b => b.label) };
+}
+
+function syncAnalysisDisclosure({ expand = null, snapshot = null, preferTab = null } = {}) {
+  const panel = byId('trajectory-analysis');
+  const toggle = byId('analysis-toggle');
+  const result = byId('result');
+  const measurements = byId('measurements');
+  const hasCards = Boolean(panel && !panel.hidden && panel.querySelector('.pa-group'));
+  const hasMetrics = Boolean(measurements && !measurements.hidden && measurements.childElementCount > 0);
+  const hasAnything = Boolean(result && !result.hidden) && (hasCards || hasMetrics);
+  if (typeof snapshot === 'boolean') analysisIsSnapshot = snapshot;
+  if (typeof expand === 'boolean') analysisExpanded = expand;
+  const tabInfo = hasCards ? rebuildAnalysisTabs({ preferTab }) : { tabCount: 0, cardCount: 0, labels: [] };
+  if (!hasCards) {
+    const tabsEl = byId('analysis-tabs');
+    if (tabsEl) { tabsEl.hidden = true; tabsEl.replaceChildren(); }
+  }
+  if (!hasAnything) {
+    analysisExpanded = false;
+    activeAnalysisTab = null;
+    toggle.hidden = true;
+    result.classList.add('drawer-closed');
+    syncInspectorSlot();
+    scene.refreshInsets();
+    return;
+  }
+  if (analysisExpanded && labTools.isPanelOpen()) {
+    labTools.closePanel();
+  }
+  toggle.hidden = false;
+  result.classList.toggle('drawer-closed', !analysisExpanded);
+  toggle.setAttribute('aria-expanded', String(analysisExpanded));
+  byId('analysis-toggle-title').textContent = analysisIsSnapshot ? 'Snapshot' : (hasCards ? 'Analysis' : 'Results');
+  const countEl = byId('analysis-toggle-count');
+  if (countEl) {
+    if (tabInfo.tabCount > 1) {
+      countEl.textContent = String(tabInfo.tabCount);
+      countEl.hidden = false;
+    } else if (analysisIsSnapshot && hasCards) {
+      countEl.textContent = 'g(r)';
+      countEl.hidden = false;
+    } else if (tabInfo.cardCount > 0) {
+      countEl.textContent = String(tabInfo.cardCount);
+      countEl.hidden = false;
+    } else {
+      countEl.hidden = true;
+    }
+  }
+  const summaryText = tabInfo.labels.join(' · ');
+  byId('analysis-toggle-summary').textContent = summaryText;
+  byId('analysis-toggle-verb').textContent = analysisExpanded ? 'Hide' : 'Show';
+  toggle.title = summaryText ? `${analysisExpanded ? 'Hide' : 'Show'} analysis (${summaryText})` : 'Toggle calculation results';
+  syncInspectorSlot();
+  scene.refreshInsets();
+}
+
+function syncWorkflowDockToggle() {
+  const lab = byId('lab-panel');
+  const btn = byId('workflow-toggle');
+  if (!lab || !btn) return;
+  const hasContent = labTools.hasPanelContent();
+  btn.hidden = !hasContent;
+  if (hasContent) {
+    const isOpen = labTools.isPanelOpen();
+    btn.setAttribute('aria-expanded', String(isOpen));
+    const h2 = lab.querySelector('.lab-panel-title h2')?.textContent?.trim();
+    byId('workflow-toggle-title').textContent = h2 ? h2.split(' (')[0] : 'Workflow';
+  }
+  syncInspectorSlot();
+  scene.refreshInsets();
+}
+byId('workflow-toggle')?.addEventListener('click', () => {
+  labTools.togglePanel();
+});
+
+byId('analysis-toggle').onclick = () => {
+  syncAnalysisDisclosure({ expand: !analysisExpanded });
+};
+byId('close-result')?.addEventListener('click', () => {
+  syncAnalysisDisclosure({ expand: false });
+});
+
 function trackMeasuredCv() {
   if(!shown || !molecule || !(currentMeasure?.atoms?.length>=2) || !(shown.result?.frames?.length>1))return;
   const atoms=[...currentMeasure.atoms];
@@ -1237,7 +1471,8 @@ function trackMeasuredCv() {
   const card=analysis.addCvTrace(cv);
   if(card){
     byId('result').hidden=false;
-    byId('view-analysis').hidden=false;
+    syncAnalysisDisclosure({ expand: true, snapshot: false, preferTab: 'cv' });
+    card.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
   }
 }
 
@@ -1552,12 +1787,16 @@ function updateAction() {
   // separate peptides side by side (the opening page): check before largeNote()/probeGPU()
   // so landing on the 522-atom trio does not spawn and discard a WebGPU probe worker.
   const parts=(confBySmiles || labWf) ? null : runParts(molecule);
+  document.querySelector('.settings')?.classList.toggle('parts-only', Boolean(parts));
+  const setupTitle=byId('setup-title');
+  if(setupTitle)setupTitle.textContent=parts?'Run a peptide':'Run a calculation';
   byId('part-actions').hidden=!parts;
-  const hideQMult=Boolean(parts || confBySmiles || confTargetsLigand || labWf);
+  const hideQMult=Boolean(parts || molecule?.cell || confBySmiles || confTargetsLigand || labWf);
   byId('charge-field').hidden=hideQMult;
   byId('multiplicity-field').hidden=hideQMult;
   byId('charge').disabled=hideQMult;
   byId('multiplicity').disabled=hideQMult;
+  syncAdvancedSummary();
   if(parts){
     action.hidden=action.disabled=true;
     byId('python').hidden=true;
@@ -2136,6 +2375,54 @@ function playButton(action) {
   button.title=action==='play'?'Play trajectory':'Pause trajectory';
   button.setAttribute('aria-label',button.title);
 }
+function setReplayButton(mode) {
+  const btn = byId('replay-peptide');
+  if (!btn) return;
+  if (mode === 'restart') {
+    btn.classList.add('is-icon');
+    btn.title = 'Restart recording';
+    btn.replaceChildren(glyph('undo'), node('span', 'Restart recording', 'sr-only'));
+  } else if (mode === 'loading') {
+    btn.classList.remove('is-icon');
+    btn.title = 'Loading recording…';
+    btn.textContent = 'Loading recording…';
+  } else {
+    btn.classList.remove('is-icon');
+    btn.title = 'Open bundled 500 ps recording';
+    btn.textContent = 'Open 500 ps recording';
+  }
+}
+function syncAdvancedSummary() {
+  const sum = byId('advanced-summary');
+  if (!sum) return;
+  const method = byId('method').value;
+  const parts = [];
+  if (method === 'md') {
+    const dt = byId('md-dt').valueAsNumber;
+    if (Number.isFinite(dt) && dt > 0) parts.push(`${dt} fs`);
+    if (!byId('ensemble-field').hidden) {
+      const ens = byId('md-ensemble').value;
+      parts.push(ens === 'npt' ? `NPT ${byId('md-pressure').value || 1} bar` : 'NVT');
+    }
+  }
+  if (!byId('charge-field').hidden) {
+    const q = byId('charge').valueAsNumber;
+    if (Number.isInteger(q)) parts.push(`q ${q > 0 ? '+' + q : q}`);
+  }
+  if (!byId('multiplicity-field').hidden) {
+    const m = byId('multiplicity').valueAsNumber;
+    if (Number.isInteger(m) && m > 1) parts.push(`2S+1 ${m}`);
+  }
+  sum.textContent = parts.join(' · ');
+}
+for (const seg of document.querySelectorAll('.task-seg')) {
+  seg.onclick = () => {
+    const sel = byId('method');
+    if (seg.disabled || sel.value === seg.dataset.task) return;
+    sel.value = seg.dataset.task;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+}
 function clearOutput(syncControls = true) {
   haltPlayback();
   cancelPendingSnapshotProbe();
@@ -2143,18 +2430,32 @@ function clearOutput(syncControls = true) {
   scene.setPhysics(null, false);
   byId('view-status').hidden=true;
   byId('run-input-note').hidden=true;
-  byId('replay-peptide').textContent='Open 500 ps recording';
+  setReplayButton('open');
   byId('dipole-control').hidden=true;byId('dipole-toggle').checked=false;
   byId('forces-control').hidden=true;byId('forces-toggle').checked=false;scene.setShowForces(false);
   if(syncControls)syncPhysicsControls();
-  byId('atom-pick').hidden=true; byId('result').hidden=true; byId('viewport-player').hidden=true; byId('job-error').hidden=true;
+  byId('atom-pick').hidden=true; byId('result').hidden=true; byId('measurements').replaceChildren(); byId('measurements').hidden=true; byId('viewport-player').hidden=true; byId('job-error').hidden=true;
+  syncAnalysisDisclosure({ expand: false, snapshot: false });
 }
+const WORKFLOW_SHORT_LABELS = { conformers: 'Conformers', ts: 'Barrier', reactivity: 'Reactivity', mof: 'MOF' };
 function configureMethod() {
   const periodic=!!molecule?.cell;
   byId('charge').readOnly=periodic;
   byId('multiplicity').readOnly=periodic;
   if(periodic)byId('multiplicity').value=1;
   const method=byId('method').value;
+  for (const seg of document.querySelectorAll('.task-seg')) {
+    const opt = byId('method').querySelector(`[value=${seg.dataset.task}]`);
+    seg.disabled = Boolean(opt?.disabled);
+    seg.setAttribute('aria-pressed', String(seg.dataset.task === method));
+  }
+  const moreWrap = document.querySelector('.task-more');
+  const moreLabel = byId('task-more-label');
+  if (moreWrap && moreLabel) {
+    const isExtra = method in WORKFLOW_SHORT_LABELS;
+    moreWrap.classList.toggle('is-active', isExtra);
+    moreLabel.textContent = isExtra ? WORKFLOW_SHORT_LABELS[method] : 'More';
+  }
   for (const group of document.querySelectorAll('#setup [data-method]')) {
     const enabled=group.dataset.method===method;
     group.hidden=!enabled;
@@ -2189,6 +2490,7 @@ function configureMethod() {
   byId('md-pressure').disabled=!isNpt;
   const steps=byId('md-steps').valueAsNumber, dt=byId('md-dt').valueAsNumber, duration=steps*dt;
   byId('duration').textContent=Number.isFinite(duration) && duration>0?formatTime(duration):'—';
+  syncAdvancedSummary();
   labTools.syncSidebarState();
 }
 function visiblePositions(entry,coords,cell) {
@@ -2220,8 +2522,7 @@ function displayStructure(entry,fresh=false){
   for(const option of mode.options)option.disabled=ribbonOnlyModes.has(option.value)?residues<MIN_CARTOON_RESIDUES:(option.value==='tube'?(large && residues<MIN_CARTOON_RESIDUES):(large && option.value!=='points'));
   const colorPicker=byId('color-mode');
   for(const option of colorPicker.options){
-    if(['pymol','jmol'].includes(option.value))option.disabled=residues<MIN_CARTOON_RESIDUES;
-    else if(option.value==='rmsf')option.disabled=!(shown?.result?.analysis?.rmsf?.per_residue_flat?.length && residues===shown.result.analysis.rmsf.per_residue_flat.length);
+    if(option.value==='rmsf')option.disabled=!(shown?.result?.analysis?.rmsf?.per_residue_flat?.length && residues===shown.result.analysis.rmsf.per_residue_flat.length);
   }
   if(colorPicker.selectedOptions[0]?.disabled)colorPicker.value='auto';
   if(startupExplicitStyle && [...mode.options].some(o=>o.value===startupExplicitStyle && !o.disabled)){
@@ -2231,7 +2532,6 @@ function displayStructure(entry,fresh=false){
   }
   if(mode.selectedOptions[0]?.disabled)mode.value=residues>=MIN_CARTOON_RESIDUES?preferredBackboneStyle:(large?'points':preferredAtomStyle);
   if(mode.selectedOptions[0]?.disabled)mode.value=large?'points':'illustrative';
-  byId('draw-sketch').disabled=large && residues<MIN_CARTOON_RESIDUES;
   const counts=[...new Set(elements)].sort();
   if(counts.length>16){
     const range=elementRangeLabel(elements);
@@ -2379,12 +2679,11 @@ function updatePageReference(entry) {
   }
   const parts = [node('strong', 'Reference'), document.createTextNode(ref.text)];
   for (const lk of ref.links || []) {
-    parts.push(document.createTextNode('·'));
     const a = node('a', lk.label);
     a.href = lk.href;
     a.target = '_blank';
     a.rel = 'noopener';
-    parts.push(a);
+    parts.push(document.createTextNode(' · '), a);
   }
   el.replaceChildren(...parts);
   el.hidden = false;
@@ -2405,7 +2704,7 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
   byId('structure-title').title=entry.source?.replace('Frame 1 of','Frame '+(entry.source_frame??1)+' of')||'';
   const bar=byId('source-bar'),framePicker=byId('frame-picker'),picker=byId('starting-frame'),sourceLink=byId('source-xyz');
   const canSaveFull=Boolean(entry.structure_file||entry.solvation);
-  bar.hidden=!(entry.xyz_file||canSaveFull||entry.source_url||entry.recording);
+  bar.hidden=!(entry.xyz_file||canSaveFull||entry.source_url);
   sourceLink.hidden=!(entry.xyz_file||canSaveFull);
   sourceLink.onclick=null;
   const description=byId('example-description');
@@ -2450,7 +2749,6 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
       :requestedTask==='conformers'?'conformers'
       :(requestedTask==='md' && periodicMDAllowed?'md':'relax');
   }
-  byId('environment').closest('.property').hidden=!entry.cell;
   const hasScope=Boolean(entry.focus_range||entry.focus_indices);
   byId('scope-control').hidden=!hasScope;
   byId('structure-scope').options[0].textContent=entry.focus_label??'Solute';
@@ -2500,9 +2798,13 @@ async function showSnapshotPreview(entry){
   analysis.load({frames:[entry.coordinates],cell:entry.cell,analysis:analysisOut,snapshot_preview:true});
   if(!byId('trajectory-analysis').hidden){
     byId('result').hidden=false;
-    byId('result-heading').hidden=true;
+    byId('result-heading').hidden=false;
+    byId('provenance').textContent='';
+    byId('provenance').hidden=true;
+    byId('result-title').textContent='Snapshot analysis';
     byId('measurements').hidden=true;
     byId('share-single').hidden=true;
+    syncAnalysisDisclosure({ expand: false, snapshot: true });
   }
 }
 // Enrich results that arrived without Prototype 3 analysis fields (e.g. pre-baked recordings or local-service runs).
@@ -2538,7 +2840,7 @@ async function enrichShown(entry){
   if(!focusIndices && enriched.protons?.tracks?.length && scene.hasProtonWater())byId('proton-control').hidden=false;
   analysis.load(r,{preserveCvs:true});
   analysis.frame(cur);
-  byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
+  syncAnalysisDisclosure();
   if(calm?.entry===entry || (enriched.protons && byId('proton-toggle').checked))changeFrame(cur,true,'none');
 }
 function liveConfig(entry){
@@ -2550,7 +2852,7 @@ async function recording(structure){
   const pending=structure.recording.endsWith('.gz')?loadRecording(structure.recording):request(structure.recording);
   // a newly opened structure shows while its recording downloads
   const early=molecule!==structure;
-  if(early){loadMolecule(structure,undefined,{preselect:false});byId('replay-peptide').textContent='Loading the recording…';}
+  if(early){loadMolecule(structure,undefined,{preselect:false});setReplayButton('loading');}
   let saved;
   try{saved=await pending;}catch(error){if(early)clearOutput();throw error;}
   if(!saved)throw Error('The recorded calculation could not be loaded.');
@@ -2715,6 +3017,11 @@ function changeFrame(index, drawScene = true, probeMode = 'immediate') {
   else if(probeMode==='immediate')scheduleSnapshotProbe({immediate:true});
 }
 function revealResult() {
+  if(innerWidth>820){
+    const res=byId('result');
+    if(res)res.scrollTop=0;
+    return;
+  }
   const behavior=scrollBehavior();
   if(innerWidth<=650){byId('viewer').scrollIntoView({block:'start',behavior});return;}
   const target=byId('measurements').hidden?byId('result'):byId('measurements');
@@ -2738,14 +3045,14 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   setFrameTimeFormat(r.times_fs);
   // a saved peptide recording (Ala15, an Ala15+Lys peptide, or the three side by side)
   const recorded=!!entry.structure.recording && !!r.recording?.production_duration_fs;
-  if(recorded)byId('replay-peptide').textContent='Restart recording';
+  if(recorded)setReplayButton('restart');
   byId('view-status').hidden=true;
   byId('run-input-note').hidden=!canCalculate(molecule);
   const interval=r.times_fs?.[1]-r.times_fs?.[0];
   const uniform=multi && Number.isFinite(interval) && r.times_fs.every((t,i)=>Math.abs(t-r.times_fs[0]-i*interval)<1e-5);
   const sampling=multi?r.frames.length.toLocaleString()+' saved frames'+(uniform?' every '+formatTime(interval):''):'';
   const provenance=byId('provenance');
-  byId('result-heading').hidden=recorded || (multi && Boolean(r.analysis?.peptide||r.analysis?.peptides));
+  byId('result-heading').hidden=false;
   const isNptEns=String(r.md?.ensemble??'').toUpperCase().startsWith('NPT') || Boolean(r.analysis?.water?.density?.is_npt);
   const rawEnsTag=isNptEns
     ?(String(r.md?.ensemble??'').includes('(')?r.md.ensemble:'NPT ('+(r.md?.pressure_bar??c.pressure??1)+' bar)')
@@ -2753,7 +3060,8 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   const ensembleTag=rawEnsTag && String(entry.provenance??'').toUpperCase().includes('NPT') && isNptEns?'':rawEnsTag;
   const multTag=Number.isInteger(c.multiplicity) && c.multiplicity>1?'2S+1 = '+c.multiplicity:'';
   provenance.textContent=[entry.provenance,entry.structure.conformer_count>1?'Geometry '+(entry.structure.source_frame??1):'',resultModel(c),multTag,ensembleTag,r.md?.integrator,r.optimizer??r.periodic?.optimizer,sampling].filter(Boolean).join(' · ');
-  byId('result-title').textContent=entry.structure.name+' · '+(taskLabel[c.task]??'Calculation');
+  provenance.hidden=recorded || !provenance.textContent.trim();
+  byId('result-title').textContent=recorded ? 'Trajectory analysis' : (entry.structure.name+' · '+(taskLabel[c.task]??'Calculation'));
   const metrics=[];
   if(r.conformers?.items?.length){
     const cf=r.conformers;
@@ -2819,7 +3127,9 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   analysis.load(r);
   // one zoom for the whole trajectory: the view fits every frame as it will be drawn
   if(multi)scene.cover(r.frames.map((_,i)=>frameView(r,i).positions));
-  byId('view-analysis').hidden=byId('trajectory-analysis').hidden;
+  activeAnalysisTab=null;
+  const autoOpen=!recorded && entry.provenance!=='Stopped calculation';
+  syncAnalysisDisclosure({ expand: autoOpen, snapshot: false });
   if(r.scan || r.conformers){}
   else if(r.analysis?._v===3)smoothShown(entry).catch(()=>{});
   else enrichShown(entry).catch(()=>smoothShown(entry).catch(()=>{}));
@@ -4347,6 +4657,7 @@ byId('setup').oninput=event=>{
       return;
     }
     if(event.target.id==='multiplicity' && !molecule.cell){
+      syncAdvancedSummary();
       const m=byId('multiplicity').valueAsNumber;
       const q=Number.isInteger(byId('charge').valueAsNumber)?byId('charge').valueAsNumber:(molecule.charge??0);
       const defM=defaultMultiplicity(molecule.elements,q);
@@ -4379,26 +4690,34 @@ byId('setup').addEventListener('change',event=>{
   }
   if(event.target.name==='potential' || event.target.id==='charge' || event.target.id==='multiplicity')onPhysicsParamChange(true);
 });
+byId('setup').addEventListener('invalid', (e) => {
+  const det = e.target?.closest?.('details');
+  if (det && !det.open) det.open = true;
+}, true);
 byId('python').onclick=saveScript;
 byId('dipole-toggle').onchange=()=>{
+  syncDisplayBadge();
   if(shown)changeFrame(+byId('scrub').value,true,'none');
   else applyResolvedPhysics({redraw:true,updateDipole:true});
 };
 byId('forces-toggle').onchange=()=>{
+  syncDisplayBadge();
   scene.setShowForces(byId('forces-toggle').checked);
   renderColorLegend();
   scheduleSnapshotProbe({immediate:true});
 };
-byId('h-toggle').onchange=()=>{scene.setShowHydrogens(byId('h-toggle').checked);};
-byId('water-toggle').onchange=()=>{scene.setShowWater(byId('water-toggle').checked);};
-byId('hbond-toggle').onchange=()=>{scene.setShowHBonds(byId('hbond-toggle').checked);};
+byId('h-toggle').onchange=()=>{syncDisplayBadge();scene.setShowHydrogens(byId('h-toggle').checked);};
+byId('water-toggle').onchange=()=>{syncDisplayBadge();scene.setShowWater(byId('water-toggle').checked);};
+byId('hbond-toggle').onchange=()=>{syncDisplayBadge();scene.setShowHBonds(byId('hbond-toggle').checked);};
 byId('proton-toggle').onchange=()=>{
+  syncDisplayBadge();
   const on=byId('proton-toggle').checked;
   if(!on)byId('proton-label').textContent='H⁺';
   scene.setShowProtons(on);
 };
 byId('snapshot-png').onclick=async()=>{
   if(!molecule)return;
+  byId('share-dialog')?.close();
   try{
     const blob=await scene.snapshotPng();
     download((molecule.id||'so3lr')+'-snapshot.png',blob,'image/png');
@@ -4421,28 +4740,6 @@ byId('color-mode').onchange=()=>{
   scheduleSnapshotProbe({immediate:true});
   syncEmbedBar();
 };
-byId('tug-mode').onclick=()=>{
-  tugEnabled=!tugEnabled;
-  byId('tug-mode').setAttribute('aria-pressed',String(tugEnabled));
-  scene.setTugMode(tugEnabled);
-  syncEmbedBar();
-  if(tugEnabled && molecule && !working && !liveMdPull && !isPeriodic(molecule) && molecule.calculation_allowed!==false && atomCount(molecule)>=2 && atomCount(molecule)<=atomLimits.browser && !runParts(molecule)){
-    const {model,charge,multiplicity}=snapshotProbeParams(molecule,null);
-    const warmCoords=shown?.result?.frames?.length && !isSculptedActive()
-      ? frameView(shown.result,+byId('scrub').value).positions
-      : molecule.coordinates;
-    getBrowserWorker().postMessage({
-      sculptWarmup:{
-        structure:{id:molecule.id,elements:molecule.elements,coordinates:warmCoords},
-        model,
-        charge,
-        multiplicity,
-        engine:browserForces,
-      },
-    });
-  }
-  announce(tugEnabled?'Molecular tweezers active. Drag an atom to steer MD or sculpt geometry.':'Molecular tweezers off.');
-};
 byId('reset-geometry').onclick=()=>{
   if(working || !molecule || !sculptState)return;
   const orig=sculptState.originalCoords.map(p=>[...p]);
@@ -4453,23 +4750,6 @@ byId('reset-geometry').onclick=()=>{
   else{displayStructure(molecule);applyResolvedPhysics({redraw:true,updateDipole:true});scheduleSnapshotProbe({immediate:true});}
   flash('Restored original geometry.');
 };
-byId('draw-sketch').onclick=()=>{
-  if(scene.isDrawing()){scene.stopDraw(true);return;}
-  scene.cancelTug(true);
-  if(playback)haltPlayback();
-  const modeSelect=byId('mode');
-  if(!drawModes.has(modeSelect.value)){
-    const target=currentResidues>=MIN_CARTOON_RESIDUES?'richardson':'illustrative';
-    if([...modeSelect.options].some(o=>o.value===target && !o.disabled)){
-      modeSelect.value=target;
-      if(backboneModes.has(target))preferredBackboneStyle=target;
-      else preferredAtomStyle=target;
-      showStyle();
-    }
-  }
-  byId('draw-sketch').setAttribute('aria-pressed','true');
-  scene.animateDraw();
-};
 byId('larger').onclick=()=>scene.zoom(1.18);byId('smaller').onclick=()=>scene.zoom(1/1.18);
 byId('reset').onclick=()=>scene.reset();
 function expand(open) {
@@ -4479,15 +4759,19 @@ function expand(open) {
   const label=open?'Collapse viewer':'Expand viewer';
   const btn=byId('expand');
   btn.setAttribute('aria-label',label);btn.title=label;btn.setAttribute('aria-pressed',String(open));
-  for(const el of [byId('top'),document.querySelector('.settings'),byId('lab-panel'),byId('result'),byId('shared-note'),document.querySelector('footer')]){
+  for(const el of [byId('top'),document.querySelector('.settings')]){
     if(el)el.inert=open;
   }
+  scene.refreshInsets();
   if(wasOpen && !open)btn.focus({preventScroll:true});
 }
 byId('expand').onclick=()=>expand(!byId('viewer').classList.contains('expanded'));
-byId('view-analysis').onclick=()=>expand(false);
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape' && !document.querySelector('dialog[open]')){
+    const pop=byId('display-popover');
+    if(pop && !pop.hidden){
+      setDisplayMenuOpen(false);return;
+    }
     if(byId('viewer').classList.contains('expanded')){
       expand(false);return;
     }
@@ -4836,7 +5120,7 @@ byId('copy-notebook-code').onclick = () => sharing(async ({ context, share, link
 });
 byId('share-open-reel').onclick = () => {
   byId('share-dialog').close();
-  byId('open-reel').click();
+  openReelDialog();
 };
 
 async function restoreSharedDoc(doc) {
@@ -4933,30 +5217,19 @@ function formatRepoCount(n){
   return !(n>=0)?'':n>=1000?(n/1000).toFixed(n>=10000?0:1).replace(/\.0$/,'')+'k':String(n);
 }
 function applyRepoFacts(facts){
-  if(!facts)return;
-  if(facts.version)byId('repo-version').textContent=facts.version.startsWith('v')?facts.version:'v'+facts.version;
-  if(Number.isFinite(facts.stars))byId('repo-stars').textContent=formatRepoCount(facts.stars);
-  if(Number.isFinite(facts.forks))byId('repo-forks').textContent=formatRepoCount(facts.forks);
+  if(Number.isFinite(facts?.stars) && byId('repo-stars'))byId('repo-stars').textContent=formatRepoCount(facts.stars);
 }
 async function refreshRepoFacts(){
+  if(!byId('repo-stars'))return;
   let cached=null;
   try{cached=JSON.parse(localStorage.getItem(repoFactsKey));}catch{}
   if(cached)applyRepoFacts(cached);
   if(navigator.webdriver || (cached?.ts && Date.now()-cached.ts<3600_000))return;
   try{
-    const base='https://api.github.com/repos/general-molecular-simulations/so3lr';
-    const [repoRes,relRes]=await Promise.all([fetch(base),fetch(base+'/releases/latest')]);
+    const repoRes=await fetch('https://api.github.com/repos/general-molecular-simulations/so3lr');
     if(!repoRes.ok)return;
     const repo=await repoRes.json();
-    let version=cached?.version||'v0.2.0';
-    if(relRes.ok){
-      const rel=await relRes.json();
-      if(rel?.tag_name)version=rel.tag_name;
-    }else{
-      const tagsRes=await fetch(base+'/tags?per_page=1');
-      if(tagsRes.ok){const tags=await tagsRes.json();if(tags?.[0]?.name)version=tags[0].name;}
-    }
-    const next={version,stars:repo.stargazers_count,forks:repo.forks_count,ts:Date.now()};
+    const next={stars:repo.stargazers_count,ts:Date.now()};
     applyRepoFacts(next);
     try{localStorage.setItem(repoFactsKey,JSON.stringify(next));}catch{}
   }catch{}
@@ -5156,7 +5429,6 @@ function syncEmbedBar() {
   if (!bar) return;
   bar.hidden = false;
   const playBtn = byId('embed-play');
-  const tugBtn = byId('embed-tug');
   const colorSel = byId('embed-color');
   const openLink = byId('embed-open');
 
@@ -5169,7 +5441,6 @@ function syncEmbedBar() {
     playBtn.replaceChildren(glyph(showPause ? 'pause' : 'play'), node('span', showPause ? 'Pause' : (hasTraj ? 'Play' : 'Run MD')));
     playBtn.disabled = !hasTraj && !toggleBrowserPause && (!molecule || !canCalculate(molecule) || Boolean(runParts(molecule)));
   }
-  if (tugBtn) tugBtn.setAttribute('aria-pressed', String(tugEnabled));
   if (colorSel) {
     const src = byId('color-mode');
     colorSel.replaceChildren(...Array.from(src.options, o => {
@@ -5196,7 +5467,6 @@ byId('embed-play').onclick = () => {
     byId('setup').requestSubmit(byId('action'));
   }
 };
-byId('embed-tug').onclick = () => byId('tug-mode').click();
 byId('embed-color').onchange = (e) => {
   byId('color-mode').value = e.target.value;
   byId('color-mode').onchange();
@@ -5230,29 +5500,34 @@ for (const el of document.querySelectorAll('input[name=reel-preset],input[name=r
   el.onchange = syncReelDialogUi;
 }
 
-byId('open-reel').onclick = async () => {
-  if (activeLiveReel) {
-    const rec = activeLiveReel;
-    activeLiveReel = null;
-    byId('open-reel').classList.remove('recording');
-    byId('open-reel').title = 'Export video or GIF';
-    try {
-      flash('Finalizing recording…');
-      const out = await rec.stop();
-      download((molecule?.id || 'so3lr') + '-live.' + out.ext, out.blob, out.mime);
-      flash(`Recording saved (.${out.ext}).`);
-    } catch (e) {
-      flash('Could not finish recording: ' + e.message);
-    }
-    return;
-  }
+function openReelDialog() {
   if (!molecule) return;
+  if (activeLiveReel) { flash('Stop the active live recording first.'); return; }
   byId('reel-error').hidden = true;
   byId('reel-progress-wrap').hidden = true;
   byId('reel-cancel').hidden = true;
   byId('reel-start').disabled = false;
   syncReelDialogUi();
   byId('reel-dialog').showModal();
+}
+
+byId('open-reel').onclick = async () => {
+  if (!activeLiveReel) { openReelDialog(); return; }
+  const rec = activeLiveReel;
+  activeLiveReel = null;
+  const btn = byId('open-reel');
+  btn.hidden = true;
+  btn.title = 'Stop live recording';
+  const sp = btn.querySelector('span');
+  if (sp) sp.textContent = 'Stop recording';
+  try {
+    flash('Finalizing recording…');
+    const out = await rec.stop();
+    download((molecule?.id || 'so3lr') + '-live.' + out.ext, out.blob, out.mime);
+    flash(`Recording saved (.${out.ext}).`);
+  } catch (e) {
+    flash('Could not finish recording: ' + e.message);
+  }
 };
 byId('reel-cancel').onclick = () => reelAbort?.abort();
 byId('reel-dialog').addEventListener('close', () => reelAbort?.abort());
@@ -5279,11 +5554,16 @@ byId('reel-start').onclick = async () => {
         pillText,
         getDark: () => !isPaperActive(),
         onTick: (sec) => {
-          byId('open-reel').title = `Stop live capture (${sec.toFixed(1)} s)`;
+          const btn = byId('open-reel');
+          if (btn) {
+            btn.title = `Stop live capture (${sec.toFixed(1)} s)`;
+            const sp = btn.querySelector('span');
+            if (sp) sp.textContent = `Stop (${sec.toFixed(0)}s)`;
+          }
         },
       });
-      byId('open-reel').classList.add('recording');
-      flash('Recording viewport. Click the camera reel icon again to save.');
+      byId('open-reel').hidden = false;
+      flash('Recording viewport. Click Stop recording at the bottom to save.');
       return;
     }
 
@@ -5877,7 +6157,7 @@ async function initialize(){
       liveLabParams.temperature=wantTemp;
       syncLiveLabUi(false);
     }
-    if(query.get('draw')==='1' && !reducedMotion())byId('draw-sketch').click();
+    if(query.get('draw')==='1' && !reducedMotion() && drawModes.has(byId('mode').value))scene.animateDraw();
     setupDevices(online,byId('device').value);updateAction();
     syncEmbedBar();
     if(wantBench && !isEmbedMode){

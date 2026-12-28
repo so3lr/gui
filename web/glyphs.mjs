@@ -10,25 +10,18 @@ const marks={
  plus:'<path d="M5 12h14m-7-7v14"/>',
  fit:'<path d="M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4"/><circle cx="12" cy="12" r="3"/>',
  fullscreen:'<path d="M3 9V3h6m6 0h6v6M3 15v6h6m12-6v6h-6"/>',
- wave:'<path d="M2 12h5l3-8 4 16 3-8h5"/>',
- orbit:'<ellipse cx="12" cy="12" rx="10" ry="5" transform="rotate(-35 12 12)"/><circle cx="12" cy="12" r="2"/>',
  play:'<path d="M6.5 4.8 19.5 12l-13 7.2Z" fill="currentColor" stroke-width="1.5"/>',
  pause:'<rect x="6" y="4.5" width="4" height="15" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4.5" width="4" height="15" rx="1" fill="currentColor" stroke="none"/>',
  code:'<path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-14-2 18"/>',
  external:'<path d="M13 4h7v7m-1-6-9 9m-2-9H5v14h14v-3"/>',
  x:'<path d="m5 5 14 14M19 5 5 19"/>',
- check:'<path d="m4 12 5 5L20 6"/>',
  palette:'<circle cx="13.5" cy="6.5" r=".9" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".9" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".9" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".9" fill="currentColor"/><path d="M12 2a10 10 0 1 0 0 20 1.8 1.8 0 0 0 1.8-1.8c0-.5-.2-.9-.5-1.2a1.8 1.8 0 0 1 1.3-3h2.1A5.3 5.3 0 0 0 22 10.7C22 5.8 17.5 2 12 2Z"/>',
  sketch2d:'<path d="M12 3.5 19.4 7.75v8.5L12 20.5 4.6 16.25v-8.5Z"/><path d="M12 6.8 16.5 9.4M16.5 14.6 12 17.2M7.5 14.6V9.4"/>',
  brush:'<path d="m18.5 3.5 2 2-9.2 9.2-2-2 9.2-9.2Z"/><path d="M9.3 12.7c-1.8.4-3.1 1.7-3.4 3.5-.2 1.2-.8 2.2-1.9 2.8 1.4.8 3.3 1 4.9.3 1.8-.7 2.8-2.4 2.4-4.6"/>',
- pencil:'<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>',
- tag:'<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8Z"/><circle cx="7" cy="7" r="1.3" fill="currentColor"/>',
  star:'<path d="m12 2.5 2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4 6.1 20.5l1.2-6.5-4.8-4.6 6.6-.9Z"/>',
- fork:'<circle cx="6" cy="5" r="2.3"/><circle cx="18" cy="5" r="2.3"/><circle cx="12" cy="19" r="2.3"/><path d="M6 7.3V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.3M12 12v4.7"/>',
  share:'<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4m0-11-6.8 4"/>',
  copy:'<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
  camera:'<path d="M4 7h3l2-2h6l2 2h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13" r="3.5"/>',
- tug:'<circle cx="5.5" cy="18.5" r="2.7"/><path d="m7.7 16.3 2.5-2.5 1.8 1.8 2.8-2.8-1.8-1.8 2.6-2.6"/><path d="M13.5 5h5.5v5.5"/>',
  scan:'<path d="M3 18c3 0 4.5-11 9-11s6 11 9 11"/><circle cx="12" cy="7" r="1.7" fill="currentColor"/><path d="M3 20.5h18"/>',
  undo:'<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
  reel:'<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 9.5h19M7 5l2.5 4.5M13.5 5 16 9.5"/><path d="m10 12 4.5 2.5L10 17z" fill="currentColor" stroke-width="1"/>',
@@ -36,7 +29,10 @@ const marks={
  search:'<circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/>',
  ghost:'<path d="M6 20V10a6 6 0 1 1 12 0v10l-2-1.5-2 1.5-2-1.5-2 1.5-2-1.5Z"/><circle cx="10" cy="10.5" r="1" fill="currentColor"/><circle cx="14" cy="10.5" r="1" fill="currentColor"/>',
  spark:'<path d="M12 2.5 14.4 9.6 21.5 12l-7.1 2.4L12 21.5l-2.4-7.1L2.5 12l7.1-2.4Z"/>',
- cloud:'<path d="M6.5 19h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 9.4 3.5 3.5 0 0 0 6.5 19Z"/>'
+ cloud:'<path d="M6.5 19h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 9.4 3.5 3.5 0 0 0 6.5 19Z"/>',
+ sliders:'<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/>',
+ panel:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
+ chart:'<path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/>'
 };
 export function glyph(id){const fragment=document.createElement('template');fragment.innerHTML='<svg class="glyph" aria-hidden="true" viewBox="0 0 24 24">'+(marks[id]??'')+'</svg>';return fragment.content.firstChild;}
 export function mountGlyphs(){document.querySelectorAll('[data-glyph]').forEach(el=>el.replaceWith(glyph(el.dataset.glyph)));}

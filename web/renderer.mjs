@@ -2594,7 +2594,6 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     const deepest = styleName === 'cartoon'
       ? Math.min(interactive ? 0.5 : 0.38, 0.06 + 0.024 * extent)
       : Math.min(interactive ? 0.45 : 0.36, 0.06 + 0.022 * extent);
-    const classicFade = z => deepest * clamp01((extent - z) / (2 * extent)) ** (styleName === 'cartoon' ? 1.4 : 1.35);
 
     let box;
     if (cell) box = extend(null, corners, focal, 0.5);
@@ -2623,8 +2622,52 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     sketch.forEach((p, i) => {
       if (!shown(i)) return;
       const [x, y, z] = turn(camera, p), pe = focal / Math.max(focal * 0.18, focal - z), f = size * pe, r = radiusAt(i);
-      dots[i] = {x: ox + x * f, y: oy - y * f, z, pe, r: r * f, f, i, depth: z + 0.4 * r, u: chainLayout.drawU[i] ?? 0};
+      dots[i] = {x: ox + x * f, y: oy - y * f, z, pe, r: r * f, f, i, depth: z + 0.4 * r, u: chainLayout.drawU[i] ?? 0, slabAlpha: 1};
     });
+    // ChimeraX-style zoom-responsive depth slabbing & surrounding-atom fade:
+    // inactive at default overview zoom (factor <= 1.25) or on tiny molecules, smoothly fades foreground
+    // occluders and cues distant background as you zoom into a pocket or picked atom.
+    const slabEligible = interactive && !drawAnim && (elements.length >= 30 || extent >= 7.0);
+    const slabZoom = slabEligible ? clamp01((factor - 1.25) / 1.55) : 0;
+    const smoothstep = (e0, e1, x) => {
+      const t = clamp01((x - e0) / (e1 - e0));
+      return t * t * (3 - 2 * t);
+    };
+    const isPinnedAtom = idx => idx != null && (idx === picked || measured.includes(idx));
+    const pickedDot = picked != null ? dots[picked] : null;
+    const pickedPos = picked != null && sketch[picked] ? sketch[picked] : null;
+    const zFocus = pickedDot ? pickedDot.z : 0;
+    const halfSlab = Math.max(3.6, extent * (0.72 - 0.36 * slabZoom));
+    const frontStart = zFocus + Math.max(2.4, halfSlab * 0.62);
+    const frontEnd = frontStart + Math.max(2.4, halfSlab * 0.72);
+    const backStart = zFocus - Math.max(2.8, halfSlab * 0.68);
+    const backEnd = backStart - Math.max(3.2, halfSlab * 1.05);
+    const nearAlpha = (z, idx = null) => (slabZoom > 0.005 && !isPinnedAtom(idx)) ? 1 - slabZoom * 0.88 * smoothstep(frontStart, frontEnd, z) : 1;
+    const farAlpha = (z, idx = null) => (slabZoom > 0.005 && !isPinnedAtom(idx)) ? 1 - slabZoom * 0.66 * smoothstep(backStart, backEnd, z) : 1;
+    const focusAlpha = idx => {
+      if (!pickedPos || slabZoom <= 0.02 || idx == null || isPinnedAtom(idx)) return 1;
+      const p = sketch[idx];
+      if (!p) return 1;
+      const d = Math.hypot(p[0] - pickedPos[0], p[1] - pickedPos[1], p[2] - pickedPos[2]);
+      return 1 - slabZoom * 0.56 * smoothstep(5.5, 12.5, d);
+    };
+    const slabAlpha = (z, idx = null) => {
+      if (slabZoom <= 0.005 || isPinnedAtom(idx)) return 1;
+      return Math.max(0.08, Math.min(nearAlpha(z, idx), farAlpha(z, idx)) * focusAlpha(idx));
+    };
+    const depthSlab = slabZoom > 0.005 ? { active: true, zoom: slabZoom, nearAlpha, farAlpha, focusAlpha, slabAlpha } : null;
+    if (depthSlab) {
+      for (const d of dots) {
+        if (!d) continue;
+        d.slabAlpha = isPy2d ? slabAlpha(d.z, d.i) : (isPinnedAtom(d.i) ? 1 : Math.max(0.08, nearAlpha(d.z, d.i) * focusAlpha(d.i)));
+      }
+    }
+    const classicFade = (z, idx = null) => {
+      const base = deepest * clamp01((extent - z) / (2 * extent)) ** (styleName === 'cartoon' ? 1.4 : 1.35);
+      if (slabZoom <= 0.005 || isPinnedAtom(idx)) return base;
+      const extra = 0.72 * slabZoom * smoothstep(backStart, backEnd, z);
+      return Math.min(0.84, base + (1 - base) * extra);
+    };
     const projectCam = ([x, y, z]) => {
       const dz = focal - z;
       if (dz <= 0.1) return null;
@@ -2663,9 +2706,11 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         if (d.kind?.startsWith('proton-')) { drawProtonPrimitive(ctx, d, dark); continue; }
         const r = Math.max(1.1, d.r);
         const dim = isSpectatorAtom(d.i);
-        if (dim) { ctx.save(); ctx.globalAlpha = 0.28; }
-        ctx.drawImage(fogged(owner, atomColor(d.i), classicFade(d.z), fog, r > 6 ? 64 : 24), d.x - r, d.y - r, 2 * r, 2 * r);
-        if (dim) ctx.restore();
+        const a = (dim ? 0.28 : 1) * d.slabAlpha;
+        if (a < 0.06) continue;
+        if (a < 0.99) ctx.globalAlpha = a;
+        ctx.drawImage(fogged(owner, atomColor(d.i), classicFade(d.z, d.i), fog, r > 6 ? 64 : 24), d.x - r, d.y - r, 2 * r, 2 * r);
+        if (a < 0.99) ctx.globalAlpha = 1;
       }
       if (picked != null && dots[picked]) {
         ctx.strokeStyle = dark ? '#f3d084' : '#c45719'; ctx.beginPath(); ctx.arc(dots[picked].x, dots[picked].y, 5, 0, 2 * Math.PI); ctx.stroke();
@@ -2696,6 +2741,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
             color: atomColor(end.i),
             depth: end.z + (mz - end.z) * (0.5 + 0.5 * cut),
             dim,
+            atomI: end.i,
           });
         }
       }
@@ -2703,7 +2749,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         if (!shown(i) || (j != null && !shown(j))) continue;
         const a = project(p), b = project(q);
         if (!a || !b) continue;
-        items.push({a, b, width: a[3] * size * rodWidth[styleName], color: atomColor(i), depth: (a[2] + b[2]) / 2, dim: isSpectatorBond(i, j)});
+        items.push({a, b, width: a[3] * size * rodWidth[styleName], color: atomColor(i), depth: (a[2] + b[2]) / 2, dim: isSpectatorBond(i, j), atomI: i});
       }
       if (styleName === 'cartoon' && hasCartoon()) {
         ensureSecondary();
@@ -2748,46 +2794,58 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         if (item.kind === 'hbond') { drawHBondSegment(ctx, item, dark); continue; }
         if (item.kind?.startsWith('proton-')) { drawProtonPrimitive(ctx, item, dark); continue; }
         if (item.poly) {
+          const a = depthSlab ? nearAlpha(item.depth) : 1;
+          if (a < 0.06) continue;
+          if (a < 0.99) ctx.globalAlpha = a;
           const q = item.poly;
           ctx.beginPath(); ctx.moveTo(q[0], q[1]);
           for (let k = 2; k < q.length; k += 2) ctx.lineTo(q[k], q[k + 1]);
           ctx.closePath();
           ctx.fillStyle = ctx.strokeStyle = item.fill; ctx.lineWidth = 0.7; ctx.fill(); ctx.stroke();
+          if (a < 0.99) ctx.globalAlpha = 1;
           continue;
         }
         if (item.i === undefined) {
-          if (item.dim) { ctx.save(); ctx.globalAlpha = waterAlpha; rod(ctx, item.a, item.b, item.width, item.color, classicFade(item.depth), fogRGB); ctx.restore(); }
-          else rod(ctx, item.a, item.b, item.width, item.color, classicFade(item.depth), fogRGB);
+          const a = (item.dim ? waterAlpha : 1) * (depthSlab ? Math.max(0.08, nearAlpha(item.depth, item.atomI) * focusAlpha(item.atomI)) : 1);
+          if (a < 0.06) continue;
+          if (a < 0.99) ctx.globalAlpha = a;
+          rod(ctx, item.a, item.b, item.width, item.color, classicFade(item.depth, item.atomI), fogRGB);
+          if (a < 0.99) ctx.globalAlpha = 1;
           continue;
         }
         const {x, y, r, i} = item;
         const dim = isSpectatorAtom(i);
-        if (i === picked || i === hover) {
+        const a = (dim ? waterAlpha : 1) * item.slabAlpha;
+        if (a < 0.06) continue;
+        if (i === picked || (i === hover && item.slabAlpha >= 0.35)) {
+          const ringA = i === picked ? 1 : item.slabAlpha;
+          if (ringA < 0.99) ctx.globalAlpha = ringA;
           ctx.beginPath(); ctx.arc(x, y, r + 3, 0, 2 * Math.PI);
           ctx.strokeStyle = i === picked ? (dark ? '#f3d084' : '#c45719') : (dark ? 'rgba(236,238,244,.78)' : 'rgba(32,38,48,.55)');
           ctx.lineWidth = i === picked ? 2 : 1; ctx.stroke();
+          if (ringA < 0.99) ctx.globalAlpha = 1;
         }
-        const shadow = !dim && interactive && styleName !== 'wire' && styleName !== 'cartoon' && elements.length <= 256;
-        if (dim) { ctx.save(); ctx.globalAlpha = waterAlpha; }
+        const shadow = !dim && a > 0.7 && interactive && styleName !== 'wire' && styleName !== 'cartoon' && elements.length <= 256;
+        if (a < 0.99) ctx.globalAlpha = a;
         if (shadow) {
           ctx.shadowColor = dark ? 'rgba(3,5,9,.24)' : 'rgba(20,25,35,.18)';
           ctx.shadowBlur = r * 0.14; ctx.shadowOffsetX = r * 0.05; ctx.shadowOffsetY = r * 0.10;
         }
-        ctx.drawImage(fogged(owner, atomColor(i), classicFade(item.z), fog, r > 12 ? 160 : 64), x - r, y - r, r * 2, r * 2);
+        ctx.drawImage(fogged(owner, atomColor(i), classicFade(item.z, i), fog, r > 12 ? 160 : 64), x - r, y - r, r * 2, r * 2);
         if (shadow) { ctx.shadowColor = 'transparent'; ctx.shadowBlur = ctx.shadowOffsetX = ctx.shadowOffsetY = 0; }
-        if (dim) ctx.restore();
+        if (a < 0.99) ctx.globalAlpha = 1;
       }
     } else if (lookKey === 'tube') {
       // Exact py2Dmol Tube painter (src/core/mol.js _paintTubeSegments + src/parts/shadow.js).
       if (protein) ensureSecondary();
-      paintPy2dTube(ctx, w, h, size, focal, project, projectCam, dark, dimRole, protonPrims, dimAlpha);
+      paintPy2dTube(ctx, w, h, size, focal, project, projectCam, dark, dimRole, protonPrims, dimAlpha, depthSlab);
       if (forceArrows.length) {
         forceArrows.sort((a, b) => a.z - b.z);
         for (const a of forceArrows) drawForceArrow(ctx, a, dark);
       }
     } else {
       // Exact py2Dmol Cartoon & Illustrative 2D painter (src/cartoon/geom.js + src/cartoon/paint2d.js).
-      paintPy2dCartoonAndAtoms(ctx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows, dimRole, protonPrims, dimAlpha);
+      paintPy2dCartoonAndAtoms(ctx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows, dimRole, protonPrims, dimAlpha, depthSlab);
     }
 
     // Unified 3D Ghost Superposition (Live MD Ghost ref, Conformer Pose 0, or 2D Sketchpad MMFF94 diff)
@@ -3146,7 +3204,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
   // Exact py2Dmol Tube painter: CA-CA (and ligand half-bond) segments with 3D ambient-occlusion
   // shadows, white depth-separation tints, and 0.7x gap-filler outlines at lineWidth + 3.0 px.
-  function paintPy2dTube(targetCtx, w, h, size, focal, project, projectCam, dark, protonRole = null, protonBackPrims = [], dimAlpha = 0.22) {
+  function paintPy2dTube(targetCtx, w, h, size, focal, project, projectCam, dark, protonRole = null, protonBackPrims = [], dimAlpha = 0.22, depthSlab = null) {
     const segs = [];
     // from A to B in camera space (behind the eye: nothing); `more` holds colour, joints and place
     const add = (A, B, type, more) => {
@@ -3157,7 +3215,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         term0: false, term1: false, ...more,
       });
     };
-    const atomSegment = i => ({col: rgb(atomColor(i)), group: 1000 + (chainLayout.chainOf[i] ?? 0), u: chainLayout.drawU[i] ?? 0});
+    const atomSegment = i => ({col: rgb(atomColor(i)), group: 1000 + (chainLayout.chainOf[i] ?? 0), u: chainLayout.drawU[i] ?? 0, atomI: i});
     const baseLineWidthPx = PRESET_WIDTH * size;
     const outlineWidthPx = LOOK_DEFAULTS.tube.outlineWidth;
     let jointSeq = 1;
@@ -3265,7 +3323,9 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
       const hasWash = !anim || (washFront > 0 && s.u <= washFront);
       if (!anim) {
-        if (s.dim) { targetCtx.save(); targetCtx.globalAlpha = dimAlpha; }
+        const segAlpha = (s.dim ? dimAlpha : 1) * (depthSlab ? depthSlab.slabAlpha(s.mz, s.atomI ?? null) : 1);
+        if (segAlpha < 0.06) continue;
+        if (segAlpha < 0.99) targetCtx.globalAlpha = segAlpha;
         const disc = (x, y, r, style) => {
           targetCtx.fillStyle = style;
           targetCtx.beginPath(); targetCtx.arc(x, y, r, 0, Math.PI * 2); targetCtx.fill();
@@ -3284,7 +3344,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
           if (round(s.term1, s.j1)) disc(x2, y2, totalOutW * 0.5, outCss);
           line(lw, 'round', fillCss);
         }
-        if (s.dim) targetCtx.restore();
+        if (segAlpha < 0.99) targetCtx.globalAlpha = 1;
       } else {
         if (hasWash) {
           if (s.dim) { targetCtx.save(); targetCtx.globalAlpha = dimAlpha; }
@@ -3319,16 +3379,20 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     for (const i of [picked, hover]) {
       if (i == null || !dots[i]) continue;
       const d = dots[i];
+      if (i !== picked && d.slabAlpha < 0.35) continue;
+      const ringA = i === picked ? 1 : d.slabAlpha;
+      if (ringA < 0.99) targetCtx.globalAlpha = ringA;
       targetCtx.beginPath(); targetCtx.arc(d.x, d.y, Math.max(5, d.r + 3), 0, Math.PI * 2);
       targetCtx.strokeStyle = i === picked ? 'rgb(255, 190, 0)' : (dark ? 'rgba(238,238,244,0.6)' : 'rgba(40,42,55,0.55)');
       targetCtx.lineWidth = i === picked ? 2.4 : 1.4;
       targetCtx.stroke();
+      if (ringA < 0.99) targetCtx.globalAlpha = 1;
     }
   }
 
   // Exact py2Dmol Cartoon (Richardson, Ribbon, 3D) + Illustrative 2D painter with CAD hidden-line ink pass
   // and 0.4x fine paper-tooth grain (src/cartoon/geom.js + src/cartoon/paint2d.js).
-  function paintPy2dCartoonAndAtoms(realCtx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows = [], protonRole = null, protonBackPrims = [], dimAlpha = 0.22) {
+  function paintPy2dCartoonAndAtoms(realCtx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows = [], protonRole = null, protonBackPrims = [], dimAlpha = 0.22, depthSlab = null) {
     const rich = lookKey === 'richardson';
     const cel = !look.smooth;
     const soft = v => 1 + (v - 1) * look.shade;
@@ -3389,6 +3453,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
           u: end.u,
           id: bondSeq++,
           dim,
+          atomI: end.i,
         });
       }
     }
@@ -3408,6 +3473,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         u: chainLayout.drawU[i] ?? 0,
         id: bondSeq++,
         dim: Boolean(protonRole && protonRole[i] === 1 && (j == null || protonRole[j] === 1)),
+        atomI: i,
       });
     }
 
@@ -3595,7 +3661,10 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         continue;
       }
       if (g.kind === 'hbond') {
-        drawHBondSegment(pCtx, g, dark);
+        const hbAlpha = depthSlab ? depthSlab.slabAlpha(g.z) : 1;
+        if (hbAlpha < 0.08) continue;
+        if (hbAlpha < 0.99) { pCtx.save(); pCtx.globalAlpha = hbAlpha; drawHBondSegment(pCtx, g, dark); pCtx.restore(); }
+        else drawHBondSegment(pCtx, g, dark);
         continue;
       }
       if (g.kind?.startsWith('proton-')) {
@@ -3605,26 +3674,37 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
       if (g.kind === 'atom') {
         const sz = g.r > 12 ? 128 : 64;
-        if (g.dim) { pCtx.save(); pCtx.globalAlpha = dimAlpha; }
+        const sa = !anim && depthSlab ? depthSlab.slabAlpha(g.z, g.i) : 1;
+        const a = (g.dim ? dimAlpha : 1) * sa;
+        if (a < 0.06) continue;
+        if (a < 0.99) pCtx.globalAlpha = a;
         pCtx.drawImage(py2dAtomSprite(owner, g.color, lookKey, !anim, dark, sz), g.x - g.r, g.y - g.r, g.r * 2, g.r * 2);
-        if (g.dim) pCtx.restore();
-        if (!anim && (g.i === picked || g.i === hover)) {
+        if (a < 0.99) pCtx.globalAlpha = 1;
+        if (!anim && (g.i === picked || (g.i === hover && sa >= 0.35))) {
+          const ringA = g.i === picked ? 1 : sa;
+          if (ringA < 0.99) pCtx.globalAlpha = ringA;
           pCtx.beginPath(); pCtx.arc(g.x, g.y, g.r + 3.2, 0, Math.PI * 2);
           pCtx.strokeStyle = g.i === picked ? 'rgb(255, 190, 0)' : (dark ? 'rgba(238,238,244,0.75)' : 'rgba(40,42,55,0.55)');
           pCtx.lineWidth = g.i === picked ? 2.2 : 1.2;
           pCtx.stroke();
+          if (ringA < 0.99) pCtx.globalAlpha = 1;
         }
         continue;
       }
 
       if (g.kind === 'bond') {
-        if (g.dim) { pCtx.save(); pCtx.globalAlpha = dimAlpha; }
+        const a = (g.dim ? dimAlpha : 1) * (!anim && depthSlab ? depthSlab.slabAlpha(g.z, g.atomI ?? null) : 1);
+        if (a < 0.06) continue;
+        if (a < 0.99) pCtx.globalAlpha = a;
         py2dHalfBond(pCtx, g, look, dark, zoomW, anim ? 'fill' : 'both', null);
-        if (g.dim) pCtx.restore();
+        if (a < 0.99) pCtx.globalAlpha = 1;
         continue;
       }
 
       if (g.kind === 'rib') {
+        const ribAlpha = !anim && depthSlab ? depthSlab.slabAlpha(g.z) : 1;
+        if (ribAlpha < 0.06) continue;
+        if (ribAlpha < 0.99) { pCtx.save(); pCtx.globalAlpha = ribAlpha; }
         const {Lp, Lm, Rp, Rm} = g;
         const ns = Lp.length;
         const nSub = Math.max(1, ns - 1);
@@ -3757,6 +3837,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         if (showCapEnd) surfaces.push([g.oT[ns - 1], () => paintCap(ns - 1)]);
         surfaces.sort((s1, s2) => s1[0] - s2[0]);
         for (const s of surfaces) s[1]();
+        if (ribAlpha < 0.99) pCtx.restore();
       }
     }
     if (anim) pCtx.restore();
@@ -3813,6 +3894,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       const reached = Math.max(animWash > 0 ? animWash : -1, sketchMax);
       for (const g of prims) {
         if (anim && g.u > reached) continue;
+        if (!anim && depthSlab && depthSlab.nearAlpha(g.z) < 0.45) continue;
         if (g.kind === 'rib') {
           const nsO = g.Lp.length;
           if (g.capStart) addQuad4(g.Lp[0], g.Lm[0], g.Rm[0], g.Rp[0]);
@@ -3901,10 +3983,19 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
           }
           if (!anim && outlineW > 0) {
             const segCol = s >= cv.midStation ? cv.colFar : cv.col;
-            const key = py2dInkColor(segCol, look.outlineTint, dark);
-            let arr = inkGroups.get(key);
-            if (!arr) { arr = []; inkGroups.set(key, arr); }
-            arr.push(pts[s][0], pts[s][1], pts[s + 1][0], pts[s + 1][1]);
+            const strokeCss = py2dInkColor(segCol, look.outlineTint, dark);
+            let aBucket = 1;
+            if (depthSlab) {
+              const midZ = (pts[s][2] + pts[s + 1][2]) * 0.5;
+              if (depthSlab.nearAlpha(midZ) < 0.45) continue;
+              const sa = depthSlab.slabAlpha(midZ);
+              if (sa < 0.14) continue;
+              aBucket = sa >= 0.85 ? 1 : (sa >= 0.58 ? 0.72 : (sa >= 0.34 ? 0.44 : 0.22));
+            }
+            const key = aBucket === 1 ? strokeCss : strokeCss + '|' + aBucket;
+            let grp = inkGroups.get(key);
+            if (!grp) { grp = { strokeCss, alpha: aBucket, coords: [] }; inkGroups.set(key, grp); }
+            grp.coords.push(pts[s][0], pts[s][1], pts[s + 1][0], pts[s + 1][1]);
           }
         }
       }
@@ -3913,14 +4004,17 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         pCtx.lineWidth = inkW;
         pCtx.lineCap = 'round';
         pCtx.lineJoin = 'round';
-        for (const [strokeCss, segCoords] of inkGroups) {
-          pCtx.strokeStyle = strokeCss;
+        for (const grp of inkGroups.values()) {
+          if (grp.alpha < 0.99) { pCtx.save(); pCtx.globalAlpha = grp.alpha; }
+          pCtx.strokeStyle = grp.strokeCss;
           pCtx.beginPath();
+          const segCoords = grp.coords;
           for (let k = 0; k < segCoords.length; k += 4) {
             pCtx.moveTo(segCoords[k], segCoords[k + 1]);
             pCtx.lineTo(segCoords[k + 2], segCoords[k + 3]);
           }
           pCtx.stroke();
+          if (grp.alpha < 0.99) pCtx.restore();
         }
       }
 
@@ -4654,6 +4748,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     let index = null, nearest = -Infinity;
     for (const p of dots) {
       if (!p) continue;
+      if (p.slabAlpha < 0.35 && p.i !== picked && !measured.includes(p.i)) continue;
       const inside = p.r * p.r - (x - p.x) ** 2 - (y - p.y) ** 2;
       if (inside < 0) continue;
       const front = p.z + Math.sqrt(inside) / p.f;
@@ -4863,5 +4958,6 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     disposed = true; resize.disconnect(); events.abort(); dots = []; offCv = null; grainCv = null;
     occPool.length = 0; occGrid = [];
   }
-  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setCustomScalar,setGhostPositions,setAdsorptionCloud,setPoreCloud:setAdsorptionCloud,setModeVectors,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setShowProtons,setProtonTrajectory,setProtonFrame,resetProtonTracker,hasProtonWater,hasProtonDefects,hasSolvatedWater,setShowWater,setMeasuredAtoms,setMeasure:setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,setTugMode,setTugLabel,cancelTug,orbitBy,getCameraState,setCameraState,setDrawProgress,paintToContext,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
+  function refreshInsets() { edges = null; scheduleDraw(); }
+  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setCustomScalar,setGhostPositions,setAdsorptionCloud,setPoreCloud:setAdsorptionCloud,setModeVectors,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setShowProtons,setProtonTrajectory,setProtonFrame,resetProtonTracker,hasProtonWater,hasProtonDefects,hasSolvatedWater,setShowWater,setMeasuredAtoms,setMeasure:setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,setTugMode,setTugLabel,cancelTug,orbitBy,getCameraState,setCameraState,setDrawProgress,paintToContext,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,refreshInsets,dispose};
 }
