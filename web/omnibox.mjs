@@ -37,6 +37,17 @@ function makeFerroceneCoords() {
   return { elements, coordinates };
 }
 
+// Exact Oh-symmetric cubane (C8H8, C–C = 1.572 Å, C–H = 1.09 Å) so strained cage loads instantly offline.
+function makeCubaneCoords() {
+  const elements = [], coordinates = [];
+  const c = 1.572 / 2, h = c + 1.09 / Math.sqrt(3);
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) {
+    elements.push('C'); coordinates.push([+(sx * c).toFixed(4), +(sy * c).toFixed(4), +(sz * c).toFixed(4)]);
+    elements.push('H'); coordinates.push([+(sx * h).toFixed(4), +(sy * h).toFixed(4), +(sz * h).toFixed(4)]);
+  }
+  return { elements, coordinates };
+}
+
 export const OFFLINE_MOLECULES = {
   caffeine: { name: 'Caffeine', smiles: 'Cn1cnc2c1c(=O)n(C)c(=O)n2C' },
   ibuprofen: { name: 'Ibuprofen', smiles: 'CC(C)Cc1ccc(C(C)C(=O)O)cc1' },
@@ -58,7 +69,7 @@ export const OFFLINE_MOLECULES = {
   urea: { name: 'Urea', smiles: 'NC(=O)N' },
   glucose: { name: 'D-Glucose', smiles: 'OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O' },
   sucrose: { name: 'Sucrose', smiles: 'OC[C@H]1O[C@](CO)(O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@@H](O)[C@@H]1O' },
-  cubane: { name: 'Cubane', smiles: 'C12C3C4C1C5C2C3C45' },
+  cubane: { name: 'Cubane', smiles: 'C12C3C4C1C5C2C3C45', direct: makeCubaneCoords },
   adamantane: { name: 'Adamantane', smiles: 'C1C2CC3CC1CC(C2)C3' },
   atp: { name: 'ATP', smiles: 'Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)(O)OP(=O)(O)OP(=O)(O)O)[C@@H](O)[C@H]1O' },
   nicotine: { name: 'Nicotine', smiles: 'CN1CCC[C@H]1c1cccnc1' },

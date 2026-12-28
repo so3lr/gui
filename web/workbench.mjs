@@ -66,6 +66,17 @@ function swatch(color) {
 function prettyFormula(text) {
   return (text==='H3N'?'NH3':text).replace(/\d/g,n=>'₀₁₂₃₄₅₆₇₈₉'[n]);
 }
+function elementRangeLabel(elements) {
+  if (!elements?.length) return null;
+  const zs = [...new Set(elements.map(el => symbols.indexOf(el)).filter(z => z > 0))].sort((a, b) => a - b);
+  if (zs.length <= 12) return null;
+  let contiguous = true;
+  for (let i = 1; i < zs.length; i++) if (zs[i] !== zs[i - 1] + 1) { contiguous = false; break; }
+  return contiguous ? `${symbols[zs[0]]}–${symbols[zs[zs.length - 1]]}` : `${zs.length} elements`;
+}
+function displayFormula(entry) {
+  return elementRangeLabel(entry?.elements) ?? prettyFormula(entry?.formula || '');
+}
 function flash(text) {
   clearTimeout(toastTimeout);
   byId('notice').textContent = text;
@@ -244,7 +255,7 @@ function syncBackdrop(){
   vf.classList.toggle('slate',!onPaper && style==='cartoon');
   scene.setPaper(onPaper);
   for(const span of byId('elements').children){
-    span.querySelector('i').style.background=tint(span.dataset.symbol);
+    if(span.dataset.symbol)span.querySelector('i').style.background=tint(span.dataset.symbol);
   }
 }
 const PHYSICS_COLOR_MODES = new Set(['charge', 'hirshfeld', 'force']);
@@ -987,7 +998,7 @@ const analysis=createAnalysis(byId('trajectory-analysis'),{
       multiplicity: item.multiplicity ?? 1,
     };
     byId('structure-title').textContent=molecule.name;
-    byId('molecular-info').replaceChildren(document.createTextNode(prettyFormula(molecule.formula)),node('span','·'),document.createTextNode(molecule.elements.length+' atoms'));
+    byId('molecular-info').replaceChildren(document.createTextNode(displayFormula(molecule)),node('span','·'),document.createTextNode(molecule.elements.length+' atoms'));
     displayStructure(molecule,false);
     scene.setPhysics({
       charges: item.partial_charges ?? null,
@@ -2121,11 +2132,19 @@ function displayStructure(entry,fresh=false){
   if(mode.selectedOptions[0]?.disabled)mode.value=large?'points':'illustrative';
   byId('draw-sketch').disabled=large && residues<MIN_CARTOON_RESIDUES;
   const counts=[...new Set(elements)].sort();
-  byId('elements').replaceChildren(...counts.map(symbol=>{
-    const element=node('span');
-    element.title=elementName(symbol);element.dataset.symbol=symbol;
-    element.append(swatch(tint(symbol)),symbol);return element;
-  }));
+  if(counts.length>16){
+    const range=elementRangeLabel(elements);
+    const pill=node('span');
+    pill.title=counts.map(s=>`${s} (${elementName(s)})`).join(', ');
+    pill.append(node('i',undefined,'cpk-bar'),range?`${range} (${counts.length} elements)`:`${counts.length} elements`);
+    byId('elements').replaceChildren(pill);
+  }else{
+    byId('elements').replaceChildren(...counts.map(symbol=>{
+      const element=node('span');
+      element.title=elementName(symbol);element.dataset.symbol=symbol;
+      element.append(swatch(tint(symbol)),symbol);return element;
+    }));
+  }
   if(fresh){byId('h-toggle').checked=true;scene.setShowHydrogens(true);}
   else scene.setShowHydrogens(byId('h-toggle').checked);
   const canWater=scene.hasSolvatedWater();
@@ -2163,6 +2182,112 @@ function displayStructure(entry,fresh=false){
   selectedAtom=null;currentMeasure=null;describeAtom();
 }
 byId('structure-scope').onchange=()=>{displayStructure(molecule);if(shown)changeFrame(+byId('scrub').value,true,'immediate');else{applyResolvedPhysics({redraw:true});scheduleSnapshotProbe({immediate:true});}};
+const PAGE_REFERENCES = {
+  'rfd4:2kl8': {
+    text: 'RFD4-Proteina — Corley et al., bioRxiv (2026)',
+    links: [
+      { label: 'DOI', href: 'https://doi.org/10.64898/2026.11.12.766037' },
+      { label: 'rfd4-proteina-webgpu', href: 'https://github.com/sokrypton/rfd4-proteina-webgpu' },
+    ],
+  },
+  'rfd4:1stp-biotin': {
+    text: 'Weber et al., Science 243, 85 (1989)',
+    links: [
+      { label: 'DOI', href: 'https://doi.org/10.1126/science.2911722' },
+      { label: 'PDB 1STP', href: 'https://www.rcsb.org/structure/1STP' },
+    ],
+  },
+  'chignolin-water-1514': {
+    text: 'Honda et al., Structure 12, 1507 (2004)',
+    links: [
+      { label: 'DOI', href: 'https://doi.org/10.1016/j.str.2004.05.022' },
+      { label: 'PDB 1UAO', href: 'https://www.rcsb.org/structure/1UAO' },
+    ],
+  },
+  'rna-uucg-tetraloop': {
+    text: 'Nozinovic et al., Nucleic Acids Res. 38, 683 (2010)',
+    links: [
+      { label: 'DOI', href: 'https://doi.org/10.1093/nar/gkp956' },
+      { label: 'PDB 2KOC', href: 'https://www.rcsb.org/structure/2KOC' },
+    ],
+  },
+  'glycoprotein-calcitonin': {
+    text: 'Hashimoto et al., Biochemistry 38, 8377 (1999)',
+    links: [
+      { label: 'DOI', href: 'https://doi.org/10.1021/bi983018j' },
+      { label: 'PDB 1BZB', href: 'https://www.rcsb.org/structure/1BZB' },
+    ],
+  },
+  dha: {
+    text: 'Chmiela et al. (MD22), Sci. Adv. 9, eadf0873 (2023)',
+    links: [{ label: 'DOI', href: 'https://doi.org/10.1126/sciadv.adf0873' }],
+  },
+  ala4: {
+    text: 'Chmiela et al. (MD22), Sci. Adv. 9, eadf0873 (2023)',
+    links: [{ label: 'DOI', href: 'https://doi.org/10.1126/sciadv.adf0873' }],
+  },
+  'buckycatcher-c60': {
+    text: 'Grimme (S12L), Chem. Eur. J. 18, 9955 (2012)',
+    links: [{ label: 'DOI', href: 'https://doi.org/10.1002/chem.201200497' }],
+  },
+  'zif8-co2-300': {
+    text: 'Park et al., PNAS 103, 10186 (2006)',
+    links: [{ label: 'DOI', href: 'https://doi.org/10.1073/pnas.0602439103' }],
+  },
+  'paper-benchmark-torsionnet500': {
+    text: 'Rai et al. (TorsionNet500), J. Chem. Inf. Model. 62, 785 (2022)',
+    links: [{ label: 'DOI', href: 'https://doi.org/10.1021/acs.jcim.1c01346' }],
+  },
+  'stacked-gc': {
+    text: 'Jurečka et al. (JSCH-2005), Phys. Chem. Chem. Phys. 8, 1985 (2006)',
+    links: [{ label: 'DOI', href: 'https://doi.org/10.1039/b600027d' }],
+  },
+  'paper-test-dna': {
+    text: 'SO3LR Tauri · QCell held-out test set',
+    links: [{ label: 'Zenodo', href: 'https://doi.org/10.5281/zenodo.22920714' }],
+  },
+  'paper-test-sug': {
+    text: 'SO3LR Tauri · QCell held-out test set',
+    links: [{ label: 'Zenodo', href: 'https://doi.org/10.5281/zenodo.22920714' }],
+  },
+  'paper-test-lip': {
+    text: 'SO3LR Tauri · QCell held-out test set',
+    links: [{ label: 'Zenodo', href: 'https://doi.org/10.5281/zenodo.22920714' }],
+  },
+  'paper-test-ion': {
+    text: 'SO3LR Tauri · QCell held-out test set',
+    links: [{ label: 'Zenodo', href: 'https://doi.org/10.5281/zenodo.22920714' }],
+  },
+};
+
+function updatePageReference(entry) {
+  const el = byId('page-ref');
+  if (!el) return;
+  let ref = entry?.id ? PAGE_REFERENCES[entry.id] : null;
+  if (!ref && activeDesignAudit?.presetId) {
+    ref = PAGE_REFERENCES['rfd4:' + activeDesignAudit.presetId] || null;
+  }
+  if (!ref && entry?.biomol && /rfd4/i.test(String(entry.source || entry.name || ''))) {
+    ref = PAGE_REFERENCES['rfd4:2kl8'];
+  }
+  if (!ref) {
+    el.hidden = true;
+    el.replaceChildren();
+    return;
+  }
+  const parts = [node('strong', 'Reference'), document.createTextNode(ref.text)];
+  for (const lk of ref.links || []) {
+    parts.push(document.createTextNode('·'));
+    const a = node('a', lk.label);
+    a.href = lk.href;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    parts.push(a);
+  }
+  el.replaceChildren(...parts);
+  el.hidden = false;
+}
+
 function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner=false,preserveWorkflow=false,keepOmnibox=false}={}) {
   resetSculptState({ notifyWorker: true });
   clearCustomLens();
@@ -2183,6 +2308,7 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
   sourceLink.onclick=null;
   const description=byId('example-description');
   description.hidden=!entry.description;description.textContent=entry.description||'';
+  updatePageReference(entry);
   if(canSaveFull){
     sourceLink.href='#';sourceLink.removeAttribute('download');
     sourceLink.textContent='Save full structure';
@@ -2209,7 +2335,7 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
       byId('source-count').textContent='of '+entry.conformer_count;
     }
   }
-  byId('molecular-info').replaceChildren(document.createTextNode(prettyFormula(entry.formula)),node('span','·'),document.createTextNode(entry.elements.length+' atoms'));
+  byId('molecular-info').replaceChildren(document.createTextNode(displayFormula(entry)),node('span','·'),document.createTextNode(entry.elements.length+' atoms'));
   const initCharge=config?.charge??entry.charge??0;
   byId('charge').value=initCharge;
   byId('multiplicity').value=entry.cell?1:(config?.multiplicity??entry.multiplicity??defaultMultiplicity(entry.elements,initCharge));
@@ -5105,11 +5231,35 @@ byId('reel-start').onclick = async () => {
   }
 };
 
-// ---- Quantum GPU Speedometer (?bench=1) -------------------------------------------------------
+// ---- Speedtest (?bench=1) ---------------------------------------------------------------------
 let benchRunning = false;
 let benchCancelRunId = null;
 let benchCancelRequested = false;
-let benchLastReport = null;
+let benchMode = 'gpu';
+const benchReports = { gpu: null, cpu: null };
+const benchCustomNames = { gpu: '', cpu: '' };
+
+function benchIdleNote(mode) {
+  return mode === 'cpu'
+    ? 'Measures Aspirin, Ala4, and Ala15 with Tauri-M (1 fs MD, 1 WASM thread).'
+    : 'Measures Ala15, Water, and Chignolin in water with Tauri-M (1 fs MD).';
+}
+
+function benchDeviceLabel(bench, mode) {
+  const fallbackGl = bench.detectWebGLRendererName();
+  if (mode === 'cpu') {
+    return benchCustomNames.cpu || bench.detectCpuLabel(fallbackGl);
+  }
+  const resolved = gpuAdapterInfo ? bench.formatAdapterName(gpuAdapterInfo, fallbackGl) : fallbackGl;
+  return benchCustomNames.gpu || resolved || '';
+}
+
+function benchSubtitleText(label, mode) {
+  if (mode === 'cpu') {
+    return label ? `${label} · SO3LR Tauri-M CPU (1 WASM thread)` : 'SO3LR Tauri-M · CPU (1 WASM thread)';
+  }
+  return label ? `${label} · SO3LR Tauri-M WebGPU` : 'SO3LR Tauri-M · WebGPU';
+}
 
 function renderBenchRows(bench, systems, stateMap) {
   const container = byId('bench-rows');
@@ -5123,7 +5273,7 @@ function renderBenchRows(bench, systems, stateMap) {
     if (st.status === 'done' && Number.isFinite(st.cvPct)) {
       const badge = node(
         'span',
-        st.converged ? `✓ converged (CV ${st.cvPct.toFixed(1)}%)` : `CV ${st.cvPct.toFixed(1)}%`,
+        st.converged ? `converged (CV ${st.cvPct.toFixed(1)}%)` : `CV ${st.cvPct.toFixed(1)}%`,
         'bench-conv' + (st.converged ? '' : ' warn'),
       );
       sub.append(badge);
@@ -5147,11 +5297,12 @@ function renderBenchRows(bench, systems, stateMap) {
   }));
 }
 
-function renderBenchBars(bench, gpuName, summary) {
+function renderBenchBars(bench, deviceName, summary, mode = benchMode) {
   const kpi = byId('bench-kpi'), kpiPace = byId('bench-kpi-pace'), kpiMeta = byId('bench-kpi-meta');
   const wrap = byId('bench-compare'), barsEl = byId('bench-bars'), speedEl = byId('bench-speedup');
   const hasYours = Boolean(summary && summary.geoMeanSPerAtomStep > 0);
-  wrap.hidden = false;
+  const entries = bench.buildComparisonBars(deviceName, hasYours ? summary : null, mode);
+  wrap.hidden = entries.length === 0;
   if (hasYours) {
     kpi.hidden = false;
     kpiPace.textContent = `Best pace: ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step`;
@@ -5159,10 +5310,9 @@ function renderBenchBars(bench, gpuName, summary) {
     speedEl.textContent = '3-system average';
   } else {
     kpi.hidden = true;
-    speedEl.textContent = benchRunning ? 'Measuring your GPU…' : 'Run benchmark to add your GPU';
+    speedEl.textContent = benchRunning ? 'Measuring…' : '';
   }
 
-  const entries = bench.buildComparisonBars(gpuName, hasYours ? summary : null);
   barsEl.replaceChildren(...entries.map(e => {
     const item = node('div', undefined, 'bench-bar-item');
     const lbl = node('div', undefined, 'bench-bar-label' + (e.kind === 'yours' ? ' yours' : ''));
@@ -5176,13 +5326,15 @@ function renderBenchBars(bench, gpuName, summary) {
   }));
 }
 
-async function openBenchmarkDialog(autoStart = false) {
-  await abortPausedRunIfNeeded();
-  if (working) { flash('Wait for the current calculation to finish first.'); return; }
-  const bench = await loadBench();
+function syncBenchDialogForMode(bench, mode = benchMode) {
+  benchMode = mode;
+  byId('bench-mode-gpu').setAttribute('aria-selected', String(mode === 'gpu'));
+  byId('bench-mode-cpu').setAttribute('aria-selected', String(mode === 'cpu'));
+  const report = benchReports[mode];
+  const systems = bench.systemsForMode(mode);
   const stateMap = new Map();
-  if (benchLastReport?.results?.length) {
-    for (const r of benchLastReport.results) {
+  if (report?.results?.length) {
+    for (const r of report.results) {
       stateMap.set(r.id, {
         status: 'done',
         detail: `${r.atoms.toLocaleString()} atoms · ${r.periodic ? 'Periodic PME' : 'Isolated'}`,
@@ -5191,8 +5343,8 @@ async function openBenchmarkDialog(autoStart = false) {
     }
     byId('bench-rows').hidden = false;
     byId('bench-idle-note').hidden = true;
-    renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
-    renderBenchBars(bench, benchLastReport.gpuName, benchLastReport.summary);
+    renderBenchRows(bench, systems, stateMap);
+    renderBenchBars(bench, report.gpuName, report.summary, mode);
     byId('bench-submit').hidden = false;
     byId('bench-png').hidden = false;
     byId('bench-copy').hidden = false;
@@ -5200,25 +5352,39 @@ async function openBenchmarkDialog(autoStart = false) {
   } else {
     byId('bench-rows').hidden = true;
     byId('bench-idle-note').hidden = false;
-    renderBenchBars(bench, null, null);
+    byId('bench-idle-note').textContent = benchIdleNote(mode);
+    renderBenchBars(bench, null, null, mode);
     byId('bench-submit').hidden = true;
     byId('bench-png').hidden = true;
     byId('bench-copy').hidden = true;
-    byId('bench-run').replaceChildren(glyph('play'), node('span', 'Run benchmark'));
+    byId('bench-run').replaceChildren(glyph('play'), node('span', 'Run speedtest'));
   }
   byId('bench-error').hidden = true;
   const fallbackGl = bench.detectWebGLRendererName();
-  const resolvedGpu = gpuAdapterInfo ? bench.formatAdapterName(gpuAdapterInfo, fallbackGl) : fallbackGl;
   const editWrap = byId('bench-gpu-edit'), editInput = byId('bench-gpu-input');
   if (editWrap && editInput) {
-    const showEdit = Boolean(resolvedGpu && bench.isGenericAdapterName(resolvedGpu));
-    editWrap.hidden = !showEdit;
-    if (!editInput.value && resolvedGpu && !bench.isGenericAdapterName(resolvedGpu)) editInput.value = resolvedGpu;
+    if (mode === 'cpu') {
+      const detectedCpu = bench.detectCpuLabel(fallbackGl);
+      editWrap.hidden = /^Apple M\d/i.test(detectedCpu);
+      editInput.value = benchCustomNames.cpu || (editWrap.hidden ? detectedCpu : '');
+      editInput.placeholder = 'e.g. Apple M5 Pro or AMD Ryzen 9 9950X';
+    } else {
+      const resolvedGpu = gpuAdapterInfo ? bench.formatAdapterName(gpuAdapterInfo, fallbackGl) : fallbackGl;
+      const showEdit = Boolean(resolvedGpu && bench.isGenericAdapterName(resolvedGpu));
+      editWrap.hidden = !showEdit;
+      editInput.value = benchCustomNames.gpu || (resolvedGpu && !bench.isGenericAdapterName(resolvedGpu) ? resolvedGpu : '');
+      editInput.placeholder = 'e.g. Apple M5 Pro (16-core)';
+    }
   }
-  const activeGpuLabel = editInput?.value.trim() || resolvedGpu;
-  byId('bench-gpu-info').textContent = activeGpuLabel
-    ? `${activeGpuLabel} · SO3LR Tauri-M WebGPU`
-    : 'SO3LR Tauri-M · WebGPU 3-system benchmark';
+  byId('bench-gpu-info').textContent = benchSubtitleText(benchDeviceLabel(bench, mode), mode);
+}
+
+async function openBenchmarkDialog(autoStart = false) {
+  await abortPausedRunIfNeeded();
+  if (working) { flash('Wait for the current calculation to finish first.'); return; }
+  const bench = await loadBench();
+  if (gpuUsable === false && !benchReports.gpu) benchMode = 'cpu';
+  syncBenchDialogForMode(bench, benchMode);
   byId('bench-dialog').showModal();
   if (autoStart) runBenchmarkGauntlet();
 }
@@ -5226,11 +5392,16 @@ async function openBenchmarkDialog(autoStart = false) {
 async function runBenchmarkGauntlet() {
   if (benchRunning || working) return;
   const bench = await loadBench();
+  const mode = benchMode;
+  const systems = bench.systemsForMode(mode);
+  const engine = mode === 'cpu' ? 'kernels' : 'webgpu';
   benchRunning = true;
   benchCancelRequested = false;
-  benchLastReport = null;
+  benchReports[mode] = null;
   const errEl = byId('bench-error');
   errEl.hidden = true;
+  byId('bench-mode-gpu').disabled = true;
+  byId('bench-mode-cpu').disabled = true;
   byId('bench-run').disabled = true;
   byId('bench-run').replaceChildren(glyph('play'), node('span', 'Running…'));
   byId('bench-stop').hidden = false;
@@ -5240,23 +5411,26 @@ async function runBenchmarkGauntlet() {
   byId('bench-kpi').hidden = true;
   byId('bench-rows').hidden = false;
   byId('bench-idle-note').hidden = true;
-  renderBenchBars(bench, null, null);
+  renderBenchBars(bench, null, null, mode);
 
   const stateMap = new Map();
   const collected = [];
   let detectedAdapter = gpuAdapterInfo;
   let f16Flag = gpuHasF16, sgFlag = gpuHasSubgroups;
   let cancelled = false;
-  renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+  renderBenchRows(bench, systems, stateMap);
 
   try {
     const worker = getBrowserWorker();
-    for (const sys of bench.BENCHMARK_SYSTEMS) {
+    for (const sys of systems) {
       if (cancelled || benchCancelRequested) { cancelled = true; break; }
       const item = exampleItems.find(e => e.id === sys.id);
-      if (!item) throw new Error(`Benchmark structure "${sys.id}" is missing from catalog.`);
-      stateMap.set(sys.id, { status: 'running', detail: 'Loading & compiling WebGPU kernels…' });
-      renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+      if (!item) throw new Error(`Speedtest structure "${sys.id}" is missing from catalog.`);
+      stateMap.set(sys.id, {
+        status: 'running',
+        detail: mode === 'cpu' ? 'Loading WebAssembly CPU kernels…' : 'Loading & compiling WebGPU kernels…',
+      });
+      renderBenchRows(bench, systems, stateMap);
 
       const full = item.structure_file ? { ...item, ...await request(item.structure_file) } : item;
       if (cancelled || benchCancelRequested) { cancelled = true; break; }
@@ -5267,17 +5441,17 @@ async function runBenchmarkGauntlet() {
       benchCancelRunId = runId;
       const res = await new Promise((resolve, reject) => {
         activeBenchHandler = {
-          onError(ev) { activeBenchHandler = null; reject(Error(ev.message || 'Benchmark worker stopped.')); },
+          onError(ev) { activeBenchHandler = null; reject(Error(ev.message || 'Speedtest worker stopped.')); },
           onMessage(data) {
             if (data.runId !== runId) return;
             if (data.benchmarkProgress) {
               const detail = data.phase === 'compile'
-                ? 'Compiling WebGPU pipelines…'
+                ? (mode === 'cpu' ? 'Preparing WASM CPU kernels…' : 'Compiling WebGPU pipelines…')
                 : data.phase === 'warmup'
-                  ? 'Warming up shaders & GPU clocks…'
+                  ? (mode === 'cpu' ? 'Warming up CPU kernels…' : 'Warming up shaders & GPU clocks…')
                   : `Steady-state block ${data.block}/${data.blocks} · ${data.blockSteps.toLocaleString()} steps…`;
               stateMap.set(sys.id, { status: 'running', detail });
-              renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+              renderBenchRows(bench, systems, stateMap);
               return;
             }
             if (data.benchmarkFrame && data.positions) {
@@ -5286,7 +5460,7 @@ async function runBenchmarkGauntlet() {
                 status: 'running',
                 detail: `Block ${data.block}/${data.blocks} · ${data.step.toLocaleString()} / ${data.total.toLocaleString()} steps…`,
               });
-              renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
+              renderBenchRows(bench, systems, stateMap);
               return;
             }
             if (data.benchmarkResult) {
@@ -5301,6 +5475,7 @@ async function runBenchmarkGauntlet() {
         worker.postMessage({
           benchmark: {
             runId,
+            engine,
             structure: { id, elements, coordinates, charge, multiplicity, ...(cell ? { cell, pbc } : {}) },
             model: 'so3lr-tauri-m',
             minWarmupSteps: sys.minWarmupSteps,
@@ -5309,15 +5484,20 @@ async function runBenchmarkGauntlet() {
       });
 
       if (res.cancelled) { cancelled = true; break; }
-      if (res.adapterInfo) { detectedAdapter = gpuAdapterInfo = res.adapterInfo; }
-      f16Flag = gpuHasF16 = Boolean(res.f16);
-      sgFlag = gpuHasSubgroups = Boolean(res.subgroups);
       const fallbackGl = bench.detectWebGLRendererName();
-      const detectedName = bench.formatAdapterName(detectedAdapter, fallbackGl);
-      const editWrap = byId('bench-gpu-edit'), editInput = byId('bench-gpu-input');
-      if (editWrap) editWrap.hidden = !bench.isGenericAdapterName(detectedName);
-      const gpuName = editInput?.value.trim() || detectedName;
-      byId('bench-gpu-info').textContent = `${gpuName} · SO3LR Tauri-M WebGPU`;
+      let deviceName;
+      if (mode === 'gpu') {
+        if (res.adapterInfo) { detectedAdapter = gpuAdapterInfo = res.adapterInfo; }
+        f16Flag = gpuHasF16 = Boolean(res.f16);
+        sgFlag = gpuHasSubgroups = Boolean(res.subgroups);
+        const detectedName = bench.formatAdapterName(detectedAdapter, fallbackGl);
+        const editWrap = byId('bench-gpu-edit');
+        if (editWrap) editWrap.hidden = !bench.isGenericAdapterName(detectedName);
+        deviceName = benchCustomNames.gpu || detectedName;
+      } else {
+        deviceName = benchCustomNames.cpu || bench.detectCpuLabel(fallbackGl);
+      }
+      byId('bench-gpu-info').textContent = benchSubtitleText(deviceName, mode);
 
       const rec = {
         ...sys,
@@ -5338,31 +5518,35 @@ async function runBenchmarkGauntlet() {
         detail: `${res.atoms.toLocaleString()} atoms · ${sys.periodic ? 'Periodic PME' : 'Isolated'}`,
         ...rec,
       });
-      renderBenchRows(bench, bench.BENCHMARK_SYSTEMS, stateMap);
-      renderBenchBars(bench, gpuName, bench.summarizeBenchmark(collected));
+      renderBenchRows(bench, systems, stateMap);
+      renderBenchBars(bench, deviceName, bench.summarizeBenchmark(collected), mode);
     }
 
     if (!cancelled && collected.length) {
-      const detectedName = bench.formatAdapterName(detectedAdapter, bench.detectWebGLRendererName());
-      const gpuName = byId('bench-gpu-input')?.value.trim() || detectedName;
+      const fallbackGl = bench.detectWebGLRendererName();
+      const detectedName = mode === 'cpu'
+        ? bench.detectCpuLabel(fallbackGl)
+        : bench.formatAdapterName(detectedAdapter, fallbackGl);
+      const deviceName = (mode === 'cpu' ? benchCustomNames.cpu : benchCustomNames.gpu) || detectedName;
       const summary = bench.summarizeBenchmark(collected);
       const env = bench.detectClientEnv();
-      benchLastReport = {
-        gpuName,
+      benchReports[mode] = {
+        mode,
+        gpuName: deviceName,
         detectedName,
         results: collected,
         summary,
-        f16: f16Flag,
-        subgroups: sgFlag,
+        f16: mode === 'gpu' ? f16Flag : false,
+        subgroups: mode === 'gpu' ? sgFlag : false,
         browser: env.browser,
         os: env.os,
         date: new Date().toISOString().slice(0, 10),
       };
-      renderBenchBars(bench, gpuName, summary);
+      renderBenchBars(bench, deviceName, summary, mode);
       byId('bench-submit').hidden = false;
       byId('bench-png').hidden = false;
       byId('bench-copy').hidden = false;
-      flash(`Benchmark complete · Best pace ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step on ${gpuName}.`);
+      flash(`Speedtest complete · Best pace ${bench.formatPace(summary.bestSPerAtomStep)} s/atom/step on ${deviceName}.`);
     }
   } catch (e) {
     errEl.hidden = false;
@@ -5372,18 +5556,23 @@ async function runBenchmarkGauntlet() {
     benchCancelRunId = null;
     benchCancelRequested = false;
     activeBenchHandler = null;
+    byId('bench-mode-gpu').disabled = false;
+    byId('bench-mode-cpu').disabled = false;
     byId('bench-run').disabled = false;
-    byId('bench-run').replaceChildren(glyph('play'), node('span', benchLastReport ? 'Re-run' : 'Run benchmark'));
+    byId('bench-run').replaceChildren(glyph('play'), node('span', benchReports[mode] ? 'Re-run' : 'Run speedtest'));
     byId('bench-stop').hidden = true;
-    if (!benchLastReport && !collected.length) {
+    if (!benchReports[mode] && !collected.length) {
       byId('bench-rows').hidden = true;
       byId('bench-idle-note').hidden = false;
-      renderBenchBars(bench, null, null);
+      byId('bench-idle-note').textContent = benchIdleNote(mode);
+      renderBenchBars(bench, null, null, mode);
     }
   }
 }
 
 byId('open-bench').onclick = () => openBenchmarkDialog(false);
+byId('bench-mode-gpu').onclick = async () => { if (!benchRunning) syncBenchDialogForMode(await loadBench(), 'gpu'); };
+byId('bench-mode-cpu').onclick = async () => { if (!benchRunning) syncBenchDialogForMode(await loadBench(), 'cpu'); };
 byId('bench-run').onclick = runBenchmarkGauntlet;
 byId('bench-stop').onclick = () => {
   benchCancelRequested = true;
@@ -5400,36 +5589,43 @@ byId('bench-dialog').addEventListener('close', () => {
 byId('bench-gpu-input').oninput = async (e) => {
   const bench = await loadBench();
   const custom = e.target.value.trim();
-  const fallback = benchLastReport?.detectedName || bench.formatAdapterName(gpuAdapterInfo, bench.detectWebGLRendererName());
+  benchCustomNames[benchMode] = custom;
+  const fallbackGl = bench.detectWebGLRendererName();
+  const fallback = benchReports[benchMode]?.detectedName || (benchMode === 'cpu'
+    ? bench.detectCpuLabel(fallbackGl)
+    : bench.formatAdapterName(gpuAdapterInfo, fallbackGl));
   const nextName = custom || fallback;
-  if (benchLastReport) {
-    benchLastReport.gpuName = nextName;
-    renderBenchBars(bench, nextName, benchLastReport.summary);
+  if (benchReports[benchMode]) {
+    benchReports[benchMode].gpuName = nextName;
+    renderBenchBars(bench, nextName, benchReports[benchMode].summary, benchMode);
   }
-  byId('bench-gpu-info').textContent = `${nextName} · SO3LR Tauri-M WebGPU`;
+  byId('bench-gpu-info').textContent = benchSubtitleText(nextName, benchMode);
 };
 byId('bench-submit').onclick = async () => {
-  if (!benchLastReport) return;
+  const report = benchReports[benchMode];
+  if (!report) return;
   const bench = await loadBench();
-  const url = bench.buildLeaderboardIssueUrl(benchLastReport);
+  const url = bench.buildLeaderboardIssueUrl(report);
   window.open(url, '_blank', 'noopener,noreferrer');
 };
 byId('bench-png').onclick = async () => {
-  if (!benchLastReport) return;
+  const report = benchReports[benchMode];
+  if (!report) return;
   try {
     const bench = await loadBench();
-    const blob = await bench.renderScorecardPng(benchLastReport);
-    download('so3lr-webgpu-benchmark.png', blob, 'image/png');
-    flash('Benchmark PNG saved.');
+    const blob = await bench.renderScorecardPng(report);
+    download(`so3lr-${benchMode}-speedtest.png`, blob, 'image/png');
+    flash('Speedtest PNG saved.');
   } catch (e) {
     flash(e.message);
   }
 };
 byId('bench-copy').onclick = async () => {
-  if (!benchLastReport) return;
+  const report = benchReports[benchMode];
+  if (!report) return;
   const bench = await loadBench();
-  await copyText(bench.formatScoreForSocial(benchLastReport));
-  flash('Benchmark score copied.');
+  await copyText(bench.formatScoreForSocial(report));
+  flash('Speedtest score copied.');
 };
 
 async function initialize(){

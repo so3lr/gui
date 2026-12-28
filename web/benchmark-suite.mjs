@@ -1,7 +1,6 @@
-// Quantum GPU Speedometer (?bench=1): converged steady-state WebGPU benchmark across
-// Ala15 (162), Water (501), and Chignolin in water (1,514), reporting s/atom/step
-// (mean ± std & CV % across 3 adaptive steady-state blocks), ms/step, ns/day, hardware
-// comparison chart, downloadable PNG scorecard, and 1-click GitHub Issue submission.
+// SO3LR Speedtest (?bench=1): converged steady-state WebGPU (GPU) and WebAssembly SIMD (CPU)
+// speedtest reporting s/atom/step (mean ± std & CV % across 3 adaptive blocks), ms/step, ns/day,
+// hardware leaderboard, PNG export, and GitHub Issue submission.
 
 export const BENCHMARK_SYSTEMS = [
   {
@@ -30,6 +29,33 @@ export const BENCHMARK_SYSTEMS = [
   },
 ];
 
+export const CPU_BENCHMARK_SYSTEMS = [
+  {
+    id: 'aspirin',
+    label: 'Aspirin',
+    subtitle: '21 atoms · Isolated · Tauri-M',
+    atoms: 21,
+    periodic: false,
+    minWarmupSteps: 12,
+  },
+  {
+    id: 'ala4',
+    label: 'Ala4',
+    subtitle: '42 atoms · Isolated · Tauri-M',
+    atoms: 42,
+    periodic: false,
+    minWarmupSteps: 8,
+  },
+  {
+    id: 'ala15_folded',
+    label: 'Ala15',
+    subtitle: '162 atoms · Isolated · Tauri-M',
+    atoms: 162,
+    periodic: false,
+    minWarmupSteps: 4,
+  },
+];
+
 export const BENCHMARK_CONFIG = {
   primeSteps: 8,
   warmupTargetMs: 250,
@@ -40,11 +66,39 @@ export const BENCHMARK_CONFIG = {
   convergedCvPct: 5.0,
 };
 
+export const CPU_BENCHMARK_CONFIG = {
+  warmupMinSteps: 4,
+  warmupTargetMs: 250,
+  blocks: 3,
+  blockTargetMs: 750,
+  minBlockSteps: 4,
+  maxBlockSteps: 2000,
+  convergedCvPct: 5.0,
+};
+
 // Verified baselines in s/atom/step (lower = faster; multi-system average).
-// Community hardware entries are expanded from user-submitted benchmarks.
 export const REFERENCE_HARDWARE = [
-  { name: 'Apple M5 Pro (16-core · Chrome WebGPU · measured)', sPerAtomStep: 1.42e-6, kind: 'ref' },
+  { name: 'Apple M5 Pro (16-core · Chrome WebGPU · measured)', sPerAtomStep: 1.21e-6, kind: 'ref' },
+  { name: 'Apple M5 Pro CPU (1 WASM thread · Chrome · measured)', sPerAtomStep: 5.38e-5, kind: 'ref' },
 ];
+
+export const CPU_REFERENCE_HARDWARE = [
+  { name: 'Apple M5 Pro CPU (1 WASM thread · Chrome · measured)', sPerAtomStep: 5.38e-5, kind: 'ref' },
+];
+
+export function systemsForMode(mode = 'gpu') {
+  return mode === 'cpu' ? CPU_BENCHMARK_SYSTEMS : BENCHMARK_SYSTEMS;
+}
+
+export function detectCpuLabel(fallbackRenderer = null) {
+  const cores = typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
+    ? navigator.hardwareConcurrency
+    : null;
+  if (fallbackRenderer && /^Apple M\d/i.test(fallbackRenderer)) {
+    return fallbackRenderer;
+  }
+  return cores ? `${cores}-core CPU` : 'Browser CPU';
+}
 
 export const LEADERBOARD_ISSUES_URL = 'https://github.com/so3lr/gui/issues/new';
 
@@ -212,9 +266,10 @@ export function detectClientEnv(nav = typeof navigator !== 'undefined' ? navigat
   return { browser, os };
 }
 
-export function formatScoreForSocial({ gpuName, results, summary }) {
+export function formatScoreForSocial({ gpuName, results, summary, mode = 'gpu' }) {
+  const backendLabel = mode === 'cpu' ? 'CPU WASM (1 thread)' : 'WebGPU';
   const lines = [
-    `SO3LR Tauri-M WebGPU Benchmark — ${gpuName}`,
+    `SO3LR Tauri-M ${backendLabel} Speedtest — ${gpuName}`,
     '',
   ];
   for (const r of results) {
@@ -236,6 +291,7 @@ export function buildLeaderboardIssueUrl({
   gpuName,
   results,
   summary,
+  mode = 'gpu',
   f16 = false,
   subgroups = false,
   browser,
@@ -243,30 +299,32 @@ export function buildLeaderboardIssueUrl({
   date,
 } = {}) {
   const env = detectClientEnv();
-  const cleanGpu = String(gpuName || 'WebGPU GPU').replace(/[\r\n|]+/g, ' ').trim().slice(0, 80);
+  const isCpu = mode === 'cpu';
+  const backendLabel = isCpu ? 'CPU WASM' : 'WebGPU';
+  const cleanGpu = String(gpuName || (isCpu ? 'Browser CPU' : 'WebGPU GPU')).replace(/[\r\n|]+/g, ' ').trim().slice(0, 80);
   const browserStr = String(browser || env.browser || 'Unknown').slice(0, 40);
   const osStr = String(os || env.os || 'Unknown').slice(0, 32);
   const dateStr = String(date || new Date().toISOString().slice(0, 10)).slice(0, 16);
   const valid = (results || []).filter(r => r && !r.error && Number.isFinite(r.sPerAtomStep));
   const sum = summary && Number.isFinite(summary.geoMeanSPerAtomStep) ? summary : summarizeBenchmark(valid);
 
-  const title = `[Benchmark] ${cleanGpu} — ${formatPace(sum.geoMeanSPerAtomStep)} s/atom/step (Tauri-M WebGPU)`;
+  const title = `[Speedtest] ${cleanGpu} — ${formatPace(sum.geoMeanSPerAtomStep)} s/atom/step (Tauri-M ${backendLabel})`;
 
   const rows = valid.map(r => {
-    const mode = r.periodic ? 'PME' : 'Isolated';
+    const bc = r.periodic ? 'PME' : 'Isolated';
     const paceCell = Number.isFinite(r.stdSPerAtomStep)
       ? `\`${formatPace(r.sPerAtomStep)} ± ${formatPace(r.stdSPerAtomStep, 1)}\``
       : `\`${formatPace(r.sPerAtomStep)}\``;
     const cvCell = Number.isFinite(r.cvPct) ? `${r.cvPct.toFixed(1)}%` : '—';
-    return `| ${r.label} | ${r.atoms} | ${mode} | ${paceCell} | ${cvCell} | ${r.msPerStep.toFixed(2)} | ${formatNsPerDay(r.nsPerDay)} |`;
+    return `| ${r.label} | ${r.atoms} | ${bc} | ${paceCell} | ${cvCell} | ${r.msPerStep.toFixed(2)} | ${formatNsPerDay(r.nsPerDay)} |`;
   });
 
   const payload = {
     v: 1,
     model: 'so3lr-tauri-m',
-    gpu: cleanGpu,
-    f16: Boolean(f16),
-    subgroups: Boolean(subgroups),
+    backend: isCpu ? 'cpu-wasm' : 'webgpu',
+    device: cleanGpu,
+    ...(isCpu ? {} : { f16: Boolean(f16), subgroups: Boolean(subgroups) }),
     browser: browserStr,
     os: osStr,
     date: dateStr,
@@ -285,9 +343,9 @@ export function buildLeaderboardIssueUrl({
   };
 
   const makeBody = (includeSummaryLine) => [
-    '### SO3LR Tauri-M WebGPU Benchmark',
+    `### SO3LR Tauri-M ${backendLabel} Speedtest`,
     '',
-    `- **GPU:** ${cleanGpu}`,
+    `- **${isCpu ? 'CPU' : 'GPU'}:** ${cleanGpu}`,
     `- **Browser / OS:** ${browserStr} / ${osStr}`,
     `- **Date:** ${dateStr}`,
     ...(includeSummaryLine ? [
@@ -312,8 +370,8 @@ export function buildLeaderboardIssueUrl({
   }
   if (url.length > 4000) {
     const compactBody = [
-      '### SO3LR Tauri-M WebGPU Benchmark',
-      `- **GPU:** ${cleanGpu} · ${browserStr} / ${osStr}`,
+      `### SO3LR Tauri-M ${backendLabel} Speedtest`,
+      `- **${isCpu ? 'CPU' : 'GPU'}:** ${cleanGpu} · ${browserStr} / ${osStr}`,
       '| System | Atoms | Mode | s/atom/step | CV | ms/step | ns/day |',
       '| --- | ---: | --- | --- | ---: | ---: | ---: |',
       ...rows,
@@ -323,17 +381,20 @@ export function buildLeaderboardIssueUrl({
   return url;
 }
 
-export function buildComparisonBars(gpuName, summary) {
+export function buildComparisonBars(deviceName, summary, mode = 'gpu') {
+  const isCpu = mode === 'cpu';
+  const refs = isCpu ? CPU_REFERENCE_HARDWARE : REFERENCE_HARDWARE;
   const hasYours = Boolean(summary && Number.isFinite(summary.geoMeanSPerAtomStep) && summary.geoMeanSPerAtomStep > 0);
-  const shortName = gpuName && gpuName.length > 26 ? gpuName.slice(0, 25) + '…' : (gpuName || 'WebGPU GPU');
+  const fallback = isCpu ? 'Browser CPU' : 'WebGPU GPU';
+  const shortName = deviceName && deviceName.length > 28 ? deviceName.slice(0, 27) + '…' : (deviceName || fallback);
   const bars = [
-    ...REFERENCE_HARDWARE.map(r => ({
+    ...refs.map(r => ({
       ...r,
       rate: 1 / r.sPerAtomStep,
       paceLabel: `${formatPace(r.sPerAtomStep, 2)} s/atom/step`,
     })),
     ...(hasYours ? [{
-      name: `Your GPU · ${shortName}`,
+      name: `${isCpu ? 'Your CPU' : 'Your GPU'} · ${shortName}`,
       sPerAtomStep: summary.geoMeanSPerAtomStep,
       rate: 1 / Math.max(1e-12, summary.geoMeanSPerAtomStep),
       paceLabel: `${formatPace(summary.geoMeanSPerAtomStep, 2)} s/atom/step`,
@@ -348,8 +409,9 @@ export function buildComparisonBars(gpuName, summary) {
   }));
 }
 
-// Clean light-mode 1200×675 PNG benchmark figure matching the SO3LR workbench aesthetic.
-export function renderScorecardPng({ gpuName, results, summary }) {
+// Clean light-mode 1200×675 PNG speedtest figure matching the SO3LR workbench aesthetic.
+export function renderScorecardPng({ gpuName, results, summary, mode = 'gpu' }) {
+  const isCpu = mode === 'cpu';
   const W = 1200, H = 675;
   const cv = document.createElement('canvas');
   cv.width = W; cv.height = H;
@@ -369,7 +431,7 @@ export function renderScorecardPng({ gpuName, results, summary }) {
   // Header
   ctx.fillStyle = '#595e66';
   ctx.font = '600 13px "SFMono-Regular",Consolas,monospace';
-  ctx.fillText('SO3LR TAURI-M · WEBGPU BENCHMARK', 48, 52);
+  ctx.fillText(isCpu ? 'SO3LR TAURI-M · CPU WASM SPEEDTEST' : 'SO3LR TAURI-M · WEBGPU SPEEDTEST', 48, 52);
 
   ctx.fillStyle = '#1b2028';
   ctx.font = '650 31px system-ui,-apple-system,sans-serif';
@@ -378,7 +440,13 @@ export function renderScorecardPng({ gpuName, results, summary }) {
 
   ctx.fillStyle = '#595e66';
   ctx.font = '500 13px "SFMono-Regular",Consolas,monospace';
-  ctx.fillText('3-system steady-state MD (1 fs) · Lower s/atom/step is faster', 48, 124);
+  ctx.fillText(
+    isCpu
+      ? '3-system steady-state MD (1 fs, 1 WASM thread) · Lower s/atom/step is faster'
+      : '3-system steady-state MD (1 fs) · Lower s/atom/step is faster',
+    48,
+    124,
+  );
 
   // Headline KPI summary on top right
   const kpiW = 360, kpiX = W - 48 - kpiW;
@@ -453,7 +521,7 @@ export function renderScorecardPng({ gpuName, results, summary }) {
   ctx.font = '600 11px "SFMono-Regular",Consolas,monospace';
   ctx.fillText('HARDWARE LEADERBOARD (3-SYSTEM AVERAGE)', rightX + 20, rightY + 30);
 
-  const bars = buildComparisonBars(gpuName, summary);
+  const bars = buildComparisonBars(gpuName, summary, mode);
   const barMaxW = rightW - 44;
 
   bars.forEach((b, idx) => {
@@ -479,7 +547,8 @@ export function renderScorecardPng({ gpuName, results, summary }) {
   ctx.fillStyle = '#595e66';
   ctx.font = '500 13px "SFMono-Regular",Consolas,monospace';
   ctx.fillText('so3lr.github.io/gui/?bench=1', 48, H - 30);
-  ctx.fillText('SO3LR WebGPU', W - 48 - ctx.measureText('SO3LR WebGPU').width, H - 30);
+  const footTag = isCpu ? 'SO3LR CPU WASM' : 'SO3LR WebGPU';
+  ctx.fillText(footTag, W - 48 - ctx.measureText(footTag).width, H - 30);
 
   return new Promise((resolve, reject) => cv.toBlob(b => b ? resolve(b) : reject(Error('Could not render PNG image.')), 'image/png'));
 }

@@ -423,7 +423,7 @@
     "formula": "C198H3613Cl2N45O1729S2",
     "atom_count": 5589,
     "charge": 0,
-    "source": "Hashimoto et al. (JBC 1999) · PDB 1BZB",
+    "source": "Hashimoto et al. (Biochemistry 1999) · PDB 1BZB",
     "source_url": "https://www.rcsb.org/structure/1BZB",
     "description": "32-residue N-glycosylated calcitonin (Cys1–Cys7 disulfide, α-helix, and branched Man₆GlcNAc₂ N-glycan on Asn3, q = +2) neutralized with 2 Cl⁻ in 1,642 explicit periodic waters (5,589 atoms, 65.3 × 31.3 × 27.3 Å cell, equilibrated 300 K NPT).",
     "structure_file": "paper-data/glycoprotein-calcitonin.json",

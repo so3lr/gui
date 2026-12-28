@@ -21,6 +21,7 @@ export const RFD4_PRESETS = [
     displayName: 'Streptavidin–biotin (1STP)',
     ligandLabel: 'Biotin',
     source: 'RCSB PDB 1STP (Weber et al., Science 1989)',
+    sourceUrl: 'https://doi.org/10.1126/science.2911722',
   },
   {
     id: '2kl8',
@@ -30,7 +31,8 @@ export const RFD4_PRESETS = [
     path: './paper-data/rfd4-2kl8.cif',
     displayName: 'RFD4 2KL8 miniprotein',
     ligandLabel: null,
-    source: 'RFD4-Proteina (sokrypton/rfd4-proteina-webgpu, MIT)',
+    source: 'RFD4-Proteina (Corley et al., bioRxiv 2026 · sokrypton/rfd4-proteina-webgpu, MIT)',
+    sourceUrl: 'https://doi.org/10.64898/2026.11.12.766037',
   },
 ];
 

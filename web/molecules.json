@@ -675,6 +675,7 @@
       ]
     ],
     "source": "Docosahexaenoic acid. Frame 1 from the MD22 DHA trajectory, Chmiela et al. (2023), doi:10.1126/sciadv.adf0873. Original atom order and positions in ångströms. https://sgdml.org/secure_proxy.php?file=repo/static/md22_DHA.zip",
+    "source_url": "https://doi.org/10.1126/sciadv.adf0873",
     "filename": "md22_DHA.xyz",
     "xyz_file": "structures/md22_DHA.xyz",
     "conformer_count": 1
@@ -941,6 +942,7 @@
       ]
     ],
     "source": "MD22 Ac-Ala3-NHMe, also called alanine tetrapeptide. Frame 1 of the 100 structures in ac.xyz. Source: SO3LR tests/test_data/ac.xyz. Original atom order and coordinates in ångströms; neutral, isolated peptide.",
+    "source_url": "https://doi.org/10.1126/sciadv.adf0873",
     "filename": "ac.xyz",
     "xyz_file": "structures/ac.xyz",
     "conformer_count": 100,
