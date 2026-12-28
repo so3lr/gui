@@ -751,6 +751,7 @@ self.onmessage = async ({ data }) => {
       runId,
       structure: s,
       model = 'so3lr-tauri-m',
+      engine = 'webgpu',
       minWarmupSteps = 60,
       warmupTargetMs,
       blockTargetMs,
@@ -769,11 +770,155 @@ self.onmessage = async ({ data }) => {
       }
       activeControl = control;
       try {
-        const [wg, bench, { masses }] = await Promise.all([
-          import('./webgpu-force.mjs'),
+        const [bench, { masses }] = await Promise.all([
           import('./benchmark-suite.mjs'),
           import('./atomic-data.mjs'),
         ]);
+        const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[model] ?? 'm';
+        const z = s.elements.map((el) => symbols.indexOf(el));
+        const n = z.length;
+        const charge = s.cell ? 0 : (s.charge ?? 0);
+        const mult = s.cell ? 1 : (s.multiplicity ?? defaultMultiplicity(s.elements, charge));
+
+        const x = Float64Array.from(s.coordinates.flat());
+        const mass = z.map((i) => masses[i]);
+        const massSum = mass.reduce((a, b) => a + b, 0);
+        const kB = 8.617330337217213e-5;
+        const dt = 0.09822694788464063;
+        const decay = Math.exp(-0.001);
+        const noiseScale = Math.sqrt(-Math.expm1(-0.002));
+        const thermal = mass.map((m) => Math.sqrt((kB * 300) / m));
+        // Deterministic 300 K Maxwell-Boltzmann starting velocities (COM removed)
+        const v = new Float64Array(3 * n);
+        let rng = 42 >>> 0;
+        const randU = () => {
+          rng = (rng + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(rng ^ (rng >>> 15), rng | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return (((t ^ (t >>> 14)) >>> 0) + 0.5) / 4294967296;
+        };
+        const randN = () => Math.sqrt(-2 * Math.log(randU())) * Math.cos(2 * Math.PI * randU());
+        for (let i = 0; i < 3 * n; i++) v[i] = thermal[Math.floor(i / 3)] * randN();
+        for (let k = 0; k < 3; k++) {
+          let cm = 0;
+          for (let i = 0; i < n; i++) cm += (v[3 * i + k] * mass[i]) / massSum;
+          for (let i = 0; i < n; i++) v[3 * i + k] -= cm;
+        }
+
+        if (engine === 'kernels') {
+          if (s.cell) throw Error('Browser CPU kernels support isolated molecules only.');
+          const { createKernelEvaluator } = await import('./kernel-force.mjs');
+          const cfg = {
+            ...bench.CPU_BENCHMARK_CONFIG,
+            ...(Number.isFinite(warmupTargetMs) ? { warmupTargetMs } : {}),
+            ...(Number.isFinite(blockTargetMs) ? { blockTargetMs } : {}),
+            ...(Number.isInteger(blocks) && blocks > 0 ? { blocks } : {}),
+          };
+          postMessage({ benchmarkProgress: true, runId, phase: 'compile' });
+          const kernel = await createKernelEvaluator(key, z, charge, mult - 1);
+          try {
+            let forces = kernel(x).forces;
+            if (control.isCancelled()) throw Object.assign(Error('Cancelled'), { cancelled: true });
+
+            const stepBaoab = () => {
+              for (let i = 0; i < n; i++) {
+                const invM = 0.5 * dt / mass[i], base = 3 * i;
+                v[base] += invM * forces[base];
+                v[base + 1] += invM * forces[base + 1];
+                v[base + 2] += invM * forces[base + 2];
+                x[base] += 0.5 * dt * v[base];
+                x[base + 1] += 0.5 * dt * v[base + 1];
+                x[base + 2] += 0.5 * dt * v[base + 2];
+                const sig = noiseScale * thermal[i];
+                v[base] = decay * v[base] + sig * randN();
+                v[base + 1] = decay * v[base + 1] + sig * randN();
+                v[base + 2] = decay * v[base + 2] + sig * randN();
+                x[base] += 0.5 * dt * v[base];
+                x[base + 1] += 0.5 * dt * v[base + 1];
+                x[base + 2] += 0.5 * dt * v[base + 2];
+              }
+              const out = kernel(x);
+              if (!Number.isFinite(out.energy) || !out.forces.every(Number.isFinite)) {
+                throw Error('Non-finite CPU kernel output.');
+              }
+              forces = out.forces;
+              for (let i = 0; i < n; i++) {
+                const invM = 0.5 * dt / mass[i], base = 3 * i;
+                v[base] += invM * forces[base];
+                v[base + 1] += invM * forces[base + 1];
+                v[base + 2] += invM * forces[base + 2];
+              }
+            };
+
+            // Warmup: >= minWarmupSteps AND >= warmupTargetMs
+            postMessage({ benchmarkProgress: true, runId, phase: 'warmup' });
+            const minWarm = Math.max(cfg.warmupMinSteps, Math.min(40, Math.round(minWarmupSteps)));
+            let warmSteps = 0, warmMs = 0;
+            while (warmSteps < minWarm || warmMs < cfg.warmupTargetMs) {
+              if (control.isCancelled()) throw Object.assign(Error('Cancelled'), { cancelled: true });
+              const t0 = performance.now();
+              stepBaoab();
+              warmMs += Math.max(1e-3, performance.now() - t0);
+              warmSteps++;
+              if (warmMs >= 1500 && warmSteps >= cfg.warmupMinSteps) break;
+              if (warmSteps % 4 === 0) await new Promise((r) => setTimeout(r, 0));
+            }
+            const estMsPerStep = warmMs / Math.max(1, warmSteps);
+            const blockSteps = bench.chooseBlockSteps(estMsPerStep, cfg);
+            const blockResults = [];
+
+            for (let b = 0; b < cfg.blocks; b++) {
+              if (control.isCancelled()) throw Object.assign(Error('Cancelled'), { cancelled: true });
+              postMessage({
+                benchmarkProgress: true,
+                runId,
+                phase: 'block',
+                block: b + 1,
+                blocks: cfg.blocks,
+                step: 0,
+                blockSteps,
+              });
+              let computeMs = 0, chunkStart = performance.now();
+              let tSlice = chunkStart;
+              for (let st = 1; st <= blockSteps; st++) {
+                stepBaoab();
+                const now = performance.now();
+                if (st === blockSteps || now - tSlice >= 120) {
+                  computeMs += Math.max(1e-3, now - tSlice);
+                  postMessage({
+                    benchmarkFrame: true,
+                    runId,
+                    block: b + 1,
+                    blocks: cfg.blocks,
+                    step: st,
+                    total: blockSteps,
+                    positions: triples(x),
+                  });
+                  await new Promise((r) => setTimeout(r, 0));
+                  if (control.isCancelled()) throw Object.assign(Error('Cancelled'), { cancelled: true });
+                  tSlice = performance.now();
+                }
+              }
+              blockResults.push({ steps: blockSteps, elapsedMs: computeMs });
+            }
+
+            const stats = bench.computeBlockStats(blockResults, n, cfg);
+            postMessage({
+              benchmarkResult: true,
+              runId,
+              engine: 'kernels',
+              atoms: n,
+              warmupSteps: warmSteps,
+              warmupMs: warmMs,
+              ...stats,
+            });
+          } finally {
+            kernel.free();
+          }
+          return;
+        }
+
+        const wg = await import('./webgpu-force.mjs');
         const cfg = {
           ...bench.BENCHMARK_CONFIG,
           ...(Number.isFinite(warmupTargetMs) ? { warmupTargetMs } : {}),
@@ -782,11 +927,6 @@ self.onmessage = async ({ data }) => {
         };
         const device = await wg.webgpuDevice();
         const adapterInfo = device.so3lrAdapterInfo ?? {};
-        const key = { 'so3lr-tauri-s': 's', 'so3lr-tauri-m': 'm', 'so3lr-tauri-l': 'l' }[model] ?? 'm';
-        const z = s.elements.map((el) => symbols.indexOf(el));
-        const n = z.length;
-        const charge = s.cell ? 0 : (s.charge ?? 0);
-        const mult = s.cell ? 1 : (s.multiplicity ?? defaultMultiplicity(s.elements, charge));
         postMessage({ benchmarkProgress: true, runId, phase: 'compile' });
         const ev = await wg.createWebGPUEvaluator(key, z, charge, mult - 1, {
           cell: s.cell ?? null,
@@ -794,32 +934,6 @@ self.onmessage = async ({ data }) => {
           task: 'md',
         });
         try {
-          const x = Float64Array.from(s.coordinates.flat());
-          const mass = z.map((i) => masses[i]);
-          const massSum = mass.reduce((a, b) => a + b, 0);
-          const kB = 8.617330337217213e-5;
-          const dt = 0.09822694788464063;
-          const decay = Math.exp(-0.001);
-          const noiseScale = Math.sqrt(-Math.expm1(-0.002));
-          const thermal = mass.map((m) => Math.sqrt((kB * 300) / m));
-          // Deterministic 300 K Maxwell-Boltzmann starting velocities (COM removed)
-          const v = new Float64Array(3 * n);
-          let rng = 42 >>> 0;
-          const randU = () => {
-            rng = (rng + 0x6d2b79f5) >>> 0;
-            let t = Math.imul(rng ^ (rng >>> 15), rng | 1);
-            t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-            return (((t ^ (t >>> 14)) >>> 0) + 0.5) / 4294967296;
-          };
-          for (let i = 0; i < 3 * n; i++) {
-            v[i] = thermal[Math.floor(i / 3)] * Math.sqrt(-2 * Math.log(randU())) * Math.cos(2 * Math.PI * randU());
-          }
-          for (let k = 0; k < 3; k++) {
-            let cm = 0;
-            for (let i = 0; i < n; i++) cm += (v[3 * i + k] * mass[i]) / massSum;
-            for (let i = 0; i < n; i++) v[3 * i + k] -= cm;
-          }
-
           // Stage 0: initial force eval (sizes neighbor list & compiles force shaders)
           await ev(x);
           if (control.isCancelled()) throw Object.assign(Error('Cancelled'), { cancelled: true });

@@ -94,6 +94,7 @@ select::picker-icon{display:none!important;content:none!important}
 .elements{gap:14px;flex-wrap:wrap}.elements span{display:inline-flex;align-items:center;gap:6px;color:#4a525e;font:.76rem var(--mono)}
 .elements i{width:8px;height:8px;border-radius:100%;box-shadow:0 0 0 1px #151b2524}
 .elements i.rainbow-bar{width:18px;height:7px;border-radius:99px;background:linear-gradient(90deg,#4040ff,#40ffff,#40ff40,#ffff40,#ff4040)}
+.elements i.cpk-bar{width:24px;height:8px;border-radius:99px;background:linear-gradient(90deg,#e6e6e6,#8f40d4,#3333ff,#50d050,#e5c640,#e06633,#ff4c4c)}
 .secondary{margin-right:auto}.secondary i{width:13px;height:6px;border-radius:2px}.secondary b{font-weight:400;color:#5c6470}
 #cell-info{font:.73rem var(--mono);color:#535b68}
 .scope-picker{display:flex;gap:5px;align-items:center;font-size:.78rem;color:#4d5562}
@@ -184,6 +185,11 @@ fieldset{border:0;margin:10px 0;min-width:0}
 #pause-job{color:#9a4414;font-weight:600}#cancel-job{color:#873926}
 #job-error,.err{color:#9d382d;font-size:.84rem;margin:8px 0;line-height:1.4}
 .row-head,.dialog-head{justify-content:space-between;gap:13px}.row-head{margin-bottom:9px}
+.page-ref{margin:22px 0 0;padding:12px 0 0;border-top:1px solid var(--line);color:#676e78;font-size:.74rem;line-height:1.5;display:flex;flex-wrap:wrap;align-items:baseline;gap:0 6px}
+.page-ref strong{font-weight:600;color:#4a525e}
+.page-ref a{color:#4a525e;text-decoration:underline;text-decoration-color:#cbd1da;text-underline-offset:2px}
+.page-ref a:hover{color:#9a4414;text-decoration-color:#9a4414}
+.page-ref:not([hidden])+footer{margin-top:10px;border-top:0;padding-top:6px}
 footer{margin:27px 0 0;padding:15px 0 18px;justify-content:space-between;gap:10px;border-top:1px solid var(--line);color:#5f646c;font-size:.77rem}
 footer a{gap:7px}footer img{display:block;width:88px;height:auto}footer .glyph{width:13px;height:13px}
 .result{margin-top:12px;padding:15px 18px}.result-meta{color:#93481a;font-size:.7rem;margin-bottom:2px}
@@ -347,8 +353,13 @@ textarea{width:100%;border:1px solid #c6ccd5;border-radius:6px;padding:9px;font:
 .reel-actions{display:flex;gap:8px;margin-top:8px}
 .reel-actions .action{flex:1}
 
-/* ---- GPU Benchmark Dialog ---- */
+/* ---- Speedtest Dialog ---- */
 #bench-dialog{width:640px}
+.bench-head-right{display:flex;align-items:center;gap:10px;flex-shrink:0}
+.bench-mode-toggle{display:inline-flex;padding:2.5px;border-radius:6px;background:#edf0f4;border:1px solid #d7dbe1;gap:2px}
+.bench-mode-toggle button{padding:4px 11px;border-radius:4px;font-size:.76rem;font-weight:600;color:#4f5763;line-height:1.25}
+.bench-mode-toggle button:hover:enabled{color:var(--main)}
+.bench-mode-toggle button[aria-selected="true"]{background:#fff;color:#1f242d;box-shadow:0 1px 2px #151b2514}
 .bench-sub{font:.75rem var(--mono);color:#5c6472;margin-top:3px}
 .bench-kpi{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;margin-top:10px;padding:9px 13px;border:1px solid #e1e5ec;border-radius:7px;background:#f8f9fb}
 .bench-kpi strong{font:650 .92rem var(--mono);font-variant-numeric:tabular-nums;color:#1e242c}
@@ -385,7 +396,7 @@ textarea{width:100%;border:1px solid #c6ccd5;border-radius:6px;padding:9px;font:
 
 /* ---- Zero-Chrome Embed Mode (?embed=1) ---- */
 body.embed-mode{overflow:hidden;background:#fff}
-body.embed-mode header,body.embed-mode .settings,body.embed-mode #lab-panel,body.embed-mode #result,body.embed-mode footer,body.embed-mode .input-bar,body.embed-mode #design-banner,body.embed-mode #sketch-drawer,body.embed-mode .source-bar,body.embed-mode #shared-note,body.embed-mode #live-lab,body.embed-mode #viewport-player,body.embed-mode .view-foot{display:none!important}
+body.embed-mode header,body.embed-mode .settings,body.embed-mode #lab-panel,body.embed-mode #result,body.embed-mode #page-ref,body.embed-mode footer,body.embed-mode .input-bar,body.embed-mode #design-banner,body.embed-mode #sketch-drawer,body.embed-mode .source-bar,body.embed-mode #shared-note,body.embed-mode #live-lab,body.embed-mode #viewport-player,body.embed-mode .view-foot{display:none!important}
 body.embed-mode .shell{width:100%;max-width:none;padding:0;margin:0}
 body.embed-mode .desk{margin:0;display:block;height:100vh}
 body.embed-mode .viewer{height:100vh;border:0;border-radius:0}

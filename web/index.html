@@ -32,7 +32,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
 <body>
 <header id="top"><div class="shell mast">
   <a class="brand" href="#top" aria-label="SO3LR workbench"><img src="so3lr-mark.png" alt="" width="128" height="128"><strong>SO3LR</strong></a>
-  <nav aria-label="Runs"><button id="runs" type="button" aria-haspopup="dialog"><em data-glyph="clock"></em>Run history</button><button id="open-bench" type="button" aria-haspopup="dialog" title="Benchmark SO3LR on this device's GPU"><em data-glyph="gauge"></em>Benchmark</button></nav>
+  <nav aria-label="Runs"><button id="runs" type="button" aria-haspopup="dialog"><em data-glyph="clock"></em>Run history</button><button id="open-bench" type="button" aria-haspopup="dialog" title="Run SO3LR speedtest on this device"><em data-glyph="gauge"></em>Speedtest</button></nav>
   <div class="references"><a href="https://so3lr.github.io/" target="_blank" rel="noopener" aria-label="SO3LR documentation"><em data-glyph="book"></em><span>Docs</span></a><a id="github-repo" class="repo-link" href="https://github.com/general-molecular-simulations/so3lr" target="_blank" rel="noopener" aria-label="SO3LR on GitHub"><em data-glyph="github"></em><span class="repo-facts"><span class="repo-fact" title="Latest SO3LR release"><em data-glyph="tag"></em><b id="repo-version">v0.2.0</b></span><span class="repo-fact" title="GitHub stars"><em data-glyph="star"></em><b id="repo-stars">310</b></span><span class="repo-fact" title="GitHub forks"><em data-glyph="fork"></em><b id="repo-forks">47</b></span></span></a></div>
 </div></header>
 <main class="shell">
@@ -43,7 +43,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <label class="examples"><select id="example" aria-label="Examples"></select><em data-glyph="down"></em></label>
         <form id="omnibox-form" class="omnibox" role="search" aria-label="Search molecule, PDB ID, COD ID, or SMILES">
           <em data-glyph="search"></em>
-          <input id="omnibox-input" type="search" placeholder="Search caffeine, 1L2Y, cod:1500001, or SMILES…" autocomplete="off" spellcheck="false" aria-label="Search molecule name, PDB ID, COD ID, or SMILES">
+          <input id="omnibox-input" type="search" placeholder="Search cubane, 1L2Y, or SMILES…" autocomplete="off" spellcheck="false" aria-label="Search molecule name, PDB ID, or SMILES">
           <button id="toggle-2d-sketch" class="omnibox-2d" type="button" aria-pressed="false" title="Edit structure in 2D"><em data-glyph="pencil"></em><span>2D</span></button>
         </form>
         <button id="open-file-btn" type="button" aria-haspopup="dialog" title="Open XYZ, extXYZ, SDF/MOL, PDB, CIF, POSCAR, or trajectory">Open…</button>
@@ -268,6 +268,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
     <div class="measurements" id="measurements"></div>
     <section id="trajectory-analysis" hidden aria-label="Trajectory analysis"></section>
   </section>
+  <p id="page-ref" class="page-ref" hidden aria-label="Structure reference"></p>
   <footer><img src="so3lr-wordmark.png" alt="SO3LR" width="264" height="68" loading="lazy"><a href="browser-engine/NOTICE.txt" target="_blank" rel="noopener">Model license</a><a href="https://arxiv.org/abs/2611.06237" target="_blank" rel="noopener">Model paper<em data-glyph="external"></em></a></footer>
 </main>
 <dialog id="importer" aria-labelledby="import-title">
@@ -382,8 +383,14 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
 </dialog>
 <dialog id="bench-dialog" aria-labelledby="bench-title">
   <div class="dialog-head">
-    <div><h2 id="bench-title">GPU benchmark</h2><p id="bench-gpu-info" class="bench-sub">SO3LR Tauri-M · WebGPU benchmark</p></div>
-    <button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button>
+    <div><h2 id="bench-title">Speedtest</h2><p id="bench-gpu-info" class="bench-sub">SO3LR Tauri-M · WebGPU</p></div>
+    <div class="bench-head-right">
+      <div class="bench-mode-toggle" role="tablist" aria-label="Speedtest device">
+        <button id="bench-mode-gpu" type="button" role="tab" aria-selected="true">GPU</button>
+        <button id="bench-mode-cpu" type="button" role="tab" aria-selected="false">CPU</button>
+      </div>
+      <button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button>
+    </div>
   </div>
   <div id="bench-compare" class="bench-compare">
     <div class="bench-compare-head">
@@ -394,18 +401,18 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
     <p class="bench-footnote">Lower s/atom/step is faster.</p>
   </div>
   <div id="bench-gpu-edit" class="bench-gpu-edit" hidden>
-    <label for="bench-gpu-input">GPU label <input id="bench-gpu-input" type="text" placeholder="e.g. Apple M5 Pro (16-core)" spellcheck="false" autocomplete="off"></label>
-    <small>WebGPU masks exact Apple Silicon models for privacy. Enter your chip name if you want it on the saved image or submission.</small>
+    <label for="bench-gpu-input">Device label <input id="bench-gpu-input" type="text" placeholder="e.g. Apple M5 Pro" spellcheck="false" autocomplete="off"></label>
+    <small>Browsers mask exact hardware models for privacy. Enter your chip name if you want it on the saved image or submission.</small>
   </div>
   <div id="bench-kpi" class="bench-kpi" hidden>
     <strong id="bench-kpi-pace"></strong>
     <span id="bench-kpi-meta"></span>
   </div>
   <div id="bench-rows" class="bench-rows" hidden></div>
-  <p id="bench-idle-note" class="bench-idle-note">Measures Ala15 (162), Water (501), and Chignolin in water (1,514) with Tauri-M (1 fs MD).</p>
+  <p id="bench-idle-note" class="bench-idle-note">Measures Ala15, Water, and Chignolin in water with Tauri-M (1 fs MD).</p>
   <p class="err" id="bench-error" role="alert" hidden></p>
   <div class="bench-actions">
-    <button id="bench-run" class="action" type="button"><em data-glyph="play"></em><span>Run benchmark</span></button>
+    <button id="bench-run" class="action" type="button"><em data-glyph="play"></em><span>Run speedtest</span></button>
     <button id="bench-stop" class="outline" type="button" hidden>Stop</button>
     <button id="bench-submit" class="action bench-submit" type="button" hidden><em data-glyph="external"></em><span>Submit</span></button>
     <button id="bench-png" class="outline" type="button" hidden><em data-glyph="save"></em><span>Save PNG</span></button>
