@@ -717,6 +717,15 @@ export function solvateAndNeutralize(structure, waterTemplate, {
     [0, 0, Number(Lz.toFixed(4))],
   ];
   const formula = computeHillFormula(elements);
+  const soluteChargeTag = soluteCharge
+    ? `^${Math.abs(soluteCharge) > 1 ? Math.abs(soluteCharge) : ''}${soluteCharge > 0 ? '+' : '-'}`
+    : '';
+  const display_formula = [
+    `${computeHillFormula(solElements)}${soluteChargeTag}`,
+    nNa > 0 ? `${nNa > 1 ? nNa.toLocaleString('en-US') + ' ' : ''}Na^+` : null,
+    nCl > 0 ? `${nCl > 1 ? nCl.toLocaleString('en-US') + ' ' : ''}Cl^-` : null,
+    keptWaters > 0 ? `${keptWaters > 1 ? keptWaters.toLocaleString('en-US') + ' ' : ''}H2O` : null,
+  ].filter(Boolean).join(' · ');
   const shortLabel = focusLabel
     || (structure.name?.length <= 24 ? structure.name : (structure.biomol?.ligandReports?.length ? 'Design complex' : 'Solute'));
   const ionDesc = [
@@ -731,6 +740,7 @@ export function solvateAndNeutralize(structure, waterTemplate, {
     id: `${structure.id || 'biomol'}-solvated`,
     name: `${structure.name} in water`,
     formula,
+    display_formula,
     charge: totalCharge,
     multiplicity,
     elements,

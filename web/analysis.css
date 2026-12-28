@@ -70,7 +70,7 @@ button.pa-legend-item:hover{border-color:var(--border-hover,#9ba4b2)}
 .pa-frag-btn{margin-left:auto;padding:5px var(--space-3,12px);border-radius:var(--radius-md,6px);border:1px solid var(--accent-hover,#934012);background:var(--accent,#ae4e18);color:#fffaf7;font:var(--weight-semibold,600) var(--text-sm,.8125rem) var(--type);line-height:1.3}
 .pa-frag-btn:hover:enabled{background:var(--accent-hover,#934012)}
 .pa-frag-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:var(--space-2,8px)}
-.pa-frag-chip{padding:2px 8px;border-radius:var(--radius-pill,999px);border:1px solid var(--border,var(--line));background:var(--surface-subtle,#f8f9fb);color:var(--ink-secondary,#3d4450);font:var(--weight-regular,400) var(--text-xs,.75rem) var(--mono)}
+.pa-frag-chip{padding:2px 8px;border-radius:var(--radius-pill,999px);border:1px solid var(--border,var(--line));background:var(--surface-subtle,#f8f9fb);color:var(--ink-secondary,#3d4450);font:var(--weight-medium,500) var(--text-xs,.75rem) var(--type)}
 .pa-frag-chip.is-a{border-color:var(--accent-border,#c66a2b);background:var(--accent-soft,#fff4ec);color:var(--accent-text,#9a4312)}
 .pa-frag-chip.is-b{border-color:var(--info-border,#bdd4f5);background:var(--info-bg,#eef5ff);color:var(--info,#1e4a8c)}
 .pa-frag-err{margin-top:var(--space-2,8px);color:var(--danger,#9d382d);font-size:var(--text-sm,.8125rem)}

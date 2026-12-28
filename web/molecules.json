@@ -143,6 +143,7 @@
     "id": "stacked-gc",
     "name": "Stacked guanine–cytosine",
     "formula": "C9H10N8O2",
+    "display_formula": "C5H5N5O · C4H5N3O",
     "category": "JSCH-2005",
     "charge": 0,
     "elements": [
@@ -4127,6 +4128,7 @@
     "id": "polyala_trio",
     "name": "Ala15, Ala15-LysH⁺ and LysH⁺-Ala15",
     "formula": "C154H266N50O52",
+    "display_formula": "C48H82N16O16 · 2 C53H92N17O18^+",
     "charge": 2,
     "elements": [
       "C",
