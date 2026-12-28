@@ -528,10 +528,12 @@ export function solvateAndNeutralize(structure, waterTemplate, {
   const volumeA3 = Lx * Ly * Lz;
 
   // ---- Counter-Ions (Na+ / Cl-) + Optional Physiological NaCl ----
+  // Compute salt pairs from actual bulk water count (55.5 M pure water) rather than total
+  // cell volume so compact boxes with high solute volume fraction match target molarity.
   let nNa = soluteCharge < 0 ? -soluteCharge : 0;
   let nCl = soluteCharge > 0 ? soluteCharge : 0;
   const saltM = Number.isFinite(Number(saltMolarity)) && Number(saltMolarity) > 0 ? Number(saltMolarity) : 0;
-  const nSaltPairs = saltM > 0 ? Math.max(0, Math.round(saltM * MOLAR_TO_PER_A3 * volumeA3)) : 0;
+  const nSaltPairs = saltM > 0 ? Math.max(0, Math.round(waters.length * saltM / 55.5)) : 0;
   nNa += nSaltPairs;
   nCl += nSaltPairs;
   const totalIonsNeeded = nNa + nCl;
@@ -594,21 +596,25 @@ export function solvateAndNeutralize(structure, waterTemplate, {
       }
     }
 
-    // Place neutralizing counter-ions first, then alternating Na+ / Cl- salt pairs
+    // Place neutralizing counter-ions first (guided by solute Coulomb potential),
+    // then bulk NaCl pairs dispersed via max-min bulk separation so salt doesn't clump on surface patches.
     const ionQueue = [];
     const nNeutNa = soluteCharge < 0 ? -soluteCharge : 0;
     const nNeutCl = soluteCharge > 0 ? soluteCharge : 0;
-    for (let k = 0; k < nNeutNa; k++) ionQueue.push({ element: 'Na', charge: 1 });
-    for (let k = 0; k < nNeutCl; k++) ionQueue.push({ element: 'Cl', charge: -1 });
+    for (let k = 0; k < nNeutNa; k++) ionQueue.push({ element: 'Na', charge: 1, neutralizing: true });
+    for (let k = 0; k < nNeutCl; k++) ionQueue.push({ element: 'Cl', charge: -1, neutralizing: true });
     for (let k = 0; k < nSaltPairs; k++) {
-      ionQueue.push({ element: 'Na', charge: 1 });
-      ionQueue.push({ element: 'Cl', charge: -1 });
+      ionQueue.push({ element: 'Na', charge: 1, neutralizing: false });
+      ionQueue.push({ element: 'Cl', charge: -1, neutralizing: false });
     }
 
     for (const spec of ionQueue) {
       let chosenW = -1;
+      const useCoulomb = Boolean(phi && spec.neutralizing);
       for (const minIonSep of [ionIonMinA, 3.5, 2.5, 0]) {
-        let bestScore = spec.charge > 0 ? Infinity : -Infinity;
+        let bestScore = useCoulomb
+          ? (spec.charge > 0 ? Infinity : -Infinity)
+          : -Infinity;
         for (let e = 0; e < eligible.length; e++) {
           const w = eligible[e];
           if (replacedWaterSet.has(w)) continue;
@@ -621,7 +627,7 @@ export function solvateAndNeutralize(structure, waterTemplate, {
             if (d < minSep) minSep = d;
           }
           if (tooClose) continue;
-          if (phi) {
+          if (useCoulomb) {
             // Na+ (+1) picks LOWEST potential Phi; Cl- (-1) picks HIGHEST potential Phi
             const val = phi[w];
             if ((spec.charge > 0 && val < bestScore) || (spec.charge < 0 && val > bestScore)) {
@@ -629,10 +635,10 @@ export function solvateAndNeutralize(structure, waterTemplate, {
               chosenW = w;
             }
           } else {
-            // Fallback without charges: maximize separation from solute & previously placed ions
+            // Bulk salt (or fallback without charges): maximize minimum separation from solute & placed ions
             const sepScore = Math.min(waterMinSolDist[w], placedIons.length ? minSep : 12.0) + 0.05 * waterMinSolDist[w];
-            if ((spec.charge > 0 && -sepScore < bestScore) || (spec.charge < 0 && sepScore > bestScore)) {
-              bestScore = spec.charge > 0 ? -sepScore : sepScore;
+            if (sepScore > bestScore) {
+              bestScore = sepScore;
               chosenW = w;
             }
           }

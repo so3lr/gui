@@ -1514,7 +1514,8 @@ function updateAction() {
       ?'Periodic MOF adsorption requires a WebGPU-enabled browser.'
       :(gpuUsable===null?'Checking this device’s GPU…':'Runs periodic Widom on this device’s GPU.');
   }else{
-    action.hidden=action.disabled=!supported;
+    action.hidden=false;
+    action.disabled=!supported;
     const large=molecule.calculation_allowed!==false && (atomCount(molecule)>atomLimits.browser || (isPeriodic(molecule) && (!engine || methodVal==='md')));
     byId('engine-note').textContent=!supported?(isPeriodic(molecule) && (molecule.charge??0)!==0?'Periodic calculations require a neutral cell (charge 0).':large?largeNote(molecule):molecule.calculation_note||'Calculations support 2–256 atoms.')
       :usesLocalService(molecule)?'Runs on the local service.':onGPU(molecule)?'Runs on this device’s GPU.':'Runs on this device.';
@@ -2292,7 +2293,7 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
   resetSculptState({ notifyWorker: true });
   clearCustomLens();
   if(!keepOmnibox){const oi=byId('omnibox-input'); if(oi && document.activeElement!==oi) oi.value='';}
-  if(!keepDesignBanner && !entry?.biomol){
+  if(!keepDesignBanner){
     activeDesignAudit=null;
     const b=byId('design-banner'); if(b)b.hidden=true;
   }
@@ -3713,6 +3714,7 @@ async function openDesignAuditWithText(text, filename, { openModal = false, auto
           steps: 18,
           fmax: 0.06,
           onProgress: (p) => {
+            if (activeDesignAudit !== audit) return;
             const msg = `H-relax step ${p.step}/${p.total} · ΔE = ${p.deltaE_kcal.toFixed(2)} kcal/mol · fmax(H) = ${p.fmaxH.toFixed(3)} eV/Å`;
             byId('design-audit-hrelax-status').textContent = msg;
             if (molecule === audit.structure) {
@@ -3722,6 +3724,7 @@ async function openDesignAuditWithText(text, filename, { openModal = false, auto
             }
           },
         });
+        if (activeDesignAudit !== audit) return false;
         audit.unsolvatedStructure.coordinates = hRes.coordinates;
         audit.structure.coordinates = hRes.coordinates;
         if (hRes.partial_charges) audit.solutePartialCharges = hRes.partial_charges;
@@ -3743,9 +3746,12 @@ async function openDesignAuditWithText(text, filename, { openModal = false, auto
         );
       } catch (hErr) {
         if (molecule === audit.structure) byId('view-status').hidden = true;
-        byId('design-audit-hrelax-status').textContent = `Protonated in ${dtMs.toFixed(1)} ms (H-relax skipped: ${hErr.message}).`;
+        if (activeDesignAudit === audit) {
+          byId('design-audit-hrelax-status').textContent = `Protonated in ${dtMs.toFixed(1)} ms (H-relax skipped: ${hErr.message}).`;
+        }
       }
     }
+    if (activeDesignAudit !== audit) return false;
     flash(`Audited ${audit.summary.name}: +${audit.summary.addedHCount} H, Q = ${audit.summary.charge >= 0 ? '+' : ''}${audit.summary.charge} e.`);
     return true;
   } catch (error) {

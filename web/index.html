@@ -44,7 +44,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <form id="omnibox-form" class="omnibox" role="search" aria-label="Search molecule, PDB ID, COD ID, or SMILES">
           <em data-glyph="search"></em>
           <input id="omnibox-input" type="search" placeholder="Search cubane, 1L2Y, or SMILES…" autocomplete="off" spellcheck="false" aria-label="Search molecule name, PDB ID, or SMILES">
-          <button id="toggle-2d-sketch" class="omnibox-2d" type="button" aria-pressed="false" title="Edit structure in 2D"><em data-glyph="pencil"></em><span>2D</span></button>
+          <button id="toggle-2d-sketch" class="omnibox-2d" type="button" aria-pressed="false" title="Edit structure in 2D"><em data-glyph="sketch2d"></em><span>2D</span></button>
         </form>
         <button id="open-file-btn" type="button" aria-haspopup="dialog" title="Open XYZ, extXYZ, SDF/MOL, PDB, CIF, POSCAR, or trajectory">Open…</button>
         <button id="share-structure" type="button" aria-haspopup="dialog" title="Share report, link, embed, or animation"><em data-glyph="share"></em>Share</button>
@@ -68,7 +68,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
             <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="cartoon">Cartoon</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
             <label class="selectbox shading color-select"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme" title="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="rmsf" disabled>Mobility (RMSF)</option><option value="element">Element</option><option value="charge">Partial charge (q)</option><option value="hirshfeld">Hirshfeld (α/α⁰)</option><option value="force">Force (|F|)</option><option value="deltaq" hidden>Charge shift (Δq)</option><option value="fukui" hidden>Fukui index (Δf)</option></select><em data-glyph="down"></em></label>
             <button id="tug-mode" class="view-pill" type="button" aria-pressed="false" title="Drag an atom during MD to steer it, or outside MD to relax interactively (Alt+drag)"><em data-glyph="tug"></em><span>Tug</span></button>
-            <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false" title="Animate line-and-wash rendering"><em data-glyph="pencil"></em><span>Draw</span></button>
+            <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false" title="Animate line-and-wash rendering"><em data-glyph="brush"></em><span>Draw</span></button>
           </div>
         </div>
         <canvas id="structure" tabindex="0" aria-label="Interactive molecule. Drag or use arrow keys to rotate, Shift-drag or right-drag to pan, scroll or press plus and minus to zoom, Home to reset, click an atom to inspect, Alt-drag or toggle Tug to pull or sculpt atoms, and Shift-click 2 to 4 atoms to measure or run a 1D PES scan."></canvas>
@@ -80,7 +80,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
           <button id="embed-play" type="button" title="Play or pause"><em data-glyph="play"></em><span>Play</span></button>
           <button id="embed-tug" type="button" aria-pressed="false" title="Toggle interactive steering"><em data-glyph="tug"></em><span>Tug</span></button>
           <select id="embed-color" aria-label="Color scheme"></select>
-          <a id="embed-open" href="./" target="_blank" rel="noopener">Open in SO3LR ↗</a>
+          <a id="embed-open" href="./" target="_blank" rel="noopener">Open in SO3LR<em data-glyph="external"></em></a>
         </div>
       </div>
       </div>
@@ -299,7 +299,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
 </dialog>
 <dialog id="design-audit-dialog" aria-labelledby="design-audit-title">
   <div class="dialog-head"><h2 id="design-audit-title">Structure preparation</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
-  <p class="input-help">Protonate RFD4-Proteina, AlphaFold 3, Boltz-2, or PDB/CIF structures at pH 7.4, relax geometry, solvate, and evaluate binding or ligand strain. <a class="audit-ext-link" href="https://web.rfd4-proteina.org/" target="_blank" rel="noopener">web.rfd4-proteina.org<em data-glyph="external"></em></a></p>
+  <p class="input-help">Protonate PDB/CIF structures at pH 7.4, relax geometry, solvate, and evaluate binding or ligand strain.</p>
   <div class="audit-presets" role="group" aria-label="Bundled structure presets">
     <button type="button" class="audit-preset-card" data-rfd4-preset="1stp-biotin">
       <strong>Streptavidin–biotin (1STP)</strong>
@@ -310,7 +310,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
       <span>α/β scaffold · 59 residues</span>
     </button>
   </div>
-  <label class="filezone audit-filezone" id="design-filezone"><em data-glyph="import"></em><strong>Drop a <code>.cif</code> or <code>.pdb</code> file</strong><span>RFD4-Proteina · AlphaFold 3 · Boltz-2 · RCSB PDB</span><input id="design-file-input" type="file" accept=".cif,.mmcif,.pdb,.ent,text/plain"></label>
+  <label class="filezone audit-filezone" id="design-filezone"><em data-glyph="import"></em><strong>Drop a <code>.cif</code> or <code>.pdb</code> file</strong><span>RCSB PDB · AlphaFold 3 · Boltz-2 · RFD4</span><input id="design-file-input" type="file" accept=".cif,.mmcif,.pdb,.ent,text/plain"></label>
   <div class="audit-opts">
     <label>pH<input id="audit-ph" type="number" min="1" max="13" step="0.1" value="7.4"></label>
     <label>Complex scope<select id="audit-crop-mode"><option value="auto" selected>Auto-crop (&gt; 400 heavy)</option><option value="full">Full complex</option><option value="crop">Crop 6.5 Å pocket</option></select></label>
