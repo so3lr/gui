@@ -4,8 +4,6 @@ import { alignedView } from './alignment.mjs';
 import {
   symbols,
   masses,
-  covalentRadii,
-  isCovalentBond,
   defaultMultiplicity,
   validateMultiplicity,
 } from './atomic-data.mjs';

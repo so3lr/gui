@@ -707,7 +707,7 @@ function getPaperTile(owner) {
   return tile;
 }
 
-// Lit 3D sphere sprite for classic all-atom styles (ball, sticks, space, wire, points).
+// Lit 3D sphere sprite for space-filling and large-system points fallback.
 function sphere(owner, key, size = 160) {
   const id = key + '|' + size;
   const cached = touchSphere(id);
@@ -978,7 +978,7 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
       if (ml > 1e-9) sides[i] = [sx / ml, sy / ml, sz / ml];
     }
 
-    // Sheet centreline flattening (look.sheetFlat = 1.0 on richardson & 3d, 0 on ribbon).
+    // Sheet centreline flattening (look.sheetFlat = 1.0 on richardson & 3d).
     let pts = rawPts;
     if (look.sheetFlat > 0) {
       pts = rawPts.slice();
@@ -1618,7 +1618,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
   let mobilityValues=null, mobilityRange=[0,1], atomMobility=null;
   let showHBonds=false, hbondsCache=[], hbondsDirty=true, highlightedHBond=null, bbAtomMap=null;
   let showProtons=false, protonTopo=null, liveProtonTracker=null, protonTrajectory=null, protonFrameIdx=-1, protonState=null, protonDirty=true, lastProtonNotifyKey='';
-  let initialWaterH=null, solventRoleBuf=null, solventRoleCache=null, solventRoleDirty=true, lastDimRole=null;
+  let initialWaterH=null, solventRoleBuf=null, solventRoleCache=null, solventRoleDirty=true;
   let given=null, fog=null;
   let offCv=null, grainCv=null, grainPat=null, grainPatTile=null, grainPatW=0, grainPatH=0, lastOffRect=null;
   let drawAnim=null, drawRaf=0;
@@ -2826,10 +2826,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     const protonRole = showProtons && protonState?.waterCount > 0 && protonState.atomRole?.length === elements.length
       ? protonState.atomRole : null;
     const dimRole = protonRole ?? (hasSolvatedWater() ? ensureSolventRole() : null);
-    lastDimRole = dimRole;
     const dimAlpha = protonRole ? 0.22 : 0.24;
     const isSpectatorAtom = i => Boolean(dimRole && dimRole[i] === 1);
-    const isSpectatorBond = (i, j) => Boolean(dimRole && dimRole[i] === 1 && (j == null || dimRole[j] === 1));
     const protonPrims = showProtons && !drawAnim ? buildProtonPrimitives(project, size) : [];
     const forceArrows = buildForceArrows(project);
     if (styleName === 'points' || (elements.length > LARGE_ATOM_LIMIT && !isBackboneDrawn())) {
@@ -3345,7 +3343,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     }
   }
 
-  // Exact py2Dmol Cartoon (Richardson, Ribbon, 3D) + Illustrative 2D painter with CAD hidden-line ink pass
+  // Exact py2Dmol Cartoon (Richardson, 3D) + Illustrative 2D painter with CAD hidden-line ink pass
   // and 0.4x fine paper-tooth grain (src/cartoon/geom.js + src/cartoon/paint2d.js).
   function paintPy2dCartoonAndAtoms(realCtx, owner, w, h, dw, dh, ratio, size, focal, zoomW, project, projectCam, lookKey, look, dark, paperRGB, forceArrows = [], protonRole = null, protonBackPrims = [], dimAlpha = 0.22, depthSlab = null) {
     const rich = lookKey === 'richardson';
@@ -4318,7 +4316,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       for (let i = 0; i < elements.length; i++) if (wH[i]) list.push(i);
       if (list.length) initialWaterH = Int32Array.from(list);
     }
-    solventRoleCache = null; solventRoleDirty = true; lastDimRole = null;
+    solventRoleCache = null; solventRoleDirty = true;
     liveProtonTracker = null; protonTrajectory = null; protonFrameIdx = -1; protonState = null; protonDirty = true; lastProtonNotifyKey = '';
     cartoonGuides = hasCartoon() ? [
       ...(hasProteinCartoon() ? protein.chains.flatMap(c => [c.head, ...c.residues.map(r => r.ca), c.tail].filter(i => i != null)) : []),

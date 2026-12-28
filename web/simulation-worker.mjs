@@ -36,15 +36,8 @@ function createRunControl() {
   let waitingAt = 0;
   let totalPausedMs = 0;
   let resumeWaiter = null;
-  let pullState = null;
   let liveParams = {};
-  const biasListeners = new Set();
   const liveListeners = new Set();
-  const notifyBias = () => {
-    for (const fn of biasListeners) {
-      try { fn(pullState); } catch {}
-    }
-  };
   const notifyLive = () => {
     for (const fn of liveListeners) {
       try { fn(liveParams); } catch {}
@@ -54,21 +47,6 @@ function createRunControl() {
     isPaused: () => paused,
     isCancelled: () => cancelled,
     pausedMs: () => totalPausedMs + (waitingAt > 0 ? performance.now() - waitingAt : 0),
-    getPull: () => pullState,
-    setPull(next) {
-      pullState = next ? {
-        atom: next.atom,
-        target: Array.isArray(next.target) ? [next.target[0], next.target[1], next.target[2]] : null,
-        k: next.k,
-        fmax: next.fmax,
-        damp: next.damp,
-      } : null;
-      notifyBias();
-    },
-    onBiasChange(fn) {
-      biasListeners.add(fn);
-      return () => biasListeners.delete(fn);
-    },
     getLiveParams: () => liveParams,
     setLiveParams(patch) {
       if (!patch || typeof patch !== 'object') return;
@@ -99,8 +77,6 @@ function createRunControl() {
     },
     cancel() {
       cancelled = true;
-      pullState = null;
-      notifyBias();
       this.resume();
     },
     async waitIfPaused(onSettled) {

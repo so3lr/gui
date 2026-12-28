@@ -15,7 +15,7 @@ import {
   postBwdWGSL, postFwdWGSL,
   lrFinishWGSL, lrPrepWGSL, lrSg4WGSL, lrSumWGSL, lrSymWGSL, ewaldStructWGSL, ewaldForceWGSL,
   postOffsets, saveOffsets, subgroupCheckWGSL, rowsWGSL,
-  pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, biasSpringWGSL, lbfgsWGSL, stageFrameWGSL,
+  pairStartsWGSL, pairsWGSL, assembleWGSL, mdWGSL, lbfgsWGSL, stageFrameWGSL,
 } from './webgpu-kernels.mjs';
 import { evictWeights, fetchWeights } from './download.mjs';
 import { lattice } from './cell.mjs';
@@ -145,7 +145,6 @@ const cellKernels = (gc, lc) => ({
   rows: () => rowsWGSL(gc),
   pairs: () => pairsWGSL(gc), assemble: () => assembleWGSL(lc.pbc),
   mdA: () => mdWGSL('A', VERLET_SKIN, lc.pbc, gc.rc), mdB: () => mdWGSL('B', VERLET_SKIN, lc.pbc, gc.rc),
-  biasSpring: () => biasSpringWGSL(lc.pbc),
 });
 
 // Pipelines by name, compiled when first asked for (needPipes(names)) and then in pipes. specs: a
@@ -739,7 +738,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   const rowsApart = share <= A || model.forceApart;
   const task = evalOptions.task;
   // what depends on the cell comes from its bundle: pair geometry, the long range, the integrator
-  const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB', 'biasSpring'] : [])];
+  const ownNames = [...(useLrSym ? ['lrSym' + lrBlock, 'lrSum' + lrBlock] : ['lrSg4']), 'rows', 'pairs', 'assemble', ...(task === 'md' ? ['mdA', 'mdB'] : [])];
   const pairKernels = (from) => layers.flatMap((_, li) => (li < from ? [] : ['pairFwd' + team + '_' + li, 'pairBwd' + team + '_' + li]));
   const needModel = [
     ...(L > 2 || !wantPairs ? ['postFwd' + tile] : []), ...(wantPairs ? ['postFwdTables' + tile] : []), 'postFwdEnd' + tile, 'postBwd' + tile, ...(useLrSym ? ['lrPrep', 'lrFinish', 'postBwdEnd' + tile] : ['postBwdLr' + tile]),
@@ -794,7 +793,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     XL: keep(zeros(device, n * 4)), POS_REF: keep(zeros(device, n * 4)),
     FE: keep(zeros(device, n * 4)), ZB: keep(upload(device, Uint32Array.from(z))),
     ST: keep(zeros(device, 8)), V: keep(zeros(device, n * 4)), VF: keep(zeros(device, n * 4)), AM: keep(zeros(device, n * 4)),
-    MU: constants(Array(8).fill(0)), VU: constants([0, 0, 0, 0]), BIAS: constants([0, 0], [0, 0, 0, 0, 0, 0]),
+    MU: constants(Array(8).fill(0)), VU: constants([0, 0, 0, 0]),
     // layer 0 by element pairs
     XE: keep(upload(device, XE)), EL: keep(upload(device, Uint32Array.from({ length: 2 * n }, (_, k) => (k % 2 ? elem[k >> 1] : elem[k >> 1] * NT)))),
     PT0: null,
@@ -1118,7 +1117,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const checkCancel = () => { if (cancelled()) throw Object.assign(Error('Run cancelled.'), { cancelled: true }); };
     try {
       const keepName = velocities ? 'stageFrameMd' : 'stageFrameOpt';
-      const ready = Promise.all([model.needPipes([keepName, ...kernels]), field.needPipes(velocities ? ['mdA', 'mdB', 'biasSpring'] : [])]);
+      const ready = Promise.all([model.needPipes([keepName, ...kernels]), field.needPipes(velocities ? ['mdA', 'mdB'] : [])]);
       const x0 = Float64Array.from(settings.x);
       if (options.mdRows) sizeRows(options.mdRows, count, 1);
       else if (K < rowWidth(most, MD_HEADROOM) || np < Math.min((n * K) / 2, 64 * Math.ceil((count * MD_HEADROOM) / 64 + 1), pairLimit))
@@ -1130,8 +1129,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       clearStatus(settings.from ?? 0);
       await ready;
       checkCancel();
-      const { after, move, bias = null, each = true, syncBias = null, syncLive = null, cleanup = null } = start(mine, { c });
-      let lastCellScale = 1;
+      const { after, move, each = true, syncLive = null, cleanup = null } = start(mine);
       const frameBytes = (velocities ? 96 : 80) * n + 32;
       const frameU = mine(upload(device, new Uint32Array([n, frameBytes >> 4]), UNIFORM)), frameMeta = mine(zeros(device, 4));
       let gpuStage = null, keepFrame = null;
@@ -1142,7 +1140,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         const x = new Float64Array(3 * n), v = new Float64Array(3 * n), forces = new Float64Array(3 * n);
         const partial_charges = new Float64Array(n), hirshfeld_ratios = new Float64Array(n);
         const cellScale = pbc && velocities ? (st[5] + st[6] || 1) : 1;
-        lastCellScale = cellScale;
         let energy = offsetSum, eShort = offsetSum, eZbl = 0, eElec = 0, eDisp = 0;
         for (let i = 0; i < n; i++) {
           const oi = at(i);
@@ -1173,10 +1170,8 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       let liveDirtyAt = 0;
       const offLive = settings.onLiveParamsChange?.(() => { liveDirtyAt = performance.now(); });
       const submit = () => {
-        const pulling = Boolean(settings.getPull?.());
         const liveHot = performance.now() - liveDirtyAt < 400;
-        const batchPer = (pulling || liveHot) ? Math.min(per, Math.max(4, Math.round(14 / (rate ?? took ?? guess)))) : per;
-        syncBias?.(settings.getPull?.(), lastCellScale);
+        const batchPer = liveHot ? Math.min(per, Math.max(4, Math.round(14 / (rate ?? took ?? guess)))) : per;
         syncLive?.(settings.getLiveParams?.());
         const b = { first: next, end: Math.min(to, next + batchPer - 1), frames: [] };
         for (let s = b.first; s <= b.end; s++) if (s > (settings.from ?? 0) && (s === to || settings.record(s))) b.frames.push(s);
@@ -1194,7 +1189,6 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         if (moveFirst) { dispatch(pass, move); moveFirst = false; }
         for (let s = b.first, f = 0; s <= b.end; s++) {
           for (const item of steps) dispatch(pass, item);
-          if (bias) dispatch(pass, bias);
           const kept = s === b.frames[f] || s === b.end;
           if (each || kept) dispatch(pass, after);
           if (kept) { dispatch(pass, keepFrame); f++; }
@@ -1215,7 +1209,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
           if (cancelled()) break;
           since = performance.now();
         }
-        const maxFlight = (settings.getPull?.() || (performance.now() - liveDirtyAt < 400)) ? 1 : 2;
+        const maxFlight = (performance.now() - liveDirtyAt < 400) ? 1 : 2;
         while (flight.length < maxFlight && next <= to && !paused() && !cancelled()) submit();
         if (!flight.length) continue;
         const b = flight.shift();
@@ -1278,7 +1272,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // About 28 ms per submission with a live preview (35 a second), else 50 ms.
   const md = (settings, onFrame, onProgress) => runSteps(settings, {
     velocities: true, first: settings.from, to: settings.to, target: onProgress ? 28 : 50, maxPer: 2000, guess: 10, onFrame, onProgress,
-    start(_mine, { c }) {
+    start(_mine) {
       const v = new Float32Array(4 * n), am = new Float32Array(4 * n), ids = new Uint32Array(am.buffer);
       let massSum = 0;
       for (let i = 0; i < n; i++) {
@@ -1310,40 +1304,13 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
         }
       };
       syncLive(settings.getLiveParams?.());
-      let curScale = 1;
-      const syncBias = (pullState, cellScale = curScale) => {
-        curScale = cellScale || 1;
-        if (!pullState || !Number.isInteger(pullState.atom) || pullState.atom < 0 || pullState.atom >= n || !Array.isArray(pullState.target)) {
-          write(buf.BIAS, uniform([0, 0], [0, 0, 0, 0, 0, 0]));
-          return;
-        }
-        const gpuAtom = perm ? perm.indexOf(pullState.atom) : pullState.atom;
-        if (gpuAtom < 0) {
-          write(buf.BIAS, uniform([0, 0], [0, 0, 0, 0, 0, 0]));
-          return;
-        }
-        const k = Number.isFinite(pullState.k) ? Math.max(0, pullState.k) : 6.0;
-        const fmax = Number.isFinite(pullState.fmax) ? Math.max(0.1, pullState.fmax) : 18.0;
-        const damp = Number.isFinite(pullState.damp) ? Math.max(0.1, Math.min(1.0, pullState.damp)) : 0.92;
-        const [tx, ty, tz] = pullState.target;
-        write(buf.BIAS, uniform(
-          [gpuAtom, 1],
-          [k, fmax, tx - c[0] * curScale, ty - c[1] * curScale, tz - c[2] * curScale, damp],
-        ));
-      };
-      syncBias(settings.getPull?.(), 1);
-      const offBias = settings.onBiasChange?.((p) => syncBias(p, curScale));
       const state = [buf.MU, buf.POS, buf.XL, buf.V, buf.FE, buf.AM, buf.ST];
       return {
-        bias: own('biasSpring', [buf.BIAS, buf.POS, buf.XL, buf.V, buf.FE, buf.ST], one),
         after: own('mdB', state.with(1, buf.VF).with(2, null), one, [buf.VIR, buf.PBCS]),
         move: own('mdA', [...state, buf.POS_REF], one),
         each: Boolean(settings.barostat),
-        syncBias,
         syncLive,
         cleanup() {
-          offBias?.();
-          syncBias(null, 1);
           if (!pbc && curMultiplicity !== baseMult) setSpinMultiplicity(baseMult);
         },
       };

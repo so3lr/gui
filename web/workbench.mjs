@@ -243,7 +243,8 @@ if (isEmbedMode) {
   if (bar) bar.hidden = false;
 }
 let paperOverride = initParams.has('paper') ? !['0','false','dark'].includes(initParams.get('paper')) : null;
-const initStyle = initParams.get('style');
+const rawInitStyle = initParams.get('style');
+const initStyle = rawInitStyle && [...byId('mode').options].some(o => o.value === rawInitStyle) ? rawInitStyle : null;
 let preferredBackboneStyle = backboneModes.has(initStyle) ? initStyle : 'richardson';
 let preferredAtomStyle = initStyle && !ribbonOnlyModes.has(initStyle) ? initStyle : 'illustrative';
 let startupExplicitStyle = initStyle;
@@ -2251,8 +2252,8 @@ function displayStructure(entry,fresh=false){
   } else if(fresh){
     mode.value=hasCartoon?preferredBackboneStyle:preferredAtomStyle;
   }
-  if(mode.selectedOptions[0]?.disabled)mode.value=hasCartoon?preferredBackboneStyle:preferredAtomStyle;
-  if(mode.selectedOptions[0]?.disabled)mode.value='illustrative';
+  if(!mode.selectedOptions[0] || mode.selectedOptions[0].disabled)mode.value=hasCartoon?preferredBackboneStyle:preferredAtomStyle;
+  if(!mode.selectedOptions[0] || mode.selectedOptions[0].disabled)mode.value='illustrative';
   const counts=[...new Set(elements)].sort();
   if(counts.length>16){
     const range=elementRangeLabel(elements);
@@ -3716,9 +3717,9 @@ function renderDesignAuditReport(audit, statusMsg = '') {
   };
   const cb = s.chargeBreakdown;
   const qDetail = [
-    s.chainCount ? `Prot ${cb.protein >= 0 ? '+' : ''}${cb.protein}` : null,
-    s.ligandCount ? `Lig ${cb.ligands >= 0 ? '+' : ''}${cb.ligands}` : null,
-    s.ionCount ? `Ions ${cb.ions >= 0 ? '+' : ''}${cb.ions}` : null,
+    s.chainCount ? `Prot ${cb.protein > 0 ? '+' : ''}${cb.protein}` : null,
+    s.ligandCount ? `Lig ${cb.ligands > 0 ? '+' : ''}${cb.ligands}` : null,
+    s.ionCount ? `Ions ${cb.ions > 0 ? '+' : ''}${cb.ions}` : null,
   ].filter(Boolean).join(' · ');
   const cofactors = [
     formatIonSummary(s.ionReports),
@@ -3740,7 +3741,7 @@ function renderDesignAuditReport(audit, statusMsg = '') {
     statBox('Protonation (pH ' + byId('audit-ph').value + ')', `+${s.addedHCount} H added`, `${s.originalHeavyCount} heavy → ${s.totalAtoms} atoms${s.geometryAudit?.minDistA ? ` · min ${s.geometryAudit.minDistA.toFixed(2)} Å` : ''}`),
     statBox(
       solv ? 'Solvated Periodic Box' : 'Total Charge Q',
-      solv ? `Q = 0 e · ${(audit.solvatedStructure.elements.length).toLocaleString()} atoms` : `${s.charge >= 0 ? '+' : ''}${s.charge} e (2S+1=${s.multiplicity})`,
+      solv ? `Q = 0 e · ${(audit.solvatedStructure.elements.length).toLocaleString()} atoms` : `${s.charge > 0 ? '+' : ''}${s.charge} e (2S+1=${s.multiplicity})`,
       solv ? formatSolvationMeta(solv) : (qDetail || 'Closed-shell singlet'),
     ),
   ];

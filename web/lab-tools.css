@@ -130,7 +130,6 @@
 .lab-status.is-error{border-color:var(--danger-border);background:var(--danger-bg);color:var(--danger)}
 
 .lab-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--radius-lg);overflow:hidden;min-width:0}
-.lab-metrics.lab-metrics-3{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
 .lab-metric{padding:var(--space-3);background:var(--surface-subtle);min-width:0}
 .lab-metric:last-child:nth-child(odd){grid-column:1 / -1}
 .lab-metric small{display:block;font-size:var(--text-xs);color:var(--soft)}

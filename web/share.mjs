@@ -157,6 +157,7 @@ const roundArr = (arr, d) => {
 
 function slimResult(r, task, keepForces = false) {
   const out = { ...r };
+  delete out._structure;
   delete out.coordinates;
   delete out.velocities;
   delete out.partial_charges;
@@ -226,6 +227,7 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
     'dipoles_debye', 'cells', 'volumes_A3', 'pressures_bar']) {
     if (sub[key]) sub[key] = pick(sub[key]);
   }
+  delete sub._structure;
   delete sub.partial_charges;
   delete sub.hirshfeld_ratios;
   delete sub.frame_forces;
@@ -513,7 +515,7 @@ function loadViewerBundleSources() {
       `const __atomic = (() => {\n${stripModuleSyntax(atomSrc)}\nreturn { symbols, masses, elementNames, elementName, elementHex, covalentRadii, vdwRadii, isCovalentBond };\n})();`,
       `const __cell = (() => {\n${stripModuleSyntax(cellSrc)}\nreturn { lattice, cellGeometry };\n})();`,
       `const __protons = (({ lattice }, { covalentRadii }) => {\n${stripModuleSyntax(protSrc)}\nreturn { PROTON_COLORS, OH_COLOR, classifyWaterTopology, detectProtonDefects, createLiveProtonTracker, analyzeProtons };\n})(__cell, __atomic);`,
-      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonClass, ssePalettes, cartoonColor, nucleicBaseColors, nucleicBaseOrder, nucleicBackboneColors, rainbowColor, mobilityColor, MOBILITY_STOPS, chainColor, findBackbone, findNucleicBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
+      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonClass, cartoonColor, nucleicBaseColors, nucleicBaseOrder, nucleicBackboneColors, rainbowColor, mobilityColor, MOBILITY_STOPS, chainColor, findBackbone, findNucleicBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
       `const __renderer = (({ cellGeometry, lattice }, { findBackbone, findNucleicBackbone, nucleicBaseColors, nucleicBackboneColors, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, rainbowColor, mobilityColor, chainColor }, { elementHex, covalentRadii, vdwRadii, isCovalentBond }, { PROTON_COLORS, OH_COLOR, classifyWaterTopology, detectProtonDefects, createLiveProtonTracker }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors, LARGE_ATOM_LIMIT };\n})(__cell, __secondary, __atomic, __protons);`,
       `const __alignment = (() => {\n${stripModuleSyntax(alignSrc)}\nreturn { alignedView };\n})();`,
       `const __conformerReport = (({ covalentRadii, isCovalentBond }) => {\n${stripModuleSyntax(confRepSrc)}\nreturn { computeBoltzmannStats, formatConformersExtxyz, formatConformersSdf, formatConformersCsv };\n})(__atomic);`,
@@ -570,6 +572,7 @@ export async function buildInteractiveReportHtml({
     relax: 'Geometry optimization',
     energy: 'Single-point energy',
     scan: '1D PES scan',
+    conformers: 'Conformer ensemble',
     trajectory: 'Trajectory analysis',
     structure: 'Molecular structure',
   };
@@ -782,7 +785,7 @@ const MIN_CARTOON_RESIDUES = 10;
 const backboneModes = new Set(['tube','richardson','3d']);
 const ribbonOnlyModes = new Set(['richardson','3d']);
 const paperOverride = typeof view.paper === 'boolean' ? view.paper : null;
-let lastCodes = null, playback = 0;
+let lastCodes = null, playback = 0, loaded = null;
 
 const scene = createScene(byId('structure'), {
   onSelect: idx => {
@@ -796,6 +799,10 @@ const scene = createScene(byId('structure'), {
     if (!m || m.atoms.length < 2) { if (!m) p.hidden = true; return; }
     p.hidden = false;
     p.textContent = m.atoms.map(i => s.elements[i] + (i + 1)).join('–') + ' · ' + m.text;
+  },
+  onSecondary: c => {
+    lastCodes = c;
+    if (loaded) renderSecondaryLegend(c);
   },
   onHBonds: count => {
     const lbl = byId('hbond-label');
@@ -820,7 +827,7 @@ const scene = createScene(byId('structure'), {
   },
 });
 
-const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given' });
+loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given' });
 const hasProtCartoon = loaded.residues >= MIN_CARTOON_RESIDUES;
 const hasNucCartoon = (loaded.nucleotides ?? 0) >= 3;
 const hasCartoon = hasProtCartoon || hasNucCartoon;
@@ -879,7 +886,7 @@ function legendItem(text, {color, className = '', count} = {}) {
 
 const isPaper = () => paperOverride !== null ? paperOverride : mode.value !== '3d';
 function renderSecondaryLegend(codes) {
-  if (codes !== undefined) lastCodes = codes;
+  if (codes) lastCodes = codes;
   const host = byId('secondary');
   if (!backboneModes.has(mode.value) || !hasCartoon) { host.hidden = true; return; }
   const showProt = Boolean(lastCodes && hasProtCartoon);
@@ -958,6 +965,7 @@ const analysis = createAnalysis(byId('trajectory-analysis'), {
     showFrame(frameIdx);
   },
 });
+if (r.conformers && !r._structure) r._structure = s;
 analysis.load(r);
 if (frames.length > 1) {
   byId('player').hidden = false;

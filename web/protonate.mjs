@@ -1,6 +1,5 @@
 // Universal mmCIF & PDB parser (RFD4-Proteina, AlphaFold 3, Boltz-2, RCSB PDB),
-// pure-JS pH 7.4 protein & ligand protonator, active-site pocket cropper, and
-// constrained H-only SO3LR relaxation helper.
+// pure-JS pH 7.4 protein & ligand protonator, and constrained H-only SO3LR relaxation helper.
 import {
   symbols,
   covalentRadii,
@@ -1950,7 +1949,7 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
   };
 }
 
-// ---- Segment Splitting & Active-Site Pocket Cropping ----
+// ---- Chain Segment Splitting ----
 function splitChainSegments(chain) {
   const segments = [];
   let cur = [];
