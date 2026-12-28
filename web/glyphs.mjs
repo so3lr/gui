@@ -36,7 +36,10 @@ const marks={
  search:'<circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/>',
  ghost:'<path d="M6 20V10a6 6 0 1 1 12 0v10l-2-1.5-2 1.5-2-1.5-2 1.5-2-1.5Z"/><circle cx="10" cy="10.5" r="1" fill="currentColor"/><circle cx="14" cy="10.5" r="1" fill="currentColor"/>',
  spark:'<path d="M12 2.5 14.4 9.6 21.5 12l-7.1 2.4L12 21.5l-2.4-7.1L2.5 12l7.1-2.4Z"/>',
- cloud:'<path d="M6.5 19h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 9.4 3.5 3.5 0 0 0 6.5 19Z"/>'
+ cloud:'<path d="M6.5 19h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 9.4 3.5 3.5 0 0 0 6.5 19Z"/>',
+ sliders:'<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/>',
+ panel:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
+ chart:'<path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/>'
 };
 export function glyph(id){const fragment=document.createElement('template');fragment.innerHTML='<svg class="glyph" aria-hidden="true" viewBox="0 0 24 24">'+(marks[id]??'')+'</svg>';return fragment.content.firstChild;}
 export function mountGlyphs(){document.querySelectorAll('[data-glyph]').forEach(el=>el.replaceWith(glyph(el.dataset.glyph)));}

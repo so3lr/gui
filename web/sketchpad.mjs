@@ -593,6 +593,167 @@ export function kabschAlignAndRmsd(coordsA, coordsB, elements = null) {
   };
 }
 
+const NEUTRAL_VALENCE = { H: 1, B: 3, C: 4, N: 3, O: 2, F: 1, Si: 4, P: 3, S: 2, Cl: 1, Br: 1, I: 1 };
+
+// Perceive Kekulé bond orders from all-atom 3D XYZ coordinates using valence deficits
+// (explicit hydrogens give exact sp/sp2/sp3 hybridization) + MRV backtracking matching
+// prioritized by normalized bond shortness so aromatic rings Kekulize cleanly without
+// creating spurious stereocenters.
+function inferBondOrdersFrom3D(elements, coordinates, adj) {
+  const n = elements.length;
+  const need = new Int8Array(n);
+  const charges = new Int8Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = NEUTRAL_VALENCE[elements[i]];
+    if (v != null) need[i] = Math.max(0, v - (adj[i]?.length ?? 0));
+  }
+
+  const edges = [];
+  const edgeIndex = new Map();
+  for (let i = 0; i < n; i++) {
+    for (const j of adj[i]) {
+      if (j <= i) continue;
+      const d = dist3(coordinates[i], coordinates[j]);
+      const rSum = (covalentRadii[elements[i]] ?? 0.76) + (covalentRadii[elements[j]] ?? 0.76);
+      const idx = edges.length;
+      edges.push({ i, j, d, ratio: d / Math.max(0.5, rSum), order: 1 });
+      edgeIndex.set(`${i}:${j}`, idx);
+    }
+  }
+  const getEdge = (a, b) => edges[edgeIndex.get(a < b ? `${a}:${b}` : `${b}:${a}`)];
+
+  // 1. Handle nitro groups (-NO2: N bonded to 2 terminal O's -> one N=O, one N(+)-O(-)).
+  for (let i = 0; i < n; i++) {
+    if (elements[i] !== 'N' || adj[i].length !== 3) continue;
+    const termOs = adj[i].filter((j) => elements[j] === 'O' && adj[j].length === 1);
+    if (termOs.length === 2) {
+      const e0 = getEdge(i, termOs[0]);
+      if (e0) { e0.order = 2; need[termOs[0]] = 0; }
+      charges[i] = 1;
+      charges[termOs[1]] = -1;
+      need[termOs[1]] = 0;
+      need[i] = 0;
+    }
+  }
+
+  // 2. Unambiguous triple bonds (alkynes C#C, nitriles C#N, N#N) with need >= 2 and short distance.
+  for (const e of edges) {
+    if (e.order !== 1) continue;
+    if (need[e.i] >= 2 && need[e.j] >= 2 && e.ratio < 0.84) {
+      e.order = 3;
+      need[e.i] -= 2;
+      need[e.j] -= 2;
+    }
+  }
+
+  // 3. Unambiguous terminal double bonds (C=O, C=S, C=NH, S=O, P=O) and carboxylate resonance.
+  for (const e of edges) {
+    if (e.order !== 1) continue;
+    const termI = adj[e.i].length === 1 && need[e.i] === 1;
+    const termJ = adj[e.j].length === 1 && need[e.j] === 1;
+    if ((termI && need[e.j] >= 1) || (termJ && need[e.i] >= 1)) {
+      e.order = 2;
+      need[e.i] = Math.max(0, need[e.i] - 1);
+      need[e.j] = Math.max(0, need[e.j] - 1);
+    }
+  }
+
+  // 4. Connected components of remaining unsaturated heavy atoms -> exact Kekulé matching.
+  const uAdj = Array.from({ length: n }, () => []);
+  for (let ei = 0; ei < edges.length; ei++) {
+    const e = edges[ei];
+    if (e.order !== 1 || need[e.i] <= 0 || need[e.j] <= 0) continue;
+    uAdj[e.i].push({ to: e.j, edge: e });
+    uAdj[e.j].push({ to: e.i, edge: e });
+  }
+  for (let i = 0; i < n; i++) uAdj[i].sort((a, b) => a.edge.ratio - b.edge.ratio);
+
+  const visited = new Uint8Array(n);
+  for (let s = 0; s < n; s++) {
+    if (visited[s] || need[s] <= 0 || !uAdj[s].length) continue;
+    const comp = [];
+    const queue = [s];
+    visited[s] = 1;
+    for (let q = 0; q < queue.length; q++) {
+      const u = queue[q];
+      comp.push(u);
+      for (const { to } of uAdj[u]) {
+        if (!visited[to]) { visited[to] = 1; queue.push(to); }
+      }
+    }
+
+    if (comp.length <= 36) {
+      // Exact backtracking with MRV (minimum remaining degree) prefers shortest bonds first.
+      const rem = new Int8Array(n);
+      for (const u of comp) rem[u] = need[u];
+      const chosen = [];
+      let bestChosen = [];
+      let bestScore = Infinity;
+      let steps = 0;
+      const MAX_STEPS = 25000;
+
+      const dfs = (score) => {
+        if (++steps > MAX_STEPS) return;
+        let pick = -1, bestDeg = Infinity;
+        for (const u of comp) {
+          if (rem[u] <= 0) continue;
+          let deg = 0;
+          for (const nb of uAdj[u]) if (rem[nb.to] > 0) deg++;
+          if (deg < bestDeg) { bestDeg = deg; pick = u; if (deg <= 1) break; }
+        }
+        if (pick === -1) {
+          if (chosen.length > bestChosen.length || (chosen.length === bestChosen.length && score < bestScore)) {
+            bestChosen = chosen.slice();
+            bestScore = score;
+          }
+          return;
+        }
+        if (bestDeg === 0) {
+          // Unmatchable odd vertex (e.g., radical/ion): skip and maximize remaining matches.
+          const saved = rem[pick];
+          rem[pick] = 0;
+          dfs(score + 10);
+          rem[pick] = saved;
+          return;
+        }
+        for (const nb of uAdj[pick]) {
+          if (rem[nb.to] <= 0) continue;
+          rem[pick]--;
+          rem[nb.to]--;
+          chosen.push(nb.edge);
+          dfs(score + nb.edge.ratio);
+          chosen.pop();
+          rem[pick]++;
+          rem[nb.to]++;
+          if (bestChosen.length * 2 === comp.length && steps > 512) return;
+        }
+      };
+      dfs(0);
+      for (const e of bestChosen) {
+        if (need[e.i] > 0 && need[e.j] > 0) {
+          e.order = Math.min(3, e.order + 1);
+          need[e.i]--;
+          need[e.j]--;
+        }
+      }
+    } else {
+      const compSet = new Set(comp);
+      const compEdges = edges
+        .filter((e) => e.order === 1 && compSet.has(e.i) && compSet.has(e.j))
+        .sort((a, b) => a.ratio - b.ratio);
+      for (const e of compEdges) {
+        if (need[e.i] > 0 && need[e.j] > 0) {
+          e.order = 2;
+          need[e.i]--;
+          need[e.j]--;
+        }
+      }
+    }
+  }
+
+  return { edges, charges };
+}
+
 // Convert a SO3LR 3D structure into an OpenChemLib 2D Molecule for CanvasEditor initialization.
 export function structureToOclMolecule(OCL, structure) {
   if (!structure?.elements?.length) {
@@ -612,35 +773,18 @@ export function structureToOclMolecule(OCL, structure) {
   const { elements, coordinates } = structure;
   const n = elements.length;
   const adj = buildAdjacency(elements, coordinates);
+  const { edges, charges } = inferBondOrdersFrom3D(elements, coordinates, adj);
   const mol = new OCL.Molecule(n, n * 2);
   for (let i = 0; i < n; i++) {
     const z = symbols.indexOf(elements[i]);
     mol.addAtom(z > 0 ? z : 6);
+    if (charges[i]) mol.setAtomCharge(i, charges[i]);
     mol.setAtomX(i, coordinates[i][0]);
     mol.setAtomY(i, coordinates[i][1]);
   }
-  // Heuristic bond-order perception for common C=C, C=O, C=N, C#N, aromatic rings
-  for (let i = 0; i < n; i++) {
-    for (const j of adj[i]) {
-      if (j <= i) continue;
-      const ei = elements[i], ej = elements[j];
-      const d = dist3(coordinates[i], coordinates[j]);
-      let order = 1;
-      if (ei === 'C' && ej === 'C') {
-        if (d < 1.24 && adj[i].length <= 2 && adj[j].length <= 2) order = 3;
-        else if (d < 1.38 && adj[i].length <= 3 && adj[j].length <= 3) order = 2;
-      } else if ((ei === 'C' && ej === 'O') || (ei === 'O' && ej === 'C')) {
-        const oIdx = ei === 'O' ? i : j;
-        if (d < 1.28 && adj[oIdx].length === 1) order = 2;
-      } else if ((ei === 'C' && ej === 'N') || (ei === 'N' && ej === 'C')) {
-        if (d < 1.20 && adj[i].length <= 2 && adj[j].length <= 2) order = 3;
-        else if (d < 1.32 && adj[i].length <= 3 && adj[j].length <= 3) order = 2;
-      } else if ((ei === 'N' && ej === 'O') || (ei === 'O' && ej === 'N')) {
-        const oIdx = ei === 'O' ? i : j;
-        if (d < 1.26 && adj[oIdx].length === 1) order = 2;
-      }
-      mol.addBond(i, j, order);
-    }
+  for (const e of edges) {
+    const b = mol.addBond(e.i, e.j);
+    if (e.order > 1) mol.setBondOrder(b, e.order);
   }
   try {
     mol.removeExplicitHydrogens();

@@ -1,6 +1,16 @@
 /* Trajectory & Molecular Analysis Cards (aligned to SO3LR Design System tokens with standalone fallbacks) */
-#trajectory-analysis{margin-top:var(--space-4,16px)}
-.result:has(#trajectory-analysis:not([hidden])){padding:0;border:0;border-radius:0;background:transparent;overflow:visible}
+#trajectory-analysis{margin-top:var(--space-1,4px)}
+.pa-tab-hidden{display:none!important}
+.result .pa-plots{grid-template-columns:1fr;gap:0}
+.result .pa-group{padding:14px 0;border:0;border-top:1px solid var(--border-subtle,#e6e9ef);border-radius:0;background:transparent}
+.result #trajectory-analysis>.pa-group:first-child,.result #trajectory-analysis>.pa-plots:first-child>.pa-group:first-child,.result .pa-group.pa-first-visible{border-top:0;padding-top:2px}
+.result .pa-group+.pa-group,.result .pa-population+.pa-plots,.result .pa-plots+.pa-plots,.result .pa-group+.pa-plots,.result .pa-plots+.pa-group{margin-top:0}
+.result .pa-population .pa-legend,.result .pa-legend{margin:6px 0 10px;gap:4px 12px}
+.result .pa-legend-item{padding:0;border:0;border-radius:0;background:transparent;gap:5px;font-size:var(--text-xs,.75rem)}
+.result button.pa-legend-item:hover{color:var(--ink-strong,#1b2028)}
+.result .pa-export-btn{border-color:transparent;background:transparent;color:var(--ink-muted,#6c7482);padding:2px 6px}
+.result .pa-export-btn:hover{border-color:var(--border-subtle,#e6e9ef);background:var(--surface-muted,#f2f4f7);color:var(--ink-strong,#1b2028)}
+.result .pa-export-btn[aria-pressed="true"]{border-color:var(--accent-border,#c66a2b);background:var(--accent-soft,#fff4ec);color:var(--accent-text,#9a4312)}
 .pa-heading,.pa-legend,.pa-legend-item,.pa-head-right{display:flex;align-items:center}
 .pa-heading h3{margin:0}
 .pa-heading{justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:var(--space-1,4px) var(--space-3,12px)}

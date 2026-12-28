@@ -1715,6 +1715,15 @@ export function createLabTools(api) {
       stopBtn.onclick = () => cancelLabWorkerRun();
       headActions.append(stopBtn);
     }
+    const runBtn = el('button', 'inspector-switch-btn');
+    runBtn.type = 'button';
+    runBtn.title = 'Back to Run settings';
+    runBtn.append(glyph('panel'), el('span', '', 'Run'));
+    runBtn.onclick = () => {
+      closePanel();
+      document.body.classList.remove('sidebar-collapsed');
+    };
+    headActions.append(runBtn);
     const closeBtn = el('button', 'close');
     closeBtn.type = 'button';
     closeBtn.setAttribute('aria-label', 'Close workflow results');
@@ -2257,8 +2266,9 @@ export function createLabTools(api) {
     if (mmffGhostState && nextMol?.id !== mutationContext?.parentStructure?.id) {
       mmffGhostState.on = false;
     }
-    if (!preserveWorkflow && activePanelMode && !activeLabRun) {
+    if (!preserveWorkflow && !activeLabRun) {
       closePanel();
+      panelEl.replaceChildren();
     }
     widomState.poreSourceId = null;
     syncSidebarState();
