@@ -135,7 +135,7 @@ const INV_SP: f32 = ${fl(1 / d.spacing)}; const RC: f32 = ${fl(d.rc)};
 var<private> MDA: array<u32, ${d.M}> = array<u32, ${d.M}>(${d.md.map((v) => v + 'u').join(', ')});
 var<private> CDEG: array<f32, ${d.NH}> = array<f32, ${d.NH}>(${d.cdeg.map(fl).join(', ')});
 var<private> MOFF: array<u32, ${moff.length}> = array<u32, ${moff.length}>(${moff.map((v) => v + 'u').join(', ')});
-struct Dims { n: u32, k: u32, lr: f32, l0: f32 }
+struct Dims { n: u32, k: u32, lr: f32, l0: f32, cap_pre: f32, cap_post: f32, cap_w: f32, pad0: f32 }
 @group(0) @binding(0) var<uniform> UD: Dims;
 fn atom_id(wg: vec3u) -> u32 { return wg.x + wg.y * 65535u; }
 `;
@@ -570,6 +570,27 @@ const FE = ${d.F + d.NH}u; const WG = ${WG}u; const R = ${R}u;
 ${keptWGSL(d)}@group(0) @binding(4) var<storage, read> WT: array<V4>;
 fn WTf(k: u32) -> f32 { return f32(WT[k >> 2u][k & 3u]); }
 fn sig(z: vec4f) -> vec4f { return 1.0 / (1.0 + exp(-z)); }
+fn ev_cap_scale(s2: vec4f, r_on: f32, w: f32) -> vec4f {
+  if (r_on <= 0.0) { return vec4f(1.0); }
+  let r2 = r_on * r_on;
+  let act = s2 > vec4f(r2);
+  if (!any(act)) { return vec4f(1.0); }
+  let r = sqrt(select(vec4f(r2), s2, act));
+  let dr = r - r_on;
+  let rc = r_on + dr / (1.0 + dr / w);
+  return select(vec4f(1.0), rc / r, act);
+}
+fn ev_cap_fp(s2: vec4f, r_on: f32, w: f32) -> mat2x4<f32> {
+  if (r_on <= 0.0) { return mat2x4<f32>(vec4f(1.0), vec4f(1.0)); }
+  let r2 = r_on * r_on;
+  let act = s2 > vec4f(r2);
+  if (!any(act)) { return mat2x4<f32>(vec4f(1.0), vec4f(1.0)); }
+  let r = sqrt(select(vec4f(r2), s2, act));
+  let dr = r - r_on;
+  let inv_t = 1.0 / (1.0 + dr / w);
+  let rc = r_on + dr * inv_t;
+  return mat2x4<f32>(select(vec4f(1.0), rc / r, act), select(vec4f(1.0), inv_t * inv_t, act));
+}
 var<workgroup> w_ev: array<f32, ${A} * M>;
 var<workgroup> w_l0: array<vec4f, NH>;
 var<workgroup> w_sum: array<vec4f, ${SG}>;
@@ -642,6 +663,8 @@ ${ROW_FWD0(rows)}` : /* wgsl */ `@group(0) @binding(6) var<storage, read> S: arr
 ${ROW_FWD(rows)}`}
 ${last ? heads.vars : `${tables ? '' : '@group(0) @binding(8) var<storage, read> X0: array<vec4f>;\n'}@group(0) @binding(9) var<storage, read_write> XN: array<V4>;
 var<workgroup> w_eu: array<f32, ${A} * NH>;
+var<workgroup> w_a1: array<vec4f, NH>;
+var<workgroup> w_s1: array<vec4f, NH>;
 var<workgroup> w_x: array<vec4f, F>;`}
 fn keep(at: u32, fg: u32, v: vec4f) { ${keep} }
 ${TILE_MAIN(WG, A)}
@@ -666,7 +689,10 @@ ${TILE_MAIN(WG, A)}
   if (t < NH) {
     var sl = vec4f(0.0);
     ${overHead(d, 't', `let ev4 = ${vec((a) => `w_ev[${a}u * M + m]`)}; sl += select(vec4f(0.0), ev4 * ev4, on);`)}
-    w_l0[t] = sl * CDEG[t];
+    let a1 = ev_cap_scale(sl, UD.cap_pre, UD.cap_w);
+    let sl_cap = sl * a1 * a1;
+    w_l0[t] = sl_cap * CDEG[t];
+    ${last ? '' : 'w_a1[t] = a1; w_s1[t] = sl_cap;'}
   }
   workgroupBarrier();
   ${each((a) => `if (kp == 0u && i0 + ${a}u < N) {
@@ -684,7 +710,10 @@ ${TILE_MAIN(WG, A)}
   ${last ? heads.main : /* wgsl */ `
   ${perHead(2 * d.F, 2 * d.F + d.NH, 'if (lane < NH) { u = fma(w_l0[lane], vec4f(WTf(col + 2u * F + lane)), u); }', `SUM1x32(u: vec4f); u += WTf(${o.be}u + F + ehm) + WTf(${o.be}u + FE + F + ehm);
     if (lane == 0u && eh < NH) {
-      for (var a = 0u; a < ${A}u; a++) { w_eu[a * NH + eh] = u[a]; if (i0 + a < N) { SAVE[kept(i0 + a) + ${sv.eu}u + eh] = u[a]; } }
+      let a1 = w_a1[eh]; let g = 1.0 + u;
+      let a2 = ev_cap_scale(g * g * w_s1[eh], UD.cap_post, UD.cap_w);
+      let eff = a1 * g * a2;
+      for (var a = 0u; a < ${A}u; a++) { w_eu[a * NH + eh] = eff[a]; if (i0 + a < N) { SAVE[kept(i0 + a) + ${sv.eu}u + eh] = u[a]; } }
     }`)}
   ${each((a) => `x2_${a} = UD.lr * x2_${a} + UD.l0 * ${tables ? 'XP' : 'X0'}[(N + i${a}) * R + fg];`, ' ')}
   if (kp == 0u) { ${each((a) => `if (i0 + ${a}u < N) { ${q4((c) => `SAVE[i${a} * F + 4u * fg + ${c}u] = x2_${a}.${'xyzw'[c]};`, ' ')} }`, ' ')} }
@@ -692,7 +721,7 @@ ${TILE_MAIN(WG, A)}
   workgroupBarrier();
   for (var k = t; k < ${A * d.M / 4}u; k += WG) {
     let a = k / (M / 4u); let m = 4u * k;
-    if (i0 + a < N) { XN[N * 5u * R + i0 * (M / 4u) + k] = V4(${q4((c) => `H(w_ev[m + ${c}u] * (1.0 + w_eu[a * NH + MDA[(m + ${c}u) % M]]))`, ', ')}); }
+    if (i0 + a < N) { XN[N * 5u * R + i0 * (M / 4u) + k] = V4(${q4((c) => `H(w_ev[m + ${c}u] * w_eu[a * NH + MDA[(m + ${c}u) % M]])`, ', ')}); }
   }
   { ${proj.place}
   ${proj.rounds.map((r) => /* wgsl */ `{
@@ -720,6 +749,10 @@ export function postBwdWGSL(d, S, A, first = false, lr = false, forceApart = fal
     : rows.of((task) => `f32(w_x[(${k}) * ${rows.tasks}u + ${task}])`, a))));
   return head + /* wgsl */ `
 var<workgroup> w_q: array<V4, ${first ? 'F' : 'FE'}>;   // the cotangents of (x', u), then of sz
+var<workgroup> w_c1: array<vec4f, NH>;
+${first ? '' : `var<workgroup> w_gev: array<f32, ${A} * M>;
+var<workgroup> w_ae: array<vec4f, NH>;
+var<workgroup> w_b0: array<vec4f, NH>;`}
 @group(0) @binding(3) var<storage, ${first ? 'read' : 'read_write'}> SAVE: array<f32>;
 @group(0) @binding(5) var<storage, read_write> G1: array<H>;
 ${first ? `const HP = ${d.HP}u;
@@ -757,15 +790,35 @@ ${TILE_MAIN(WG, A)}
   ${each((a) => `gx_${a} *= UD.lr;`, ' ')}`}
   ${put('gx')}
   ${each((a) => `var gz_${a} = vec4f(0.0);`, ' ')}
-  ${first ? '' : /* wgsl */ `for (var k = t; k < ${A}u * M; k += WG) {
-    let ia = min(i0 + k / M, N - 1u); let m = k % M;
-    w_ev[k] = gevo(k / M, ia, m) * SAVE[kept(ia) + ${sv.ev1}u + m];
+  ${first ? /* wgsl */ `for (var k = t; k < ${A}u * M; k += WG) {
+    let ia = min(i0 + k / M, N - 1u);
+    w_ev[k] = SAVE[kept(ia) + ${sv.ev1}u + k % M];
   }
   workgroupBarrier();
   if (t < NH) {
-    var sl = vec4f(0.0);
-    ${overHead(d, 't', `sl += select(vec4f(0.0), ${vec((a) => `w_ev[${a}u * M + m]`)}, on);`)}
-    w_q[F + t] = V4(sl);
+    var s0 = vec4f(0.0);
+    ${overHead(d, 't', `let e4 = ${vec((a) => `w_ev[${a}u * M + m]`)}; s0 += select(vec4f(0.0), e4 * e4, on);`)}
+    let c1 = ev_cap_fp(s0, UD.cap_pre, UD.cap_w);
+    w_c1[t] = 2.0 * c1[0] * c1[1];
+  }` : /* wgsl */ `for (var k = t; k < ${A}u * M; k += WG) {
+    let ia = min(i0 + k / M, N - 1u); let m = k % M;
+    w_ev[k] = SAVE[kept(ia) + ${sv.ev1}u + m];
+    w_gev[k] = gevo(k / M, ia, m);
+  }
+  workgroupBarrier();
+  if (t < NH) {
+    var s0 = vec4f(0.0); var D = vec4f(0.0);
+    ${overHead(d, 't', `let e4 = ${vec((a) => `w_ev[${a}u * M + m]`)}; let g4 = ${vec((a) => `w_gev[${a}u * M + m]`)}; s0 += select(vec4f(0.0), e4 * e4, on); D += select(vec4f(0.0), g4 * e4, on);`)}
+    let c1 = ev_cap_fp(s0, UD.cap_pre, UD.cap_w);
+    let al1 = c1[0]; let fp1 = c1[1];
+    let g = 1.0 + ${vec((a) => `SAVE[kept(i${a}) + ${sv.eu}u + t]`)};
+    let c2 = ev_cap_fp(g * g * s0 * al1 * al1, UD.cap_post, UD.cap_w);
+    let al2 = c2[0]; let fp2 = c2[1];
+    w_q[F + t] = V4(al1 * fp2 * D);
+    w_ae[t] = al1 * g * al2;
+    w_c1[t] = 2.0 * al1 * fp1;
+    let safe_s0 = select(vec4f(1.0), s0, s0 > vec4f(0.0));
+    w_b0[t] = select(vec4f(0.0), (g * D / safe_s0) * (fp1 * fp2 - al1 * al2), s0 > vec4f(0.0));
   }
   workgroupBarrier();
   ${times('WT', [['gz', `${o.w2 / 4}u + fg`, '', d.F / 4], ['gx', `${o.we / 4}u + fg`]], ins, ins / 4)}`}
@@ -775,7 +828,7 @@ ${TILE_MAIN(WG, A)}
   for (var k = t; k < ${A}u * M; k += WG) {
     let a = k / M; let m = k % M; let gi = i0 + a; let e = MDA[m];
     if (gi < N) {
-      G1[N * F + gi * M + m] = H(gevo(a, gi, m) * (1.0 + SAVE[kept(gi) + ${sv.eu}u + e]) + 2.0 * SAVE[kept(gi) + ${sv.ev1}u + m] * w_l0[e][a]);
+      G1[N * F + gi * M + m] = H(${first ? 'w_ev[k] * w_c1[e][a] * w_l0[e][a]' : 'w_gev[k] * w_ae[e][a] + w_ev[k] * (w_c1[e][a] * w_l0[e][a] + w_b0[e][a])'});
     }
   }
   ${first ? `${times('WT', [['gz', `${o.w2 / 4}u + fg`]], d.F, d.F / 4)}
@@ -1263,7 +1316,7 @@ fn main(@builtin(local_invocation_index) t: u32, @builtin(subgroup_invocation_id
 // rowsWGSL, twice the pairs), 4 the rows must be made again, 5 6 the cell's scale (hi, lo), 7 the pressure.
 const ITEM = 'fn item(wg: vec3u, t: u32) -> u32 { return (wg.x + wg.y * 65535u) * 64u + t; }\n';
 const GEOM_HEAD = /* wgsl */ `
-struct Dims { n: u32, k: u32, lr: f32, l0: f32 }
+struct Dims { n: u32, k: u32, lr: f32, l0: f32, cap_pre: f32, cap_post: f32, cap_w: f32, pad0: f32 }
 @group(0) @binding(0) var<uniform> UD: Dims;
 ${ITEM}`;
 

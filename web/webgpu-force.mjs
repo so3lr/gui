@@ -27,6 +27,13 @@ const GAMMA_FIT = [-0.00433008, 0.24428889, 0.04125273, -0.00078893];
 // rows: room for 10 % more neighbours than the most an atom has (30 % in MD, where they are found
 // on the GPU between reads), in multiples of 16
 const ROW_HEADROOM = 1.1, MD_HEADROOM = 1.3, ROW_MULTIPLE = 16, VERLET_SKIN = 0.8;
+// Per-layer radial soft-cap on spherical features ev (matches so3lr/mlff/nn/layer/so3krates_layer_sparse.py)
+const EV_CAP_WIDTH = 0.15;
+const EV_CAP_THRESHOLDS = {
+  '2,128': { pre: [2.00, 4.80], post: [1.10, 0.0] },
+  '3,128': { pre: [2.00, 1.85, 2.85], post: [0.60, 1.55, 0.0] },
+  '3,256': { pre: [2.00, 1.30, 3.55], post: [0.58, 0.95, 0.0] },
+};
 
 // ---- the weights file (SO3LRW01, export_weights.py) -------------------------------------------
 export function parseWeights(buffer) {
@@ -819,10 +826,19 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
   // of it (SAVE: [N F] | [N sv]; layer 0's, by element pairs, ends with the elements' values [NT F] and
   // [N NT 2NH] of the backward, the last one's with the heads' hidden inputs [N HP]) and its inputs'
   // cotangents (G1: [N F] | [N M])
+  const useEvCap = model.W.num('ln1') === 1 && model.W.num('rms_norm') === 1 && model.W.num('ln2') === 0;
+  const evCap = (useEvCap && EV_CAP_THRESHOLDS[`${L},${F}`]) || { pre: Array(L).fill(0), post: Array(L).fill(0) };
   const per = layers.map((_, li) => ({
     X: li || !pairs ? keep(zeros(device, half * n * (5 * F + M))) : null, G1: keep(zeros(device, half * n * (F + M))),
     SAVE: keep(zeros(device, n * (F + sv.total) + (li === L - 1 ? n * d.HP : li || !pairs ? 0 : NT * (F + n * 2 * NH)))),
-    U: constants([n, 0], [model.lambdas.resid[li], model.lambdas.x0[li]]),
+    U: constants([n, 0], [
+      li < L - 1 ? model.lambdas.resid[li + 1] : 1,
+      li < L - 1 ? model.lambdas.x0[li + 1] : 0,
+      evCap.pre[li],
+      evCap.post[li],
+      EV_CAP_WIDTH,
+      0,
+    ]),
   }));
   const embed = (order) => {
     write(buf.XA, perAtom(xe, order));
@@ -884,7 +900,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
     const f = layers.flatMap((_, li) => {
       const y = per[li], next = per[li + 1], of = byTables(li) ? 'Tables' : next ? '' : 'End';
       return [...(byTables(li) ? [] : [run('pairFwd' + team + '_' + li, [null, layers[li].attn, PL, GP, y.X, ...TAB[li], S[li]], pairwise(Q))]),
-        run('postFwd' + of + tile, [(next ?? y).U, li ? per[li - 1].SAVE : buf.XA, IDX, byTables(li) ? GP : null, layers[li].post, Y, byTables(li) ? buf.PT0 : S[li], y.SAVE,
+        run('postFwd' + of + tile, [y.U, li ? per[li - 1].SAVE : buf.XA, IDX, byTables(li) ? GP : null, layers[li].post, Y, byTables(li) ? buf.PT0 : S[li], y.SAVE,
           byTables(li) ? buf.XE : next ? buf.XA : model.heads.hw, next ? next.X : buf.HO, byTables(li) ? buf.EL : y.X], tiles)];
     });
     // backward: the last post block from the heads, then each layer's pairs with the post block before,
@@ -896,7 +912,7 @@ export async function createWebGPUEvaluator(key, species, charge = 0, unpaired =
       const y = per[li], prev = per[li - 1];
       b.push(run('pairBwd' + team + '_' + li, [null, layers[li].attn, PL, GP, Y, y.X, null, y.G1, S[li], SG], pairwise(Q)));
       if (prev && rowsApart) b.push(run('rowBwd', [y.U, IDX, y.X, prev.SAVE, buf.GXA, buf.GEVA, y.G1, S[li], ...TAB[li]]));
-      if (prev) b.push(run('postBwd' + tile, [y.U, rowsApart ? buf.GXA : IDX, rowsApart ? buf.GEVA : y.X, prev.SAVE, layers[li - 1].postT, prev.G1, y.G1,
+      if (prev) b.push(run('postBwd' + tile, [prev.U, rowsApart ? buf.GXA : IDX, rowsApart ? buf.GEVA : y.X, prev.SAVE, layers[li - 1].postT, prev.G1, y.G1,
         ...(rowsApart ? [] : [S[li], ...TAB[li]])], tiles));
     }
     b.push(pairs ? run('pairForce0', [null, PL, GP, null, SG, FP, Y, buf.PT0, buf.EL, per[0].SAVE, per[0].G1], pairwise(64))

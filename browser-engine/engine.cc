@@ -41,15 +41,19 @@
 #endif
 
 using Handler = XLA_FFI_Error* (*)(XLA_FFI_CallFrame*);
-#define KERNELS(X)                                                                                     \
-  X(RowsF32) X(RowsF64) X(GeoFwdF32) X(GeoFwdF64) X(GeoFwdD32) X(GeoXBwdF32) X(GeoXBwdF64) X(GeoXBwdD32) \
-  X(LrF32) X(LrF64) X(LrD32) X(L0FwdF32) X(L0FwdF64) X(L0BwdF32) X(L0BwdF64) X(RepF32) X(RepF64)      \
-  X(PostXFwdF32) X(PostXFwdF64) X(PostXBwdF32) X(PostXBwdF64) X(ProjFwdF32) X(ProjFwdF64)              \
-  X(ProjBwdF32) X(ProjBwdF64) X(AttnFwdF32) X(AttnFwdF64) X(AttnBwdF32) X(AttnBwdF64)                  \
-  X(HeadsFwdF32) X(HeadsFwdF64) X(HeadsBwdF32) X(HeadsBwdF64)
+#define KERNELS(X)                                                                                        \
+  X(RowsF32) X(RowsF64) X(GeoL0FwdF32) X(GeoL0FwdF64) X(GeoL0FwdD32)                                      \
+  X(GeoXBwdF32) X(GeoXBwdF64) X(GeoXBwdD32) X(L0BwdF32) X(L0BwdF64)                                       \
+  X(LrF32) X(LrF64) X(LrD32) X(RepF32) X(RepF64)                                                          \
+  X(PostProjFwdF32) X(PostProjFwdF64) X(ProjPostBwdF32) X(ProjPostBwdF64)                                 \
+  X(PostHeadsFwdF32) X(PostHeadsFwdF64) X(HeadsPostBwdF32) X(HeadsPostBwdF64)                             \
+  X(AttnFwdF32) X(AttnFwdF64) X(AttnBwdF32) X(AttnBwdF64)
 #define DECL(s) extern "C" XLA_FFI_Error* s(XLA_FFI_CallFrame*);
 KERNELS(DECL)
 #undef DECL
+// Single-threaded stub for omp_shim.h's par::run (the browser/checker always pass threads=1,
+// avoiding serial.cc's std::thread pool under Emscripten -fno-exceptions).
+extern "C" void so3lr_par_run(int, void (*fn)(void*, int, int), void* ctx) { fn(ctx, 0, 1); }
 
 namespace {
 
@@ -445,17 +449,31 @@ void phi_table(double rc, double sigma, int n, double end, std::vector<double>& 
   *phs = r[n] / n;
 }
 
-// cpu.py's _panels: W [K, N], its columns zero-padded to whole vectors of w8, as column panels
+// cpu.py's _panels: W [K, N], its columns zero-padded to whole 256-bit vectors of w8, packed into
+// contiguous 2-vector (64-byte cache-line) panels plus a trailing 1-vector panel if N_pad/w8 is odd.
 std::vector<double> panels(const std::vector<double>& W, int K, int N, int w8) {
-  const int P = (N + w8 - 1) / w8;
-  std::vector<double> out((size_t)K * P * w8, 0.0);
-  for (int p = 0; p < P; ++p)
+  const int npad = (N + w8 - 1) / w8 * w8;
+  const int b2 = 2 * w8;
+  const int p2 = npad / b2;
+  const int nfull = p2 * b2;
+  std::vector<double> out((size_t)K * npad, 0.0);
+  size_t dst = 0;
+  for (int p = 0; p < p2; ++p)
+    for (int k = 0; k < K; ++k)
+      for (int c = 0; c < b2; ++c) {
+        const int col = p * b2 + c;
+        out[dst++] = col < N ? W[(size_t)k * N + col] : 0.0;
+      }
+  if (nfull < npad)
     for (int k = 0; k < K; ++k)
       for (int c = 0; c < w8; ++c) {
-        const int col = p * w8 + c;
-        if (col < N) out[((size_t)p * K + k) * w8 + c] = W[(size_t)k * N + col];
+        const int col = nfull + c;
+        out[dst++] = col < N ? W[(size_t)k * N + col] : 0.0;
       }
   return out;
+}
+std::vector<double> panels_nb(const std::vector<double>& W, int K, int N, int w8) {
+  return N % (2 * w8) == 0 ? panels(W, K, N, w8) : W;
 }
 std::vector<double> transpose(const std::vector<double>& W, int K, int N) {
   std::vector<double> t((size_t)N * K);
@@ -486,6 +504,8 @@ struct ModelBase {
   std::vector<int> degrees, md, yc;
   double table_ms = 0;
   bool qk_norm = false;
+  double ev_cap_w = 0.15;
+  std::vector<double> ev_cap_pre, ev_cap_post;
 };
 
 template <typename T> struct Model : ModelBase {
@@ -542,6 +562,21 @@ template <typename T> struct Model : ModelBase {
       return Weights::fail("this build's kernels are for other widths (features " + std::to_string(VF) + ")");
 #endif
     qk_norm = W.num("qk_norm") != 0.0;
+    // Per-layer radial soft-cap on ev (matches so3lr/mlff/nn/layer/so3krates_layer_sparse.py)
+    ev_cap_pre.assign(L, 0.0);
+    ev_cap_post.assign(L, 0.0);
+    if (W.num("ln1") != 0.0 && W.num("rms_norm") != 0.0 && W.num("ln2") == 0.0) {
+      if (L == 2 && F == 128) {
+        ev_cap_pre = {2.00, 4.80};
+        ev_cap_post = {1.10, 0.0};
+      } else if (L == 3 && F == 128) {
+        ev_cap_pre = {2.00, 1.85, 2.85};
+        ev_cap_post = {0.60, 1.55, 0.0};
+      } else if (L == 3 && F == 256) {
+        ev_cap_pre = {2.00, 1.30, 3.55};
+        ev_cap_post = {0.58, 0.95, 0.0};
+      }
+    }
     rc = W.num("cutoff");
     rc_lr = W.num("long_range_cutoff");
     const double r_max = 1.05 * rc;
@@ -602,9 +637,9 @@ template <typename T> struct Model : ModelBase {
         put<T>(*fl[c][0], W.vec(s + "_layer_1/kernel"), {NH, SH});
         put<T>(*fl[c][1], W.vec(s + "_layer_1/bias"), {SH});
         const std::vector<double> wb = W.vec(s + "_layer_2/kernel");
-        put<T>(*fl[c][2], wb, {SH, F});
+        put<T>(*fl[c][2], panels_nb(wb, SH, F, W8), {SH, F});
         put<T>(*fl[c][3], W.vec(s + "_layer_2/bias"), {F});
-        put<T>(c == 0 ? a->wbt1 : a->wbt2, transpose(wb, SH, F), {F, SH});
+        put<T>(c == 0 ? a->wbt1 : a->wbt2, panels_nb(transpose(wb, SH, F), F, SH, W8), {F, SH});
       }
       if (!g_error.empty()) return false;
       a->tab.shape(dt_of<T>(), {NODES, 4, F});
@@ -740,7 +775,7 @@ template <typename T> struct Model : ModelBase {
 // ---- a system: atoms of given elements, charge and unpaired electrons -------------------------
 template <typename T, typename P> struct System : SystemBase {
   Model<T>& m;
-  Handler rows_h, geo_h, geox_h, lr_h, l0f_h, l0b_h, rep_h, pxf_h, pxb_h, prf_h, prb_h, atf_h, atb_h, hf_h, hb_h;
+  Handler rows_h, geol0_h, geox_h, lr_h, l0b_h, rep_h, ppf_h, ppb_h, phf_h, phb_h, atf_h, atb_h;
   std::vector<int> zu;
   Buf z, elem, C1, P1v, P1d, C2, P2v, P2d, tab0, v1, htab, hcst, noneT, ge;
   std::vector<std::unique_ptr<Buf>> tabx, lam;
@@ -754,25 +789,22 @@ template <typename T, typename P> struct System : SystemBase {
   };
   std::vector<std::unique_ptr<Layer>> lay;
   Buf e2, q, al, c6, wdisp, pre, elr, glr, gW, gq, gal, gc6, erep, grr;
-  Buf gx, gq1, gk1, gv1, gq2, gk2, gev, GA, Gp, gxp, gR, gL;
+  Buf gq1, gk1, gv1, gq2, gk2, gev, GA, Gp, gR, gL;
 
   explicit System(Model<T>& model) : m(model) {
     constexpr bool f64 = sizeof(T) == 8, d32 = sizeof(P) == 8 && sizeof(T) == 4;
     rows_h = sizeof(P) == 8 ? RowsF64 : RowsF32;
-    geo_h = f64 ? GeoFwdF64 : d32 ? GeoFwdD32 : GeoFwdF32;
+    geol0_h = f64 ? GeoL0FwdF64 : d32 ? GeoL0FwdD32 : GeoL0FwdF32;
     geox_h = f64 ? GeoXBwdF64 : d32 ? GeoXBwdD32 : GeoXBwdF32;
     lr_h = f64 ? LrF64 : d32 ? LrD32 : LrF32;
-    l0f_h = f64 ? L0FwdF64 : L0FwdF32;
     l0b_h = f64 ? L0BwdF64 : L0BwdF32;
     rep_h = f64 ? RepF64 : RepF32;
-    pxf_h = f64 ? PostXFwdF64 : PostXFwdF32;
-    pxb_h = f64 ? PostXBwdF64 : PostXBwdF32;
-    prf_h = f64 ? ProjFwdF64 : ProjFwdF32;
-    prb_h = f64 ? ProjBwdF64 : ProjBwdF32;
+    ppf_h = f64 ? PostProjFwdF64 : PostProjFwdF32;
+    ppb_h = f64 ? ProjPostBwdF64 : ProjPostBwdF32;
+    phf_h = f64 ? PostHeadsFwdF64 : PostHeadsFwdF32;
+    phb_h = f64 ? HeadsPostBwdF64 : HeadsPostBwdF32;
     atf_h = f64 ? AttnFwdF64 : AttnFwdF32;
     atb_h = f64 ? AttnBwdF64 : AttnBwdF32;
-    hf_h = f64 ? HeadsFwdF64 : HeadsFwdF32;
-    hb_h = f64 ? HeadsBwdF64 : HeadsBwdF32;
   }
 
   bool init(const int32_t* Z, int n_, double charge, double unpaired) {
@@ -1000,7 +1032,7 @@ template <typename T, typename P> struct System : SystemBase {
       y.gu.shape(t, {n, K, 3});
       if (li > 0) {
         for (Buf* b : {&y.q1, &y.k1, &y.v1, &y.q2, &y.k2, &y.mx}) b->shape(t, {n, F});
-        y.inv.shape(t, {n, 4 * NH});
+        y.inv.shape(t, {m.qk_norm ? n : 0, 4 * NH});
         y.mev.shape(t, {n, M});
         y.wst.shape(t, {pairs, 2 * F});
         y.S.shape(t, {n, K, 2 * NH});
@@ -1014,7 +1046,7 @@ template <typename T, typename P> struct System : SystemBase {
     erep.shape(t, {});
     glr.shape(t, {n, 3});
     gW.shape(t, {3});
-    for (Buf* b : {&gx, &gq1, &gk1, &gv1, &gq2, &gk2, &gxp}) b->shape(t, {n, F});
+    for (Buf* b : {&gq1, &gk1, &gv1, &gq2, &gk2}) b->shape(t, {n, F});
     gev.shape(t, {n, M});
     GA.shape(t, {n, K, 2 * NH});
     Gp.shape(t, {pairs, NH});
@@ -1054,47 +1086,60 @@ template <typename T, typename P> struct System : SystemBase {
     const int64_t mz = m.ZMAX;
     auto th = ai("threads", 1);
     // ---- forward
-    run(geo_h, "geo_fwd", {&pos, &box, &nbr, &cnt, &rev, &z, &m.rmin, &m.geoc}, {&ce, &rt, &u, &rr},
-        {ai("zmax", mz), th});
-    run(l0f_h, "l0_fwd", {&nbr, &ce, &rt, &u, &elem, &C1, &P1v, &P1d, &C2, &P2v, &P2d, &m.mdb, &m.ycb, &m.scal},
-        {&pe, &ev1}, {th});
-    for (int li = 0; li < L; ++li) {
+    run(geol0_h, "geol0_fwd", {&pos, &box, &nbr, &cnt, &rev, &z, &m.rmin, &m.geoc, &elem, &C1, &P1v, &P1d, &C2, &P2v,
+                               &P2d, &m.mdb, &m.ycb, &m.scal},
+        {&ce, &rt, &u, &rr, &pe, &ev1}, {ai("zmax", mz), th});
+    auto hattr = [&](int li) {
+      return std::vector<Attr>{ai("ha", m.HA), ai("hc", m.HC), ai("he", m.HE), ai("hq", m.HQ), th,
+                               ad("ev_cap_pre", m.ev_cap_pre[li]), ad("ev_cap_post", m.ev_cap_post[li]),
+                               ad("ev_cap_w", m.ev_cap_w)};
+    };
+    auto ppattr = [&](int li, int64_t mode) {
+      return std::vector<Attr>{ai("mode", mode), ai("norm", (int64_t)m.qk_norm), th,
+                               ad("ev_cap_pre", m.ev_cap_pre[li]), ad("ev_cap_post", m.ev_cap_post[li]),
+                               ad("ev_cap_w", m.ev_cap_w)};
+    };
+    {
+      Layer& y = *lay[0];
+      Layer& nxt = *lay[1];
+      auto& pw = *m.post[0];
+      run(ppf_h, "postproj_fwd", {&pe, &noneT, &ev1, &noneT, &tab0, &v1, &elem, tabx[0].get(), lam[0].get(), &pw.w1,
+                                  &pw.b1, &pw.w2, &pw.b2, &pw.we, &pw.be, &m.cdeg, &m.mdb, &m.proj[1]->wf},
+          {&y.X, &y.EV, &y.sp, &y.upe, &y.x1k, &y.ev1k, &nxt.q1, &nxt.k1, &nxt.v1, &nxt.q2, &nxt.k2, &nxt.inv},
+          ppattr(0, 2));
+    }
+    for (int li = 1; li < L; ++li) {
       Layer& y = *lay[li];
-      auto& pw = *m.post[li];
-      if (li == 0) {
-        run(pxf_h, "postx_fwd", {&pe, &noneT, &ev1, &noneT, &tab0, &v1, &elem, tabx[0].get(), lam[0].get(), &pw.w1,
-                                 &pw.b1, &pw.w2, &pw.b2, &pw.we, &pw.be, &m.cdeg, &m.mdb},
-            {&y.X, &y.EV, &y.sp, &y.upe, &y.x1k, &y.ev1k}, {ai("mode", 2), th});
-        continue;
-      }
       Layer& p = *lay[li - 1];
       auto& a = *m.attn[li];
-      run(prf_h, "proj_fwd", {&p.X, &m.proj[li]->wf}, {&y.q1, &y.k1, &y.v1, &y.q2, &y.k2, &y.inv},
-          {ai("norm", (int64_t)m.qk_norm), th});
+      auto& pw = *m.post[li];
       run(atf_h, "attn_fwd", {&nbr, &rev, &pidx, &ce, &rt, &u, &y.q1, &y.k1, &y.v1, &y.q2, &y.k2, &p.EV, &a.wa1, &a.ba1,
                               &a.wb1, &a.bb1, &a.wa2, &a.ba2, &a.wb2, &a.bb2, &a.tab, &m.cdeg, &m.mdb, &m.ycb, &m.scal,
                               &a.wbt1, &a.wbt2},
           {&y.mx, &y.mev, &y.wst, &y.S}, {th});
-      run(pxf_h, "postx_fwd", {&p.X, &y.mx, &p.EV, &y.mev, &noneT, &noneT, &elem, tabx[li].get(), lam[li].get(), &pw.w1,
-                               &pw.b1, &pw.w2, &pw.b2, &pw.we, &pw.be, &m.cdeg, &m.mdb},
-          {&y.X, &y.EV, &y.sp, &y.upe, &y.x1k, &y.ev1k}, {ai("mode", 1), th});
+      if (li == L - 1) {
+        run(phf_h, "postheads_fwd", {&p.X, &y.mx, &p.EV, &y.mev, &elem, &pw.w1, &pw.b1, &pw.w2, &pw.b2, &pw.we, &pw.be,
+                                     &m.cdeg, &m.mdb, &m.hw1, &m.hb1, &m.hw2, &htab, &hcst},
+            {&y.X, &y.EV, &y.sp, &y.upe, &y.x1k, &y.ev1k, &e2, &q, &al, &c6, &wdisp, &pre}, hattr(li));
+      } else {
+        Layer& nxt = *lay[li + 1];
+        run(ppf_h, "postproj_fwd", {&p.X, &y.mx, &p.EV, &y.mev, &noneT, &noneT, &elem, tabx[li].get(), lam[li].get(),
+                                    &pw.w1, &pw.b1, &pw.w2, &pw.b2, &pw.we, &pw.be, &m.cdeg, &m.mdb, &m.proj[li + 1]->wf},
+            {&y.X, &y.EV, &y.sp, &y.upe, &y.x1k, &y.ev1k, &nxt.q1, &nxt.k1, &nxt.v1, &nxt.q2, &nxt.k2, &nxt.inv},
+            ppattr(li, 1));
+      }
     }
-    auto hattr = [&] { return std::vector<Attr>{ai("ha", m.HA), ai("hc", m.HC), ai("he", m.HE), ai("hq", m.HQ), th}; };
-    Layer& top = *lay[L - 1];
-    run(hf_h, "heads_fwd", {&top.X, &elem, &m.hw1, &m.hb1, &m.hw2, &htab, &hcst}, {&e2, &q, &al, &c6, &wdisp, &pre},
-        hattr());
     run(lr_h, "lr", {&pos, &box, &q, &al, &c6, &m.phi_v, &m.phi_d, &m.phi_v, &m.phi_d, &m.lrc},
         {&elr, &glr, &gW, &gq, &gal, &gc6}, {ai("flags", m.lr_flags), th});
     run(rep_h, "rep", {&nbr, &rr, &z, &m.rep_a, &m.rep_b, &m.repc}, {&erep, &grr}, {ai("zmax", mz), th});
     // ---- backward (the energy's cotangent 1)
-    run(hb_h, "heads_bwd", {&top.X, &elem, &m.hw1, &m.hb1, &m.hw2, &htab, &hcst, &m.hw1t, &pre, &ge, &gq, &noneT, &gal,
-                            &gc6, &noneT},
-        {&gx}, hattr());
     {
+      Layer& top = *lay[L - 1];
       auto& pw = *m.post[L - 1];
-      run(pxb_h, "postx_bwd", {&top.x1k, &top.ev1k, &top.sp, &top.upe, &pw.w1t, &pw.w2t, &pw.wet, &m.cdeg, &m.mdb,
-                               &noneT, tabx[L - 1].get(), lam[L - 1].get(), &gx, &noneT, &noneT, &noneT},
-          {&top.G1, &top.GEV1}, {ai("mode", L - 1 == 0 ? 2 : 1), th});
+      run(phb_h, "headspost_bwd", {&top.x1k, &top.ev1k, &top.sp, &top.upe, &pw.w1t, &pw.w2t, &pw.wet, &m.cdeg, &m.mdb,
+                                   &elem, &m.hw1, &m.hb1, &m.hw2, &htab, &hcst, &m.hw1t, &pre, &ge, &gq, &noneT, &gal,
+                                   &gc6, &noneT},
+          {&top.G1, &top.GEV1}, hattr(L - 1));
     }
     for (int li = L - 1; li >= 1; --li) {
       Layer& y = *lay[li];
@@ -1104,13 +1149,12 @@ template <typename T, typename P> struct System : SystemBase {
                               &a.wb1, &a.bb1, &a.wa2, &a.ba2, &a.wb2, &a.bb2, &a.tab, &m.cdeg, &m.mdb, &m.ycb, &m.scal,
                               &a.wbt1, &a.wbt2, &y.wst, &y.S, &y.G1, &y.GEV1},
           {&y.gce, &y.grt, &y.gu, &gq1, &gk1, &gv1, &gq2, &gk2, &gev, &GA, &Gp}, {th});
-      run(prb_h, "proj_bwd", {&y.q1, &y.k1, &y.q2, &y.k2, &y.inv, &m.proj[li]->wb, &gq1, &gk1, &gv1, &gq2, &gk2}, {&gxp},
-          {ai("norm", (int64_t)m.qk_norm), th});
       auto& pw = *m.post[li - 1];
-      run(pxb_h, "postx_bwd", {&p.x1k, &p.ev1k, &p.sp, &p.upe, &pw.w1t, &pw.w2t, &pw.wet, &m.cdeg, &m.mdb,
-                               li - 1 == 0 ? &v1 : &noneT, tabx[li - 1].get(), lam[li - 1].get(), &gxp, &y.G1, &gev,
-                               &y.GEV1},
-          {&p.G1, &p.GEV1}, {ai("mode", li - 1 == 0 ? 2 : 1), th});
+      run(ppb_h, "projpost_bwd", {&p.x1k, &p.ev1k, &p.sp, &p.upe, &pw.w1t, &pw.w2t, &pw.wet, &m.cdeg, &m.mdb,
+                                  li - 1 == 0 ? &v1 : &noneT, tabx[li - 1].get(), lam[li - 1].get(), &y.q1, &y.k1,
+                                  &y.q2, &y.k2, &y.inv, &m.proj[li]->wb, &gq1, &gk1, &gv1, &gq2, &gk2, &y.G1, &gev,
+                                  &y.GEV1},
+          {&p.G1, &p.GEV1}, ppattr(li - 1, li - 1 == 0 ? 2 : 1));
     }
     Layer& l0 = *lay[0];
     run(l0b_h, "l0_bwd", {&nbr, &ce, &rt, &u, &elem, &C1, &P1v, &P1d, &C2, &P2v, &P2d, &m.mdb, &m.ycb, &m.scal, &l0.G1,
