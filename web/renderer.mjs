@@ -4489,6 +4489,12 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
   function hasProtonWater() {
     return Boolean(protonTopo?.hasWater);
   }
+  function hasProtonDefects() {
+    if (!protonTopo?.hasWater || !sketch.length) return false;
+    if (protonTrajectory && (protonTrajectory.totalHops > 0 || protonTrajectory.tracks?.length > 0)) return true;
+    const det = detectProtonDefects(elements, sketch, cell, protonTopo);
+    return det.nH3O > 0 || det.nOH > 0;
+  }
   function setShowProtons(next) {
     const want = Boolean(next);
     if (showProtons === want) {
@@ -4857,5 +4863,5 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     disposed = true; resize.disconnect(); events.abort(); dots = []; offCv = null; grainCv = null;
     occPool.length = 0; occGrid = [];
   }
-  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setCustomScalar,setGhostPositions,setAdsorptionCloud,setPoreCloud:setAdsorptionCloud,setModeVectors,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setShowProtons,setProtonTrajectory,setProtonFrame,resetProtonTracker,hasProtonWater,hasSolvatedWater,setShowWater,setMeasuredAtoms,setMeasure:setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,setTugMode,setTugLabel,cancelTug,orbitBy,getCameraState,setCameraState,setDrawProgress,paintToContext,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
+  return {load,positions,cover,secondarySeries,style,setColorMode,setPhysics,setCustomScalar,setGhostPositions,setAdsorptionCloud,setPoreCloud:setAdsorptionCloud,setModeVectors,setShowForces,setResidueMobility,setShowHBonds,setHighlightedHBond,setShowProtons,setProtonTrajectory,setProtonFrame,resetProtonTracker,hasProtonWater,hasProtonDefects,hasSolvatedWater,setShowWater,setMeasuredAtoms,setMeasure:setMeasuredAtoms,hasHBondPotential,setPaper,setShowHydrogens,clearMeasure,getMeasure:computeMeasurement,setTugMode,setTugLabel,cancelTug,orbitBy,getCameraState,setCameraState,setDrawProgress,paintToContext,snapshotPng,animateDraw,stopDraw,isDrawing:()=>Boolean(drawAnim),zoom,reset,dispose};
 }
