@@ -206,7 +206,7 @@ function compactStructure(s, omitCoords = false) {
     keep.coordinates = s.coordinates.map(p => p.map(v => Math.round(v * 1000) / 1000));
   }
   for (const key of ['display_formula', 'multiplicity', 'cell', 'pbc', 'periodic', 'description', 'source', 'source_url', 'view',
-    'cartoon_coil', 'focus_range', 'focus_indices', 'focus_images', 'focus_label']) {
+    'focus_range', 'focus_indices', 'focus_images', 'focus_label']) {
     if (s[key] !== undefined) keep[key] = s[key];
   }
   return keep;
@@ -504,19 +504,20 @@ let moduleBundlePromise = null;
 function loadViewerBundleSources() {
   return (moduleBundlePromise ??= Promise.all([
     './atomic-data.mjs', './cell.mjs', './protons.mjs', './secondary.mjs', './renderer.mjs', './alignment.mjs',
-    './analysis.mjs', './glyphs.mjs', './analysis.css',
+    './conformer-report.mjs', './analysis.mjs', './glyphs.mjs', './analysis.css',
   ].map(path => fetch(new URL(path, import.meta.url)).then(r => {
     if (!r.ok) throw Error(`Could not load report viewer asset (${r.status}).`);
     return r.text();
-  }))).then(([atomSrc, cellSrc, protSrc, secSrc, rendSrc, alignSrc, anaSrc, glyphSrc, anaCss]) => ({
+  }))).then(([atomSrc, cellSrc, protSrc, secSrc, rendSrc, alignSrc, confRepSrc, anaSrc, glyphSrc, anaCss]) => ({
     js: [
       `const __atomic = (() => {\n${stripModuleSyntax(atomSrc)}\nreturn { symbols, masses, elementNames, elementName, elementHex, covalentRadii, vdwRadii, isCovalentBond };\n})();`,
       `const __cell = (() => {\n${stripModuleSyntax(cellSrc)}\nreturn { lattice, cellGeometry };\n})();`,
       `const __protons = (({ lattice }, { covalentRadii }) => {\n${stripModuleSyntax(protSrc)}\nreturn { PROTON_COLORS, OH_COLOR, classifyWaterTopology, detectProtonDefects, createLiveProtonTracker, analyzeProtons };\n})(__cell, __atomic);`,
-      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, ssePalettes, cartoonColor, rainbowColor, mobilityColor, MOBILITY_STOPS, chainColor, findBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
-      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, ssePalettes, rainbowColor, mobilityColor, chainColor }, { elementHex, covalentRadii, vdwRadii, isCovalentBond }, { PROTON_COLORS, OH_COLOR, classifyWaterTopology, detectProtonDefects, createLiveProtonTracker }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors, LARGE_ATOM_LIMIT };\n})(__cell, __secondary, __atomic, __protons);`,
+      `const __secondary = (() => {\n${stripModuleSyntax(secSrc, true)}\nreturn { secondaryClasses, cartoonClasses, cartoonClass, ssePalettes, cartoonColor, nucleicBaseColors, nucleicBaseOrder, nucleicBackboneColors, rainbowColor, mobilityColor, MOBILITY_STOPS, chainColor, findBackbone, findNucleicBackbone, smoothSecondary, loadDssp, assignSecondary, assignSecondarySeries };\n})();`,
+      `const __renderer = (({ cellGeometry, lattice }, { findBackbone, findNucleicBackbone, nucleicBaseColors, nucleicBackboneColors, assignSecondary, assignSecondarySeries, loadDssp, cartoonClass, cartoonColor, rainbowColor, mobilityColor, chainColor }, { elementHex, covalentRadii, vdwRadii, isCovalentBond }, { PROTON_COLORS, OH_COLOR, classifyWaterTopology, detectProtonDefects, createLiveProtonTracker }) => {\n${stripModuleSyntax(rendSrc)}\nreturn { createScene, tint, neighbors, LARGE_ATOM_LIMIT };\n})(__cell, __secondary, __atomic, __protons);`,
       `const __alignment = (() => {\n${stripModuleSyntax(alignSrc)}\nreturn { alignedView };\n})();`,
-      `const __analysis = (({ secondaryClasses: classes }, { PROTON_COLORS, OH_COLOR }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary, __protons);`,
+      `const __conformerReport = (({ covalentRadii, isCovalentBond }) => {\n${stripModuleSyntax(confRepSrc)}\nreturn { computeBoltzmannStats, formatConformersExtxyz, formatConformersSdf, formatConformersCsv };\n})(__atomic);`,
+      `const __analysis = (({ secondaryClasses: classes }, { PROTON_COLORS, OH_COLOR }, { computeBoltzmannStats, formatConformersCsv, formatConformersExtxyz, formatConformersSdf }) => {\n${stripModuleSyntax(anaSrc)}\nreturn { createAnalysis, formatTime };\n})(__secondary, __protons, __conformerReport);`,
       `const __glyphs = (() => {\n${stripModuleSyntax(glyphSrc)}\nreturn { glyph, mountGlyphs };\n})();`,
     ].join('\n\n'),
     anaCss,
@@ -600,8 +601,7 @@ button{cursor:pointer}
 .viewer{border-radius:12px;overflow:hidden;border:1px solid var(--line);background:#fff;color:var(--ink);box-shadow:0 2px 10px rgba(15,20,28,.04)}
 .viewfield{position:relative;height:clamp(340px,54vh,520px);background:#fff;color:var(--ink);user-select:none}
 .viewfield.dark{background:#000;color:#f3f4f6}
-.viewfield.slate{background:radial-gradient(circle,#d7e5fb22 .8px,transparent 1px) center/19px 19px,radial-gradient(ellipse at 52% 54%,#3b4556 0%,#2b3444 54%,#232b38 100%);color:#f3f4f6}
-.viewfield.dark .shading,.viewfield.dark .view-pill,.viewfield.dark .camera,.viewfield.dark .atom-pick{background:rgba(24,28,36,.92);border-color:#353d4b;color:#eef1f6}
+.viewfield.dark .shading,.viewfield.dark .camera,.viewfield.dark .atom-pick{background:rgba(24,28,36,.92);border-color:#353d4b;color:#eef1f6}
 .viewfield.dark .camera button:hover{background:#28303d}
 .elements i.rainbow-bar{width:18px;height:7px;border-radius:99px;background:linear-gradient(90deg,#4040ff,#40ffff,#40ff40,#ffff40,#ff4040)}
 .elements i.rmsf-bar{width:22px;height:7px;border-radius:99px;background:linear-gradient(90deg,#2563ab,#5298ce,#ced4da,#eb8658,#cc2e24)}
@@ -628,12 +628,10 @@ button{cursor:pointer}
 .selectbox{position:relative;display:inline-flex;align-items:center}
 .selectbox>.glyph:first-child{position:absolute;left:9px;width:14px;pointer-events:none;opacity:.85}
 .selectbox>.glyph:last-child{position:absolute;right:7px;width:13px;pointer-events:none;opacity:.8}
-.shading,.view-pill{height:31px;border-radius:6px;border:1px solid #d5dae2;background:rgba(255,255,255,.92);color:#232830;font-size:.79rem;font-weight:550;box-shadow:0 1px 2px rgba(15,20,28,.04)}
-.shading:hover,.view-pill:hover{background:#f5f7fa;border-color:#b8c1ce}
+.shading{height:31px;border-radius:6px;border:1px solid #d5dae2;background:rgba(255,255,255,.92);color:#232830;font-size:.79rem;font-weight:550;box-shadow:0 1px 2px rgba(15,20,28,.04)}
+.shading:hover{background:#f5f7fa;border-color:#b8c1ce}
 .shading select{appearance:none;-webkit-appearance:none;height:100%;border:0;background:transparent;color:inherit;font:inherit;padding:0 24px 0 28px;cursor:pointer;z-index:1}
 .shading option{background:#fff;color:#1e242d}
-.view-pill{display:inline-flex;align-items:center;gap:5px;padding:0 9px}
-.view-pill[aria-pressed=true]{background:#fff3e8;border-color:#c66a2b;color:#9a4312}
 #structure{display:block;width:100%;height:100%;outline:none}
 .atom-pick{position:absolute;left:14px;bottom:12px;padding:4px 9px;border-radius:5px;background:rgba(255,255,255,.94);color:#1d222a;border:1px solid #cfd5df;font:.78rem var(--mono)}
 .camera{position:absolute;right:14px;bottom:12px;z-index:2;display:flex;align-items:center;gap:2px;padding:3px;border-radius:7px;background:rgba(255,255,255,.92);color:#363d48;border:1px solid #d7dce4}
@@ -675,9 +673,8 @@ ${safeCss}
       <div class="view-heading">
         <div><h1 id="structure-title">${escapeHtml(s.name)}</h1><div class="formula-line" id="molecular-info"></div></div>
         <div class="view-options">
-          <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="tube">Tube</option><option value="richardson" selected>Richardson</option><option value="ribbon">Ribbon</option><option value="3d">3D</option><option value="cartoon">Cartoon</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="wire">Wireframe</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
-          <label class="selectbox shading"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme"><option value="auto" selected>Auto</option><option value="rainbow">Rainbow</option><option value="chain">Chain</option><option value="pymol">SSE (PyMOL)</option><option value="jmol">SSE (Jmol)</option><option value="rmsf" disabled>Mobility (RMSF)</option><option value="element">Element</option></select><em data-glyph="down"></em></label>
-          <button id="draw-sketch" class="view-pill" type="button" aria-pressed="false"><em data-glyph="brush"></em><span>Draw</span></button>
+          <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="richardson" selected>Richardson</option><option value="tube">Tube</option><option value="3d">3D</option><option value="illustrative">Illustrative</option><option value="space">Space-filling</option></select><em data-glyph="down"></em></label>
+          <label class="selectbox shading"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme"><option value="auto" selected>Auto</option><option value="element">Element</option><option value="chain">Chain</option><option value="rainbow">Rainbow</option><option value="rmsf" disabled>Mobility (RMSF)</option></select><em data-glyph="down"></em></label>
         </div>
       </div>
       <canvas id="structure" tabindex="0"></canvas>
@@ -717,7 +714,7 @@ ${safeJs}
 
 const { elementName } = __atomic;
 const { lattice } = __cell;
-const { secondaryClasses, cartoonClasses, cartoonLabels, cartoonClass, cartoonColor, chainColor } = __secondary;
+const { secondaryClasses, cartoonClasses, cartoonClass, cartoonColor, nucleicBaseColors, nucleicBaseOrder, chainColor } = __secondary;
 const { createScene, tint, LARGE_ATOM_LIMIT } = __renderer;
 const { alignedView } = __alignment;
 const { createAnalysis, formatTime } = __analysis;
@@ -782,9 +779,8 @@ if (doc.metrics?.length) {
 }
 
 const MIN_CARTOON_RESIDUES = 10;
-const backboneModes = new Set(['tube','richardson','ribbon','3d','cartoon']);
-const ribbonOnlyModes = new Set(['richardson','ribbon','3d','cartoon']);
-const drawModes = new Set(['tube','richardson','ribbon','3d','illustrative']);
+const backboneModes = new Set(['tube','richardson','3d']);
+const ribbonOnlyModes = new Set(['richardson','3d']);
 const paperOverride = typeof view.paper === 'boolean' ? view.paper : null;
 let lastCodes = null, playback = 0;
 
@@ -816,7 +812,6 @@ const scene = createScene(byId('structure'), {
     if (info.nOH > 0) parts.push(info.nOH + ' OH⁻');
     lbl.textContent = parts.length ? 'H⁺ · ' + parts.join(' · ') : 'H⁺';
   },
-  onDrawDone: () => byId('draw-sketch').setAttribute('aria-pressed', 'false'),
   insets: () => {
     const c = byId('structure').getBoundingClientRect(), box = el => el ? el.getBoundingClientRect() : { bottom: c.top, top: c.bottom, left: c.right };
     const top = Math.max(0, box(byId('viewfield').querySelector('.view-heading')).bottom - c.top);
@@ -825,15 +820,17 @@ const scene = createScene(byId('structure'), {
   },
 });
 
-const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given', coil: s.cartoon_coil });
+const loaded = scene.load(s.elements, s.coordinates, s.cell ?? null, { given: s.view === 'as-given' });
+const hasProtCartoon = loaded.residues >= MIN_CARTOON_RESIDUES;
+const hasNucCartoon = (loaded.nucleotides ?? 0) >= 3;
+const hasCartoon = hasProtCartoon || hasNucCartoon;
 const rmsfInfo = r.analysis?.rmsf;
 const hasRmsf = Boolean(rmsfInfo?.per_residue_flat?.length && loaded.residues === rmsfInfo.per_residue_flat.length);
 if (hasRmsf) scene.setResidueMobility(rmsfInfo.per_residue_flat, [rmsfInfo.min_A, rmsfInfo.max_A]);
 const mode = byId('mode'), colorMode = byId('color-mode'), large = s.elements.length > LARGE_ATOM_LIMIT;
-for (const opt of mode.options) opt.disabled = ribbonOnlyModes.has(opt.value) ? loaded.residues < MIN_CARTOON_RESIDUES : (opt.value === 'tube' ? (large && loaded.residues < MIN_CARTOON_RESIDUES) : (large && opt.value !== 'points'));
+for (const opt of mode.options) opt.disabled = ribbonOnlyModes.has(opt.value) ? !hasCartoon : (opt.value === 'tube' && large && !hasCartoon);
 for (const opt of colorMode.options) {
-  if (['pymol','jmol'].includes(opt.value)) opt.disabled = loaded.residues < MIN_CARTOON_RESIDUES;
-  else if (opt.value === 'rmsf') opt.disabled = !hasRmsf;
+  if (opt.value === 'rmsf') opt.disabled = !hasRmsf;
 }
 if (scene.hasSolvatedWater()) {
   byId('water-control').hidden = false;
@@ -860,11 +857,10 @@ if (scene.hasProtonWater()) {
     scene.setShowProtons(on);
   };
 }
-byId('draw-sketch').disabled = large && loaded.residues < MIN_CARTOON_RESIDUES;
 const vStyle = view.style;
 if (vStyle && [...mode.options].some(o => o.value === vStyle && !o.disabled)) mode.value = vStyle;
-else mode.value = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : (large ? 'points' : 'illustrative');
-const vColor = ({'ss:pymol':'pymol','ss:jmol':'jmol',so3lr:'auto',mobility:'rmsf'}[view.color] ?? view.color);
+else mode.value = hasCartoon ? 'richardson' : 'illustrative';
+const vColor = ({so3lr:'auto',mobility:'rmsf'}[view.color] ?? view.color);
 if (vColor && [...colorMode.options].some(o => o.value === vColor && !o.disabled)) colorMode.value = vColor;
 
 // a legend entry: a swatch (a colour, or a class for the rainbow), its text and a count
@@ -881,44 +877,43 @@ function legendItem(text, {color, className = '', count} = {}) {
   return item;
 }
 
-const isPaper = () => paperOverride !== null ? paperOverride : !['3d','cartoon'].includes(mode.value);
+const isPaper = () => paperOverride !== null ? paperOverride : mode.value !== '3d';
 function renderSecondaryLegend(codes) {
-  lastCodes = codes;
+  if (codes !== undefined) lastCodes = codes;
   const host = byId('secondary');
-  if (!codes || !backboneModes.has(mode.value) || loaded.residues < MIN_CARTOON_RESIDUES) { host.hidden = true; return; }
+  if (!backboneModes.has(mode.value) || !hasCartoon) { host.hidden = true; return; }
+  const showProt = Boolean(lastCodes && hasProtCartoon);
+  const showNuc = Boolean(loaded.nucleicBases && hasNucCartoon);
+  if (!showProt && !showNuc) { host.hidden = true; return; }
   const counts = {};
-  for (const ch of codes) { const cl = cartoonClass(ch); counts[cl] = (counts[cl] || 0) + 1; }
-  const listed = cartoonClasses.filter(k => k === 'H' || k === 'G' || counts[k] > 0);
+  if (showProt) for (const ch of lastCodes) { const cl = cartoonClass(ch); counts[cl] = (counts[cl] || 0) + 1; }
+  const listed = showProt ? cartoonClasses.filter(k => k === 'H' || k === 'G' || counts[k] > 0) : [];
+  const nucListed = showNuc ? nucleicBaseOrder.filter(b => (loaded.nucleicBases[b] || 0) > 0) : [];
   const cVal = colorMode.value;
-  const pal = (cVal === 'auto' || cVal === 'so3lr') ? 'so3lr' : (['pymol','jmol'].includes(cVal) ? cVal : null);
+  const pal = (cVal === 'auto' || cVal === 'so3lr') ? 'so3lr' : null;
   const items = [];
-  if (pal === 'so3lr') {
-    for (const k of listed) items.push(legendItem(secondaryClasses[k].name, {color: cartoonColor(k, pal), count: counts[k] ?? 0}));
-  } else if (pal) {
-    for (const [k, count] of [['H', (counts.H ?? 0) + (counts.G ?? 0) + (counts.I ?? 0)], ...(counts.E > 0 ? [['E', counts.E]] : []), ['C', counts.C ?? 0]]) {
-      items.push(legendItem(cartoonLabels[k], {color: cartoonColor(k, pal), count}));
-    }
-  } else {
+  if (!pal) {
     if (cVal === 'chain' && loaded.chains > 1) {
-      for (let i = 0; i < Math.min(loaded.chains, 6); i++) items.push(legendItem('Chain ' + String.fromCharCode(65 + i), {color: chainColor(i)}));
-    } else if (cVal === 'rainbow') items.push(legendItem('N → C', {className: 'rainbow-bar'}));
+      const prefix = !showProt && showNuc ? 'Strand ' : 'Chain ';
+      for (let i = 0; i < Math.min(loaded.chains, 6); i++) items.push(legendItem(prefix + String.fromCharCode(65 + i), {color: chainColor(i)}));
+    } else if (cVal === 'rainbow') items.push(legendItem(!showProt && showNuc ? '5′ → 3′' : 'N → C', {className: 'rainbow-bar'}));
     else if (cVal === 'rmsf' && hasRmsf) {
       const [rLo, rHi] = rmsfInfo.max_A > rmsfInfo.min_A ? [rmsfInfo.min_A, rmsfInfo.max_A] : [0, Math.max(0.5, rmsfInfo.max_A)];
       items.push(legendItem('RMSF ' + rLo.toFixed(2) + '–' + rHi.toFixed(2) + ' Å', {className: 'rmsf-bar'}));
     }
-    for (const k of listed) items.push(legendItem(secondaryClasses[k].name, {count: counts[k] ?? 0}));
   }
+  for (const k of listed) items.push(legendItem(secondaryClasses[k].name, {color: pal ? cartoonColor(k, pal) : undefined, count: counts[k] ?? 0}));
+  for (const b of nucListed) items.push(legendItem(nucleicBaseColors[b].short, {color: pal ? nucleicBaseColors[b].color : undefined, count: loaded.nucleicBases[b]}));
   host.replaceChildren(...items);
   host.hidden = !items.length;
 }
 function applyStyle() {
   const onPaper = isPaper(), vf = byId('viewfield');
   vf.classList.toggle('dark', !onPaper);
-  vf.classList.toggle('slate', !onPaper && mode.value === 'cartoon');
   scene.setPaper(onPaper);
   scene.setColorMode(colorMode.value);
   scene.style(mode.value);
-  const isBackbone = (ribbonOnlyModes.has(mode.value) || (mode.value === 'tube' && loaded.residues >= MIN_CARTOON_RESIDUES)) && loaded.residues >= MIN_CARTOON_RESIDUES;
+  const isBackbone = backboneModes.has(mode.value) && hasCartoon;
   const elHost = byId('elements');
   if (colorMode.value === 'rmsf' && hasRmsf) {
     if (!isBackbone) {
@@ -938,15 +933,6 @@ function applyStyle() {
 }
 mode.onchange = applyStyle;
 colorMode.onchange = applyStyle;
-byId('draw-sketch').onclick = () => {
-  if (scene.isDrawing()) { scene.stopDraw(true); return; }
-  if (!drawModes.has(mode.value)) {
-    const target = loaded.residues >= MIN_CARTOON_RESIDUES ? 'richardson' : 'illustrative';
-    if ([...mode.options].some(o => o.value === target && !o.disabled)) { mode.value = target; applyStyle(); }
-  }
-  byId('draw-sketch').setAttribute('aria-pressed', 'true');
-  scene.animateDraw();
-};
 byId('larger').onclick = () => scene.zoom(1.18);
 byId('smaller').onclick = () => scene.zoom(1 / 1.18);
 byId('reset').onclick = () => scene.reset();

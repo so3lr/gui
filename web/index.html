@@ -50,7 +50,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
     <section class="viewer" id="viewer" aria-labelledby="structure-title">
       <div id="shared-note" class="shared-note" role="region" aria-label="Shared collaborator note" hidden><div><strong>Collaborator note</strong><p id="shared-note-text"></p></div><button id="dismiss-shared-note" class="close" type="button" aria-label="Dismiss note"><em data-glyph="x"></em></button></div>
       <div id="design-banner" class="design-banner" role="region" aria-label="Structure preparation" hidden>
-        <div class="design-banner-info"><strong id="design-banner-title">Structure preparation</strong><span id="design-banner-meta"></span></div>
+        <div class="design-banner-info"><span id="design-banner-meta"></span></div>
         <div class="design-banner-actions">
           <button id="banner-relax-complex" type="button" class="design-pill primary">Relax complex</button>
           <button id="banner-solvate-ions" type="button" class="design-pill">Solvate &amp; ions</button>
@@ -65,7 +65,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
           <div class="view-heading-left">
             <h1 id="structure-title" aria-live="polite">Ala15, Ala15‑LysH⁺ and LysH⁺‑Ala15</h1>
             <div class="formula-line" id="molecular-info"></div>
-            <div class="status-row"><p id="view-status" hidden></p><button id="reset-geometry" class="reset-geom" type="button" hidden><em data-glyph="undo"></em><span>Reset geometry</span></button></div>
+            <div class="status-row"><p id="view-status" hidden></p></div>
             <div class="view-legends">
               <div id="color-legend" class="color-legend" aria-label="Color scale" hidden></div>
               <div id="secondary" class="elements secondary" aria-label="Secondary structure (DSSP)" title="Secondary structure of this frame (DSSP)" hidden></div>
@@ -369,8 +369,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   <label class="filezone audit-filezone" id="design-filezone"><em data-glyph="import"></em><strong>Drop a <code>.cif</code> or <code>.pdb</code> file</strong><span>RCSB PDB · AlphaFold 3 · Boltz-2 · RFD4</span><input id="design-file-input" type="file" accept=".cif,.mmcif,.pdb,.ent,text/plain"></label>
   <div class="audit-opts">
     <label>pH<input id="audit-ph" type="number" min="1" max="13" step="0.1" value="7.4"></label>
-    <label>Complex scope<select id="audit-crop-mode"><option value="auto" selected>Auto-crop (&gt; 400 heavy)</option><option value="full">Full complex</option><option value="crop">Crop 6.5 Å pocket</option></select></label>
-    <label class="audit-chk"><input id="audit-relax-h" type="checkbox" checked><span>Relax H on GPU</span></label>
+    <label class="audit-chk"><input id="audit-relax-h" type="checkbox" checked><span>Relax hydrogens</span></label>
   </div>
   <div class="audit-opts audit-solvate-opts">
     <label>Water cushion<select id="audit-solvate-pad"><option value="5.5" selected>Compact (5.5 Å)</option><option value="8.5">Standard (8.5 Å)</option></select></label>
@@ -383,7 +382,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
     <div class="audit-actions-grid">
       <button id="audit-relax-complex" type="button" class="action">Relax complex</button>
       <button id="audit-solvate-ions" type="button" class="outline">Solvate &amp; ions</button>
-      <button id="audit-stability-md" type="button" class="outline">Run NPT MD</button>
+      <button id="audit-run-md" type="button" class="outline">Run NPT MD</button>
     </div>
   </div>
 </dialog>

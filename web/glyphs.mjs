@@ -17,7 +17,6 @@ const marks={
  x:'<path d="m5 5 14 14M19 5 5 19"/>',
  palette:'<circle cx="13.5" cy="6.5" r=".9" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".9" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".9" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".9" fill="currentColor"/><path d="M12 2a10 10 0 1 0 0 20 1.8 1.8 0 0 0 1.8-1.8c0-.5-.2-.9-.5-1.2a1.8 1.8 0 0 1 1.3-3h2.1A5.3 5.3 0 0 0 22 10.7C22 5.8 17.5 2 12 2Z"/>',
  sketch2d:'<path d="M12 3.5 19.4 7.75v8.5L12 20.5 4.6 16.25v-8.5Z"/><path d="M12 6.8 16.5 9.4M16.5 14.6 12 17.2M7.5 14.6V9.4"/>',
- brush:'<path d="m18.5 3.5 2 2-9.2 9.2-2-2 9.2-9.2Z"/><path d="M9.3 12.7c-1.8.4-3.1 1.7-3.4 3.5-.2 1.2-.8 2.2-1.9 2.8 1.4.8 3.3 1 4.9.3 1.8-.7 2.8-2.4 2.4-4.6"/>',
  star:'<path d="m12 2.5 2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4 6.1 20.5l1.2-6.5-4.8-4.6 6.6-.9Z"/>',
  share:'<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4m0-11-6.8 4"/>',
  copy:'<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',

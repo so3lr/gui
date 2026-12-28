@@ -10,16 +10,13 @@ export const secondaryClasses = {
   E: {name:'β-strand', color:'#25868c'}, B: {name:'β-bridge', color:'#ac5878'},
 };
 
-// SO3LR default secondary-structure classes keep α-helix ('H') and 3₁₀-helix ('G') distinct,
-// while also supporting β-strands ('E') and optional PyMOL / Jmol 3-state palettes from py2Dmol.
+// SO3LR secondary-structure classes keep α-helix ('H') and 3₁₀-helix ('G') distinct,
+// alongside π-helices ('I') and β-strands ('E').
 export const cartoonClasses = ['H', 'G', 'I', 'E'];
-export const cartoonLabels = { H: 'Helix', E: 'Sheet', C: 'Loop' };
 export const cartoonClass = code => cartoonClasses.includes(code) ? code : 'C';
 
 export const ssePalettes = {
   so3lr: { H: '#c95715', G: '#2879b3', I: '#8e5ab0', E: '#25868c', C: '#a3a8b0', L: '#a0a0a0' },
-  pymol: { H: '#e06060', G: '#e06060', I: '#e06060', E: '#f0d060', C: '#7ec87e', N: '#f0a05a', L: '#c878c8' },
-  jmol:  { H: '#e864aa', G: '#e864aa', I: '#e864aa', E: '#f0d060', C: '#ebebe6', N: '#96beeb', L: '#969696' },
 };
 
 export const nucleicBaseColors = {

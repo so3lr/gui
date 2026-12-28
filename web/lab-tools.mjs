@@ -17,7 +17,6 @@ import {
   structureToOclMolecule,
 } from './sketchpad.mjs';
 import {
-  buildPdOxAddDemo,
   exportMepExtxyz,
   exportOrcaOptTs,
   exportPyscfOptTs,
@@ -283,7 +282,6 @@ export function createLabTools(api) {
     download,
     parseXYZ,
     parseTrajectoryXYZ,
-    requestJson,
   } = api;
 
   const sketchToggleBtn = byId('toggle-2d-sketch');
@@ -1021,21 +1019,11 @@ export function createLabTools(api) {
     readSidebarNebOpts();
     nebState.status = demoId === 'sn2'
       ? 'Loading Cl⁻ + CH₃Cl (Sₙ2)…'
-      : demoId === 'formic'
-        ? 'Loading (HCOOH)₂ double proton transfer…'
-        : 'Loading Pd(PMe₃)₂ + PhI…';
+      : 'Loading (HCOOH)₂ double proton transfer…';
     nebState.isError = false;
     openPanel('neb');
     try {
-      let demo;
-      if (demoId === 'sn2') {
-        demo = makeSn2Demo();
-      } else if (demoId === 'formic') {
-        demo = makeFormicDimerDemo();
-      } else {
-        const pdData = await requestJson('paper-data/pd-oxidative-addition.json');
-        demo = buildPdOxAddDemo(pdData);
-      }
+      const demo = demoId === 'sn2' ? makeSn2Demo() : makeFormicDimerDemo();
       Object.assign(nebState, {
         name: demo.shortName,
         elements: demo.elements,
@@ -2323,10 +2311,7 @@ export function createLabTools(api) {
     hasPanelContent: () => Boolean(lastPanelMode && panelEl.childElementCount > 0),
     isPanelOpen: () => Boolean(activePanelMode && !panelEl.hidden),
     isRunning: () => Boolean(activeLabRun),
-    cancelActiveRun: cancelLabWorkerRun,
-    openPanel,
     closePanel,
     togglePanel,
-    toggleSketchDrawer,
   };
 }

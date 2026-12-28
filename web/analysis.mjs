@@ -5,7 +5,7 @@ import {
   formatConformersCsv,
   formatConformersExtxyz,
   formatConformersSdf,
-} from './conformers.mjs';
+} from './conformer-report.mjs';
 const svgNS = 'http://www.w3.org/2000/svg';
 
 // Ambient liquid water X-ray diffraction g_OO(r) at 295 K (APS sector 11-ID-C, Q_max = 20.8 Å^-1),
@@ -1849,9 +1849,9 @@ export function createAnalysis(host, { onFrame, onFragmentInteraction, onColorMo
     const head = element('div', 'pa-heading');
     const headRight = element('div', 'pa-head-right');
     const heroOut = element('output', 'pa-current', `${frag.components.length} fragments detected`);
-    let lastInteraction = frag.initialResult ?? null;
+    let lastInteraction = null;
     let fragBarGraph = null;
-    let computedAtFrame = lastInteraction ? activeIndex : null;
+    let computedAtFrame = null;
 
     const exportWrap = element('span', 'pa-frag-export');
     headRight.append(heroOut, exportWrap);

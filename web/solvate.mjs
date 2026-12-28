@@ -363,7 +363,7 @@ export function solvateAndNeutralize(structure, waterTemplate, {
   const nSol = solElements.length;
   const soluteCharge = Number.isInteger(structure.charge) ? structure.charge : Math.round(structure.charge ?? 0);
   if (nSol >= maxAtoms - 30) {
-    throw new Error(`Solute already has ${nSol.toLocaleString()} atoms — crop the active-site pocket before solvating within the ${maxAtoms.toLocaleString()}-atom WebGPU limit.`);
+    throw new Error(`Solute already has ${nSol.toLocaleString()} atoms, leaving no room for solvent within the ${maxAtoms.toLocaleString()}-atom WebGPU limit.`);
   }
 
   // Identify crystallographic / catalytic water oxygen indices in the solute (e.g. W:1)
@@ -520,7 +520,7 @@ export function solvateAndNeutralize(structure, waterTemplate, {
       effPad -= 0.5;
     }
     if (nSol + tiled.waters.length * 3 > maxAtoms) {
-      throw new Error(`Solvated box (${(nSol + tiled.waters.length * 3).toLocaleString()} atoms) exceeds the ${maxAtoms.toLocaleString()}-atom WebGPU limit. Crop the active-site pocket first.`);
+      throw new Error(`Solvated box (${(nSol + tiled.waters.length * 3).toLocaleString()} atoms) exceeds the ${maxAtoms.toLocaleString()}-atom WebGPU limit.`);
     }
   }
 

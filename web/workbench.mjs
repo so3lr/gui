@@ -26,8 +26,6 @@ const byId = name => document.getElementById(name);
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const scrollBehavior = () => reducedMotion() ? 'auto' : 'smooth';
 const taskLabel = {energy:'Single-point energy',relax:'Geometry optimization',md:'Molecular dynamics',scan:'1D PES scan',conformers:'Conformer ensemble',trajectory:'Imported trajectory',structure:'Molecular structure'};
-const EV_A_TO_PN = 1602.176634;
-const TUG_K = 6.0, TUG_FMAX = 18.0, TUG_DAMP = 0.92;
 function announce(text) {
   const el = byId('sr-status');
   if (!el || !text) return;
@@ -48,8 +46,7 @@ let exampleItems=[], allCatalogItems=[];
 let selectedAtom = null, currentMeasure = null, measureIsAuto = false, settingAutoMeasure = false, lastAtomPickText = '', lastAtomPickSig = '', playback = 0, toastTimeout = 0;
 let trajectoryRequest = null, hostStatus = null, engineCheck;
 let pesRelaxed = true;
-let liveMdPull = null, pullThrottleTimer = 0;
-let sculptState = null, sculptReqSeq = 0;
+let activeMdLatestCoords = null;
 let activeDesignAudit = null, showGhostPose0 = true;
 
 function node(name,text,cls) {
@@ -290,9 +287,6 @@ const scene = createScene(byId('structure'),{
     const lbl=byId('proton-label');
     if(lbl)lbl.textContent=byId('proton-toggle')?.checked?formatProtonLabel(info):'H⁺';
   },
-  onPullStart:handlePullStart,
-  onPullMove:handlePullMove,
-  onPullEnd:handlePullEnd,
   // the heading (title, formula, display options, legends) and floating bottom dock lie over the canvas edges
   insets(){
     const c=byId('structure').getBoundingClientRect(), box=el=>el?el.getBoundingClientRect():{top:c.top,bottom:c.top,left:c.right,right:c.right,height:0};
@@ -533,16 +527,14 @@ function computeResultPhysicsScale(result) {
     forceFrames: result.frame_forces?.length ? result.frame_forces : (result.forces?.length ? [result.forces] : null),
   });
 }
-const isSculptedActive = () => Boolean(sculptState?.dirty && sculptState.molecule === molecule);
 function resolveActivePhysics(frameIdx = activeFrameIndex()) {
   if (!molecule) return null;
-  const sculpted = isSculptedActive();
-  const r = sculpted ? null : shown?.result;
+  const r = shown?.result;
   const coords = r?.frames?.[frameIdx] ?? molecule.coordinates;
   if (!coords?.length) return null;
   const cell = r?.cells?.[frameIdx] ?? r?.cell ?? molecule.cell ?? null;
-  const { model, charge, multiplicity } = snapshotProbeParams(molecule, sculpted ? null : shown);
-  const rCfg = sculpted ? null : shown?.config;
+  const { model, charge, multiplicity } = snapshotProbeParams(molecule, shown);
+  const rCfg = shown?.config;
   const rCharge = rCfg?.charge ?? molecule.charge ?? 0;
   const rMult = molecule.cell ? 1 : (rCfg?.multiplicity ?? molecule.multiplicity ?? defaultMultiplicity(molecule.elements, rCharge));
   const resMatches = Boolean(r) && (!rCfg?.model || rCfg.model === model) && rCharge === charge && rMult === multiplicity;
@@ -550,7 +542,7 @@ function resolveActivePhysics(frameIdx = activeFrameIndex()) {
   const resHirshfeld = resMatches ? (r?.hirshfeld_ratios?.[frameIdx] ?? null) : null;
   const resForces = resMatches ? (frameForces(r, frameIdx) ?? null) : null;
   const resDipole = resMatches ? (r?.dipoles_debye?.[frameIdx] ?? null) : null;
-  const eKey = entryKeyFor(molecule, sculpted ? null : shown);
+  const eKey = entryKeyFor(molecule, shown);
   const key = [
     eKey,
     frameIdx,
@@ -597,7 +589,7 @@ function resolveActivePhysics(frameIdx = activeFrameIndex()) {
   };
 }
 function needsSnapshotProbe(phys = resolveActivePhysics()) {
-  if (!molecule || !phys || activeRunHandler || activeJob || working || sculptState?.dragging) return false;
+  if (!molecule || !phys || activeRunHandler || activeJob || working) return false;
   const color = byId('color-mode').value;
   const wantForces = byId('forces-toggle').checked;
   const needCharge = color === 'charge' && !phys.exactCharges;
@@ -621,7 +613,7 @@ function cancelPendingSnapshotProbe() {
 function applyResolvedPhysics({ redraw = true, updateDipole = false } = {}) {
   if (!molecule) return;
   const frameIdx = activeFrameIndex();
-  const useShown = Boolean(shown && !isSculptedActive());
+  const useShown = Boolean(shown);
   const phys = resolveActivePhysics(frameIdx);
   const vector = phys?.dipole ?? null;
   byId('dipole-control').hidden = !vector;
@@ -1189,7 +1181,6 @@ const labTools = createLabTools({
   download,
   parseXYZ:async (txt,name)=>(await loadChemistry()).parseXYZ(txt,name),
   parseTrajectoryXYZ:async (txt,opts)=>(await loadChemistry()).parseTrajectoryXYZ(txt,opts),
-  requestJson:request,
 });
 
 function syncMobility(analysisObj) {
@@ -1559,10 +1550,6 @@ function getBrowserWorker() {
       }
       return;
     }
-    if(data?.sculptResult){
-      handleSculptResult(data);
-      return;
-    }
     if(data?.analyzeResult){
       const waiter=analyzeWaiters.get(data.reqId);
       if(waiter){
@@ -1622,7 +1609,6 @@ function getBrowserWorker() {
     if(browserWorker===w)browserWorker=null;
     w.terminate();
     if(gpuUsable===null)gpuProbe=null;
-    if(sculptState){sculptState.inFlight=false;sculptState.pending=false;sculptState.pendingNewDrag=false;sculptState.dragging=false;}
     for(const fn of probeListeners)fn({gpu:false,transient:true});
     failAnalyzeWaiters('Analysis worker stopped.');
     labTools.onWorkerCrash('Simulation worker stopped.');
@@ -1906,7 +1892,6 @@ async function continueRun() {
     precision:'float32',engine:browserForces,analysis:false,start:{velocities:r.velocities,stride:r.md.frame_stride,step:r.frame_steps.at(-1)}};
   const startCell=r.cells?.at(-1)??r.cell??molecule.cell;
   const runStruct=startCell && startCell!==molecule.cell?{...molecule,cell:startCell}:molecule;
-  resetSculptState({notifyWorker:false});
   clearOutput();displayStructure(molecule);lock(true);
   scene.positions(drawn(molecule,r.coordinates,startCell).positions,null,focusIndices?null:startCell);
   try{
@@ -1978,281 +1963,6 @@ async function runPart(item) {
   if(!valid)return;
   await selectExample(item,{replay:false,config:{...settings(),charge:undefined,multiplicity:undefined}});
   if(molecule?.id===item.id && !working && canCalculate(molecule))byId('setup').requestSubmit(byId('action'));
-}
-function formatDeltaE(kcal) {
-  if (!Number.isFinite(kcal)) return 'Sculpting…';
-  const sign = kcal >= 0 ? '+' : '−';
-  return `ΔE = ${sign}${Math.abs(kcal).toFixed(2)} kcal/mol`;
-}
-function formatPullForce(simPos, simTarget, cell) {
-  if (!simPos || !simTarget) return '';
-  let dx = simTarget[0] - simPos[0], dy = simTarget[1] - simPos[1], dz = simTarget[2] - simPos[2];
-  if (cell) {
-    try {
-      const lat = lattice(cell);
-      [dx, dy, dz] = lat.cart(lat.fractions([dx, dy, dz]).map((u) => u - Math.round(u)));
-    } catch {}
-  }
-  const fEvA = Math.min(TUG_FMAX, TUG_K * Math.hypot(dx, dy, dz));
-  const fPN = fEvA * EV_A_TO_PN;
-  return `F = ${Math.round(fPN).toLocaleString()} pN (${fEvA.toFixed(2)} eV/Å)`;
-}
-function mapViewTargetToSim(mdState, simAtom, worldTarget, atomWorld) {
-  const dv = [worldTarget[0] - atomWorld[0], worldTarget[1] - atomWorld[1], worldTarget[2] - atomWorld[2]];
-  const dSim = mdState.unrotate ? mdState.unrotate(dv) : dv;
-  const pSim = mdState.latestCoords?.[simAtom] ?? mdState.structure.coordinates[simAtom];
-  return [pSim[0] + dSim[0], pSim[1] + dSim[1], pSim[2] + dSim[2]];
-}
-function flushMdPull(immediate = false) {
-  if (!liveMdPull || liveMdPull.activeAtom == null || !liveMdPull.targetSim) return;
-  const now = performance.now();
-  const wait = immediate ? 0 : 16 - (now - liveMdPull.lastSentAt);
-  if (wait > 0) {
-    if (!pullThrottleTimer) {
-      pullThrottleTimer = setTimeout(() => {
-        pullThrottleTimer = 0;
-        flushMdPull(true);
-      }, wait);
-    }
-    return;
-  }
-  clearTimeout(pullThrottleTimer);
-  pullThrottleTimer = 0;
-  liveMdPull.lastSentAt = now;
-  const worker = browserWorker;
-  if (!worker) return;
-  worker.postMessage({
-    control: 'pull',
-    runId: liveMdPull.runId,
-    atom: liveMdPull.activeAtom,
-    target: liveMdPull.targetSim,
-    k: TUG_K,
-    fmax: TUG_FMAX,
-    damp: TUG_DAMP,
-  });
-}
-function flushSculpt(newDrag = false) {
-  if (!sculptState?.dragging || !molecule || working || liveMdPull) return;
-  if (sculptState.inFlight) {
-    sculptState.pending = true;
-    if (newDrag) sculptState.pendingNewDrag = true;
-    return;
-  }
-  sculptState.inFlight = true;
-  sculptState.pending = false;
-  const sendNewDrag = Boolean(newDrag || sculptState.pendingNewDrag);
-  sculptState.pendingNewDrag = false;
-  const { model, charge, multiplicity } = snapshotProbeParams(molecule, null);
-  const reqId = ++sculptReqSeq;
-  sculptState.latestReqId = reqId;
-  const isFirst = !sculptState.initialized;
-  sculptState.initialized = true;
-  const { id, elements } = molecule;
-  getBrowserWorker().postMessage({
-    sculpt: {
-      reqId,
-      structure: { id, elements, coordinates: sculptState.coords },
-      model,
-      charge,
-      multiplicity,
-      engine: browserForces,
-      atom: sculptState.atom,
-      target: sculptState.target,
-      ...(sendNewDrag ? { startCoords: sculptState.coords } : {}),
-      ...(isFirst || sendNewDrag ? { baseCoords: sculptState.baseCoords } : {}),
-      ...(isFirst ? { resetBase: true } : {}),
-      newDrag: sendNewDrag,
-    },
-  });
-}
-function handleSculptResult(data) {
-  if (!sculptState || !molecule || working || liveMdPull) return;
-  if ((data.reqId ?? 0) < (sculptState.sessionStartReqId ?? 0)) return;
-  sculptState.completedReqId = Math.max(sculptState.completedReqId ?? 0, data.reqId ?? 0);
-  if ((data.reqId ?? 0) >= (sculptState.latestReqId ?? 0)) sculptState.inFlight = false;
-  if (data.error) {
-    flash('Sculpt failed: ' + data.error);
-    scene.cancelTug(false);
-    sculptState.dragging = false;
-    sculptState.pending = false;
-    sculptState.pendingNewDrag = false;
-    return;
-  }
-  if (!data.coordinates || data.coordinates.length !== molecule.elements.length) return;
-  sculptState.coords = data.coordinates;
-  sculptState.baseEnergy = data.baseEnergy;
-  sculptState.lastDeltaKcal = data.delta_kcal_mol;
-  sculptState.dirty = true;
-  molecule.coordinates = data.coordinates;
-
-  const partial_charges = data.partial_charges ?? null;
-  const hirshfeld_ratios = data.hirshfeld_ratios ?? null;
-  const forces = data.forces ?? null;
-  const dipole = data.dipole_debye ?? null;
-  let shownDipole = null;
-  if (partial_charges || hirshfeld_ratios || forces) {
-    const scale = computePhysicsScale({
-      chargeFrames: partial_charges ? [partial_charges] : null,
-      hirshfeldFrames: hirshfeld_ratios ? [hirshfeld_ratios] : null,
-      forceFrames: forces ? [forces] : null,
-    });
-    const fallbackParams = snapshotProbeParams(molecule, null);
-    const probeModel = data.model ?? fallbackParams.model;
-    const probeCharge = Number.isInteger(data.charge) ? data.charge : fallbackParams.charge;
-    const probeMult = Number.isInteger(data.multiplicity) ? data.multiplicity : fallbackParams.multiplicity;
-    const cacheKey = [
-      entryKeyFor(molecule, null),
-      activeFrameIndex(),
-      coordFingerprint(data.coordinates),
-      cellFingerprint(null),
-      probeModel,
-      probeCharge,
-      probeMult,
-    ].join('|');
-    cacheSetProbe(cacheKey, {
-      partial_charges,
-      hirshfeld_ratios,
-      forces,
-      scale,
-      energy: data.energy,
-      energy_components: data.energy_components ?? null,
-      dipole_debye: dipole,
-      force_backend: data.engine === 'webgpu' ? 'SO3LR WebGPU kernels (GPU)' : (data.engine ?? null),
-      engine: data.engine ?? null,
-    });
-    if (dipole) {
-      byId('dipole-control').hidden = false;
-      byId('dipole-label').textContent = 'Dipole · ' + Math.hypot(...dipole).toFixed(2) + ' D';
-      if (byId('dipole-toggle').checked) shownDipole = dipole;
-    }
-    if (PHYSICS_COLOR_MODES.has(byId('color-mode').value) || byId('forces-toggle').checked) {
-      scene.setPhysics({
-        charges: sliceVisible(partial_charges),
-        hirshfeld: sliceVisible(hirshfeld_ratios),
-        forces: sliceVisible(forces),
-        scale,
-      }, false);
-    }
-  }
-  sceneHasDipole = Boolean(shownDipole);
-  scene.positions(data.coordinates, shownDipole, null, null, false);
-  const label = formatDeltaE(data.delta_kcal_mol);
-  if (sculptState.dragging) scene.setTugLabel(label);
-  byId('view-status').hidden = false;
-  byId('view-status').textContent = 'Sculpted · ' + label;
-  byId('reset-geometry').hidden = false;
-  if (sculptState.dragging && sculptState.pending) {
-    flushSculpt(false);
-  } else if (!sculptState.dragging && sculptState.completedReqId >= sculptState.latestReqId) {
-    applyResolvedPhysics({ redraw: true, updateDipole: true });
-    scheduleSnapshotProbe({ immediate: true });
-  }
-}
-function resetSculptState({ notifyWorker = false } = {}) {
-  sculptState = null;
-  byId('reset-geometry').hidden = true;
-  if (notifyWorker && browserWorker) browserWorker.postMessage({ sculptReset: true });
-}
-function handlePullStart(viewIdx, worldTarget, atomWorld) {
-  if (!molecule) return;
-  if (scene.isDrawing()) scene.stopDraw(true);
-  // 1. Live browser MD Steered Pulling ("Molecular Tweezers")
-  if (liveMdPull) {
-    const simAtom = focusIndices?.[viewIdx] ?? viewIdx;
-    const targetSim = mapViewTargetToSim(liveMdPull, simAtom, worldTarget, atomWorld);
-    liveMdPull.activeAtom = simAtom;
-    liveMdPull.targetWorld = worldTarget;
-    liveMdPull.targetSim = targetSim;
-    const pSim = liveMdPull.latestCoords?.[simAtom] ?? liveMdPull.structure.coordinates[simAtom];
-    scene.setTugLabel(formatPullForce(pSim, targetSim, liveMdPull.latestCell));
-    flushMdPull(true);
-    return;
-  }
-  // 2. Active non-MD or local-service run cannot be steered live
-  if (working) {
-    scene.cancelTug(false);
-    flash(activeJob ? 'Live steering runs in browser MD (start MD without the local service).' : 'Wait for the current calculation to finish before sculpting.');
-    return;
-  }
-  // 3. Outside-MD "Neural Sculpting" on isolated molecules <= 256 atoms
-  if (isPeriodic(molecule) || atomCount(molecule) > atomLimits.browser || runParts(molecule)) {
-    scene.cancelTug(false);
-    flash('Start live MD to steer periodic or >256-atom structures (Neural Sculpting supports isolated molecules ≤ 256 atoms).');
-    return;
-  }
-  if (playback) haltPlayback();
-  cancelPendingSnapshotProbe();
-  const hasWebGpuLens = browserForces === 'webgpu' && gpuUsable !== false;
-  if (!hasWebGpuLens && (byId('color-mode').value === 'charge' || byId('color-mode').value === 'hirshfeld')) {
-    scene.setPhysics(null, false);
-  }
-  if (!sculptState || sculptState.molecule !== molecule) {
-    const startFrame = shown?.result?.frames?.length
-      ? frameView(shown.result, +byId('scrub').value).positions.map((p) => [...p])
-      : molecule.coordinates.map((p) => [...p]);
-    sculptState = {
-      molecule,
-      originalCoords: molecule.coordinates.map((p) => [...p]),
-      baseCoords: startFrame.map((p) => [...p]),
-      coords: startFrame,
-      baseEnergy: null,
-      lastDeltaKcal: null,
-      initialized: false,
-      dirty: false,
-      dragging: false,
-      inFlight: false,
-      pending: false,
-      pendingNewDrag: false,
-      atom: viewIdx,
-      target: worldTarget,
-      sessionStartReqId: sculptReqSeq + 1,
-      latestReqId: 0,
-      completedReqId: 0,
-    };
-  }
-  sculptState.dragging = true;
-  sculptState.atom = viewIdx;
-  sculptState.target = worldTarget;
-  scene.setTugLabel(sculptState.lastDeltaKcal != null ? formatDeltaE(sculptState.lastDeltaKcal) : 'Sculpting…');
-  flushSculpt(true);
-}
-function handlePullMove(viewIdx, worldTarget, atomWorld) {
-  if (liveMdPull && liveMdPull.activeAtom != null) {
-    const simAtom = focusIndices?.[viewIdx] ?? viewIdx;
-    const targetSim = mapViewTargetToSim(liveMdPull, simAtom, worldTarget, atomWorld);
-    liveMdPull.activeAtom = simAtom;
-    liveMdPull.targetWorld = worldTarget;
-    liveMdPull.targetSim = targetSim;
-    const pSim = liveMdPull.latestCoords?.[simAtom] ?? liveMdPull.structure.coordinates[simAtom];
-    scene.setTugLabel(formatPullForce(pSim, targetSim, liveMdPull.latestCell));
-    flushMdPull(false);
-    return;
-  }
-  if (sculptState?.dragging) {
-    sculptState.atom = viewIdx;
-    sculptState.target = worldTarget;
-    flushSculpt(false);
-  }
-}
-function handlePullEnd() {
-  if (liveMdPull) {
-    clearTimeout(pullThrottleTimer);
-    pullThrottleTimer = 0;
-    liveMdPull.activeAtom = null;
-    liveMdPull.targetWorld = null;
-    liveMdPull.targetSim = null;
-    if (browserWorker) browserWorker.postMessage({ control: 'release', runId: liveMdPull.runId });
-    return;
-  }
-  if (sculptState) {
-    sculptState.dragging = false;
-    sculptState.pending = false;
-    sculptState.pendingNewDrag = false;
-    if (sculptState.dirty && sculptState.completedReqId >= sculptState.latestReqId) {
-      applyResolvedPhysics({ redraw: true, updateDipole: true });
-      scheduleSnapshotProbe({ immediate: true });
-    }
-  }
 }
 
 function canScanPes(structure) {
@@ -2483,7 +2193,7 @@ function configureMethod() {
       const lig=activeDesignAudit.primaryLigand;
       const ligTitle=ligandDisplayLabel(lig, activeDesignAudit);
       targetNote.hidden=false;
-      targetNote.textContent=`Audits bound ligand ${ligTitle} (${lig.atoms} atoms, Q = ${lig.charge >= 0 ? '+' : ''}${lig.charge} e).`;
+      targetNote.textContent=`Audits bound ligand ${ligTitle} (${lig.atoms} atoms, Q = ${lig.charge > 0 ? '+' : ''}${lig.charge} e).`;
     } else {
       targetNote.hidden=true;
     }
@@ -2521,7 +2231,7 @@ function displayStructure(entry,fresh=false){
   const cell=focusIndices?null:entry.cell;
   byId('cell-info').hidden=!entry.cell;
   byId('cell-info').textContent=focusIndices?(entry.focus_label??'Solute')+' · '+elements.length.toLocaleString()+' of '+entry.elements.length.toLocaleString()+' atoms':'Unit cell · periodic in 3D';
-  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,coil:entry.cartoon_coil,solventRange:!focusIndices?(entry.solvation?.solventRange??null):null}),residues=loaded.residues;
+  const loaded=scene.load(elements,visiblePositions(entry,entry.coordinates,entry.cell),cell,{given:entry.view==='as-given'&&!focusIndices,solventRange:!focusIndices?(entry.solvation?.solventRange??null):null}),residues=loaded.residues;
   currentResidues=residues;
   currentNucleotides=loaded.nucleotides??0;
   currentNucleicBases=loaded.nucleicBases??null;
@@ -2708,7 +2418,6 @@ function updatePageReference(entry) {
 }
 
 function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner=false,preserveWorkflow=false,keepOmnibox=false}={}) {
-  resetSculptState({ notifyWorker: true });
   clearCustomLens();
   if(!keepOmnibox){const oi=byId('omnibox-input'); if(oi && document.activeElement!==oi) oi.value='';}
   if(!keepDesignBanner){
@@ -2980,11 +2689,6 @@ function frameView(data,index,phys=null) {
   return {...drawn(molecule,data.frames[index],cell,data.frames[0],dipole,align,forces),cell};
 }
 function changeFrame(index, drawScene = true, probeMode = 'immediate') {
-  if(isSculptedActive()){
-    molecule.coordinates=sculptState.originalCoords.map(p=>[...p]);
-    resetSculptState({notifyWorker:true});
-    byId('view-status').hidden=true;
-  }
   const data=shown.result;
   byId('scrub').value=index;
   const phys=resolveActivePhysics(index);
@@ -3180,7 +2884,7 @@ function lock(active) {
   working=active;
   if(!active) runPaused=false;
   document.body.classList.toggle('working',active);
-  document.querySelectorAll('#setup input,#setup button,#setup select,#setup textarea,#example,.input-bar button,#omnibox-input,.design-banner button,#runs,#open-bench,#starting-frame,#replay-peptide,#share-result,#share-single,#share-structure,#save-trajectory,#structure-scope,#reset-geometry').forEach(el=>el.disabled=active);
+  document.querySelectorAll('#setup input,#setup button,#setup select,#setup textarea,#example,.input-bar button,#omnibox-input,.design-banner button,#runs,#open-bench,#starting-frame,#replay-peptide,#share-result,#share-single,#share-structure,#save-trajectory,#structure-scope').forEach(el=>el.disabled=active);
   describeAtom();
   if(active && activeMdRunId!=null) syncLiveLabUi(true);
   if(!active){
@@ -3306,7 +3010,7 @@ function runInBrowser(structure,config,start) {
   // large structures draw slowly, and drawing competes with the run for the GPU.
   let latest=null, latestCell=null, queued=false, ended=false, paused=false, cancelling=false, cancelTimer=0, nextDraw=0, wake=null, lastStatus=null, firstLiveFrame=true;
   if(config.task==='md'){
-    liveMdPull={runId,structure,latestCoords:start??structure.coordinates,latestCell:structure.cell??null,unrotate:null,activeAtom:null,targetWorld:null,targetSim:null,lastSentAt:0};
+    activeMdLatestCoords=start??structure.coordinates;
     activeMdRunId=runId;
     liveLabParams.temperature=config.temperature??300;
     liveLabParams.multiplicity=structure.cell?1:(config.multiplicity??structure.multiplicity??defaultMultiplicity(structure.elements,config.charge??structure.charge??0));
@@ -3353,28 +3057,20 @@ function runInBrowser(structure,config,start) {
     if(ended||!latest)return;
     const started=performance.now(), frame=latest, drawCell=latestCell??structure.cell;latest=null;
     const view=drawn(structure,frame,drawCell);
-    if(liveMdPull && liveMdPull.runId===runId){
-      liveMdPull.latestCoords=frame;
-      liveMdPull.latestCell=drawCell;
-      liveMdPull.unrotate=view.unrotate??null;
-      if(liveMdPull.activeAtom!=null && liveMdPull.targetSim){
-        const pSim=frame[liveMdPull.activeAtom];
-        scene.setTugLabel(formatPullForce(pSim,liveMdPull.targetSim,drawCell));
-      }
+    if(activeMdRunId===runId){
+      activeMdLatestCoords=frame;
       if(liveLabPinnedCoords){
         updateLiveRmsd(frame, drawCell);
       }
     }
     if(firstLiveFrame){firstLiveFrame=false;scene.resetProtonTracker();}
     scene.positions(view.positions,null,focusIndices?null:drawCell);
-    const drawMult=liveMdPull?.activeAtom!=null?1:4;
-    nextDraw=performance.now()+drawMult*(performance.now()-started);
+    nextDraw=performance.now()+4*(performance.now()-started);
   };
   const hardStop=()=>{
     worker.terminate();
     if(browserWorker===worker)browserWorker=null;
     if(gpuUsable===null)gpuProbe=null;
-    if(sculptState){sculptState.inFlight=false;sculptState.pending=false;sculptState.pendingNewDrag=false;sculptState.dragging=false;}
     for(const fn of probeListeners)fn({gpu:false,transient:true});
     failAnalyzeWaiters('Analysis worker stopped.');
     labTools.onWorkerCrash('Simulation worker stopped.');
@@ -3458,13 +3154,8 @@ function runInBrowser(structure,config,start) {
       ended=true;
       if(activeMdRunId===runId){
         activeMdRunId=null;
+        activeMdLatestCoords=null;
         syncLiveLabUi(false);
-      }
-      if(liveMdPull?.runId===runId){
-        clearTimeout(pullThrottleTimer);
-        pullThrottleTimer=0;
-        liveMdPull=null;
-        scene.cancelTug(false);
       }
       clearTimeout(cancelTimer);
       if(config.task==='md')document.removeEventListener('visibilitychange',keepAwake);
@@ -3489,11 +3180,10 @@ async function runScanPes() {
     multiplicity:cfg.multiplicity??1,
     engine:browserForces,
   };
-  const startCoords=(shown?.result?.frames?.length && !isSculptedActive())
+  const startCoords=shown?.result?.frames?.length
     ? shown.result.frames[+byId('scrub').value].map(p=>[...p])
     : molecule.coordinates.map(p=>[...p]);
   const prevShown=shown;
-  resetSculptState({notifyWorker:false});
   clearOutput();
   displayStructure(molecule);
   scene.positions(visiblePositions(molecule,startCoords,molecule.cell));
@@ -3510,7 +3200,6 @@ async function runScanPes() {
     worker.terminate();
     if(browserWorker===worker)browserWorker=null;
     if(gpuUsable===null)gpuProbe=null;
-    if(sculptState){sculptState.inFlight=false;sculptState.pending=false;sculptState.pendingNewDrag=false;sculptState.dragging=false;}
     for(const fn of probeListeners)fn({gpu:false,transient:true});
     failAnalyzeWaiters('Analysis worker stopped.');
     labTools.onWorkerCrash('Simulation worker stopped.');
@@ -3631,7 +3320,6 @@ async function calculate(event) {
   if(!canCalculate(molecule)||runParts(molecule))return;
   const myCalcSeq=++calcRunSeq;
   labTools.closePanel();
-  resetSculptState({notifyWorker:false});
   clearOutput();displayStructure(molecule);lock(true);
   try{
     if(config.task==='md')config.seed=Math.floor(Math.random()*101);
@@ -3803,7 +3491,6 @@ async function runConformerAudit({ mode = 'pose-strain', structure = molecule, s
   if (structure && structure !== molecule) {
     loadMolecule(structure, undefined, { preselect: false, keepDesignBanner });
   } else {
-    resetSculptState({ notifyWorker: false });
     clearOutput();
     if (molecule) displayStructure(molecule);
   }
@@ -3909,7 +3596,6 @@ async function runConformerAudit({ mode = 'pose-strain', structure = molecule, s
 function ligandDisplayLabel(lig, audit = null) {
   if (!lig) return '';
   if (audit?.ligandLabel) return `${lig.resName} ${audit.ligandLabel}`;
-  if (lig.resName === 'L:0' && lig.formula === 'C10H14NO6P') return 'L:0 Paraoxon';
   return lig.resName;
 }
 
@@ -3937,7 +3623,7 @@ function formatSolvationMeta(solv) {
     ionBits || null,
     boxTxt,
     `ρ = ${solv.densityGcm3.toFixed(2)} g/cm³`,
-    `Q = ${solv.totalCharge >= 0 ? '+' : ''}${solv.totalCharge} e`,
+    `Q = ${solv.totalCharge > 0 ? '+' : ''}${solv.totalCharge} e`,
   ].filter(Boolean).join(' · ');
 }
 
@@ -3967,9 +3653,8 @@ function renderDesignBanner(audit) {
   const solv = audit.solvatedStructure?.solvation ?? null;
   const rel = audit.relaxReport;
   banner.hidden = false;
-  byId('design-banner-title').textContent = s.name;
   const polyBadge = [
-    s.chainCount ? `${s.keptResidues} res${audit.isCropped ? ` / ${s.totalResidues}` : ''}` : null,
+    s.chainCount ? `${s.totalResidues} res` : null,
     s.nucleicCount ? `${s.nucleicCount} nt` : null,
   ].filter(Boolean).join(' · ') || null;
   const parts = solv
@@ -3985,7 +3670,7 @@ function renderDesignBanner(audit) {
         audit.primaryLigand ? ligandDisplayLabel(audit.primaryLigand, audit) : null,
         s.waterCount ? `${s.waterCount} H₂O` : null,
         `+${s.addedHCount} H`,
-        `Q = ${s.charge >= 0 ? '+' : ''}${s.charge} e`,
+        `Q = ${s.charge > 0 ? '+' : ''}${s.charge} e`,
         rel ? `Fmax ${rel.initialFmax.toFixed(1)}→${rel.finalFmax.toFixed(2)} eV/Å (RMSD ${rel.heavyRmsdA.toFixed(2)} Å)` : null,
         s.looksLikePlddt && Number.isFinite(s.meanBfactor) && !rel ? `pLDDT ${s.meanBfactor.toFixed(1)}` : null,
       ].filter(Boolean);
@@ -4040,15 +3725,15 @@ function renderDesignAuditReport(audit, statusMsg = '') {
     s.waterCount ? `${s.waterCount} H₂O` : null,
   ].filter(Boolean).join(' · ');
   const chainDetail = [
-    audit.isCropped ? `Cropped 6.5 Å of ${s.totalResidues}` : 'Full structure',
+    'Full structure',
     s.internalBreakCount ? `${s.internalBreakCount} break${s.internalBreakCount > 1 ? 's' : ''} neutral` : null,
     s.disulfideBonds?.length ? `${s.disulfideBonds.length} S–S` : null,
   ].filter(Boolean).join(' · ');
   const polyVal = s.chainCount && s.nucleicCount
-    ? `${s.keptResidues} res · ${s.nucleicCount} nt`
+    ? `${s.totalResidues} res · ${s.nucleicCount} nt`
     : s.nucleicCount
       ? `${s.nucleicCount} nucleotides`
-      : `${s.chainCount} · ${s.keptResidues} res`;
+      : `${s.chainCount} · ${s.totalResidues} res`;
   const cards = [
     statBox('Chains / Residues', polyVal, chainDetail),
     statBox('Ligands / Cofactors', s.ligandCount ? s.ligandReports.map((l) => `${ligandDisplayLabel(l, audit)} (${l.atoms})`).join(', ') : (cofactors || (s.nucleicCount && !s.chainCount ? 'Nucleic acid only' : 'Protein only')), s.ligandCount ? (cofactors || 'No metal/water') : 'No bound ligand'),
@@ -4086,7 +3771,7 @@ function renderDesignAuditReport(audit, statusMsg = '') {
 
   const relaxBtn = byId('audit-relax-complex');
   const solvBtn = byId('audit-solvate-ions');
-  const mdBtn = byId('audit-stability-md');
+  const mdBtn = byId('audit-run-md');
   relaxBtn.textContent = audit.isRelaxed ? 'Re-relax complex' : 'Relax complex';
   solvBtn.textContent = solv ? 'Re-solvate & ions' : 'Solvate & ions';
   mdBtn.disabled = false;
@@ -4101,16 +3786,14 @@ async function openDesignAuditWithText(text, filename, { openModal = false, auto
   try {
     const { prepareDesignAudit } = await loadRfd4();
     const pH = Number(byId('audit-ph').value) || 7.4;
-    const scopeSel = byId('audit-crop-mode').value;
-    const cropPocket = scopeSel === 'crop' ? true : scopeSel === 'full' ? false : 'auto';
     const t0 = performance.now();
-    const audit = prepareDesignAudit(text, filename, { pH, cropPocket, displayName });
+    const audit = prepareDesignAudit(text, filename, { pH, displayName });
     if (ligandLabel) audit.ligandLabel = ligandLabel;
     if (presetId) audit.presetId = presetId;
     const dtMs = performance.now() - t0;
     activeDesignAudit = audit;
     loadMolecule(audit.structure, { task: 'md', charge: audit.structure.charge, multiplicity: audit.structure.multiplicity }, { preselect: false, keepDesignBanner: true });
-    renderDesignAuditReport(audit, `Parsed & protonated in ${dtMs.toFixed(1)} ms (+${audit.summary.addedHCount} H, Q = ${audit.summary.charge >= 0 ? '+' : ''}${audit.summary.charge} e).`);
+    renderDesignAuditReport(audit, `Parsed & protonated in ${dtMs.toFixed(1)} ms (+${audit.summary.addedHCount} H, Q = ${audit.summary.charge > 0 ? '+' : ''}${audit.summary.charge} e).`);
 
     const wantRelax = autoRelax ?? byId('audit-relax-h').checked;
     if (wantRelax && audit.structure.elements.length > atomLimits.browser && gpuUsable === null && browserForces === 'webgpu') {
@@ -4166,7 +3849,7 @@ async function openDesignAuditWithText(text, filename, { openModal = false, auto
       }
     }
     if (activeDesignAudit !== audit) return false;
-    flash(`Audited ${audit.summary.name}: +${audit.summary.addedHCount} H, Q = ${audit.summary.charge >= 0 ? '+' : ''}${audit.summary.charge} e.`);
+    flash(`Audited ${audit.summary.name}: +${audit.summary.addedHCount} H, Q = ${audit.summary.charge > 0 ? '+' : ''}${audit.summary.charge} e.`);
     return true;
   } catch (error) {
     if (openModal) {
@@ -4367,7 +4050,7 @@ async function runAuditSolvateAndIons() {
   }
 }
 
-async function loadDesignForStabilityMd() {
+async function loadDesignForNptMd() {
   await abortPausedRunIfNeeded();
   if (!activeDesignAudit) return;
   if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
@@ -4434,25 +4117,23 @@ byId('design-file-input').onchange = (e) => handleDesignFile(e.target.files[0]);
 designZone.ondragover = (e) => { e.preventDefault(); designZone.classList.add('dragging'); };
 designZone.ondragleave = () => designZone.classList.remove('dragging');
 designZone.ondrop = (e) => { e.preventDefault(); designZone.classList.remove('dragging'); handleDesignFile(e.dataTransfer.files[0]); };
-for (const id of ['audit-ph', 'audit-crop-mode']) {
-  byId(id).onchange = () => {
-    if (activeDesignAudit?.rawText) {
-      openDesignAuditWithText(activeDesignAudit.rawText, activeDesignAudit.filename, {
-        openModal: true,
-        autoRelax: false,
-        displayName: activeDesignAudit.displayName,
-        ligandLabel: activeDesignAudit.ligandLabel,
-        presetId: activeDesignAudit.presetId ?? null,
-      });
-    }
-  };
-}
+byId('audit-ph').onchange = () => {
+  if (activeDesignAudit?.rawText) {
+    openDesignAuditWithText(activeDesignAudit.rawText, activeDesignAudit.filename, {
+      openModal: true,
+      autoRelax: false,
+      displayName: activeDesignAudit.displayName,
+      ligandLabel: activeDesignAudit.ligandLabel,
+      presetId: activeDesignAudit.presetId ?? null,
+    });
+  }
+};
 byId('audit-relax-complex').onclick = runAuditRelaxComplex;
 byId('audit-solvate-ions').onclick = runAuditSolvateAndIons;
-byId('audit-stability-md').onclick = loadDesignForStabilityMd;
+byId('audit-run-md').onclick = loadDesignForNptMd;
 byId('banner-relax-complex').onclick = runAuditRelaxComplex;
 byId('banner-solvate-ions').onclick = runAuditSolvateAndIons;
-byId('banner-run-md').onclick = loadDesignForStabilityMd;
+byId('banner-run-md').onclick = loadDesignForNptMd;
 byId('banner-reopen-audit').onclick = () => {
   if (activeDesignAudit) renderDesignAuditReport(activeDesignAudit);
   byId('design-audit-dialog').showModal();
@@ -4620,16 +4301,6 @@ byId('color-mode').onchange=()=>{
   showStyle();
   scheduleSnapshotProbe({immediate:true});
   syncEmbedBar();
-};
-byId('reset-geometry').onclick=()=>{
-  if(working || !molecule || !sculptState)return;
-  const orig=sculptState.originalCoords.map(p=>[...p]);
-  molecule.coordinates=orig;
-  resetSculptState({notifyWorker:true});
-  byId('view-status').hidden=true;
-  if(shown)changeFrame(+byId('scrub').value,true,'immediate');
-  else{displayStructure(molecule);applyResolvedPhysics({redraw:true,updateDipole:true});scheduleSnapshotProbe({immediate:true});}
-  flash('Restored original geometry.');
 };
 byId('larger').onclick=()=>scene.zoom(1.18);byId('smaller').onclick=()=>scene.zoom(1/1.18);
 byId('reset').onclick=()=>scene.reset();
@@ -5187,7 +4858,7 @@ function setLiveGhostPinned(want) {
     if (badge) badge.hidden = true;
     return;
   }
-  const snap = liveMdPull?.latestCoords
+  const snap = activeMdLatestCoords
     ?? (shown?.result?.frames?.length ? shown.result.frames[+byId('scrub').value] : null)
     ?? molecule.coordinates;
   if (!snap?.length) return;
@@ -5469,7 +5140,7 @@ byId('reel-start').onclick = async () => {
       ensureDrawStyle: () => {
         const modeSelect = byId('mode');
         if (!drawModes.has(modeSelect.value)) {
-          const dst = currentResidues >= MIN_CARTOON_RESIDUES ? 'richardson' : 'illustrative';
+          const dst = hasCartoonStructure() ? 'richardson' : 'illustrative';
           if ([...modeSelect.options].some(o => o.value === dst && !o.disabled)) {
             modeSelect.value = dst;
             showStyle();
@@ -5917,12 +5588,12 @@ async function initialize(){
     // Ala15 with a protonated lysine at either end, one run each
     for(const [id,recording] of [['ala15_lys_last','ala15-lys-last.recording.gz'],['ala15_lys_first','ala15-lys-first.recording.gz']]){
       const lys=core.find(s=>s.id===id);
-      if(lys)Object.assign(lys,{recording,default_task:'md',view:'as-given',cartoon_coil:.6});
+      if(lys)Object.assign(lys,{recording,default_task:'md',view:'as-given'});
     }
     // the opening page: Ala15 to the left of that pair, three runs side by side (index.html
     // preloads this recording)
     const trio=core.find(s=>s.id==='polyala_trio');
-    if(trio)Object.assign(trio,{recording:'polyala-trio.recording.gz',default_task:'md',view:'as-given',cartoon_coil:.6});
+    if(trio)Object.assign(trio,{recording:'polyala-trio.recording.gz',default_task:'md',view:'as-given'});
     const landing=trio??folded;
     core.forEach(s=>s.group='Molecular examples');
     // a saved recording opens on any device; WebGPU also runs periodic cells and structures up to atomLimits.gpu
@@ -5952,8 +5623,8 @@ async function initialize(){
     ];
     const extraProteinEntries = [
       {
-        sortCount: 546,
-        option: Object.assign(node('option', 'Streptavidin–biotin (1STP · 121 res)'), { value: 'rfd4:1stp-biotin', title: 'RCSB PDB 1STP streptavidin β-barrel bound to biotin (6.5 Å pocket, 546 atoms)' }),
+        sortCount: 1775,
+        option: Object.assign(node('option', 'Streptavidin–biotin (1STP · 121 res)'), { value: 'rfd4:1stp-biotin', title: 'RCSB PDB 1STP streptavidin β-barrel bound to biotin (121 residues)' }),
       },
       {
         sortCount: 977,

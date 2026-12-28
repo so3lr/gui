@@ -4,12 +4,8 @@
 import {
   parseBiomolFile,
   protonateBiomol,
-  cropActiveSitePocket,
 } from './protonate.mjs';
 import { decodedBytes } from './download.mjs';
-
-export const RFD4_PROTEINA_URL = 'https://web.rfd4-proteina.org/';
-export const LARGE_COMPLEX_HEAVY_THRESHOLD = 400;
 
 export const RFD4_PRESETS = [
   {
@@ -46,12 +42,6 @@ function base64ToBytes(b64) {
   return out;
 }
 
-function bytesToBase64Url(bytes) {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
 async function gunzipBytes(bytes) {
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
     if (typeof DecompressionStream !== 'function') {
@@ -61,16 +51,6 @@ async function gunzipBytes(bytes) {
     return new Uint8Array(await new Response(stream).arrayBuffer());
   }
   return bytes;
-}
-
-export async function encodeCifHash(cifText) {
-  const raw = new TextEncoder().encode(cifText);
-  if (typeof CompressionStream === 'function') {
-    const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream('gzip'));
-    const gz = new Uint8Array(await new Response(stream).arrayBuffer());
-    return '#cif=' + bytesToBase64Url(gz);
-  }
-  return '#cif=' + bytesToBase64Url(raw);
 }
 
 export async function decodeCifHash(hash) {
@@ -131,9 +111,6 @@ export async function loadRfd4Preset(presetId = '1stp-biotin') {
 
 export function prepareDesignAudit(text, filename = 'design.cif', {
   pH = 7.4,
-  cropPocket = 'auto', // 'auto' | true | false
-  ligandKey = null,
-  pocketRadiusA = 6.5,
   includeIons = true,
   includeWaters = 'auto',
   displayName = null,
@@ -141,34 +118,26 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
   const parsed = parseBiomolFile(text, filename);
   if (displayName) parsed.name = displayName;
   const NUCLEIC_RES = new Set(['DA', 'DT', 'DG', 'DC', 'DI', 'DU', 'A', 'U', 'G', 'C', 'I']);
-  const hasLigand = parsed.ligands.some((l) => !NUCLEIC_RES.has(String(l.resName || '').toUpperCase()));
-  const isLargeComplex = parsed.heavyAtomCount > LARGE_COMPLEX_HEAVY_THRESHOLD;
-  const shouldCrop = hasLigand && (cropPocket === true || (cropPocket === 'auto' && isLargeComplex));
-  const workingParsed = shouldCrop
-    ? cropActiveSitePocket(parsed, ligandKey, pocketRadiusA)
-    : parsed;
-  const structure = protonateBiomol(workingParsed, {
+  const structure = protonateBiomol(parsed, {
     pH,
-    capCropped: shouldCrop,
     includeIons,
     includeWaters,
   });
 
-  // Exclude canonical DNA/RNA nucleotides from small-molecule ligand reports / strain audits
+  // Exclude canonical DNA/RNA nucleotides from small-molecule ligand reports
   const isNucleicRes = (r) => NUCLEIC_RES.has(String(r?.resName || '').toUpperCase());
   const nucleicReports = structure.biomol.ligandReports.filter(isNucleicRes);
   const nonNucleicLigands = structure.biomol.ligandReports.filter((l) => !isNucleicRes(l));
   const primaryLigand = nonNucleicLigands.length
     ? [...nonNucleicLigands].sort((a, b) => b.heavyAtoms - a.heavyAtoms)[0]
     : null;
-  const fragmentSplit = nonNucleicLigands.length ? structure.biomol.fragmentSplit : null;
+  const totalResidues = parsed.chains.reduce((s, c) => s + c.residueCount, 0);
 
   return {
     rawText: text,
     filename,
     displayName: displayName || structure.name,
     parsed,
-    workingParsed,
     structure,
     unsolvatedStructure: structure,
     rawCoordinates: structure.coordinates.map((p) => [...p]),
@@ -177,18 +146,12 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
     relaxReport: null,
     solvationReport: null,
     solutePartialCharges: null,
-    isLargeComplex,
-    canCropPocket: hasLigand && parsed.chains.length > 0,
-    isCropped: shouldCrop,
-    pocketRadiusA,
     primaryLigand,
-    fragmentSplit,
     summary: {
       name: structure.name,
       format: parsed.format.toUpperCase(),
       chainCount: parsed.chains.length,
-      totalResidues: parsed.chains.reduce((s, c) => s + c.residueCount, 0),
-      keptResidues: workingParsed.isCroppedPocket ? workingParsed.keptResidues : parsed.chains.reduce((s, c) => s + c.residueCount, 0),
+      totalResidues,
       nucleicCount: nucleicReports.length,
       ligandCount: nonNucleicLigands.length,
       ionCount: parsed.ions.length,
@@ -214,19 +177,4 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
       waterReports: structure.biomol.waterReports,
     },
   };
-}
-
-export function formatMetalCoordSummary(before = [], after = null, maxItems = 4) {
-  if (!before?.length) return '';
-  const items = before.map((mc, idx) => {
-    const d0 = mc.distA;
-    const d1 = after?.[idx]?.distA;
-    const delta = Number.isFinite(d1) ? Math.abs(d1 - d0) : 0;
-    const label = `${mc.metalElement}–${mc.ligLabel}`;
-    const distTxt = Number.isFinite(d1) ? `${d0.toFixed(2)}→${d1.toFixed(2)} Å` : `${d0.toFixed(2)} Å`;
-    return { text: `${label} ${distTxt}`, delta, d0 };
-  });
-  // Prioritize largest geometric corrections or shortest metal bonds
-  items.sort((a, b) => (b.delta - a.delta) || (a.d0 - b.d0));
-  return items.slice(0, maxItems).map((it) => it.text).join(' · ');
 }

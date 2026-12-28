@@ -1,5 +1,5 @@
 // 1D Potential Energy Surface (PES) / Torsion scans (distance, angle, dihedral) with warm-started
-// constrained L-BFGS, plus fast damped neural sculpting for outside-MD interactive dragging.
+// constrained L-BFGS.
 import { symbols, covalentRadii, isCovalentBond, validateMultiplicity } from './atomic-data.mjs';
 
 export const EV_TO_KCAL_MOL = 23.06054783061903;
@@ -474,88 +474,6 @@ async function constrainedLbfgs(evaluate, x, addBias, {
   }
 
   return pack();
-}
-
-// Fast damped neural sculpting step outside MD: pulls `atom` smoothly toward `target` while
-// softly anchoring the farthest heavy atom(s) so the molecule deforms naturally under SO3LR.
-export function pickSculptAnchors(elements, coords, draggedAtom) {
-  const n = elements.length;
-  if (n <= 1) return [];
-  const p0 = coords[draggedAtom];
-  const heavy = [];
-  const all = [];
-  for (let i = 0; i < n; i++) {
-    if (i === draggedAtom) continue;
-    const p = coords[i];
-    const d2 = (p[0] - p0[0]) ** 2 + (p[1] - p0[1]) ** 2 + (p[2] - p0[2]) ** 2;
-    all.push([i, d2]);
-    if (elements[i] !== 'H') heavy.push([i, d2]);
-  }
-  const pool = heavy.length ? heavy : all;
-  pool.sort((a, b) => b[1] - a[1]);
-  const count = n <= 4 ? 1 : Math.min(3, Math.max(1, Math.floor(pool.length / 4)));
-  return pool.slice(0, count).map(([idx]) => idx);
-}
-
-export async function sculptStep(evaluate, x, {
-  atom,
-  target,
-  anchors = [],
-  anchorCoords = [],
-  kPull = 32.0,
-  fmaxPull = 50.0,
-  kAnchor = 0.4,
-  fmaxAnchor = 5.0,
-  maxSteps = 8,
-  maxAtomStep = 0.22,
-  timeBudgetMs = 42,
-  initState = null,
-} = {}) {
-  let lastFpull = 0;
-  const addBias = (pos, forces) => {
-    const o = 3 * atom;
-    const dx = target[0] - pos[o], dy = target[1] - pos[o + 1], dz = target[2] - pos[o + 2];
-    let fx = kPull * dx, fy = kPull * dy, fz = kPull * dz;
-    const fmag = Math.hypot(fx, fy, fz);
-    if (fmag > fmaxPull && fmag > 0) {
-      const s = fmaxPull / fmag;
-      fx *= s; fy *= s; fz *= s;
-      lastFpull = fmaxPull;
-    } else {
-      lastFpull = fmag;
-    }
-    forces[o] += fx;
-    forces[o + 1] += fy;
-    forces[o + 2] += fz;
-
-    for (let idx = 0; idx < anchors.length; idx++) {
-      const j = anchors[idx];
-      const ac = anchorCoords[idx];
-      if (j === atom || !ac) continue;
-      const oj = 3 * j;
-      let ax = kAnchor * (ac[0] - pos[oj]);
-      let ay = kAnchor * (ac[1] - pos[oj + 1]);
-      let az = kAnchor * (ac[2] - pos[oj + 2]);
-      const amag = Math.hypot(ax, ay, az);
-      if (amag > fmaxAnchor && amag > 0) {
-        const s = fmaxAnchor / amag;
-        ax *= s; ay *= s; az *= s;
-      }
-      forces[oj] += ax;
-      forces[oj + 1] += ay;
-      forces[oj + 2] += az;
-    }
-  };
-
-  const out = await constrainedLbfgs(evaluate, x, addBias, {
-    maxSteps,
-    fmax: 0.04,
-    maxAtomStep,
-    timeBudgetMs,
-    minSteps: 2,
-    initState,
-  });
-  return { ...out, fpull_eV_A: lastFpull };
 }
 
 // 1D Potential Energy Surface / Torsion Scan for 2 (distance), 3 (angle), or 4 (dihedral) atoms.
