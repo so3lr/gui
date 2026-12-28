@@ -22,6 +22,16 @@ export const ssePalettes = {
   jmol:  { H: '#e864aa', G: '#e864aa', I: '#e864aa', E: '#f0d060', C: '#ebebe6', N: '#96beeb', L: '#969696' },
 };
 
+export const nucleicBaseColors = {
+  A: { name: 'Adenine', short: 'A', color: '#d47431' },
+  G: { name: 'Guanine', short: 'G', color: '#278687' },
+  C: { name: 'Cytosine', short: 'C', color: '#3b73b9' },
+  U: { name: 'Uracil', short: 'U', color: '#9c5a9d' },
+  T: { name: 'Thymine', short: 'T', color: '#9c5a9d' },
+};
+export const nucleicBaseOrder = ['A', 'G', 'C', 'U', 'T'];
+export const nucleicBackboneColors = ['#7d8899', '#67859a', '#8c7b96', '#718d82'];
+
 export function cartoonColor(code, palette = 'so3lr') {
   const cls = cartoonClass(code);
   const table = ssePalettes[palette] ?? ssePalettes.so3lr;
@@ -236,6 +246,154 @@ export function findBackbone(elements, links) {
   }
   for (let i = 0; i < n; i++) if (is(i, 'H') && adj[i].some(a => role[a])) role[i] = 3;
   return {chains, role, residues: chains.reduce((sum, c) => sum + c.residues.length, 0)};
+}
+
+// Nucleic-acid (DNA/RNA) chains detected from elements and covalent bonds alone: finds furanose
+// 5-rings O4'–C1'–C2'–C3'–C4' carrying a heterocyclic nucleobase on C1', exocyclic C5'–O5' on C4',
+// and O3' on C3', then chains nucleotides 5' -> 3' across phosphodiester bridges O3'–P–O5'.
+// Chains shorter than 3 nucleotides (lone ATP/GTP/dinucleotides) are dropped so they stay all-atom.
+export function findNucleicBackbone(elements, links) {
+  const n = elements.length;
+  if (n < 30 || !links?.length) return null;
+  const adj = Array.from({ length: n }, () => []);
+  for (const [i, j] of links) { adj[i].push(j); adj[j].push(i); }
+  const is = (i, sym) => elements[i] === sym;
+  const heavyNbs = i => adj[i].filter(a => !is(a, 'H'));
+
+  const found = [];
+  const usedC1 = new Set();
+
+  for (let o4 = 0; o4 < n; o4++) {
+    if (!is(o4, 'O')) continue;
+    const cNbs = adj[o4].filter(a => is(a, 'C'));
+    if (cNbs.length !== 2) continue;
+
+    for (const [c1, c4] of [[cNbs[0], cNbs[1]], [cNbs[1], cNbs[0]]]) {
+      if (usedC1.has(c1)) continue;
+      // Glycosidic N on C1' must be a ring heteroatom (at least 2 heavy neighbors including C1')
+      const nNbs = adj[c1].filter(a => is(a, 'N') && heavyNbs(a).length >= 2);
+      if (nNbs.length !== 1) continue;
+      const nBase = nNbs[0];
+
+      // Close the furanose 5-ring: c1 - c2 - c3 - c4
+      let c2 = -1, c3 = -1;
+      for (const cand2 of adj[c1]) {
+        if (!is(cand2, 'C') || cand2 === c4) continue;
+        for (const cand3 of adj[cand2]) {
+          if (is(cand3, 'C') && cand3 !== c1 && adj[cand3].includes(c4)) {
+            c2 = cand2; c3 = cand3; break;
+          }
+        }
+        if (c2 >= 0) break;
+      }
+      if (c2 < 0) continue;
+
+      const c5 = adj[c4].find(a => is(a, 'C') && a !== c3);
+      const o3 = adj[c3].find(a => is(a, 'O') && a !== o4);
+      if (c5 === undefined || o3 === undefined) continue;
+      const o5 = adj[c5].find(a => is(a, 'O'));
+      const p5 = o5 !== undefined ? adj[o5].find(a => is(a, 'P')) ?? null : null;
+      const p3 = adj[o3].find(a => is(a, 'P')) ?? null;
+
+      // Flood-fill nucleobase from glycosidic N without crossing back into C1'
+      const queue = [nBase];
+      const seen = new Set([nBase, c1]);
+      let tooBig = false;
+      for (let q = 0; q < queue.length; q++) {
+        for (const nb of adj[queue[q]]) {
+          if (seen.has(nb)) continue;
+          seen.add(nb);
+          queue.push(nb);
+          if (queue.length > 32) { tooBig = true; break; }
+        }
+        if (tooBig) break;
+      }
+      if (tooBig) continue;
+
+      const baseHeavy = queue.filter(a => !is(a, 'H'));
+      let cCount = 0, nCount = 0, oCount = 0;
+      for (const a of baseHeavy) {
+        if (is(a, 'C')) cCount++;
+        else if (is(a, 'N')) nCount++;
+        else if (is(a, 'O')) oCount++;
+      }
+      if (baseHeavy.length < 5 || baseHeavy.length > 16 || nCount < 2 || cCount < 3) continue;
+
+      const isPurine = baseHeavy.length >= 10 || nCount >= 4;
+      const baseType = isPurine
+        ? (oCount >= 1 ? 'G' : 'A')
+        : (oCount <= 1 ? 'C' : (cCount >= 5 ? 'T' : 'U'));
+      const o2 = adj[c2].find(a => is(a, 'O') && a !== o4) ?? null;
+
+      usedC1.add(c1);
+      found.push({
+        p5, p3, o5: o5 ?? null, c5, c4, o4, c3, o3, c2, o2, c1,
+        nBase, baseHeavy, baseAtoms: queue, baseType, isPurine, isRna: o2 !== null,
+        anchor: p5 ?? o5 ?? c5,
+        atoms: [],
+      });
+      break;
+    }
+  }
+  if (found.length < 3) return null;
+
+  const byP5 = new Map();
+  for (const nt of found) if (nt.p5 != null) byP5.set(nt.p5, nt);
+  const p3Set = new Set(found.map(nt => nt.p3).filter(p => p != null));
+  const nextOf = nt => (nt.p3 != null ? byP5.get(nt.p3) : undefined);
+
+  const chains = [];
+  const visited = new Set();
+  for (const start of [...found.filter(nt => nt.p5 == null || !p3Set.has(nt.p5)), ...found]) {
+    if (visited.has(start)) continue;
+    const residues = [];
+    for (let cur = start; cur && !visited.has(cur); cur = nextOf(cur)) {
+      visited.add(cur);
+      residues.push(cur);
+    }
+    if (residues.length >= 3) {
+      const isRna = residues.filter(r => r.isRna).length >= residues.length / 2;
+      chains.push({ residues, isRna });
+    }
+  }
+  if (!chains.length) return null;
+
+  const role = new Uint8Array(n);
+  const baseCounts = { A: 0, G: 0, C: 0, U: 0, T: 0 };
+  for (const chain of chains) {
+    for (let idx = 0; idx < chain.residues.length; idx++) {
+      const nt = chain.residues[idx];
+      baseCounts[nt.baseType] = (baseCounts[nt.baseType] || 0) + 1;
+      const bbSet = new Set([nt.c5, nt.c4, nt.o4, nt.c3, nt.o3, nt.c2, nt.c1]);
+      if (nt.o5 != null) bbSet.add(nt.o5);
+      if (nt.o2 != null) bbSet.add(nt.o2);
+      if (nt.p5 != null) {
+        bbSet.add(nt.p5);
+        for (const nb of adj[nt.p5]) if (is(nb, 'O')) bbSet.add(nb);
+      }
+      // Include 3'-terminal phosphate if present on the last nucleotide
+      if (idx === chain.residues.length - 1 && nt.p3 != null && !byP5.has(nt.p3)) {
+        bbSet.add(nt.p3);
+        for (const nb of adj[nt.p3]) if (is(nb, 'O')) bbSet.add(nb);
+      }
+      const atomSet = new Set();
+      for (const a of bbSet) { role[a] = 1; atomSet.add(a); }
+      for (const a of nt.baseHeavy) { role[a] = 2; atomSet.add(a); }
+      for (const a of [...atomSet]) {
+        for (const nb of adj[a]) {
+          if (is(nb, 'H')) { role[nb] = 3; atomSet.add(nb); }
+        }
+      }
+      nt.atoms = [...atomSet];
+    }
+  }
+
+  return {
+    chains,
+    role,
+    residues: chains.reduce((s, c) => s + c.residues.length, 0),
+    baseCounts,
+  };
 }
 
 // Calmer playback of a trajectory: each residue takes the class most common in the five frames

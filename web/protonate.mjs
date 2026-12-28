@@ -1450,7 +1450,7 @@ function angleSumAround3(i, nbs, coords) {
   return a01 + a12 + a20;
 }
 
-export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = [], keepExistingH = false, fixedZeroHIndices = null } = {}) {
+export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = [], keepExistingH = false, fixedZeroHIndices = null, bridgingPhosphates = null } = {}) {
   // Keep heavy atoms (and optionally existing H)
   const heavyAtoms = ligand.atoms.filter((a) => a.element !== 'H');
   const existingH = ligand.atoms.filter((a) => a.element === 'H');
@@ -1675,8 +1675,8 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
         continue;
       }
     }
-    // Phosphate / phosphonate: P bonded to 3-4 O's
-    if (el === 'P' && nbs.length === 4) {
+    // Phosphate / phosphonate / nucleic phosphodiester: P bonded to 4 O's (or 3 + inter-residue O3')
+    if (el === 'P' && (nbs.length === 4 || bridgingPhosphates?.has(i))) {
       const termOs = nbs.filter(terminalO);
       if (termOs.length >= 1) {
         assignedH[i] = 0;
@@ -2496,12 +2496,42 @@ export function protonateBiomol(parsed, options = {}) {
     });
   }
 
-  // 2. Protonate bound HETATM ligands
+  // 2. Protonate bound HETATM ligands (and inter-residue phosphodiesters on nucleic acids)
+  const NUCLEIC_RES = new Set(['DA', 'DT', 'DG', 'DC', 'DI', 'DU', 'A', 'U', 'G', 'C', 'I']);
+  const nucP = [];
+  const nucO3 = [];
+  for (let li = 0; li < parsed.ligands.length; li++) {
+    const lig = parsed.ligands[li];
+    if (!NUCLEIC_RES.has(String(lig.resName || '').toUpperCase())) continue;
+    for (const a of lig.atoms) {
+      const nm = String(a.atomName || '').toUpperCase();
+      if (a.element === 'P' && nm === 'P') nucP.push({ li, coord: a.coord });
+      else if (a.element === 'O' && (nm === "O3'" || nm === 'O3*')) nucO3.push({ li, coord: a.coord });
+    }
+  }
   const ligandReports = [];
-  for (const lig of parsed.ligands) {
+  for (let li = 0; li < parsed.ligands.length; li++) {
+    const lig = parsed.ligands[li];
     const startIdx = elements.length;
-    const resLig = protonateLigand(lig, { pH, checker, acceptors, keepExistingH });
     const ligHeavyAtoms = lig.atoms.filter((a) => a.element !== 'H');
+    let fixedZeroHIndices = null;
+    let bridgingPhosphates = null;
+    if (NUCLEIC_RES.has(String(lig.resName || '').toUpperCase()) && nucP.length && nucO3.length) {
+      for (let hi = 0; hi < ligHeavyAtoms.length; hi++) {
+        const a = ligHeavyAtoms[hi];
+        const nm = String(a.atomName || '').toUpperCase();
+        if (a.element === 'O' && (nm === "O3'" || nm === 'O3*')) {
+          if (nucP.some((p) => p.li !== li && vDist(a.coord, p.coord) < 1.9)) {
+            (fixedZeroHIndices ||= []).push(hi);
+          }
+        } else if (a.element === 'P' && nm === 'P') {
+          if (nucO3.some((o) => o.li !== li && vDist(a.coord, o.coord) < 1.9)) {
+            (bridgingPhosphates ||= new Set()).add(hi);
+          }
+        }
+      }
+    }
+    const resLig = protonateLigand(lig, { pH, checker, acceptors, keepExistingH, fixedZeroHIndices, bridgingPhosphates });
     for (let i = 0; i < resLig.elements.length; i++) {
       elements.push(resLig.elements[i]);
       coordinates.push(resLig.coordinates[i]);

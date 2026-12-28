@@ -386,6 +386,40 @@
     ]
   },
   {
+    "id": "dna-1bna-water",
+    "name": "B-DNA dodecamer (1BNA) in water",
+    "section": "Nucleic acids",
+    "group": "Solvated nucleic acid",
+    "category": "B-DNA duplex · PDB 1BNA",
+    "formula": "C232H2870N92Na22O1439P22",
+    "atom_count": 4677,
+    "charge": 0,
+    "source": "Drew et al. (PNAS 1981) · PDB 1BNA",
+    "source_url": "https://www.rcsb.org/structure/1BNA",
+    "description": "24-nucleotide Dickerson–Drew B-DNA double helix (5′-CGCGAATTCGCG-3′ duplex, q = −22) neutralized with 22 Na⁺ in 1,299 explicit periodic waters (4,677 atoms, 54.6 × 32.9 × 31.2 Å cell, SO3LR-relaxed).",
+    "structure_file": "paper-data/dna-1bna-water.json",
+    "structure_kind": "Periodic cell",
+    "default_task": "md",
+    "default_model": "so3lr-tauri-m",
+    "default_ensemble": "npt",
+    "default_dt": 1.0,
+    "default_steps": 5000,
+    "default_scope": "cell",
+    "focus_range": [0, 758],
+    "focus_label": "B-DNA",
+    "periodic": true,
+    "cell": [
+      [54.618, 0.0, 0.0],
+      [0.0, 32.9234, 0.0],
+      [0.0, 0.0, 31.1489]
+    ],
+    "pbc": [
+      true,
+      true,
+      true
+    ]
+  },
+  {
     "id": "dmpc-bilayer-water",
     "name": "DMPC lipid bilayer in water",
     "section": "Lipids & carbohydrates",

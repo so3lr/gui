@@ -1,5 +1,5 @@
 import {cellGeometry,lattice} from './cell.mjs';
-import {findBackbone,assignSecondary,assignSecondarySeries,loadDssp,cartoonClass,cartoonColor,ssePalettes,rainbowColor,mobilityColor,chainColor} from './secondary.mjs';
+import {findBackbone,findNucleicBackbone,nucleicBaseColors,nucleicBackboneColors,assignSecondary,assignSecondarySeries,loadDssp,cartoonClass,cartoonColor,ssePalettes,rainbowColor,mobilityColor,chainColor} from './secondary.mjs';
 import {elementHex,covalentRadii,vdwRadii,isCovalentBond} from './atomic-data.mjs';
 import {PROTON_COLORS,OH_COLOR,classifyWaterTopology,detectProtonDefects,createLiveProtonTracker} from './protons.mjs';
 
@@ -274,7 +274,7 @@ export function neighbors(elements, coords) {
   return links;
 }
 
-function buildChainLayout(elements, coords, links, protein) {
+function buildChainLayout(elements, coords, links, protein, nucleic = null) {
   const n = elements.length;
   const chainOf = new Int32Array(n).fill(-1);
   const chainT = new Float32Array(n);
@@ -312,6 +312,21 @@ function buildChainLayout(elements, coords, links, protein) {
           }
         }
       }
+    }
+  }
+
+  if (nucleic) {
+    for (const chain of nucleic.chains) {
+      const cid = nextChain++;
+      const m = chain.residues.length;
+      chain.residues.forEach((nt, idx) => {
+        const t = m > 1 ? idx / (m - 1) : 0.5;
+        for (const a of nt.atoms) {
+          if (chainOf[a] < 0) {
+            chainOf[a] = cid; chainT[a] = t; walkOrder.push(a);
+          }
+        }
+      });
     }
   }
 
@@ -354,8 +369,9 @@ function buildChainLayout(elements, coords, links, protein) {
     comps.push({cid, order, meanX});
   }
   comps.sort((a, b) => a.meanX - b.meanX);
+  const polyChains = (protein ? protein.chains.length : 0) + (nucleic ? nucleic.chains.length : 0);
   comps.forEach((comp, idx) => {
-    const cid = (protein ? protein.chains.length : 0) + idx;
+    const cid = polyChains + idx;
     for (const v of comp.order) { chainOf[v] = cid; walkOrder.push(v); }
   });
 
@@ -460,8 +476,8 @@ function buildResidueAtomGroups(protein, links, n) {
   }
   return groups.map(cg => cg.map(g => g.list));
 }
-function buildProteinTree(protein, links, n) {
-  if (!protein?.chains?.length) return null;
+function buildProteinTree(protein, nucleic, links, n) {
+  if (!protein?.chains?.length && !nucleic?.chains?.length) return null;
   const adj = Array.from({ length: n }, () => []);
   for (let k = 0; k < links.length; k++) {
     const a = links[k][0], b = links[k][1];
@@ -496,11 +512,21 @@ function buildProteinTree(protein, links, n) {
     total += idxList.length;
   };
 
-  for (const chain of protein.chains) {
-    if (chain.residues.length) bfsFrom(chain.residues[0].n);
+  if (protein?.chains) {
+    for (const chain of protein.chains) {
+      if (chain.residues.length) bfsFrom(chain.residues[0].n);
+    }
+    for (let i = 0; i < n; i++) {
+      if (protein.role[i] > 0 && !visited[i]) bfsFrom(i);
+    }
   }
-  for (let i = 0; i < n; i++) {
-    if (protein.role[i] > 0 && !visited[i]) bfsFrom(i);
+  if (nucleic?.chains) {
+    for (const chain of nucleic.chains) {
+      if (chain.residues.length) bfsFrom(chain.residues[0].c4);
+    }
+    for (let i = 0; i < n; i++) {
+      if (nucleic.role[i] > 0 && !visited[i]) bfsFrom(i);
+    }
   }
   if (!total) return null;
   return {
@@ -1256,6 +1282,234 @@ function buildPy2dCartoonChains(protein, P, codes, lookKey, residueColorAt, ssMo
   return chains;
 }
 
+// Compute planar geometry (centroid, glycosidic long axis, ring normal, in-plane width, slab endpoints)
+// for a single nucleobase directly from its heavy-atom 3D coordinates.
+function nucleobaseFrame(nt, P, fallbackFrom) {
+  const pN = P[nt.nBase];
+  let cx = 0, cy = 0, cz = 0;
+  const bh = nt.baseHeavy;
+  for (let k = 0; k < bh.length; k++) {
+    const pt = P[bh[k]];
+    cx += pt[0]; cy += pt[1]; cz += pt[2];
+  }
+  const cBase = [cx / bh.length, cy / bh.length, cz / bh.length];
+  const rawU = minus(cBase, pN);
+  const axisU = len3(...rawU) > 1e-4 ? unit(rawU) : unit(minus(cBase, fallbackFrom));
+
+  // Area-weighted ring normal from heavy-atom vectors relative to centroid.
+  let nx = 0, ny = 0, nz = 0;
+  let ref = null;
+  for (let a = 0; a < bh.length; a++) {
+    const va = minus(P[bh[a]], cBase);
+    for (let b = a + 1; b < bh.length; b++) {
+      const cr = cross(va, minus(P[bh[b]], cBase));
+      const cl = len3(...cr);
+      if (cl < 0.15) continue;
+      if (!ref) ref = cr;
+      const sgn = inner(cr, ref) >= 0 ? 1 : -1;
+      nx += sgn * cr[0]; ny += sgn * cr[1]; nz += sgn * cr[2];
+    }
+  }
+  let planeN = len3(nx, ny, nz) > 1e-5
+    ? unit([nx, ny, nz])
+    : unit(cross(axisU, Math.abs(axisU[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]));
+  const rawW = cross(planeN, axisU);
+  const axisW = len3(...rawW) > 1e-5 ? unit(rawW) : unit(cross(axisU, Math.abs(axisU[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
+  planeN = unit(cross(axisU, axisW));
+
+  let uMax = 0, wMin = Infinity, wMax = -Infinity;
+  for (let k = 0; k < bh.length; k++) {
+    const pt = P[bh[k]];
+    const du = inner(minus(pt, pN), axisU);
+    if (du > uMax) uMax = du;
+    const dw = inner(minus(pt, cBase), axisW);
+    if (dw < wMin) wMin = dw;
+    if (dw > wMax) wMax = dw;
+  }
+  const wCenter = Number.isFinite(wMin) && Number.isFinite(wMax) ? 0.5 * (wMin + wMax) : 0;
+  const wSpan = Number.isFinite(wMin) && Number.isFinite(wMax) ? 0.5 * (wMax - wMin) : 1.0;
+  const wHalf = Math.max(nt.isPurine ? 1.02 : 0.84, Math.min(nt.isPurine ? 1.50 : 1.16, wSpan + 0.22));
+  const slabStart = plus(plus(pN, scale(axisU, 0.12)), scale(axisW, wCenter * 0.55));
+  const slabEnd = plus(plus(pN, scale(axisU, Math.max(nt.isPurine ? 3.2 : 2.3, uMax + 0.24))), scale(axisW, wCenter));
+  return { cBase, pN, axisU, axisW, planeN, wHalf, slabStart, slabEnd };
+}
+
+// Build smooth phosphate-backbone ribbon intervals + slender rungs + planar nucleobase slabs
+// in the exact same station-slab representation as buildPy2dCartoonChains so DNA/RNA inherit
+// CAD hidden-line ink outlines, Richardson/3D shading, depth slabbing, and sketch reveal natively.
+function buildPy2dNucleicChains(nucleic, P, lookKey, nucColorAt, uRangeAt) {
+  const look = LOOK_DEFAULTS[lookKey] ?? LOOK_DEFAULTS.richardson;
+  const rich = lookKey === 'richardson';
+  const widthScale = (look.width || PRESET_WIDTH) / 3.0;
+  const arrowsOn = look.arrows !== false;
+  const nsub0 = Math.max(3, Math.round(8 * ((look.detail || 4) / 8)));
+  const bbHW = 0.86 * widthScale;
+  const bbHT = (rich ? 0.25 : 0.29) * Math.max(0.8, Math.min(1.25, widthScale));
+  const tipHW = 0.10 * widthScale;
+
+  const chains = [];
+  nucleic.chains.forEach((chain, chainIdx) => {
+    const res = chain.residues;
+    const m = res.length;
+    if (m < 2) return;
+    const [uStart, uEnd] = uRangeAt(chainIdx);
+    const pts = new Array(m + 1);
+    for (let i = 0; i < m; i++) pts[i] = P[res[i].anchor];
+    pts[m] = P[res[m - 1].o3 ?? res[m - 1].c3];
+    const g = m + 1;
+
+    // Precompute base frames and orient the phosphate ribbon smoothly tangential to the helix.
+    const baseFrames = res.map((nt, i) => nucleobaseFrame(nt, P, pts[i]));
+    const sides = new Array(g);
+    let prevSide = null;
+    for (let i = 0; i < g; i++) {
+      const ntIdx = Math.min(m - 1, i);
+      const t = tangentAt(pts, i);
+      const toBase = minus(baseFrames[ntIdx].cBase, pts[i]);
+      const cr = cross(t, toBase);
+      let sv = len3(...cr) > 1e-5
+        ? unit(cr)
+        : (prevSide || unit(cross(t, Math.abs(t[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0])));
+      if (prevSide && inner(sv, prevSide) < 0) sv = [-sv[0], -sv[1], -sv[2]];
+      sides[i] = sv;
+      prevSide = sv;
+    }
+    const wrap = k => Math.min(g - 1, Math.max(0, k));
+    const sideTanAt = j => minus(sides[wrap(j + 1)], sides[wrap(j - 1)]).map(v => 0.5 * v);
+
+    const intervals = [];
+    for (let i = 0; i < m; i++) {
+      const iN = i + 1;
+      const pa = pts[i], pb = pts[iN];
+      const mA = tangentAt(pts, i), mB = tangentAt(pts, iN);
+      const s1 = sides[i];
+      let s2 = sides[iN];
+      if (inner(s1, s2) < 0) s2 = [-s2[0], -s2[1], -s2[2]];
+      const nTanA = sideTanAt(i), nTanB = sideTanAt(iN);
+
+      const u0 = uStart + (uEnd - uStart) * (i / m);
+      const u1 = uStart + (uEnd - uStart) * ((i + 1) / m);
+      const cA = nucColorAt(chainIdx, i, m, res[i]);
+      const cB = nucColorAt(chainIdx, Math.min(m - 1, i + 1), m, res[Math.min(m - 1, i + 1)]);
+      const bbColA = rgb(cA.backbone);
+      const bbColB = rgb(cB.backbone);
+      const arrowHead = arrowsOn && i === m - 1;
+      const arrowU = 0.48;
+
+      const us = [];
+      let seamIdx = -1;
+      if (arrowHead && nsub0 >= 3) {
+        const shaftN = Math.max(1, Math.floor((nsub0 - 1) / 2));
+        const barbN = Math.max(1, nsub0 - 1 - shaftN);
+        for (let k = 0; k <= shaftN; k++) us.push(arrowU * k / shaftN);
+        seamIdx = us.length - 1;
+        us.push(arrowU);
+        for (let k = 1; k <= barbN; k++) us.push(arrowU + (1 - arrowU) * k / barbN);
+      } else {
+        for (let k = 0; k <= nsub0; k++) us.push(k / nsub0);
+      }
+
+      const qm = pts[wrap(i - 1)], q1 = pts[i], q2 = pts[iN], qp = pts[wrap(i + 2)];
+      const kvx = (qm[0] + q2[0] - 2 * q1[0] + q1[0] + qp[0] - 2 * q2[0]) / 2;
+      const kvy = (qm[1] + q2[1] - 2 * q1[1] + q1[1] + qp[1] - 2 * q2[1]) / 2;
+      const kvz = (qm[2] + q2[2] - 2 * q1[2] + q1[2] + qp[2] - 2 * q2[2]) / 2;
+      const km = len3(kvx, kvy, kvz);
+      const kw = clamp01((km - 0.5) / 1.5);
+      const kv = km > 1e-9 ? [(kvx / km) * kw, (kvy / km) * kw, (kvz / km) * kw] : [0, 0, 0];
+
+      const stations = [];
+      for (let k = 0; k < us.length; k++) {
+        const u = us[k];
+        const pos = hermite(pa, pb, mA, mB, u);
+        const nVec = unit(hermite(s1, s2, nTanA, nTanB, u));
+        const t2 = u * u, d00 = 6 * t2 - 6 * u, d10 = 3 * t2 - 4 * u + 1, d01 = -6 * t2 + 6 * u, d11 = 3 * t2 - 2 * u;
+        const tVec = unit([0, 1, 2].map(d => d00 * pa[d] + d10 * mA[d] + d01 * pb[d] + d11 * mB[d]));
+        const rawB = cross(tVec, nVec);
+        const bVec = len3(...rawB) > 1e-9 ? unit(rawB) : unit(cross(tVec, Math.abs(tVec[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]));
+        let hwU = bbHW;
+        if (arrowHead && seamIdx >= 0 && k > seamIdx) {
+          const v = (u - arrowU) / Math.max(1e-6, 1 - arrowU);
+          hwU = bbHW * 1.62 + (tipHW - bbHW * 1.62) * v;
+        }
+        stations.push({ pos, nVec, bVec, tVec, hw: hwU, ht: bbHT, oK: inner(bVec, kv) });
+      }
+      intervals.push({
+        stations,
+        seamIdx,
+        ssCls: 'N',
+        squareLoop: false,
+        arrowHead,
+        col: bbColA,
+        colFar: bbColB,
+        capStart: i === 0,
+        capEnd: i === m - 1,
+        u0,
+        u1,
+      });
+
+      // Slender rung connecting the backbone spline midpoint to the nucleobase slab, plus the slab itself.
+      const bf = baseFrames[i];
+      const pRib = hermite(pa, pb, mA, mB, 0.45);
+      const uMid = 0.5 * (u0 + u1);
+      const rungDir = minus(bf.slabStart, pRib);
+      if (len3(...rungDir) > 0.25) {
+        const rungT = unit(rungDir);
+        const rawRN = cross(bf.planeN, rungT);
+        const rungN = len3(...rawRN) > 1e-4 ? unit(rawRN) : bf.axisW;
+        const rungB = unit(cross(rungT, rungN));
+        const rHW = 0.21 * Math.max(0.85, Math.min(1.15, widthScale));
+        const rHT = 0.19 * Math.max(0.85, Math.min(1.15, widthScale));
+        intervals.push({
+          stations: [
+            { pos: pRib, nVec: rungN, bVec: rungB, tVec: rungT, hw: rHW, ht: rHT, oK: 0 },
+            { pos: mix(pRib, bf.slabStart, 0.5), nVec: rungN, bVec: rungB, tVec: rungT, hw: rHW, ht: rHT, oK: 0 },
+            { pos: bf.slabStart, nVec: rungN, bVec: rungB, tVec: rungT, hw: rHW, ht: rHT, oK: 0 },
+          ],
+          seamIdx: -1,
+          ssCls: 'N',
+          squareLoop: true,
+          arrowHead: false,
+          col: bbColA,
+          colFar: bbColA,
+          capStart: false,
+          capEnd: false,
+          u0: uMid,
+          u1: uMid,
+        });
+      }
+
+      const slabDir = minus(bf.slabEnd, bf.slabStart);
+      if (len3(...slabDir) > 0.3) {
+        const slabT = unit(slabDir);
+        const rawSN = cross(bf.planeN, slabT);
+        const slabN = len3(...rawSN) > 1e-4 ? unit(rawSN) : bf.axisW;
+        const slabB = unit(cross(slabT, slabN));
+        const baseCol = rgb(cA.base);
+        const sHT = 0.21;
+        intervals.push({
+          stations: [
+            { pos: bf.slabStart, nVec: slabN, bVec: slabB, tVec: slabT, hw: bf.wHalf, ht: sHT, oK: 0 },
+            { pos: mix(bf.slabStart, bf.slabEnd, 0.5), nVec: slabN, bVec: slabB, tVec: slabT, hw: bf.wHalf, ht: sHT, oK: 0 },
+            { pos: bf.slabEnd, nVec: slabN, bVec: slabB, tVec: slabT, hw: bf.wHalf, ht: sHT, oK: 0 },
+          ],
+          seamIdx: -1,
+          ssCls: 'N',
+          squareLoop: false,
+          arrowHead: false,
+          col: baseCol,
+          colFar: baseCol,
+          capStart: true,
+          capEnd: true,
+          u0: uMid,
+          u1: uMid,
+        });
+      }
+    }
+    chains.push(intervals);
+  });
+  return chains;
+}
+
 // Convex-hull + crease silhouette emitter from py2Dmol (src/cartoon/geom.js emitSlabInk, L5532-5742).
 const _hx = new Float64Array(8), _hy = new Float64Array(8);
 const _idx8 = [0, 1, 2, 3, 4, 5, 6, 7], _hull = [];
@@ -1476,7 +1730,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
   let canvasW=0, canvasH=0, pendingDrawRaf=0;
   let coil = classicSections.C[0];
   let camera=identity, dipole=null, cell=null, corners=[], outside=[];
-  let protein=null, proteinTree=null, shiftedBuf=[], pureProtein=false, cartoonGuides=null, covered=null, linksDirty=false, topology=[], codes=null;
+  let protein=null, nucleic=null, proteinTree=null, shiftedBuf=[], pureProtein=false, cartoonGuides=null, covered=null, linksDirty=false, topology=[], codes=null;
   let cartoonCache=null, cartoonCacheKey='', tubes=null, fresh=false;
   let chainLayout = {chainOf:new Int32Array(0), chainT:new Float32Array(0), drawU:new Float32Array(0), chainCount:0};
   let mobilityValues=null, mobilityRange=[0,1], atomMobility=null;
@@ -1495,21 +1749,24 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
   };
 
   const isBackboneMode = m => BACKBONE_STYLES.has(m);
-  const hasCartoon = () => Boolean(protein) && protein.residues >= 10;
-  const drawn = () => mode === 'cartoon' ? (hasCartoon() ? 'cartoon' : 'ball') : mode;
+  const hasProteinCartoon = () => Boolean(protein) && protein.residues >= 10;
+  const hasNucleicCartoon = () => Boolean(nucleic) && nucleic.residues >= 3;
+  const hasCartoon = () => hasProteinCartoon() || hasNucleicCartoon();
+  const polymerRole = i => (hasProteinCartoon() && protein.role[i]) || (hasNucleicCartoon() && nucleic.role[i]) || 0;
+  const drawn = () => mode === 'cartoon' ? (hasProteinCartoon() ? 'cartoon' : 'ball') : mode;
   const isBackboneDrawn = () => hasCartoon() && isBackboneMode(mode);
   const isHiddenWater = i => {
     if (showWater || !protonTopo?.hasWater) return false;
     if (showProtons && protonState?.atomRole?.length === elements.length) return protonState.atomRole[i] === 1;
     return ensureSolventRole()?.[i] === 1;
   };
-  const shown = i => (showHydrogens || elements[i] !== 'H') && !isHiddenWater(i) && (!isBackboneDrawn() || protein.role[i] === 0);
+  const shown = i => (showHydrogens || elements[i] !== 'H') && !isHiddenWater(i) && (!isBackboneDrawn() || polymerRole(i) === 0);
   const radiusAt = i => radius(elements[i], drawn() === 'cartoon' ? 'ball' : (isBackboneDrawn() ? 'illustrative' : drawn()));
   const boundPoints = pts => isBackboneDrawn() && cartoonGuides?.length ? cartoonGuides.map(i => pts[i]) : pts;
-  const boundPad = () => drawn() === 'cartoon' && protein
-    ? Math.max(1.45, coil, cartoonGuides.reduce((n,i) => protein.role[i] === 0 ? Math.max(n, radiusAt(i)) : n, 0))
-    : isBackboneDrawn() && protein
-      ? Math.max(1.1, cartoonGuides.reduce((n,i) => protein.role[i] === 0 ? Math.max(n, radiusAt(i)) : n, 0))
+  const boundPad = () => drawn() === 'cartoon' && hasProteinCartoon()
+    ? Math.max(1.45, coil, cartoonGuides.reduce((n,i) => polymerRole(i) === 0 ? Math.max(n, radiusAt(i)) : n, 0))
+    : isBackboneDrawn() && cartoonGuides
+      ? Math.max(1.25, cartoonGuides.reduce((n,i) => polymerRole(i) === 0 ? Math.max(n, radiusAt(i)) : n, 0))
       : sketch.reduce((n,_,i) => Math.max(n, radiusAt(i)), 0);
 
   // Default ('auto') keeps SO3LR's α-helix (#c95715) / 3₁₀-helix (#2879b3) secondary-structure colours on peptides.
@@ -1577,6 +1834,44 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     if (eff === 'element') return elementHex.C;
     return cartoonColor(ssCode, ssePaletteName() ?? 'so3lr');
   }
+  function nucleicColor(chainIdx, ntIdx, ntCount, nt) {
+    const eff = effectivePolymerColorMode();
+    if (eff === 'charge' && physics.charges?.length === elements.length && nt.atoms.length) {
+      let sum = 0;
+      for (const idx of nt.atoms) sum += physics.charges[idx] ?? 0;
+      const col = sampleRamp(chargeTable, 0.5 + 0.5 * (sum / Math.max(0.5, physics.scale?.qMax ?? 0.5)));
+      return { backbone: col, base: col };
+    }
+    if (eff === 'hirshfeld' && physics.hirshfeld?.length === elements.length && nt.atoms.length) {
+      let sum = 0;
+      for (const idx of nt.atoms) sum += physics.hirshfeld[idx] ?? 0;
+      const col = hirshfeldHex(sum / nt.atoms.length);
+      return { backbone: col, base: col };
+    }
+    if (eff === 'force' && physics.forces?.length === elements.length && nt.atoms.length) {
+      let maxF = 0;
+      for (const idx of nt.atoms) {
+        const f = physics.forces[idx];
+        if (f) maxF = Math.max(maxF, len3(f[0], f[1], f[2]));
+      }
+      const col = forceHex(maxF);
+      return { backbone: col, base: col };
+    }
+    if (eff === 'rainbow') {
+      const col = rainbowColor(ntCount > 1 ? ntIdx / (ntCount - 1) : 0.5);
+      return { backbone: col, base: col };
+    }
+    if (eff === 'chain') {
+      const col = chainColor((protein?.chains.length ?? 0) + chainIdx);
+      return { backbone: col, base: col };
+    }
+    if (eff === 'element') {
+      return { backbone: elementHex.P, base: elementHex.N };
+    }
+    const bb = nucleicBackboneColors[chainIdx % nucleicBackboneColors.length];
+    const base = nucleicBaseColors[nt.baseType]?.color ?? '#9c5a9d';
+    return { backbone: bb, base };
+  }
   function atomColor(i) {
     const el = elements[i];
     if ((colorMode === 'deltaq' || colorMode === 'fukui') && customScalar.values?.length === elements.length) {
@@ -1605,7 +1900,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     if (colorMode === 'element' || colorMode === 'auto' || colorMode === 'so3lr') return tint(el);
     if (colorMode === 'rainbow') return rainbowColor(chainLayout.chainT[i] ?? 0);
     if (colorMode === 'chain') {
-      return (el === 'C' || !protein) ? chainColor(chainLayout.chainOf[i] ?? 0) : tint(el);
+      return (el === 'C' || (!protein && !nucleic)) ? chainColor(chainLayout.chainOf[i] ?? 0) : tint(el);
     }
     if (colorMode === 'pymol' || colorMode === 'jmol') {
       if (el !== 'C') return tint(el);
@@ -1621,9 +1916,14 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     for (let i = 0; i < sketch.length; i++) {
       if (shown(i)) candidates.push({ i, r: radiusAt(i) });
     }
-    if (isBackboneDrawn() && protein) {
+    if (isBackboneDrawn() && hasProteinCartoon()) {
       for (const chain of protein.chains) {
         for (const r of chain.residues) candidates.push({ i: r.ca, r: 0.55 });
+      }
+    }
+    if (isBackboneDrawn() && hasNucleicCartoon()) {
+      for (const chain of nucleic.chains) {
+        for (const nt of chain.residues) candidates.push({ i: nt.anchor, r: 0.55 });
       }
     }
     for (const { i, r: rad } of candidates) {
@@ -1652,6 +1952,15 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       });
     }
     return arrows;
+  }
+  function nucleicURange(chainIdx) {
+    if (!nucleic?.chains.length) return [0, 1];
+    const chain = nucleic.chains[chainIdx];
+    const first = chain.residues[0].anchor;
+    const last = chain.residues.at(-1).o3 ?? chain.residues.at(-1).c3;
+    const u0 = chainLayout.drawU[first] ?? (chainIdx / nucleic.chains.length);
+    const u1 = chainLayout.drawU[last] ?? ((chainIdx + 1) / nucleic.chains.length);
+    return u1 > u0 ? [u0, u1] : [u0, Math.min(1, u0 + 0.01)];
   }
   function chainURange(chainIdx) {
     if (!protein?.chains.length) return [0, 1];
@@ -1736,7 +2045,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
   }
   function current(coords, keepLinks = false, prebuilt = null) {
     if (cell) {
-      if (protein && proteinTree?.total) {
+      if ((protein || nucleic) && proteinTree?.total) {
         const { cx, cy, cz } = unwrapProteinInPlace(proteinTree, coords, cell);
         const tx = origin[0] - cx, ty = origin[1] - cy, tz = origin[2] - cz;
         const n = coords.length;
@@ -1837,25 +2146,27 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     const isWO = protonTopo.isWaterO;
     const isWH = protonTopo.isWaterH;
     const protRole = protein?.role;
+    const nucRole = nucleic?.role;
     const inProt = proteinTree?.inProtein;
+    const isSolute = i => (protRole?.[i] > 0) || (nucRole?.[i] > 0) || Boolean(inProt?.[i]);
     for (let i = 0; i < n; i++) {
-      if ((isWO[i] || isWH?.[i]) && !(protRole?.[i] > 0) && !inProt?.[i]) role[i] = 1;
+      if ((isWO[i] || isWH?.[i]) && !isSolute(i)) role[i] = 1;
     }
     for (let k = 0; k < links.length; k++) {
       const a = links[k][0], b = links[k][1];
-      if (role[a] === 1 && elements[b] === 'H' && !(protRole?.[b] > 0) && !inProt?.[b]) role[b] = 1;
-      else if (role[b] === 1 && elements[a] === 'H' && !(protRole?.[a] > 0) && !inProt?.[a]) role[a] = 1;
+      if (role[a] === 1 && elements[b] === 'H' && !isSolute(b)) role[b] = 1;
+      else if (role[b] === 1 && elements[a] === 'H' && !isSolute(a)) role[a] = 1;
     }
     for (let k = 0; k < outside.length; k++) {
       const a = outside[k][2], b = outside[k][3];
       if (a == null || b == null) continue;
-      if (role[a] === 1 && elements[b] === 'H' && !(protRole?.[b] > 0) && !inProt?.[b]) role[b] = 1;
-      else if (role[b] === 1 && elements[a] === 'H' && !(protRole?.[a] > 0) && !inProt?.[a]) role[a] = 1;
+      if (role[a] === 1 && elements[b] === 'H' && !isSolute(b)) role[b] = 1;
+      else if (role[b] === 1 && elements[a] === 'H' && !isSolute(a)) role[a] = 1;
     }
     if (initialWaterH) {
       for (let k = 0; k < initialWaterH.length; k++) {
         const h = initialWaterH[k];
-        if (!role[h] && !(protRole?.[h] > 0) && !inProt?.[h]) role[h] = 1;
+        if (!role[h] && !isSolute(h)) role[h] = 1;
       }
     }
     solventRoleCache = role;
@@ -2565,14 +2876,14 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     }
   }
 
-  function draw() {
+  function draw(ratioOverride = null) {
     if (disposed || !ctx) return;
-    if (pendingDrawRaf) { cancelAnimationFrame(pendingDrawRaf); pendingDrawRaf = 0; }
+    if (pendingDrawRaf && ratioOverride == null) { cancelAnimationFrame(pendingDrawRaf); pendingDrawRaf = 0; }
     const w = canvasW || canvas.clientWidth, h = canvasH || canvas.clientHeight;
     if (!w || !h) return;
     lastDrawAt = performance.now();
     canvasW = w; canvasH = h;
-    const ratio = Math.min(3, window.devicePixelRatio || 1);
+    const ratio = ratioOverride ?? Math.min(3, window.devicePixelRatio || 1);
     const dw = Math.round(w * ratio), dh = Math.round(h * ratio);
     if (canvas.width !== dw) { canvas.width = dw; lastOffRect = null; }
     if (canvas.height !== dh) { canvas.height = dh; lastOffRect = null; }
@@ -2583,7 +2894,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
     const styleName = drawn();
     const isPy2d = PY2D_STYLES.has(styleName) || styleName === 'illustrative' || Boolean(drawAnim);
-    const lookKey = PY2D_STYLES.has(styleName) ? styleName : (protein && drawAnim ? 'richardson' : 'illustrative');
+    const lookKey = PY2D_STYLES.has(styleName) ? styleName : (hasCartoon() && drawAnim ? 'richardson' : 'illustrative');
     const look = LOOK_DEFAULTS[lookKey] ?? LOOK_DEFAULTS.richardson;
     const dark = !paper;
     const paperRGB = dark ? [0, 0, 0] : [255, 255, 255];
@@ -2751,7 +3062,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
         if (!a || !b) continue;
         items.push({a, b, width: a[3] * size * rodWidth[styleName], color: atomColor(i), depth: (a[2] + b[2]) / 2, dim: isSpectatorBond(i, j), atomI: i});
       }
-      if (styleName === 'cartoon' && hasCartoon()) {
+      if (styleName === 'cartoon' && hasProteinCartoon()) {
         ensureSecondary();
         if (!tubes) {
           const r = protein.residues;
@@ -3220,7 +3531,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     const outlineWidthPx = LOOK_DEFAULTS.tube.outlineWidth;
     let jointSeq = 1;
 
-    if (hasCartoon()) {
+    if (hasProteinCartoon()) {
       const ssMode = ssePaletteName();
       protein.chains.forEach((_, chainIdx) => {
         const trace = chainTrace(protein, chainIdx, codes, residueColor, chainURange(chainIdx));
@@ -3233,6 +3544,41 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
             col: rgb(ssMode ? cartoonColor(cls, ssMode) : trace[i].color),
             j0: joint0 + i, j1: joint0 + i + 1, term0: i === 0, term1: i + 2 === nodes.length,
             group: chainIdx, u: (trace[i].u + trace[i + 1].u) * 0.5,
+          });
+        }
+      });
+    }
+    if (hasNucleicCartoon()) {
+      const baseGroup = (protein?.chains.length ?? 0) + 100;
+      nucleic.chains.forEach((chain, chainIdx) => {
+        const res = chain.residues, m = res.length;
+        if (m < 2) return;
+        const [uStart, uEnd] = nucleicURange(chainIdx);
+        const pts = res.map(nt => sketch[nt.anchor]);
+        pts.push(sketch[res[m - 1].o3 ?? res[m - 1].c3]);
+        const nodes = pts.map(p => turn(camera, p)), joint0 = jointSeq;
+        jointSeq += nodes.length;
+        for (let i = 0; i < m; i++) {
+          const c = nucleicColor(chainIdx, i, m, res[i]);
+          const uMid = uStart + (uEnd - uStart) * ((i + 0.5) / m);
+          add(nodes[i], nodes[i + 1], 'P', {
+            col: rgb(c.backbone),
+            j0: joint0 + i, j1: joint0 + i + 1, term0: i === 0, term1: i === m - 1,
+            group: baseGroup + chainIdx, u: uMid, atomI: res[i].anchor,
+          });
+          const bf = nucleobaseFrame(res[i], sketch, pts[i]);
+          const pMid = mix(pts[i], pts[i + 1], 0.45);
+          const camMid = turn(camera, pMid), camStart = turn(camera, bf.slabStart), camEnd = turn(camera, bf.slabEnd);
+          const jBase = jointSeq++;
+          add(camMid, camStart, 'L', {
+            col: rgb(c.backbone), mult: 0.72,
+            j0: 0, j1: jBase, term0: true, term1: false,
+            group: baseGroup + chainIdx, u: uMid, atomI: res[i].c1,
+          });
+          add(camStart, camEnd, 'P', {
+            col: rgb(c.base), mult: res[i].isPurine ? 1.05 : 0.92,
+            j0: jBase, j1: jointSeq++, term0: false, term1: true,
+            group: baseGroup + chainIdx, u: uMid, atomI: res[i].nBase,
           });
         }
       });
@@ -3479,11 +3825,14 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
 
     // 2. Build & project continuous profiled ribbon intervals + quarter/sign-fold pieces + silhouette curves.
     if (hasCartoon() && isBackboneMode(mode)) {
-      ensureSecondary();
+      if (hasProteinCartoon()) ensureSecondary();
       const ssMode = ssePaletteName();
-      const cacheKey = `${lookKey}|${effectivePolymerColorMode()}|${codes || ''}`;
+      const cacheKey = `${lookKey}|${effectivePolymerColorMode()}|${codes || ''}|${nucleic?.residues || 0}`;
       if (!cartoonCache || cartoonCacheKey !== cacheKey) {
-        cartoonCache = buildPy2dCartoonChains(protein, sketch, codes, lookKey, residueColor, ssMode, chainURange);
+        cartoonCache = [
+          ...(hasProteinCartoon() ? buildPy2dCartoonChains(protein, sketch, codes, lookKey, residueColor, ssMode, chainURange) : []),
+          ...(hasNucleicCartoon() ? buildPy2dNucleicChains(nucleic, sketch, lookKey, nucleicColor, nucleicURange) : []),
+        ];
         cartoonCacheKey = cacheKey;
       }
 
@@ -4318,7 +4667,8 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       topology = neighbors(elements, coords);
     }
     protein = topology.length ? findBackbone(elements, topology) : null;
-    proteinTree = cell && protein ? buildProteinTree(protein, topology, elements.length) : null;
+    nucleic = topology.length ? findNucleicBackbone(elements, topology) : null;
+    proteinTree = cell && (protein || nucleic) ? buildProteinTree(protein, nucleic, topology, elements.length) : null;
     shiftedBuf = [];
     residueAtomGroups = buildResidueAtomGroups(protein, topology, elements.length);
     physics = { charges: null, hirshfeld: null, forces: null, scale: null };
@@ -4344,17 +4694,19 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       const isWO = protonTopo.isWaterO;
       const isWH = protonTopo.isWaterH;
       const protRole = protein?.role;
+      const nucRole = nucleic?.role;
       const inProt = proteinTree?.inProtein;
+      const isSolute = i => (protRole?.[i] > 0) || (nucRole?.[i] > 0) || Boolean(inProt?.[i]);
       const wH = new Uint8Array(elements.length);
       if (isWH) {
         for (let i = 0; i < elements.length; i++) {
-          if (isWH[i] && !(protRole?.[i] > 0) && !inProt?.[i]) wH[i] = 1;
+          if (isWH[i] && !isSolute(i)) wH[i] = 1;
         }
       }
       for (let k = 0; k < topology.length; k++) {
         const a = topology[k][0], b = topology[k][1];
-        if (isWO[a] && elements[b] === 'H' && !(protRole?.[b] > 0) && !inProt?.[b]) wH[b] = 1;
-        else if (isWO[b] && elements[a] === 'H' && !(protRole?.[a] > 0) && !inProt?.[a]) wH[a] = 1;
+        if (isWO[a] && elements[b] === 'H' && !isSolute(b)) wH[b] = 1;
+        else if (isWO[b] && elements[a] === 'H' && !isSolute(a)) wH[a] = 1;
       }
       const list = [];
       for (let i = 0; i < elements.length; i++) if (wH[i]) list.push(i);
@@ -4362,22 +4714,30 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     }
     solventRoleCache = null; solventRoleDirty = true; lastDimRole = null;
     liveProtonTracker = null; protonTrajectory = null; protonFrameIdx = -1; protonState = null; protonDirty = true; lastProtonNotifyKey = '';
-    cartoonGuides = protein ? [
-      ...protein.chains.flatMap(c => [c.head, ...c.residues.map(r => r.ca), c.tail].filter(i => i != null)),
-      ...elements.map((_,i) => i).filter(i => protein.role[i] === 0),
+    cartoonGuides = hasCartoon() ? [
+      ...(hasProteinCartoon() ? protein.chains.flatMap(c => [c.head, ...c.residues.map(r => r.ca), c.tail].filter(i => i != null)) : []),
+      ...(hasNucleicCartoon() ? nucleic.chains.flatMap(c => c.residues.flatMap(nt => [nt.anchor, nt.nBase, nt.baseHeavy[0]].filter(i => i != null))) : []),
+      ...elements.map((_,i) => i).filter(i => polymerRole(i) === 0),
     ] : null;
-    const otherSet = new Set(elements.filter((_,i) => !protein?.role[i]));
-    pureProtein = Boolean(protein) && otherSet.size === 0;
+    const otherSet = new Set(elements.filter((_,i) => !polymerRole(i)));
+    pureProtein = hasCartoon() && otherSet.size === 0;
     codes = null; fog = null; given = null; covered = null; tubes = null; reference = [];
     invalidateMetrics();
     if (protein) loadDssp().then(() => { if (!disposed) { fresh = true; cartoonCache = null; tubes = null; draw(); } }).catch(() => {});
-    current(coords, false, cell ? (protein ? null : initView) : (elements.length <= LARGE_ATOM_LIMIT ? topology : null));
-    chainLayout = buildChainLayout(elements, sketch, topology, protein);
+    current(coords, false, cell ? ((protein || nucleic) ? null : initView) : (elements.length <= LARGE_ATOM_LIMIT ? topology : null));
+    chainLayout = buildChainLayout(elements, sketch, topology, protein, nucleic);
     reference = sketch; span = null; edges = null; invalidateMetrics();
     picked = hover = null; measured = []; dipole = null; panX = 0; panY = 0;
     onMeasure?.(null);
     reset();
-    return {residues: protein?.residues ?? 0, chains: protein?.chains.length ?? chainLayout.chainCount, otherElements: otherSet};
+    return {
+      residues: protein?.residues ?? 0,
+      nucleotides: nucleic?.residues ?? 0,
+      nucleicBases: nucleic?.baseCounts ?? null,
+      nucleicChains: nucleic?.chains.length ?? 0,
+      chains: ((protein?.chains.length ?? 0) + (nucleic?.chains.length ?? 0)) || chainLayout.chainCount,
+      otherElements: otherSet,
+    };
   }
   function positions(coords, vector = null, nextCell = cell, classes = null, keepLinks = false) {
     cell = nextCell; dipole = vector; given = classes;
@@ -4637,7 +4997,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
   }
   function hasSolvatedWater() {
     if (!protonTopo?.hasWater) return false;
-    if (protein) return true;
+    if (protein || nucleic) return true;
     if (protonTopo.waterO.length < 4) return false;
     for (let i = 0; i < elements.length; i++) {
       if (elements[i] !== 'O' && elements[i] !== 'H') return true;
@@ -4708,15 +5068,45 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
     octx.drawImage(canvas, 0, 0, w, h);
     return true;
   }
-  function snapshotPng() {
-    if (pendingDrawRaf || !canvas.width || !canvas.height) draw();
-    if (!canvas.width || !canvas.height) return Promise.reject(Error('Viewer is not ready yet.'));
+  function snapshotPng({ transparent = false, resolution = '2x' } = {}) {
+    const w = canvasW || canvas.clientWidth, h = canvasH || canvas.clientHeight;
+    if (!w || !h) return Promise.reject(Error('Viewer is not ready yet.'));
+    const screenRatio = Math.min(3, window.devicePixelRatio || 1);
+    let targetRatio = screenRatio;
+    if (resolution === '4k') {
+      targetRatio = Math.max(screenRatio, 3840 / Math.max(320, w));
+    } else if (resolution === '2x') {
+      targetRatio = Math.max(2, Math.min(4, screenRatio * 2));
+    }
+    // Cap total pixels (~16.5 MP) so 4K export stays crisp without exhausting browser canvas memory.
+    const maxRatio = Math.sqrt(16_500_000 / Math.max(1, w * h));
+    targetRatio = Math.max(1, Math.min(targetRatio, maxRatio));
+
+    const needRedraw = Math.abs(targetRatio - screenRatio) > 0.01 || pendingDrawRaf || !canvas.width || !canvas.height;
     const out = canvas.ownerDocument.createElement('canvas');
-    out.width = canvas.width;
-    out.height = canvas.height;
-    const octx = out.getContext('2d');
-    paintToContext(octx, out.width, out.height);
-    return new Promise((resolve, reject) => out.toBlob(b => b ? resolve(b) : reject(Error('Could not encode PNG.')), 'image/png'));
+    try {
+      if (needRedraw) draw(targetRatio);
+      if (!canvas.width || !canvas.height) return Promise.reject(Error('Viewer is not ready yet.'));
+      out.width = canvas.width;
+      out.height = canvas.height;
+      const octx = out.getContext('2d');
+      if (transparent) {
+        octx.clearRect(0, 0, out.width, out.height);
+        octx.drawImage(canvas, 0, 0, out.width, out.height);
+      } else {
+        octx.fillStyle = backdrop(!paper);
+        octx.fillRect(0, 0, out.width, out.height);
+        octx.drawImage(canvas, 0, 0, out.width, out.height);
+      }
+    } finally {
+      if (needRedraw && Math.abs(targetRatio - screenRatio) > 0.01) draw();
+    }
+    return new Promise((resolve, reject) => out.toBlob((blob) => {
+      if (!blob) { reject(Error('Could not encode PNG.')); return; }
+      blob.pixelWidth = out.width;
+      blob.pixelHeight = out.height;
+      resolve(blob);
+    }, 'image/png'));
   }
   function orbitBy(dYaw, dPitch = 0, immediate = false) {
     const angle = Math.hypot(dYaw, dPitch);
@@ -4759,7 +5149,7 @@ export function createScene(canvas, {onSelect,onMeasure,onSecondary,onHBonds,onP
       const { ox, oy, size, focal } = viewProj;
       let bbIndex = null, bbNearest = -Infinity;
       for (const i of cartoonGuides) {
-        if (!protein?.role[i]) continue;
+        if (!polymerRole(i)) continue;
         const pt = sketch[i];
         if (!pt) continue;
         const [cx, cy, cz] = turn(camera, pt);

@@ -54,9 +54,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <div class="design-banner-actions">
           <button id="banner-relax-complex" type="button" class="design-pill primary">Relax complex</button>
           <button id="banner-solvate-ions" type="button" class="design-pill">Solvate &amp; ions</button>
-          <button id="banner-pocket-bind" type="button" class="design-pill">Binding ΔE</button>
-          <button id="banner-audit-strain" type="button" class="design-pill">Ligand strain</button>
-          <button id="banner-run-md" type="button" class="design-pill">Stability MD</button>
+          <button id="banner-run-md" type="button" class="design-pill">Run NPT MD</button>
           <button id="banner-reopen-audit" type="button" class="design-pill subtle">Details</button>
         </div>
       </div>
@@ -75,7 +73,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
           </div>
           <div class="view-options">
             <div class="view-capsule">
-              <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="richardson" selected>Richardson</option><option value="tube">Tube</option><option value="3d">3D</option><option value="illustrative">Illustrative</option><option value="ball">Ball &amp; stick</option><option value="sticks">Sticks</option><option value="space">Space-filling</option><option value="points">Points</option></select><em data-glyph="down"></em></label>
+              <label class="selectbox shading"><em data-glyph="cube"></em><select id="mode" aria-label="Display style"><option value="richardson" selected>Richardson</option><option value="tube">Tube</option><option value="3d">3D</option><option value="illustrative">Illustrative</option><option value="space">Space-filling</option></select><em data-glyph="down"></em></label>
               <span class="capsule-sep" aria-hidden="true"></span>
               <label class="selectbox shading color-select"><em data-glyph="palette"></em><select id="color-mode" aria-label="Color scheme" title="Color scheme"><option value="auto" selected>Auto</option><option value="element">Element</option><option value="chain">Chain</option><option value="rainbow">Rainbow</option><option value="rmsf" disabled>Mobility (RMSF)</option><option value="charge">Partial charge (q)</option><option value="hirshfeld">Hirshfeld (α/α⁰)</option><option value="force">Force (|F|)</option><option value="deltaq" hidden>Charge shift (Δq)</option><option value="fukui" hidden>Fukui index (Δf)</option></select><em data-glyph="down"></em></label>
               <span class="capsule-sep" aria-hidden="true"></span>
@@ -357,7 +355,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
 </dialog>
 <dialog id="design-audit-dialog" aria-labelledby="design-audit-title">
   <div class="dialog-head"><h2 id="design-audit-title">Structure preparation</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
-  <p class="input-help">Protonate PDB/CIF structures at pH 7.4, relax geometry, solvate, and evaluate binding or ligand strain.</p>
+  <p class="input-help">Protonate PDB/CIF structures at pH 7.4, relax geometry, solvate with neutralizing ions, and prepare for 300 K NPT MD.</p>
   <div class="audit-presets" role="group" aria-label="Bundled structure presets">
     <button type="button" class="audit-preset-card" data-rfd4-preset="1stp-biotin">
       <strong>Streptavidin–biotin (1STP)</strong>
@@ -385,9 +383,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
     <div class="audit-actions-grid">
       <button id="audit-relax-complex" type="button" class="action">Relax complex</button>
       <button id="audit-solvate-ions" type="button" class="outline">Solvate &amp; ions</button>
-      <button id="audit-pocket-bind" type="button" class="outline">Binding ΔE</button>
-      <button id="audit-ligand-strain" type="button" class="outline">Ligand strain</button>
-      <button id="audit-stability-md" type="button" class="outline">Stability MD</button>
+      <button id="audit-stability-md" type="button" class="outline">Run NPT MD</button>
     </div>
   </div>
 </dialog>
@@ -406,10 +402,16 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
       <button id="copy-embed-code" class="outline" type="button"><em data-glyph="code"></em><span>Embed &lt;iframe&gt;</span></button>
       <button id="copy-notebook-code" class="outline" type="button"><em data-glyph="copy"></em><span>Jupyter / Marimo</span></button>
     </div>
-    <div class="share-media-row">
+    <div class="share-png-bar">
       <button id="snapshot-png" class="outline" type="button"><em data-glyph="camera"></em><span>Save PNG</span></button>
-      <button id="share-open-reel" class="outline" type="button"><em data-glyph="reel"></em><span>Export video or GIF</span></button>
+      <select id="png-resolution" aria-label="PNG resolution" title="PNG export resolution">
+        <option value="1x">1×</option>
+        <option value="2x" selected>2× HiDPI</option>
+        <option value="4k">4K</option>
+      </select>
+      <label class="png-trans-chk" title="Save without a background (alpha transparent)"><input id="png-transparent" type="checkbox"><span>Transparent</span></label>
     </div>
+    <button id="share-open-reel" class="outline share-reel-btn" type="button"><em data-glyph="reel"></em><span>Export video or GIF</span></button>
   </div>
   <p id="share-hint" class="input-help share-hint" role="status"></p>
 </dialog>
