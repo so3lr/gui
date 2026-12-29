@@ -1416,11 +1416,89 @@ function rebuildAnalysisTabs({ preferTab = null } = {}) {
   return { tabCount: buckets.length, cardCount: cards.length, labels: buckets.map(b => b.label) };
 }
 
+function maxForceNorm(forces) {
+  if (!Array.isArray(forces) || !forces.length) return null;
+  let max = -1;
+  for (const v of forces) {
+    if (!Array.isArray(v) || v.length < 3) continue;
+    const n = Math.hypot(v[0], v[1], v[2]);
+    if (Number.isFinite(n) && n > max) max = n;
+  }
+  return max >= 0 ? max : null;
+}
+
+function summarizeResultForSidebar(entry) {
+  if (!entry?.result) return { text: '', title: '', tone: '' };
+  const r = entry.result;
+  const c = entry.config ?? {};
+  const recorded = Boolean(entry.structure?.recording && r.recording?.production_duration_fs);
+  const stopped = String(entry.provenance || '').startsWith('Stopped calculation');
+  const imported = entry.provenance === 'Imported coordinates';
+  const nFrames = r.frames?.length ?? 0;
+  const framesLabel = `${nFrames} ${nFrames === 1 ? 'frame' : 'frames'}`;
+  if (recorded) {
+    const dur = formatTime(r.recording.production_duration_fs);
+    return { text: `${dur} recording`, title: `Saved ${dur} trajectory`, tone: '' };
+  }
+  if (r.conformers?.items?.length) {
+    const cf = r.conformers;
+    if (cf.poseStrain && Number.isFinite(cf.poseStrain.deltaE_global_kcal)) {
+      const dE = Math.max(0, cf.poseStrain.deltaE_global_kcal).toFixed(2);
+      return { text: `Strain +${dE} kcal/mol`, title: `Pose-strain audit · ΔE_global +${dE} kcal/mol (${cf.uniqueCount} conformers)`, tone: '' };
+    }
+    if (cf.mode === 'tautomer') {
+      return { text: `${cf.uniqueCount} isomers`, title: `Tautomer / isomer comparison (${cf.uniqueCount} isomers)`, tone: '' };
+    }
+    return { text: `${cf.uniqueCount} conformers`, title: `Boltzmann conformer ensemble (${cf.uniqueCount} unique)`, tone: '' };
+  }
+  if (r.scan && Number.isFinite(r.scan.barrier_kcal_mol)) {
+    const b = r.scan.barrier_kcal_mol.toFixed(2);
+    return { text: `ΔE‡ ${b} kcal/mol`, title: `${r.scan.relaxed ? 'Relaxed' : 'Rigid'} ${r.scan.label} scan · ΔE‡ ${b} kcal/mol`, tone: '' };
+  }
+  if (c.task === 'energy' && Number.isFinite(r.energy)) {
+    const eShort = `${r.energy.toFixed(3)} eV`;
+    const fmax = maxForceNorm(r.forces);
+    const title = Number.isFinite(fmax)
+      ? `Potential energy ${r.energy.toFixed(5)} eV · fmax ${fmax.toFixed(4)} eV/Å`
+      : `Potential energy ${r.energy.toFixed(5)} eV`;
+    return { text: eShort, title, tone: '' };
+  }
+  if (c.task === 'relax') {
+    const fmax = maxForceNorm(r.forces);
+    const fStr = Number.isFinite(fmax) ? `${fmax < 0.1 ? fmax.toFixed(3) : fmax.toFixed(2)} eV/Å` : '';
+    const status = stopped ? 'Stopped' : r.converged === true ? 'Converged' : r.converged === false ? 'Step limit' : 'Optimized';
+    const steps = r.frame_steps?.at(-1) ?? Math.max(0, nFrames - 1);
+    const stepsLabel = `${steps} ${steps === 1 ? 'step' : 'steps'}`;
+    const text = fStr ? `${status} · ${fStr}` : (steps > 0 ? `${status} · ${stepsLabel}` : status);
+    const title = [status, steps > 0 ? stepsLabel : '', Number.isFinite(fmax) ? `fmax ${fmax.toFixed(4)} eV/Å` : ''].filter(Boolean).join(' · ');
+    return { text, title, tone: (!stopped && r.converged === true) ? 'ok' : '' };
+  }
+  if (c.task === 'md') {
+    const durFs = r.times_fs?.length > 1 ? (r.times_fs.at(-1) - r.times_fs[0]) : null;
+    const hasDur = Number.isFinite(durFs) && durFs >= 0;
+    const dur = hasDur ? formatTime(durFs) : framesLabel;
+    const temp = r.temperatures?.at(-1);
+    const tempStr = Number.isFinite(temp) ? `${Math.round(temp)} K` : '';
+    const text = stopped ? `Stopped · ${dur}` : (tempStr ? `${dur} · ${tempStr}` : (hasDur ? `${dur} MD` : dur));
+    const nptDensity = r.analysis?.water?.density?.is_npt ? r.analysis.water.density
+      : (r.analysis?.general_periodic?.density?.is_npt ? r.analysis.general_periodic.density : null);
+    const densityStr = Number.isFinite(nptDensity?.mean_g_cm3) ? `${nptDensity.mean_g_cm3.toFixed(3)} g/cm³` : '';
+    const lead = imported ? 'Imported MD' : (stopped ? 'Stopped MD' : 'MD complete');
+    const title = [lead, dur, tempStr, densityStr].filter(Boolean).join(' · ');
+    return { text, title, tone: '' };
+  }
+  return { text: framesLabel, title: `${entry.provenance || 'Trajectory'} · ${framesLabel}`, tone: '' };
+}
+
 function syncAnalysisDisclosure({ expand = null, snapshot = null, preferTab = null } = {}) {
   const panel = byId('trajectory-analysis');
   const toggle = byId('analysis-toggle');
   const result = byId('result');
   const measurements = byId('measurements');
+  const runBar = byId('run-result-bar');
+  const wasExpanded = analysisExpanded;
+  const focusInsideResult = Boolean(result && !result.classList.contains('drawer-closed') && result.contains(document.activeElement));
+  const focusInsideSettings = Boolean(document.querySelector('.settings')?.contains(document.activeElement));
   const hasCards = Boolean(panel && !panel.hidden && panel.querySelector('.pa-group'));
   const hasMetrics = Boolean(measurements && !measurements.hidden && measurements.childElementCount > 0);
   const hasAnything = Boolean(result && !result.hidden) && (hasCards || hasMetrics);
@@ -1435,6 +1513,7 @@ function syncAnalysisDisclosure({ expand = null, snapshot = null, preferTab = nu
     analysisExpanded = false;
     activeAnalysisTab = null;
     toggle.hidden = true;
+    if (runBar) runBar.hidden = true;
     result.classList.add('drawer-closed');
     syncInspectorSlot();
     scene.refreshInsets();
@@ -1449,28 +1528,64 @@ function syncAnalysisDisclosure({ expand = null, snapshot = null, preferTab = nu
   toggle.hidden = false;
   result.classList.toggle('drawer-closed', !analysisExpanded);
   toggle.setAttribute('aria-expanded', String(analysisExpanded));
-  byId('analysis-toggle-title').textContent = analysisIsSnapshot ? 'Snapshot' : (hasCards ? 'Analysis' : 'Results');
+  const titleLabel = analysisIsSnapshot ? 'Snapshot' : (hasCards ? 'Analysis' : 'Results');
+  byId('analysis-toggle-title').textContent = titleLabel;
+  const badgeText = tabInfo.tabCount > 1
+    ? String(tabInfo.tabCount)
+    : (analysisIsSnapshot && hasCards ? 'g(r)' : (tabInfo.cardCount > 0 ? String(tabInfo.cardCount) : ''));
   const countEl = byId('analysis-toggle-count');
   if (countEl) {
-    if (tabInfo.tabCount > 1) {
-      countEl.textContent = String(tabInfo.tabCount);
-      countEl.hidden = false;
-    } else if (analysisIsSnapshot && hasCards) {
-      countEl.textContent = 'g(r)';
-      countEl.hidden = false;
-    } else if (tabInfo.cardCount > 0) {
-      countEl.textContent = String(tabInfo.cardCount);
-      countEl.hidden = false;
-    } else {
-      countEl.hidden = true;
-    }
+    countEl.textContent = badgeText;
+    countEl.hidden = !badgeText;
   }
   const summaryText = tabInfo.labels.join(' · ');
   byId('analysis-toggle-summary').textContent = summaryText;
   byId('analysis-toggle-verb').textContent = analysisExpanded ? 'Hide' : 'Show';
   toggle.title = summaryText ? `${analysisExpanded ? 'Hide' : 'Show'} analysis (${summaryText})` : 'Toggle calculation results';
+  if (runBar) {
+    const showRunBar = Boolean(shown && !analysisIsSnapshot);
+    runBar.hidden = !showRunBar;
+    if (showRunBar) {
+      const info = summarizeResultForSidebar(shown);
+      const sumEl = byId('run-result-summary');
+      const lblEl = byId('run-analysis-label');
+      const runCountEl = byId('run-analysis-count');
+      const runBtn = byId('run-open-analysis');
+      if (sumEl) {
+        sumEl.textContent = info.text;
+        sumEl.title = info.title || info.text;
+        if (info.tone) sumEl.dataset.tone = info.tone;
+        else delete sumEl.dataset.tone;
+      }
+      if (lblEl) lblEl.textContent = titleLabel;
+      if (runCountEl) {
+        runCountEl.textContent = badgeText;
+        runCountEl.hidden = !badgeText;
+      }
+      if (runBtn) {
+        runBtn.setAttribute('aria-expanded', String(analysisExpanded));
+        const verb = analysisExpanded ? 'Hide' : 'Open';
+        runBtn.title = summaryText ? `${verb} analysis (${summaryText})` : `${verb} calculation results`;
+      }
+    }
+  }
   syncInspectorSlot();
   scene.refreshInsets();
+  if (!wasExpanded && analysisExpanded) {
+    if (window.innerWidth <= 820) result.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
+    else result.scrollTop = 0;
+    if (focusInsideSettings && window.innerWidth > 820) {
+      byId('close-result')?.focus({ preventScroll: true });
+    }
+  } else if (wasExpanded && !analysisExpanded && focusInsideResult && !document.body.classList.contains('inspector-open') && !working) {
+    const runBtn = byId('run-open-analysis');
+    const settingsVisible = !document.body.classList.contains('sidebar-collapsed') && Boolean(runBar && !runBar.hidden);
+    if (settingsVisible && runBtn && !runBtn.disabled) {
+      runBtn.focus({ preventScroll: true });
+    } else if (!toggle.hidden && !toggle.disabled) {
+      toggle.focus({ preventScroll: true });
+    }
+  }
 }
 
 function syncWorkflowDockToggle() {
@@ -1495,6 +1610,9 @@ byId('workflow-toggle')?.addEventListener('click', () => {
 byId('analysis-toggle').onclick = () => {
   syncAnalysisDisclosure({ expand: !analysisExpanded });
 };
+byId('run-open-analysis')?.addEventListener('click', () => {
+  syncAnalysisDisclosure({ expand: !analysisExpanded });
+});
 byId('close-result')?.addEventListener('click', () => {
   syncAnalysisDisclosure({ expand: false });
 });
@@ -2781,6 +2899,7 @@ function changeFrame(index, drawScene = true, probeMode = 'immediate') {
   else if(probeMode==='immediate')scheduleSnapshotProbe({immediate:true});
 }
 function revealResult() {
+  if (!analysisExpanded) return;
   if(innerWidth>820){
     const res=byId('result');
     if(res)res.scrollTop=0;
@@ -2856,7 +2975,8 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   if(!recorded && nptDensity){
     metrics.push(metric('Mean NPT density',nptDensity.mean_g_cm3.toFixed(3)+' ± '+nptDensity.std_g_cm3.toFixed(3)+' g/cm³'));
   }
-  if(['energy','relax'].includes(c.task) && r.forces?.length)metrics.push(metric('Maximum atomic force',Math.max(...r.forces.map(v=>Math.hypot(...v))).toFixed(4)+' eV/Å'));
+  const maxForce=maxForceNorm(r.forces);
+  if(['energy','relax'].includes(c.task) && Number.isFinite(maxForce))metrics.push(metric('Maximum atomic force',maxForce.toFixed(4)+' eV/Å'));
   if(!recorded && r.times_fs?.length)metrics.push(metric('Simulated time',formatTime(r.recording?.production_duration_fs??(r.times_fs.at(-1)-r.times_fs[0]))));
   if(c.task==='relax' && (typeof r.converged==='boolean'||entry.provenance==='Stopped calculation'))metrics.push(metric('Optimization',r.converged?'Converged':entry.provenance==='Stopped calculation'?'Stopped':'Step limit reached'));
   if(!recorded && Number.isFinite(r.timing?.elapsed_s)){
@@ -2892,7 +3012,9 @@ function openResult(entry,initialFrame=entry.result.frames.length-1) {
   // one zoom for the whole trajectory: the view fits every frame as it will be drawn
   if(multi)scene.cover(r.frames.map((_,i)=>frameView(r,i).positions));
   activeAnalysisTab=null;
-  const autoOpen=!recorded && entry.provenance!=='Stopped calculation';
+  const stoppedRun=String(entry.provenance||'').startsWith('Stopped calculation');
+  const trajectoryRun=(c.task==='md' || c.task==='relax') && !r.scan && !r.conformers && entry.provenance!=='Imported coordinates';
+  const autoOpen=!recorded && !stoppedRun && !trajectoryRun;
   syncAnalysisDisclosure({ expand: autoOpen, snapshot: false });
   if(r.scan || r.conformers){}
   else if(r.analysis?._v===3)smoothShown(entry).catch(()=>{});
@@ -4581,6 +4703,9 @@ document.addEventListener('keydown',e=>{
     }
     if(isDesignPanelOpen()){
       setDesignPanelOpen(false);return;
+    }
+    if(!isEmbedMode && analysisExpanded && !e.target?.closest?.('input,select,textarea')){
+      syncAnalysisDisclosure({ expand: false });return;
     }
     if(byId('viewer').classList.contains('expanded')){
       expand(false);return;
