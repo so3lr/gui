@@ -56,7 +56,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
           <button id="banner-relax-complex" type="button" class="design-pill primary">Relax complex</button>
           <button id="banner-solvate-ions" type="button" class="design-pill">Solvate &amp; ions</button>
           <button id="banner-run-md" type="button" class="design-pill">Run NPT MD</button>
-          <button id="banner-reopen-audit" type="button" class="design-pill subtle">Details</button>
+          <button id="banner-reopen-audit" type="button" class="design-pill subtle" aria-expanded="false" aria-controls="design-audit-panel">Details</button>
         </div>
       </div>
       <div class="viewer-stage">
@@ -152,6 +152,59 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         </div>
       </div>
       <section id="lab-panel" class="lab-panel" hidden aria-label="Workflow results"></section>
+      <section id="design-audit-panel" class="prep-panel" hidden aria-labelledby="design-audit-title">
+        <div class="row-head">
+          <div class="result-head-text">
+            <div id="design-audit-subtitle" class="result-meta"></div>
+            <h2 id="design-audit-title">Preparation details</h2>
+          </div>
+          <div class="result-head-actions">
+            <button id="prep-to-run" class="inspector-switch-btn" type="button" title="Back to Run settings"><em data-glyph="panel"></em><span>Run</span></button>
+            <button id="prep-close" class="close" type="button" aria-label="Close preparation details" title="Close preparation details"><em data-glyph="x"></em></button>
+          </div>
+        </div>
+        <p class="err" id="design-audit-error" role="alert" hidden></p>
+        <div id="design-audit-report" class="prep-body" hidden>
+          <div id="design-audit-summary" class="audit-summary-grid"></div>
+          <p id="design-audit-hrelax-status" class="audit-status-line" role="status"></p>
+          <div class="prep-section">
+            <span class="prep-section-title">Protonation &amp; geometry</span>
+            <div class="prep-inline-row">
+              <label class="prep-ph-field">pH<input id="audit-ph" type="number" min="1" max="13" step="0.1" value="7.4"></label>
+              <button id="audit-relax-complex" type="button" class="outline prep-inline-btn">Relax complex</button>
+            </div>
+          </div>
+          <div class="prep-section">
+            <span class="prep-section-title">Explicit solvent &amp; ions</span>
+            <div class="audit-opts prep-solv-opts">
+              <label>Water cushion<select id="audit-solvate-pad"><option value="5.5" selected>Compact (5.5 Å)</option><option value="8.5">Standard (8.5 Å)</option></select></label>
+              <label>Ions<select id="audit-solvate-salt"><option value="0" selected>Neutralize only (Q = 0 e)</option><option value="0.15">Neutralize + 0.15 M NaCl</option></select></label>
+            </div>
+            <button id="audit-solvate-ions" type="button" class="outline prep-full-btn">Solvate &amp; ions</button>
+          </div>
+          <div class="prep-section prep-md-section">
+            <div class="prep-section-head">
+              <span class="prep-section-title">NPT dynamics</span>
+              <span id="prep-md-meta" class="prep-section-meta">5 ps · 1 fs</span>
+            </div>
+            <div class="prep-md-grid">
+              <label>Temp (K)<input id="prep-md-temp" type="number" min="1" max="2000" step="any" value="300" required></label>
+              <label>MD steps<input id="prep-md-steps" type="number" min="1" max="1000000" step="1" value="5000" required></label>
+              <label>Pressure (bar)<input id="prep-md-pressure" type="number" min="-1000" max="50000" step="any" value="1" required></label>
+            </div>
+            <div class="prep-model-row">
+              <span class="prep-model-label">Tauri model</span>
+              <div class="prep-model-seg" role="group" aria-label="Tauri model for NPT MD">
+                <button type="button" data-prep-model="so3lr-tauri-s" aria-pressed="false">S</button>
+                <button type="button" data-prep-model="so3lr-tauri-m" aria-pressed="true">M</button>
+                <button type="button" data-prep-model="so3lr-tauri-l" aria-pressed="false">L</button>
+              </div>
+            </div>
+            <button id="audit-run-md" type="button" class="action"><em data-glyph="play"></em><span>Run NPT MD</span></button>
+            <p id="prep-md-hint" class="prep-footer-hint"></p>
+          </div>
+        </div>
+      </section>
       <section id="result" class="result" hidden aria-label="Calculation results">
         <div class="row-head" id="result-heading">
           <div class="result-head-text"><div id="provenance" class="result-meta"></div><h2 id="result-title">Analysis</h2></div>
@@ -352,39 +405,6 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
       <p class="input-help">Enter the interval for MD files without timestamps. Optimizations use step numbers. Up to 5,000 frames and 500,000 atom positions.</p>
       <p class="err" id="trajectory-error" role="alert"></p><button class="action" id="analyze-file" type="submit">Analyze trajectory</button>
     </form>
-  </div>
-</dialog>
-<dialog id="design-audit-dialog" aria-labelledby="design-audit-title">
-  <div class="dialog-head"><h2 id="design-audit-title">Structure preparation</h2><button class="close" type="button" data-dismiss aria-label="Close"><em data-glyph="x"></em></button></div>
-  <p class="input-help">Protonate PDB/CIF structures at pH 7.4, relax geometry, solvate with neutralizing ions, and prepare for 300 K NPT MD.</p>
-  <div class="audit-presets" role="group" aria-label="Bundled structure presets">
-    <button type="button" class="audit-preset-card" data-rfd4-preset="1stp-biotin">
-      <strong>Streptavidin–biotin (1STP)</strong>
-      <span>β-barrel + biotin · 121 residues</span>
-    </button>
-    <button type="button" class="audit-preset-card" data-rfd4-preset="2kl8">
-      <strong>RFD4 2KL8 miniprotein</strong>
-      <span>α/β scaffold · 59 residues</span>
-    </button>
-  </div>
-  <label class="filezone audit-filezone" id="design-filezone"><em data-glyph="import"></em><strong>Drop a <code>.cif</code> or <code>.pdb</code> file</strong><span>RCSB PDB · AlphaFold 3 · Boltz-2 · RFD4</span><input id="design-file-input" type="file" accept=".cif,.mmcif,.pdb,.ent,text/plain"></label>
-  <div class="audit-opts">
-    <label>pH<input id="audit-ph" type="number" min="1" max="13" step="0.1" value="7.4"></label>
-    <label class="audit-chk"><input id="audit-relax-h" type="checkbox" checked><span>Relax hydrogens</span></label>
-  </div>
-  <div class="audit-opts audit-solvate-opts">
-    <label>Water cushion<select id="audit-solvate-pad"><option value="5.5" selected>Compact (5.5 Å)</option><option value="8.5">Standard (8.5 Å)</option></select></label>
-    <label>Ions<select id="audit-solvate-salt"><option value="0" selected>Neutralize only (Q = 0 e)</option><option value="0.15">Neutralize + 0.15 M NaCl</option></select></label>
-  </div>
-  <p class="err" id="design-audit-error" role="alert" hidden></p>
-  <div id="design-audit-report" class="audit-report" hidden>
-    <div id="design-audit-summary" class="audit-summary-grid"></div>
-    <p id="design-audit-hrelax-status" class="audit-status-line"></p>
-    <div class="audit-actions-grid">
-      <button id="audit-relax-complex" type="button" class="action">Relax complex</button>
-      <button id="audit-solvate-ions" type="button" class="outline">Solvate &amp; ions</button>
-      <button id="audit-run-md" type="button" class="outline">Run NPT MD</button>
-    </div>
   </div>
 </dialog>
 <dialog id="journal" aria-labelledby="journal-title">

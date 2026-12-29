@@ -1173,6 +1173,7 @@ const labTools = createLabTools({
   onSidebarChange:()=>updateAction(),
   onPanelChange:(open)=>{
     if(open && analysisExpanded)syncAnalysisDisclosure({ expand: false });
+    if(open && isDesignPanelOpen())setDesignPanelOpen(false);
     syncWorkflowDockToggle();
   },
   onSwitchToRun:()=>setSidebarCollapsed(false),
@@ -1240,12 +1241,40 @@ let analysisExpanded = false;
 let analysisIsSnapshot = false;
 let activeAnalysisTab = null;
 
+function isDesignPanelOpen() {
+  const prep = byId('design-audit-panel');
+  return Boolean(prep && !prep.hidden);
+}
+function setDesignPanelOpen(open) {
+  const prep = byId('design-audit-panel');
+  const btn = byId('banner-reopen-audit');
+  if (!prep) return;
+  const wasOpen = !prep.hidden;
+  const focusInside = wasOpen && prep.contains(document.activeElement);
+  const want = Boolean(open && activeDesignAudit);
+  if (want) {
+    if (analysisExpanded) syncAnalysisDisclosure({ expand: false });
+    if (labTools.isPanelOpen()) labTools.closePanel();
+    renderDesignAuditReport(activeDesignAudit);
+  }
+  prep.hidden = !want;
+  if (btn) btn.setAttribute('aria-expanded', String(want));
+  syncInspectorSlot();
+  scene.refreshInsets();
+  if (want && !wasOpen) {
+    if (window.innerWidth <= 820) prep.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
+    else prep.scrollTop = 0;
+  } else if (!want && focusInside && btn && !btn.closest('[hidden]')) {
+    btn.focus({ preventScroll: true });
+  }
+}
 function syncInspectorSlot() {
   const result = byId('result');
   const lab = byId('lab-panel');
   const resultOpen = Boolean(result && !result.hidden && !result.classList.contains('drawer-closed'));
   const labOpen = Boolean(lab && !lab.hidden && lab.childElementCount > 0);
-  document.body.classList.toggle('inspector-open', resultOpen || labOpen);
+  const prepOpen = isDesignPanelOpen();
+  document.body.classList.toggle('inspector-open', resultOpen || labOpen || prepOpen);
 }
 function setSidebarCollapsed(collapsed) {
   document.body.classList.toggle('sidebar-collapsed', collapsed);
@@ -1262,6 +1291,13 @@ byId('close-sidebar')?.addEventListener('click', () => setSidebarCollapsed(true)
 byId('result-to-run')?.addEventListener('click', () => {
   syncAnalysisDisclosure({ expand: false });
   setSidebarCollapsed(false);
+});
+byId('prep-to-run')?.addEventListener('click', () => {
+  setDesignPanelOpen(false);
+  setSidebarCollapsed(false);
+});
+byId('prep-close')?.addEventListener('click', () => {
+  setDesignPanelOpen(false);
 });
 
 function setDisplayMenuOpen(open) {
@@ -1406,6 +1442,9 @@ function syncAnalysisDisclosure({ expand = null, snapshot = null, preferTab = nu
   }
   if (analysisExpanded && labTools.isPanelOpen()) {
     labTools.closePanel();
+  }
+  if (analysisExpanded && isDesignPanelOpen()) {
+    setDesignPanelOpen(false);
   }
   toggle.hidden = false;
   result.classList.toggle('drawer-closed', !analysisExpanded);
@@ -1893,6 +1932,7 @@ async function continueRun() {
     precision:'float32',engine:browserForces,analysis:false,start:{velocities:r.velocities,stride:r.md.frame_stride,step:r.frame_steps.at(-1)}};
   const startCell=r.cells?.at(-1)??r.cell??molecule.cell;
   const runStruct=startCell && startCell!==molecule.cell?{...molecule,cell:startCell}:molecule;
+  setDesignPanelOpen(false);
   clearOutput();displayStructure(molecule);lock(true);
   scene.positions(drawn(molecule,r.coordinates,startCell).positions,null,focusIndices?null:startCell);
   try{
@@ -2423,6 +2463,7 @@ function loadMolecule(entry,config,{preselect=true,preview=true,keepDesignBanner
   if(!keepOmnibox){const oi=byId('omnibox-input'); if(oi && document.activeElement!==oi) oi.value='';}
   if(!keepDesignBanner){
     activeDesignAudit=null;
+    setDesignPanelOpen(false);
     const b=byId('design-banner'); if(b)b.hidden=true;
   }
   const prevMol=molecule;
@@ -2885,7 +2926,7 @@ function lock(active) {
   working=active;
   if(!active) runPaused=false;
   document.body.classList.toggle('working',active);
-  document.querySelectorAll('#setup input,#setup button,#setup select,#setup textarea,#example,.input-bar button,#omnibox-input,.design-banner button,#runs,#open-bench,#starting-frame,#replay-peptide,#share-result,#share-single,#share-structure,#save-trajectory,#structure-scope').forEach(el=>el.disabled=active);
+  document.querySelectorAll('#setup input,#setup button,#setup select,#setup textarea,#example,.input-bar button,#omnibox-input,.design-banner button,#design-audit-panel .prep-body input,#design-audit-panel .prep-body select,#design-audit-panel .prep-body button,#runs,#open-bench,#starting-frame,#replay-peptide,#share-result,#share-single,#share-structure,#save-trajectory,#structure-scope').forEach(el=>el.disabled=active);
   describeAtom();
   if(active && activeMdRunId!=null) syncLiveLabUi(true);
   if(!active){
@@ -3185,6 +3226,7 @@ async function runScanPes() {
     ? shown.result.frames[+byId('scrub').value].map(p=>[...p])
     : molecule.coordinates.map(p=>[...p]);
   const prevShown=shown;
+  setDesignPanelOpen(false);
   clearOutput();
   displayStructure(molecule);
   scene.positions(visiblePositions(molecule,startCoords,molecule.cell));
@@ -3321,6 +3363,7 @@ async function calculate(event) {
   if(!canCalculate(molecule)||runParts(molecule))return;
   const myCalcSeq=++calcRunSeq;
   labTools.closePanel();
+  setDesignPanelOpen(false);
   clearOutput();displayStructure(molecule);lock(true);
   try{
     if(config.task==='md')config.seed=Math.floor(Math.random()*101);
@@ -3354,7 +3397,7 @@ async function loadText(text,title,filename='') {
   const {detectBiomolFormat}=await loadProtonate();
   if(!isPeriodicCrystalCif(text) && detectBiomolFormat(text, filename || title)){
     if(byId('importer').open)byId('importer').close();
-    const ok = await openDesignAuditWithText(text, filename || (title + '.cif'), { openModal: false });
+    const ok = await openDesignAuditWithText(text, filename || (title + '.cif'));
     if(ok) return;
   }
   const {parseUniversalStructure}=await loadOmnibox();
@@ -3489,6 +3532,7 @@ async function runConformerAudit({ mode = 'pose-strain', structure = molecule, s
   };
   const prevShown = shown;
   labTools.closePanel();
+  setDesignPanelOpen(false);
   if (structure && structure !== molecule) {
     loadMolecule(structure, undefined, { preselect: false, keepDesignBanner });
   } else {
@@ -3612,7 +3656,7 @@ function formatIonSummary(ionReports) {
   return [...counts.entries()].map(([k, n]) => (n > 1 ? `${n} ${k}` : k)).join(' + ');
 }
 
-function formatSolvationMeta(solv) {
+function formatSolvationMeta(solv, { includeCharge = true } = {}) {
   if (!solv) return null;
   const ionBits = [
     solv.addedNa > 0 ? `+${solv.addedNa} Na⁺` : null,
@@ -3624,7 +3668,7 @@ function formatSolvationMeta(solv) {
     ionBits || null,
     boxTxt,
     `ρ = ${solv.densityGcm3.toFixed(2)} g/cm³`,
-    `Q = ${solv.totalCharge > 0 ? '+' : ''}${solv.totalCharge} e`,
+    includeCharge ? `Q = ${solv.totalCharge > 0 ? '+' : ''}${solv.totalCharge} e` : null,
   ].filter(Boolean).join(' · ');
 }
 
@@ -3687,28 +3731,124 @@ function renderDesignBanner(audit) {
     ? `Fmax ${rel.initialFmax.toFixed(2)} → ${rel.finalFmax.toFixed(2)} eV/Å · heavy RMSD ${rel.heavyRmsdA.toFixed(2)} Å`
     : 'Relax complex geometry (L-BFGS) before solvation or MD';
 
-  solvBtn.textContent = solv ? 'Solvated' : 'Solvate & ions';
-  solvBtn.className = 'design-pill' + (audit.isRelaxed && !solv ? ' primary' : solv ? ' done' : '');
-  solvBtn.title = solv
+  const solvDirty = isSolvationDirty(audit);
+  const mdTemp = audit.mdPrefs?.temperature ?? 300;
+  solvBtn.textContent = solv ? (solvDirty ? 'Re-solvate' : 'Solvated') : 'Solvate & ions';
+  solvBtn.className = 'design-pill' + ((audit.isRelaxed && !solv) || solvDirty ? ' primary' : solv ? ' done' : '');
+  solvBtn.title = solv && !solvDirty
     ? formatSolvationMeta(solv)
     : 'Build periodic water box with neutralizing ions and relax solvent clashes on GPU';
 
   mdBtn.textContent = 'Run NPT MD';
-  mdBtn.className = 'design-pill' + (solv ? ' primary' : '');
-  mdBtn.title = solv
-    ? 'Prepare 300 K periodic NPT molecular dynamics in explicit water (Q = 0 e)'
-    : 'Solvate with neutralizing ions and prepare 300 K periodic NPT molecular dynamics';
+  mdBtn.className = 'design-pill' + (solv && !solvDirty ? ' primary' : '');
+  mdBtn.title = solv && !solvDirty
+    ? `Start ${mdTemp} K periodic NPT molecular dynamics in explicit water (Q = 0 e)`
+    : solvDirty
+      ? `Rebuild water box with updated settings and start ${mdTemp} K periodic NPT MD`
+      : `Solvate with neutralizing ions and start ${mdTemp} K periodic NPT molecular dynamics`;
 }
 
-function renderDesignAuditReport(audit, statusMsg = '') {
+function defaultAuditMdPrefs() {
+  return { temperature: 300, steps: 5000, pressure: 1.0, timestep: 1.0, model: 'so3lr-tauri-m' };
+}
+
+function updatePrepMdMeta(stepsVal, dtVal = byId('md-dt')?.valueAsNumber) {
+  const meta = byId('prep-md-meta');
+  if (!meta) return;
+  const dt = Number.isFinite(dtVal) && dtVal >= 0.05 && dtVal <= 1.5 ? dtVal : 1.0;
+  const steps = Number(stepsVal);
+  const dur = Number.isFinite(steps) && steps > 0 ? formatTime(steps * dt) : '—';
+  meta.textContent = `${dur} · ${dt} fs`;
+}
+
+function writeAuditMdPrefsToSetup(prefs, { forceNpt = false } = {}) {
+  if (forceNpt) {
+    byId('method').value = 'md';
+    byId('md-ensemble').value = 'npt';
+  }
+  byId('md-temp').value = String(prefs.temperature);
+  byId('md-steps').value = String(prefs.steps);
+  byId('md-pressure').value = String(prefs.pressure);
+  byId('md-dt').value = String(prefs.timestep ?? 1.0);
+  const radio = document.querySelector(`input[name=potential][value="${prefs.model}"]`);
+  if (radio) radio.checked = true;
+  configureMethod();
+  updateAction();
+}
+
+function syncPrepMdControls(audit, { fromMain = false } = {}) {
+  if (!audit) return;
+  if (!audit.mdPrefs) audit.mdPrefs = defaultAuditMdPrefs();
+  if (fromMain && audit.solvatedStructure && molecule === audit.solvatedStructure) {
+    const t = byId('md-temp')?.valueAsNumber;
+    const st = byId('md-steps')?.valueAsNumber;
+    const pr = byId('md-pressure')?.valueAsNumber;
+    const dt = byId('md-dt')?.valueAsNumber;
+    const m = document.querySelector('input[name=potential]:checked')?.value;
+    if (Number.isFinite(t) && t >= 1 && t <= 2000) audit.mdPrefs.temperature = t;
+    if (Number.isFinite(st) && Math.round(st) >= 1 && Math.round(st) <= 1000000) audit.mdPrefs.steps = Math.round(st);
+    if (Number.isFinite(pr) && pr >= -1000 && pr <= 50000) audit.mdPrefs.pressure = pr;
+    if (Number.isFinite(dt) && dt >= 0.05 && dt <= 1.5) audit.mdPrefs.timestep = dt;
+    if (m) audit.mdPrefs.model = m;
+  }
+  const p = audit.mdPrefs;
+  const tEl = byId('prep-md-temp');
+  const sEl = byId('prep-md-steps');
+  const pEl = byId('prep-md-pressure');
+  if (tEl && document.activeElement !== tEl) tEl.value = String(p.temperature);
+  if (sEl && document.activeElement !== sEl) sEl.value = String(p.steps);
+  if (pEl && document.activeElement !== pEl) pEl.value = String(p.pressure);
+  for (const btn of document.querySelectorAll('[data-prep-model]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.prepModel === p.model));
+  }
+  updatePrepMdMeta(p.steps, p.timestep);
+}
+
+function applyPrepMdToMain(audit) {
+  if (!audit) return;
+  if (!audit.mdPrefs) audit.mdPrefs = defaultAuditMdPrefs();
+  const t = byId('prep-md-temp')?.valueAsNumber;
+  const st = byId('prep-md-steps')?.valueAsNumber;
+  const pr = byId('prep-md-pressure')?.valueAsNumber;
+  if (Number.isFinite(t) && t >= 1 && t <= 2000) audit.mdPrefs.temperature = t;
+  if (Number.isFinite(st) && Math.round(st) >= 1 && Math.round(st) <= 1000000) audit.mdPrefs.steps = Math.round(st);
+  if (Number.isFinite(pr) && pr >= -1000 && pr <= 50000) audit.mdPrefs.pressure = pr;
+  updatePrepMdMeta(byId('prep-md-steps')?.value, audit.mdPrefs.timestep);
+  if (audit.solvatedStructure && molecule === audit.solvatedStructure) {
+    writeAuditMdPrefsToSetup(audit.mdPrefs);
+  }
+  renderDesignBanner(audit);
+}
+
+function setPrepStatus(text, busy = false) {
+  const el = byId('design-audit-hrelax-status');
+  if (!el) return;
+  el.setAttribute('aria-live', busy ? 'off' : 'polite');
+  el.textContent = text;
+  el.classList.toggle('is-busy', Boolean(busy));
+}
+
+function isSolvationDirty(audit) {
+  if (!audit?.solvatedStructure || !audit.solvationParams) return false;
+  const pad = Number(byId('audit-solvate-pad')?.value) || 5.5;
+  const salt = Number(byId('audit-solvate-salt')?.value) || 0;
+  return Math.abs(audit.solvationParams.paddingA - pad) > 1e-6
+    || Math.abs(audit.solvationParams.saltMolarity - salt) > 1e-6;
+}
+
+function renderDesignAuditReport(audit, statusMsg = null) {
   const report = byId('design-audit-report');
   const grid = byId('design-audit-summary');
-  const statusEl = byId('design-audit-hrelax-status');
+  const subtitleEl = byId('design-audit-subtitle');
   if (!audit) { report.hidden = true; return; }
   report.hidden = false;
   const s = audit.summary;
   const solv = audit.solvatedStructure?.solvation ?? null;
   const rel = audit.relaxReport;
+  const pHVal = Number.isFinite(audit.pH) ? audit.pH : (Number(byId('audit-ph').value) || 7.4);
+  if (subtitleEl) {
+    subtitleEl.textContent = [audit.displayName || s.name, s.format].filter(Boolean).join(' · ');
+  }
   const statBox = (label, val, detail) => {
     const d = node('div', undefined, 'audit-stat');
     d.append(node('small', label), node('strong', val));
@@ -3716,144 +3856,183 @@ function renderDesignAuditReport(audit, statusMsg = '') {
     return d;
   };
   const cb = s.chargeBreakdown;
-  const qDetail = [
+  const qParts = [
     s.chainCount ? `Prot ${cb.protein > 0 ? '+' : ''}${cb.protein}` : null,
+    s.nucleicCount ? `Nucleic ${cb.nucleic > 0 ? '+' : ''}${cb.nucleic}` : null,
     s.ligandCount ? `Lig ${cb.ligands > 0 ? '+' : ''}${cb.ligands}` : null,
     s.ionCount ? `Ions ${cb.ions > 0 ? '+' : ''}${cb.ions}` : null,
-  ].filter(Boolean).join(' · ');
+  ].filter(Boolean);
   const cofactors = [
     formatIonSummary(s.ionReports),
     s.waterCount ? `${s.waterCount} H₂O` : null,
   ].filter(Boolean).join(' · ');
   const chainDetail = [
-    'Full structure',
-    s.internalBreakCount ? `${s.internalBreakCount} break${s.internalBreakCount > 1 ? 's' : ''} neutral` : null,
+    s.internalBreakCount ? `${s.internalBreakCount} break${s.internalBreakCount > 1 ? 's' : ''}` : null,
     s.disulfideBonds?.length ? `${s.disulfideBonds.length} S–S` : null,
   ].filter(Boolean).join(' · ');
   const polyVal = s.chainCount && s.nucleicCount
     ? `${s.totalResidues} res · ${s.nucleicCount} nt`
     : s.nucleicCount
-      ? `${s.nucleicCount} nucleotides`
-      : `${s.chainCount} · ${s.totalResidues} res`;
+      ? `${s.nucleicCount} nt`
+      : s.chainCount > 1
+        ? `${s.chainCount} chains · ${s.totalResidues} res`
+        : `${s.totalResidues} res`;
+  const clashNote = s.geometryAudit?.minDistA && s.geometryAudit.minDistA < 0.75
+    ? `clash ${s.geometryAudit.minDistA.toFixed(2)} Å`
+    : null;
+  const protDetail = [
+    `${s.totalAtoms.toLocaleString()} atoms`,
+    `pH ${pHVal}`,
+    clashNote,
+  ].filter(Boolean).join(' · ');
+
   const cards = [
-    statBox('Chains / Residues', polyVal, chainDetail),
-    statBox('Ligands / Cofactors', s.ligandCount ? s.ligandReports.map((l) => `${ligandDisplayLabel(l, audit)} (${l.atoms})`).join(', ') : (cofactors || (s.nucleicCount && !s.chainCount ? 'Nucleic acid only' : 'Protein only')), s.ligandCount ? (cofactors || 'No metal/water') : 'No bound ligand'),
-    statBox('Protonation (pH ' + byId('audit-ph').value + ')', `+${s.addedHCount} H added`, `${s.originalHeavyCount} heavy → ${s.totalAtoms} atoms${s.geometryAudit?.minDistA ? ` · min ${s.geometryAudit.minDistA.toFixed(2)} Å` : ''}`),
-    statBox(
-      solv ? 'Solvated Periodic Box' : 'Total Charge Q',
-      solv ? `Q = 0 e · ${(audit.solvatedStructure.elements.length).toLocaleString()} atoms` : `${s.charge > 0 ? '+' : ''}${s.charge} e (2S+1=${s.multiplicity})`,
-      solv ? formatSolvationMeta(solv) : (qDetail || 'Closed-shell singlet'),
-    ),
+    statBox('Structure', polyVal, chainDetail),
   ];
+  if (s.ligandCount || cofactors) {
+    const ligAtoms = s.ligandReports.reduce((n, l) => n + (l.atoms || 0), 0);
+    cards.push(statBox(
+      s.ligandCount ? (cofactors ? 'Ligand & cofactors' : 'Ligand') : 'Cofactors',
+      s.ligandCount ? s.ligandReports.map((l) => ligandDisplayLabel(l, audit)).join(', ') : cofactors,
+      s.ligandCount ? [`${ligAtoms} atoms`, cofactors || null].filter(Boolean).join(' · ') : '',
+    ));
+  }
+  cards.push(statBox(
+    'Protonation',
+    s.addedHCount > 0 ? `+${s.addedHCount} H` : `${s.totalAtoms.toLocaleString()} atoms`,
+    s.addedHCount > 0 ? protDetail : `Explicit H · pH ${pHVal}`,
+  ));
+  cards.push(statBox(
+    solv ? 'Water box' : 'Charge',
+    solv
+      ? `${audit.solvatedStructure.elements.length.toLocaleString()} atoms · Q = ${solv.totalCharge > 0 ? '+' : ''}${solv.totalCharge} e`
+      : `${s.charge > 0 ? '+' : ''}${s.charge} e${s.multiplicity > 1 ? ` · 2S+1=${s.multiplicity}` : ''}`,
+    solv ? formatSolvationMeta(solv, { includeCharge: false }) : (qParts.length >= 2 ? qParts.join(' · ') : ''),
+  ));
   if (rel) {
     const metalTxt = formatMetalDeltaBrief(rel.metalBefore, rel.metalAfter, 2);
     cards.push(statBox(
-      'Complex Relaxation',
-      `Fmax ${rel.initialFmax.toFixed(1)} → ${rel.finalFmax.toFixed(2)} eV/Å`,
-      `Heavy RMSD ${rel.heavyRmsdA.toFixed(2)} Å${metalTxt ? ' · ' + metalTxt : ''}`,
+      'Relaxation',
+      `${rel.initialFmax.toFixed(1)} → ${rel.finalFmax.toFixed(2)} eV/Å`,
+      `RMSD ${rel.heavyRmsdA.toFixed(2)} Å${metalTxt ? ' · ' + metalTxt : ''}`,
     ));
   } else if (s.metalCoordinations?.length) {
     cards.push(statBox(
-      'Metal Coordination',
+      'Metal sites',
       `${s.metalCoordinations.length} donor${s.metalCoordinations.length === 1 ? '' : 's'}`,
       formatMetalDeltaBrief(s.metalCoordinations, null, 2),
     ));
   } else if (s.looksLikePlddt && Number.isFinite(s.meanBfactor)) {
-    cards.push(statBox('Model Confidence', `pLDDT ${s.meanBfactor.toFixed(1)}`, s.format + ' B-factor'));
+    cards.push(statBox('Confidence', `pLDDT ${s.meanBfactor.toFixed(1)}`, ''));
   }
+  grid.dataset.count = String(cards.length);
   grid.replaceChildren(...cards);
-  statusEl.textContent = statusMsg || (s.addedHCount > 0 ? 'Hydrogens added at pH ' + byId('audit-ph').value + '.' : 'Structure already contained explicit hydrogens.');
+  if (statusMsg !== null) audit.lastStatus = statusMsg;
+  setPrepStatus(audit.lastStatus || '', false);
 
-  document.querySelectorAll('[data-rfd4-preset]').forEach((btn) => {
-    const active = Boolean(audit.presetId && btn.dataset.rfd4Preset === audit.presetId);
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-pressed', String(active));
-  });
+  syncPrepMdControls(audit, { fromMain: true });
 
+  const solvDirty = isSolvationDirty(audit);
   const relaxBtn = byId('audit-relax-complex');
   const solvBtn = byId('audit-solvate-ions');
   const mdBtn = byId('audit-run-md');
+  const mdHint = byId('prep-md-hint');
   relaxBtn.textContent = audit.isRelaxed ? 'Re-relax complex' : 'Relax complex';
-  solvBtn.textContent = solv ? 'Re-solvate & ions' : 'Solvate & ions';
-  mdBtn.disabled = false;
-  mdBtn.textContent = 'Run NPT MD';
+  relaxBtn.className = (!audit.isRelaxed && !solv) ? 'action prep-inline-btn' : 'outline prep-inline-btn';
+  solvBtn.textContent = solv ? (solvDirty ? 'Apply & re-solvate' : 'Re-solvate & ions') : 'Solvate & ions';
+  solvBtn.className = ((audit.isRelaxed && !solv) || solvDirty) ? 'action prep-full-btn' : 'outline prep-full-btn';
+  mdBtn.disabled = working;
+  mdBtn.className = (solv && !solvDirty) ? 'action' : 'outline';
+  if (mdHint) {
+    mdHint.textContent = !solv
+      ? 'Solvates with the box settings above and starts NPT MD.'
+      : solvDirty
+        ? 'Rebuilds the water box with updated settings and starts NPT MD.'
+        : 'Switches to the Run panel and starts NPT dynamics.';
+  }
   renderDesignBanner(audit);
 }
 
-async function openDesignAuditWithText(text, filename, { openModal = false, autoRelax = null, displayName = null, ligandLabel = null, presetId = null } = {}) {
+async function openDesignAuditWithText(text, filename, { openPanel = false, autoRelax = null, displayName = null, ligandLabel = null, presetId = null, mdPrefs = null } = {}) {
   const errEl = byId('design-audit-error');
   errEl.hidden = true;
-  if (openModal && !byId('design-audit-dialog').open) byId('design-audit-dialog').showModal();
+  const keepOpen = openPanel || isDesignPanelOpen();
   try {
     const { prepareDesignAudit } = await loadRfd4();
-    const pH = Number(byId('audit-ph').value) || 7.4;
+    const rawPh = byId('audit-ph').valueAsNumber;
+    const pH = Number.isFinite(rawPh) ? Math.min(13, Math.max(1, rawPh)) : 7.4;
+    byId('audit-ph').value = String(pH);
     const t0 = performance.now();
     const audit = prepareDesignAudit(text, filename, { pH, displayName });
     if (ligandLabel) audit.ligandLabel = ligandLabel;
     if (presetId) audit.presetId = presetId;
+    audit.mdPrefs = mdPrefs ? { ...defaultAuditMdPrefs(), ...mdPrefs } : defaultAuditMdPrefs();
+    audit.lastStatus = '';
     const dtMs = performance.now() - t0;
+    const unsolv = audit.unsolvatedStructure;
     activeDesignAudit = audit;
     loadMolecule(audit.structure, { task: 'md', charge: audit.structure.charge, multiplicity: audit.structure.multiplicity }, { preselect: false, keepDesignBanner: true });
-    renderDesignAuditReport(audit, `Parsed & protonated in ${dtMs.toFixed(1)} ms (+${audit.summary.addedHCount} H, Q = ${audit.summary.charge > 0 ? '+' : ''}${audit.summary.charge} e).`);
+    if (keepOpen) setDesignPanelOpen(true);
+    else renderDesignAuditReport(audit, '');
 
-    const wantRelax = autoRelax ?? byId('audit-relax-h').checked;
+    const wantRelax = autoRelax ?? true;
     if (wantRelax && audit.structure.elements.length > atomLimits.browser && gpuUsable === null && browserForces === 'webgpu') {
       probeGPU();
       await gpuProbe?.catch?.(() => {});
     }
     const maxAtoms = gpuUsable === true ? atomLimits.gpu : atomLimits.browser;
-    if (wantRelax && audit.summary.addedHCount > 0 && Math.abs(audit.structure.charge) <= 10 && audit.structure.elements.length <= maxAtoms) {
-      byId('design-audit-hrelax-status').textContent = 'Running constrained H-only SO3LR relaxation (heavy atoms fixed)…';
+    const hRelaxStale = () => activeDesignAudit !== audit || Boolean(audit.solvatedStructure) || audit.isRelaxed || working;
+    if (wantRelax && !hRelaxStale() && audit.summary.addedHCount > 0 && Math.abs(audit.structure.charge) <= 10 && audit.structure.elements.length <= maxAtoms) {
+      setPrepStatus('Relaxing added hydrogens (heavy atoms fixed)…', true);
       byId('view-status').hidden = false;
       byId('view-status').textContent = `Protonated (+${audit.summary.addedHCount} H) · relaxing hydrogens…`;
       try {
-        const hRes = await runConstrainedHRelax(audit.structure, {
+        const hRes = await runConstrainedHRelax(unsolv, {
           model: 'so3lr-tauri-s',
           steps: 18,
           fmax: 0.06,
           onProgress: (p) => {
-            if (activeDesignAudit !== audit) return;
-            const msg = `H-relax step ${p.step}/${p.total} · ΔE = ${p.deltaE_kcal.toFixed(2)} kcal/mol · fmax(H) = ${p.fmaxH.toFixed(3)} eV/Å`;
-            byId('design-audit-hrelax-status').textContent = msg;
-            if (molecule === audit.structure) {
+            if (hRelaxStale()) return;
+            const msg = `H-relax step ${p.step}/${p.total} · fmax(H) = ${p.fmaxH.toFixed(2)} eV/Å`;
+            setPrepStatus(msg, true);
+            if (molecule === unsolv) {
               byId('view-status').hidden = false;
               byId('view-status').textContent = msg;
               if (p.coordinates) scene.positions(visiblePositions(molecule, p.coordinates, molecule.cell));
             }
           },
         });
-        if (activeDesignAudit !== audit) return false;
-        audit.unsolvatedStructure.coordinates = hRes.coordinates;
-        audit.structure.coordinates = hRes.coordinates;
+        if (hRelaxStale()) return false;
+        unsolv.coordinates = hRes.coordinates;
         if (hRes.partial_charges) audit.solutePartialCharges = hRes.partial_charges;
         if (audit.primaryLigand?.indices?.length) {
           audit.primaryLigand.structure.coordinates = audit.primaryLigand.indices.map((idx) => [...hRes.coordinates[idx]]);
         }
-        if (molecule === audit.structure) {
+        if (molecule === unsolv) {
           molecule.coordinates = hRes.coordinates;
           scene.positions(visiblePositions(molecule, hRes.coordinates, molecule.cell));
           byId('view-status').hidden = true;
         }
         audit.hRelaxResult = hRes;
         const heavyNote = Number.isFinite(hRes.finalFmaxAll) && hRes.finalFmaxAll > 5.0
-          ? ` · Raw heavy-atom Fmax = ${hRes.finalFmaxAll.toFixed(1)} eV/Å (click Relax Complex to heal diffusion noise)`
+          ? ` · heavy Fmax ${hRes.finalFmaxAll.toFixed(1)} eV/Å`
           : '';
         renderDesignAuditReport(
           audit,
-          `Constrained H-relax done (${hRes.stepsRun} steps in ${formatElapsed(hRes.elapsed_s)}) · fmax(H) = ${hRes.fmaxH.toFixed(3)} eV/Å${heavyNote}.`,
+          `H-relaxed (${formatElapsed(hRes.elapsed_s)} · Fmax(H) ${hRes.fmaxH.toFixed(2)} eV/Å${heavyNote}).`,
         );
       } catch (hErr) {
-        if (molecule === audit.structure) byId('view-status').hidden = true;
-        if (activeDesignAudit === audit) {
-          byId('design-audit-hrelax-status').textContent = `Protonated in ${dtMs.toFixed(1)} ms (H-relax skipped: ${hErr.message}).`;
+        if (!hRelaxStale()) {
+          if (molecule === unsolv) byId('view-status').hidden = true;
+          renderDesignAuditReport(audit, `H-relax skipped: ${hErr.message}.`);
         }
       }
     }
     if (activeDesignAudit !== audit) return false;
-    flash(`Audited ${audit.summary.name}: +${audit.summary.addedHCount} H, Q = ${audit.summary.charge > 0 ? '+' : ''}${audit.summary.charge} e.`);
+    flash(`Prepared ${audit.summary.name} in ${dtMs.toFixed(0)} ms (+${audit.summary.addedHCount} H, Q = ${audit.summary.charge > 0 ? '+' : ''}${audit.summary.charge} e).`);
     return true;
   } catch (error) {
-    if (openModal) {
+    if (keepOpen) {
       errEl.hidden = false;
       errEl.textContent = error.message;
     }
@@ -3862,16 +4041,17 @@ async function openDesignAuditWithText(text, filename, { openModal = false, auto
 }
 
 async function runAuditRelaxComplex() {
+  if (working && !runPaused) { flash('Wait for the active calculation to finish first.'); return; }
   await abortPausedRunIfNeeded();
   if (!activeDesignAudit) { flash('Open a biomolecular design first.'); return; }
   if (working) { flash('Wait for the active calculation to finish first.'); return; }
-  if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
   const audit = activeDesignAudit;
   const target = audit.solvatedStructure ?? audit.unsolvatedStructure;
   if (target.elements.length > atomLimits.browser && gpuUsable === null && browserForces === 'webgpu') {
     probeGPU();
     await gpuProbe?.catch?.(() => {});
   }
+  if (working || activeDesignAudit !== audit) return;
   const maxAtoms = gpuUsable === true ? atomLimits.gpu : atomLimits.browser;
   if (target.elements.length > maxAtoms) {
     flash(`Complex has ${target.elements.length.toLocaleString()} atoms — WebGPU is required above ${atomLimits.browser} atoms.`);
@@ -3885,6 +4065,8 @@ async function runAuditRelaxComplex() {
   byId('view-status').hidden = false;
   byId('view-status').textContent = 'Relaxing complex geometry (L-BFGS)…';
   byId('engine-note').textContent = 'Running GPU L-BFGS relaxation…';
+  setPrepStatus('Relaxing complex geometry (L-BFGS)…', true);
+  let panelStatus = null;
   try {
     const model = document.querySelector('input[name=potential]:checked')?.value || 'so3lr-tauri-s';
     const refCoords = target === audit.unsolvatedStructure ? audit.rawCoordinates : target.coordinates;
@@ -3894,8 +4076,10 @@ async function runAuditRelaxComplex() {
       fmax: 0.05,
       referenceCoords: refCoords,
       onProgress: (p) => {
-        byId('view-status').textContent = `Relax Complex · Step ${p.step}/${p.total} · ΔE ${p.deltaE_kcal.toFixed(1)} kcal/mol · Fmax ${p.fmax.toFixed(2)} eV/Å`;
+        const msg = `Relax Complex · Step ${p.step}/${p.total} · ΔE ${p.deltaE_kcal.toFixed(1)} kcal/mol · Fmax ${p.fmax.toFixed(2)} eV/Å`;
+        byId('view-status').textContent = msg;
         byId('engine-note').textContent = `Step ${p.step}/${p.total} · Fmax ${p.fmax.toFixed(2)} eV/Å`;
+        setPrepStatus(msg, true);
         if (molecule === target && p.coordinates) {
           scene.positions(visiblePositions(molecule, p.coordinates, molecule.cell));
         }
@@ -3920,22 +4104,26 @@ async function runAuditRelaxComplex() {
     const metalTxt = formatMetalDeltaBrief(res.metalBefore, res.metalAfter, 3);
     const summaryLine = `Relaxed in ${res.stepsRun} steps (${formatElapsed(res.elapsed_s)}): Fmax ${res.initialFmax.toFixed(1)} → ${res.finalFmax.toFixed(2)} eV/Å · heavy RMSD ${res.heavyRmsdA.toFixed(2)} Å${metalTxt ? ' · ' + metalTxt : ''}.`;
     byId('view-status').textContent = summaryLine;
-    renderDesignAuditReport(audit, summaryLine);
+    panelStatus = `Relaxed in ${res.stepsRun} steps (${formatElapsed(res.elapsed_s)}).`;
     flash(summaryLine);
     announce(summaryLine);
   } catch (e) {
+    byId('view-status').hidden = true;
+    byId('view-status').textContent = '';
+    panelStatus = `Relaxation failed: ${e.message}`;
     showError(e);
     flash(e.message);
   } finally {
     lock(false);
+    if (activeDesignAudit === audit) renderDesignAuditReport(audit, panelStatus);
   }
 }
 
 async function runAuditSolvateAndIons() {
+  if (working && !runPaused) { flash('Wait for the active calculation to finish first.'); return; }
   await abortPausedRunIfNeeded();
   if (!activeDesignAudit) { flash('Open a biomolecular design first.'); return; }
   if (working) { flash('Wait for the active calculation to finish first.'); return; }
-  if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
   const audit = activeDesignAudit;
   const unsolv = audit.unsolvatedStructure;
   const paddingA = Number(byId('audit-solvate-pad')?.value) || 5.5;
@@ -3947,6 +4135,8 @@ async function runAuditSolvateAndIons() {
   byId('view-status').hidden = false;
   byId('view-status').textContent = 'Building PCA-aligned water box & counter-ions…';
   byId('engine-note').textContent = 'Loading equilibrated water box…';
+  setPrepStatus('Building periodic water box & neutralizing ions…', true);
+  let panelStatus = null;
 
   try {
     if (gpuUsable === null && browserForces === 'webgpu') {
@@ -3959,6 +4149,7 @@ async function runAuditSolvateAndIons() {
       if (Math.abs(unsolv.charge ?? 0) <= 10 && unsolv.elements.length <= maxAtoms) {
         try {
           byId('engine-note').textContent = 'Probing SO3LR electrostatic potential for counter-ions…';
+          setPrepStatus('Probing SO3LR electrostatic potential for counter-ions…', true);
           const probe = await runDesignRelax(unsolv, { model: 'so3lr-tauri-s', steps: 0 });
           if (probe.partial_charges?.length === unsolv.elements.length) {
             partialCharges = probe.partial_charges;
@@ -3977,19 +4168,23 @@ async function runAuditSolvateAndIons() {
       focusLabel: shortLabel,
     });
     audit.solvatedStructure = solvated;
+    audit.solvationParams = { paddingA, saltMolarity };
     audit.structure = solvated;
+    const prefs = audit.mdPrefs || defaultAuditMdPrefs();
 
     loadMolecule(solvated, {
       task: 'md',
-      model: 'so3lr-tauri-m',
+      model: prefs.model,
       ensemble: 'npt',
-      pressure: 1.0,
-      temperature: 300,
-      timestep: 1.0,
-      steps: 5000,
+      pressure: prefs.pressure,
+      temperature: prefs.temperature,
+      timestep: prefs.timestep ?? 1.0,
+      steps: prefs.steps,
       charge: 0,
       multiplicity: 1,
     }, { preselect: false, keepDesignBanner: true });
+    // loadMolecule runs configureMethod(), which re-enables #setup fields; keep controls locked during GPU solvent relax.
+    lock(true);
     if (byId('color-mode').value !== 'auto' && !PHYSICS_COLOR_MODES.has(byId('color-mode').value)) {
       byId('color-mode').value = 'auto';
       showStyle();
@@ -3999,12 +4194,14 @@ async function runAuditSolvateAndIons() {
     const boxSummary = formatSolvationMeta(sInfo);
     const elecTag = sInfo.electrostaticGuided ? ' (electrostatic-guided ions)' : '';
     let finalMsg = `Solvated: ${boxSummary}${elecTag}.`;
+    panelStatus = '';
 
     if (gpuUsable !== false && solvated.elements.length <= atomLimits.gpu && solvated.charge === 0 && solvated.multiplicity === 1) {
       try {
         byId('action').textContent = 'Relaxing solvent…';
         byId('view-status').hidden = false;
         byId('view-status').textContent = `Solvated (${boxSummary}) · relaxing solvent & interface on GPU…`;
+        setPrepStatus(`Relaxing solvent & interface on GPU (${solvated.elements.length.toLocaleString()} atoms)…`, true);
         const relRes = await runDesignRelax(solvated, {
           model: 'so3lr-tauri-s',
           constrainedSteps: 15,
@@ -4013,8 +4210,10 @@ async function runAuditSolvateAndIons() {
           fmax: 0.15,
           onProgress: (p) => {
             const phaseTxt = p.phase === 'constrained' ? 'Solvent relax' : 'All-atom polish';
-            byId('view-status').textContent = `${phaseTxt} ${p.step}/${p.total} · Fmax ${p.fmax.toFixed(2)} eV/Å`;
-            byId('engine-note').textContent = `${phaseTxt} ${p.step}/${p.total} · Fmax ${p.fmax.toFixed(2)} eV/Å`;
+            const msg = `${phaseTxt} ${p.step}/${p.total} · Fmax ${p.fmax.toFixed(2)} eV/Å`;
+            byId('view-status').textContent = msg;
+            byId('engine-note').textContent = msg;
+            setPrepStatus(msg, true);
             if (molecule === solvated && p.coordinates) {
               scene.positions(visiblePositions(molecule, p.coordinates, molecule.cell));
             }
@@ -4034,101 +4233,154 @@ async function runAuditSolvateAndIons() {
           scene.positions(visiblePositions(molecule, relRes.coordinates, molecule.cell));
         }
         finalMsg = `Solvated & relaxed (${relRes.stepsRun} GPU steps in ${formatElapsed(relRes.elapsed_s)}): ${boxSummary} · Fmax ${relRes.initialFmax.toFixed(1)} → ${relRes.finalFmax.toFixed(2)} eV/Å${elecTag}.`;
+        panelStatus = `Solvent relaxed (${relRes.stepsRun} steps, ${formatElapsed(relRes.elapsed_s)} · Fmax ${relRes.initialFmax.toFixed(1)} → ${relRes.finalFmax.toFixed(2)} eV/Å).`;
       } catch (relErr) {
         finalMsg = `Solvated: ${boxSummary}${elecTag} (GPU solvent relax skipped: ${relErr.message}).`;
+        panelStatus = `Solvent relax skipped: ${relErr.message}.`;
       }
     }
     byId('view-status').hidden = true;
     byId('view-status').textContent = '';
-    renderDesignAuditReport(audit, finalMsg);
     flash(finalMsg);
     announce(finalMsg);
   } catch (e) {
+    byId('view-status').hidden = true;
+    byId('view-status').textContent = '';
+    panelStatus = `Solvation failed: ${e.message}`;
     showError(e);
     flash(e.message);
   } finally {
     lock(false);
+    if (activeDesignAudit === audit) renderDesignAuditReport(audit, panelStatus);
   }
 }
 
+let nptLaunchBusy = false;
 async function loadDesignForNptMd() {
-  await abortPausedRunIfNeeded();
-  if (!activeDesignAudit) return;
-  if (byId('design-audit-dialog').open) byId('design-audit-dialog').close();
-  if (!activeDesignAudit.solvatedStructure) {
-    await runAuditSolvateAndIons();
+  if (nptLaunchBusy || (working && !runPaused)) {
+    flash('Wait for the active calculation to finish first.');
+    return;
   }
-  const solv = activeDesignAudit?.solvatedStructure;
-  if (!solv) return;
-  loadMolecule(solv, {
-    task: 'md',
-    ensemble: 'npt',
-    pressure: 1.0,
-    temperature: 300,
-    timestep: 1.0,
-    steps: 5000,
-    charge: 0,
-    multiplicity: 1,
-  }, { preselect: false, keepDesignBanner: true });
-  byId('action').focus();
-  flash(`Prepared for 300 K NPT MD in explicit water (${solv.elements.length.toLocaleString()} atoms, Q = 0 e).`);
+  nptLaunchBusy = true;
+  try {
+    await abortPausedRunIfNeeded();
+    if (working) { flash('Wait for the active calculation to finish first.'); return; }
+    const audit = activeDesignAudit;
+    if (!audit) return;
+    if (isDesignPanelOpen()) {
+      for (const id of ['prep-md-temp', 'prep-md-steps', 'prep-md-pressure']) {
+        const inp = byId(id);
+        if (inp && !inp.reportValidity()) return;
+      }
+      applyPrepMdToMain(audit);
+    } else if (audit.solvatedStructure && molecule === audit.solvatedStructure) {
+      if (byId('viewer').classList.contains('expanded')) expand(false);
+      syncAnalysisDisclosure({ expand: false });
+      setSidebarCollapsed(false);
+      byId('method').value = 'md';
+      byId('md-ensemble').value = 'npt';
+      configureMethod();
+      updateAction();
+      for (const id of ['md-temp', 'md-steps', 'md-pressure', 'md-dt']) {
+        const inp = byId(id);
+        if (inp && !inp.disabled && !inp.reportValidity()) return;
+      }
+      syncPrepMdControls(audit, { fromMain: true });
+    }
+    const prefs = audit.mdPrefs || defaultAuditMdPrefs();
+    setDesignPanelOpen(false);
+    if (!audit.solvatedStructure || isSolvationDirty(audit)) {
+      await runAuditSolvateAndIons();
+    }
+    if (working || activeDesignAudit !== audit) return;
+    const solv = audit.solvatedStructure;
+    if (!solv) return;
+    if (gpuUsable === null && browserForces === 'webgpu') {
+      probeGPU();
+      await gpuProbe?.catch?.(() => {});
+    }
+    if (working || activeDesignAudit !== audit) return;
+    if (byId('viewer').classList.contains('expanded')) expand(false);
+    if (molecule !== solv) {
+      loadMolecule(solv, {
+        task: 'md',
+        model: prefs.model,
+        ensemble: 'npt',
+        pressure: prefs.pressure,
+        temperature: prefs.temperature,
+        timestep: prefs.timestep ?? 1.0,
+        steps: prefs.steps,
+        charge: 0,
+        multiplicity: 1,
+      }, { preselect: false, keepDesignBanner: true });
+    } else {
+      writeAuditMdPrefsToSetup(prefs, { forceNpt: true });
+    }
+    syncAnalysisDisclosure({ expand: false });
+    setSidebarCollapsed(false);
+    if (!canCalculate(solv, 'md')) {
+      flash(largeNote(solv));
+      const fallback = [!byId('local-guide').hidden && byId('local-guide'), !byId('python').hidden && byId('python')].find(Boolean);
+      fallback?.focus();
+      return;
+    }
+    if (!byId('setup').reportValidity()) return;
+    byId('setup').requestSubmit(byId('action'));
+  } finally {
+    nptLaunchBusy = false;
+  }
 }
 
-async function selectRfd4PresetById(presetId, { openModal = false } = {}) {
+async function selectRfd4PresetById(presetId) {
   await abortPausedRunIfNeeded();
   const { loadRfd4Preset } = await loadRfd4();
   const preset = await loadRfd4Preset(presetId);
   await openDesignAuditWithText(preset.text, preset.filename, {
-    openModal,
     displayName: preset.displayName,
     ligandLabel: preset.ligandLabel,
     presetId,
   });
 }
 
-document.querySelectorAll('[data-rfd4-preset]').forEach((btn) => {
-  btn.onclick = async () => {
-    const presetId = btn.dataset.rfd4Preset;
-    const allBtns = document.querySelectorAll('[data-rfd4-preset]');
-    allBtns.forEach((b) => { b.disabled = true; });
-    try {
-      await selectRfd4PresetById(presetId, { openModal: true });
-    } catch (e) {
-      byId('design-audit-error').hidden = false;
-      byId('design-audit-error').textContent = e.message;
-    } finally {
-      allBtns.forEach((b) => { b.disabled = false; });
-    }
-  };
-});
-const designZone = byId('design-filezone');
-const handleDesignFile = async (file) => {
-  if (!file) return;
-  try {
-    if (file.size > 10_000_000) throw Error('Choose a .cif or .pdb file smaller than 10 MB.');
-    await openDesignAuditWithText(await file.text(), file.name, { openModal: true });
-  } catch (e) {
-    byId('design-audit-error').hidden = false;
-    byId('design-audit-error').textContent = e.message;
-  } finally {
-    byId('design-file-input').value = '';
-  }
-};
-byId('design-file-input').onchange = (e) => handleDesignFile(e.target.files[0]);
-designZone.ondragover = (e) => { e.preventDefault(); designZone.classList.add('dragging'); };
-designZone.ondragleave = () => designZone.classList.remove('dragging');
-designZone.ondrop = (e) => { e.preventDefault(); designZone.classList.remove('dragging'); handleDesignFile(e.dataTransfer.files[0]); };
 byId('audit-ph').onchange = () => {
+  if (working) return;
   if (activeDesignAudit?.rawText) {
     openDesignAuditWithText(activeDesignAudit.rawText, activeDesignAudit.filename, {
-      openModal: true,
+      openPanel: true,
       autoRelax: false,
       displayName: activeDesignAudit.displayName,
       ligandLabel: activeDesignAudit.ligandLabel,
       presetId: activeDesignAudit.presetId ?? null,
+      mdPrefs: activeDesignAudit.mdPrefs ?? null,
     });
   }
 };
+byId('audit-solvate-pad').onchange = () => {
+  if (activeDesignAudit) renderDesignAuditReport(activeDesignAudit);
+};
+byId('audit-solvate-salt').onchange = () => {
+  if (activeDesignAudit) renderDesignAuditReport(activeDesignAudit);
+};
+for (const id of ['prep-md-temp', 'prep-md-steps', 'prep-md-pressure']) {
+  byId(id).oninput = () => {
+    if (activeDesignAudit) applyPrepMdToMain(activeDesignAudit);
+    else updatePrepMdMeta(byId('prep-md-steps')?.value);
+  };
+}
+document.querySelectorAll('[data-prep-model]').forEach((btn) => {
+  btn.onclick = () => {
+    if (!activeDesignAudit) return;
+    if (!activeDesignAudit.mdPrefs) activeDesignAudit.mdPrefs = defaultAuditMdPrefs();
+    activeDesignAudit.mdPrefs.model = btn.dataset.prepModel;
+    for (const b of document.querySelectorAll('[data-prep-model]')) {
+      b.setAttribute('aria-pressed', String(b === btn));
+    }
+    applyPrepMdToMain(activeDesignAudit);
+    if (activeDesignAudit.solvatedStructure && molecule === activeDesignAudit.solvatedStructure) {
+      onPhysicsParamChange(true);
+    }
+  };
+});
 byId('audit-relax-complex').onclick = runAuditRelaxComplex;
 byId('audit-solvate-ions').onclick = runAuditSolvateAndIons;
 byId('audit-run-md').onclick = loadDesignForNptMd;
@@ -4136,8 +4388,8 @@ byId('banner-relax-complex').onclick = runAuditRelaxComplex;
 byId('banner-solvate-ions').onclick = runAuditSolvateAndIons;
 byId('banner-run-md').onclick = loadDesignForNptMd;
 byId('banner-reopen-audit').onclick = () => {
-  if (activeDesignAudit) renderDesignAuditReport(activeDesignAudit);
-  byId('design-audit-dialog').showModal();
+  if (!activeDesignAudit) return;
+  setDesignPanelOpen(!isDesignPanelOpen());
 };
 document.querySelectorAll('[data-taut-preset]').forEach((btn) => {
   btn.onclick = () => {
@@ -4236,6 +4488,7 @@ byId('setup').oninput=event=>{
   }
   if(!shown && event.target.id==='md-temp')showSnapshotPreview(molecule);
   if(event.target.id==='charge' || event.target.id==='multiplicity')onPhysicsParamChange(false);
+  if(activeDesignAudit && ['md-temp','md-steps','md-pressure','md-dt'].includes(event.target.id))syncPrepMdControls(activeDesignAudit,{fromMain:true});
 };
 byId('setup').addEventListener('change',event=>{
   if(!molecule)return;
@@ -4245,6 +4498,7 @@ byId('setup').addEventListener('change',event=>{
     updateAction();
   }
   if(event.target.name==='potential' || event.target.id==='charge' || event.target.id==='multiplicity')onPhysicsParamChange(true);
+  if(activeDesignAudit && event.target.name==='potential')syncPrepMdControls(activeDesignAudit,{fromMain:true});
 });
 byId('setup').addEventListener('invalid', (e) => {
   const det = e.target?.closest?.('details');
@@ -4324,6 +4578,9 @@ document.addEventListener('keydown',e=>{
     const pop=byId('display-popover');
     if(pop && !pop.hidden){
       setDisplayMenuOpen(false);return;
+    }
+    if(isDesignPanelOpen()){
+      setDesignPanelOpen(false);return;
     }
     if(byId('viewer').classList.contains('expanded')){
       expand(false);return;
@@ -4431,10 +4688,6 @@ addEventListener('drop',e=>{
   const dialog=document.querySelector('dialog[open]');
   if(dialog?.id==='importer' && !byId('trajectory-tab-pane').hidden){
     try{const dt=new DataTransfer();dt.items.add(file);byId('trajectory-file').files=dt.files;}catch{}
-    return;
-  }
-  if(dialog?.id==='design-audit-dialog'){
-    handleDesignFile(file);
     return;
   }
   if(dialog && dialog.id!=='importer')dialog.close();
@@ -4947,7 +5200,6 @@ async function runOmniboxSearch(rawQuery) {
         const { detectBiomolFormat } = await loadProtonate();
         if (detectBiomolFormat(res.rawText, res.filename)) {
           const ok = await openDesignAuditWithText(res.rawText, res.filename, {
-            openModal: false,
             displayName: res.structure?.name || res.filename,
           });
           if (ok) return;
@@ -5655,7 +5907,7 @@ async function initialize(){
       picker.value='';
       await abortPausedRunIfNeeded();
       if(val.startsWith('rfd4:')){
-        selectRfd4PresetById(val.slice(5), { openModal: false }).catch(e=>flash(e.message));
+        selectRfd4PresetById(val.slice(5)).catch(e=>flash(e.message));
         return;
       }
       const item=items.find(e=>e.id===val);
@@ -5689,7 +5941,7 @@ async function initialize(){
           await selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:false});
         }
       }else if(example?.startsWith('rfd4:')){
-        await selectRfd4PresetById(example.slice(5), { openModal: false });
+        await selectRfd4PresetById(example.slice(5));
       }else{
         await selectExample(preset,{replay:query.get('view')!=='structure' && !!preset.recording,scroll:false,play:!example && !query.get('draw') && !query.has('frame') && !wantRun && !wantBench});
       }
@@ -5699,7 +5951,7 @@ async function initialize(){
     if(sharedDoc){
       await restoreSharedDoc(sharedDoc);
     }else if(cifHandoff){
-      await openDesignAuditWithText(cifHandoff.text, cifHandoff.filename, { openModal: false });
+      await openDesignAuditWithText(cifHandoff.text, cifHandoff.filename);
     }else if(!shouldReconnect){
       if(query.has('frame') && shown?.result?.frames?.length){
         const f=Math.max(0,Math.min(shown.result.frames.length-1,Number(query.get('frame'))||0));
@@ -5734,7 +5986,7 @@ async function initialize(){
       if(location.hash.startsWith('#cif=')){
         try{
           const handoff=await (await loadRfd4()).decodeCifHash(location.hash);
-          if(handoff)await openDesignAuditWithText(handoff.text, handoff.filename, { openModal: false });
+          if(handoff)await openDesignAuditWithText(handoff.text, handoff.filename);
         }catch(e){flash(e.message);}
         return;
       }

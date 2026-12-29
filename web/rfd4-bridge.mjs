@@ -128,6 +128,8 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
   const isNucleicRes = (r) => NUCLEIC_RES.has(String(r?.resName || '').toUpperCase());
   const nucleicReports = structure.biomol.ligandReports.filter(isNucleicRes);
   const nonNucleicLigands = structure.biomol.ligandReports.filter((l) => !isNucleicRes(l));
+  const nucleicCharge = nucleicReports.reduce((sum, r) => sum + (r.charge ?? 0), 0);
+  const nonNucleicLigandCharge = nonNucleicLigands.reduce((sum, r) => sum + (r.charge ?? 0), 0);
   const primaryLigand = nonNucleicLigands.length
     ? [...nonNucleicLigands].sort((a, b) => b.heavyAtoms - a.heavyAtoms)[0]
     : null;
@@ -137,6 +139,7 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
     rawText: text,
     filename,
     displayName: displayName || structure.name,
+    pH,
     parsed,
     structure,
     unsolvatedStructure: structure,
@@ -168,7 +171,11 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
       totalAtoms: structure.elements.length,
       charge: structure.charge,
       multiplicity: structure.multiplicity,
-      chargeBreakdown: structure.biomol.chargeBreakdown,
+      chargeBreakdown: {
+        ...structure.biomol.chargeBreakdown,
+        nucleic: nucleicCharge,
+        ligands: nonNucleicLigandCharge,
+      },
       looksLikePlddt: parsed.looksLikePlddt,
       meanBfactor: parsed.meanBfactor,
       chainReports: structure.biomol.chainReports,
