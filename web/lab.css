@@ -457,7 +457,7 @@ fieldset{border:0;margin:var(--space-4) 0 var(--space-3);min-width:0}
 .run-analysis-btn{display:inline-flex;align-items:center;gap:5px;flex:none;height:28px;padding:0 9px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--ink-strong);font-size:var(--text-xs);font-weight:var(--weight-semibold);white-space:nowrap;box-shadow:var(--shadow-xs);transition:border-color .12s ease,background .12s ease,color .12s ease}
 .run-analysis-btn .glyph{width:var(--icon-sm);height:var(--icon-sm);color:var(--accent-text)}
 .run-analysis-btn:hover:enabled{border-color:var(--accent-border-soft);background:var(--accent-wash);color:var(--accent-text)}
-.run-analysis-btn .dock-badge{height:16px;min-width:16px;padding:0 4px;font-size:10.5px}
+.run-analysis-btn .dock-badge{height:16px;min-width:16px;padding:0 4px;font-size:11px}
 #run-input-note,#part-note{color:var(--soft);font-size:var(--text-sm);margin-bottom:var(--space-2)}
 .part-buttons{display:grid;gap:var(--space-2)}
 .part-buttons .action{height:var(--ctrl-md);background:var(--accent-wash);border-color:var(--accent-border-soft);color:var(--accent-text);font-weight:var(--weight-semibold)}

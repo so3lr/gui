@@ -247,7 +247,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         </div>
         
         <div class="extra calculation-inputs">
-          <label data-method="relax" hidden>Force tol. (eV/Å)<input id="force-limit" type="number" value="0.01" min="0.001" max="1" step="any" required></label>
+          <label data-method="relax" title="Force tolerance (eV/Å)" hidden>Force tol. (eV/Å)<input id="force-limit" type="number" value="0.01" min="0.001" max="1" step="any" required></label>
           <label data-method="relax" hidden>Maximum steps<input id="max-steps" type="number" value="100" min="1" max="2000" step="1" required></label>
           <label data-method="md">Temperature (K)<input id="md-temp" type="number" min="1" max="2000" step="any" value="300" required></label>
           <label data-method="md">MD steps<input id="md-steps" type="number" min="1" max="1000000" step="1" value="10000" required></label>
@@ -369,7 +369,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
         <div class="execute">
           <div id="run-result-bar" class="run-result-bar" hidden>
             <span id="run-result-summary" class="run-result-summary"></span>
-            <button id="run-open-analysis" class="run-analysis-btn" type="button" aria-controls="result"><em data-glyph="chart"></em><span id="run-analysis-label">Analysis</span><span id="run-analysis-count" class="dock-badge" hidden></span></button>
+            <button id="run-open-analysis" class="run-analysis-btn" type="button" aria-expanded="false" aria-controls="result"><em data-glyph="chart"></em><span id="run-analysis-label">Analysis</span><span id="run-analysis-count" class="dock-badge" hidden></span></button>
           </div>
           <p id="run-input-note" hidden>Starts from the input geometry.</p>
           <button id="action" class="action" type="submit" disabled><em data-glyph="play"></em><span>Loading structure</span></button>
