@@ -165,7 +165,13 @@ async function main() {
     assert.equal(await page.locator('#scrub').getAttribute('aria-valuetext'), '3 fs / 3 fs');
     assert.equal(await page.locator('#trajectory-name').textContent(), 'Dynamics trajectory');
     assert.equal(await page.locator('#scrub').getAttribute('max'), '3');
+    assert.ok(await page.locator('#result').evaluate((el) => el.classList.contains('drawer-closed')));
+    assert.ok(await page.locator('#run-result-bar').isVisible());
+    assert.ok(await page.locator('#analysis-toggle').isVisible());
+    await page.click('#run-open-analysis');
     assert.ok(await page.getByText('Secondary structure over time', { exact: true }).isVisible());
+    await page.click('#result-to-run');
+    assert.ok(await page.locator('#result').evaluate((el) => el.classList.contains('drawer-closed')));
 
     await page.click('#open-file-btn');
     await page
@@ -178,6 +184,8 @@ async function main() {
     assert.equal(await page.locator('#action').textContent(), 'Optimize geometry');
     await page.click('#action');
     await waitForResult();
+    assert.ok(await page.locator('#result').evaluate((el) => el.classList.contains('drawer-closed')));
+    assert.match(await page.locator('#run-result-summary').textContent(), /Converged/);
     assert.match(await page.locator('#measurements').textContent(), /Converged/);
     const pending = page.waitForEvent('download');
     await page.click('#save-trajectory');
@@ -216,6 +224,8 @@ async function main() {
     assert.ok(await page.locator('#setup').evaluate(form => form.checkValidity()));
     await page.click('#action');
     await waitForResult();
+    assert.ok(await page.locator('#result').evaluate((el) => el.classList.contains('drawer-closed')));
+    assert.match(await page.locator('#run-result-summary').textContent(), /Converged/);
     assert.match(await page.locator('#measurements').textContent(), /Converged/);
     const torsionDownload = page.waitForEvent('download');
     await page.click('#save-trajectory');
@@ -243,6 +253,7 @@ async function main() {
     assert.equal(await page.locator('#action').textContent(), 'Calculate energy');
     await page.click('#action');
     await waitForResult();
+    assert.ok(await page.locator('#result').evaluate((el) => !el.classList.contains('drawer-closed')));
     assert.match(await page.locator('#provenance').textContent(), /2S\+1 = 2/);
     assert.match(await page.locator('#measurements').textContent(), /Potential energy/);
     assert.ok(await page.locator('#viewport-player').isHidden());
@@ -265,6 +276,7 @@ async function main() {
     });
     await trajDialog.locator('#analyze-file').click();
     await trajDialog.waitFor({ state: 'hidden' });
+    assert.ok(await page.locator('#result').evaluate((el) => !el.classList.contains('drawer-closed')));
     assert.equal(await page.locator('#trajectory-name').textContent(), 'Imported trajectory');
     assert.equal(await page.locator('#scrub').getAttribute('max'), '1');
 
