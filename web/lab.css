@@ -589,7 +589,7 @@ textarea:focus-visible,.smiles-input:focus-visible,#trajectory-pane input:focus-
 .import-tabs button:hover{color:var(--ink-strong)}
 .import-tabs button[aria-selected="true"]{background:var(--surface);color:var(--ink-strong);box-shadow:var(--shadow-xs)}
 
-/* ---- Structure Preparation Banner & Dialog ---- */
+/* ---- Structure Preparation Banner & Panel ---- */
 .design-banner{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px var(--space-3);padding:6px var(--space-4);background:var(--surface-subtle);border-bottom:1px solid var(--border-subtle);font-size:var(--text-sm);color:var(--ink-secondary)}
 .design-banner-info{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-1) var(--space-2);min-width:0}
 .design-banner-info span{font:var(--weight-regular) var(--text-xs) var(--mono);color:var(--soft)}
@@ -607,13 +607,12 @@ textarea:focus-visible,.smiles-input:focus-visible,#trajectory-pane input:focus-
 /* ---- Docked Preparation Details Inspector Panel ---- */
 .prep-panel{border-top:1px solid var(--border);padding:0 var(--space-4) var(--space-4);background:var(--surface);min-width:0}
 @media(min-width:821px){
-  .prep-panel{flex:0 0 436px;max-width:44vw;height:100%;overflow-y:auto;border-top:0;border-left:1px solid var(--border);padding:0 18px 18px;display:flex;flex-direction:column}
+  .prep-panel{flex:0 0 436px;max-width:44vw;height:100%;overflow-y:auto;border-top:0;border-left:1px solid var(--border);padding:0 18px 18px}
 }
-.prep-panel[hidden]{display:none}
 .prep-panel .row-head{position:sticky;top:0;z-index:2;margin:0 -18px 12px;padding:11px 14px 10px 18px;background:rgba(255,255,255,.97);backdrop-filter:blur(8px);border-bottom:1px solid var(--border-subtle);align-items:center}
 .prep-panel .row-head h2{font-size:var(--text-md);line-height:1.25}
 .prep-body{display:flex;flex-direction:column;gap:var(--space-3)}
-.audit-summary-grid{flex:none;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--radius-lg);overflow:hidden}
+.audit-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--radius-lg);overflow:hidden}
 .audit-summary-grid[data-count="3"]{grid-template-columns:repeat(3,minmax(0,1fr))}
 .audit-summary-grid[data-count="3"] .audit-stat:last-child:nth-child(odd){grid-column:auto}
 .audit-stat{padding:10px var(--space-3);background:var(--surface-subtle);min-width:0}
@@ -633,6 +632,7 @@ textarea:focus-visible,.smiles-input:focus-visible,#trajectory-pane input:focus-
 .prep-ph-field input,.prep-md-grid input,.audit-opts select{margin-top:var(--space-1);width:100%;height:var(--ctrl-md);border:1px solid var(--border-strong);border-radius:var(--radius-md);padding:0 var(--space-2);background:var(--surface);color:var(--ink-strong);font-size:var(--text-sm)}
 .prep-md-grid input{height:var(--ctrl-sm);font-family:var(--mono);font-variant-numeric:tabular-nums}
 .prep-ph-field input:focus-visible,.prep-md-grid input:focus-visible,.audit-opts select:focus-visible{border-color:var(--accent-border);box-shadow:var(--focus-glow);outline:none}
+.prep-panel input:disabled,.prep-panel select:disabled{background-color:var(--surface-muted);border-color:var(--border-subtle);color:var(--ink-muted);cursor:not-allowed}
 .audit-opts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end;gap:var(--space-2)}
 .audit-opts label{font-size:var(--text-xs);font-weight:var(--weight-semibold);color:var(--ink-secondary);min-width:0}
 .audit-opts select{appearance:none;-webkit-appearance:none;line-height:36px;padding-right:26px;background:var(--surface) var(--chevron) no-repeat right 8px center/12px 12px}
@@ -847,6 +847,8 @@ body.embed-mode .studio-bottom-bar{justify-content:flex-end}
 }
 @media(max-width:520px){
   .share-row,.prep-solv-opts,.prep-md-grid{grid-template-columns:1fr}
+  .audit-summary-grid[data-count="3"]{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .audit-summary-grid[data-count="3"] .audit-stat:last-child:nth-child(odd){grid-column:1 / -1}
   .share-png-bar{flex-wrap:wrap}
   .bench-row{grid-template-columns:1.35fr 1fr 1fr;row-gap:6px}
   .bench-row>div:first-child{grid-column:1/-1}

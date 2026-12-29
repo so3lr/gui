@@ -188,9 +188,9 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
               <span id="prep-md-meta" class="prep-section-meta">5 ps · 1 fs</span>
             </div>
             <div class="prep-md-grid">
-              <label>Temp (K)<input id="prep-md-temp" type="number" min="1" max="2000" step="any" value="300"></label>
-              <label>MD steps<input id="prep-md-steps" type="number" min="1" max="1000000" step="1" value="5000"></label>
-              <label>Pressure (bar)<input id="prep-md-pressure" type="number" min="-1000" max="50000" step="any" value="1"></label>
+              <label>Temp (K)<input id="prep-md-temp" type="number" min="1" max="2000" step="any" value="300" required></label>
+              <label>MD steps<input id="prep-md-steps" type="number" min="1" max="1000000" step="1" value="5000" required></label>
+              <label>Pressure (bar)<input id="prep-md-pressure" type="number" min="-1000" max="50000" step="any" value="1" required></label>
             </div>
             <div class="prep-model-row">
               <span class="prep-model-label">Tauri model</span>

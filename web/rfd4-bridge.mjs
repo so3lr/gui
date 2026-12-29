@@ -130,7 +130,6 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
   const nonNucleicLigands = structure.biomol.ligandReports.filter((l) => !isNucleicRes(l));
   const nucleicCharge = nucleicReports.reduce((sum, r) => sum + (r.charge ?? 0), 0);
   const nonNucleicLigandCharge = nonNucleicLigands.reduce((sum, r) => sum + (r.charge ?? 0), 0);
-  const keptHeavyCount = structure.elements.filter((el) => el !== 'H').length;
   const primaryLigand = nonNucleicLigands.length
     ? [...nonNucleicLigands].sort((a, b) => b.heavyAtoms - a.heavyAtoms)[0]
     : null;
@@ -161,7 +160,6 @@ export function prepareDesignAudit(text, filename = 'design.cif', {
       ionCount: parsed.ions.length,
       waterCount: structure.biomol.waterCount,
       originalHeavyCount: parsed.heavyAtomCount,
-      keptHeavyCount,
       originalHCount: parsed.hydrogenCount,
       needsProtonation: parsed.needsProtonation,
       addedHCount: structure.biomol.addedHydrogenCount,
