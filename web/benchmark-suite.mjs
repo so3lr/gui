@@ -76,14 +76,13 @@ export const CPU_BENCHMARK_CONFIG = {
   convergedCvPct: 5.0,
 };
 
-// Verified baselines in s/atom/step (lower = faster; multi-system average).
+// Verified baselines in s/atom/step (lower = faster; 3-system average on each mode's own suite).
 export const REFERENCE_HARDWARE = [
   { name: 'Apple M5 Pro (16-core · Chrome WebGPU · measured)', sPerAtomStep: 1.21e-6, kind: 'ref' },
-  { name: 'Apple M5 Pro CPU (1 WASM thread · Chrome · measured)', sPerAtomStep: 5.38e-5, kind: 'ref' },
 ];
 
 export const CPU_REFERENCE_HARDWARE = [
-  { name: 'Apple M5 Pro CPU (1 WASM thread · Chrome · measured)', sPerAtomStep: 5.38e-5, kind: 'ref' },
+  { name: 'Apple M5 Pro CPU (1 WASM thread · Chrome · measured)', sPerAtomStep: 8.17e-5, kind: 'ref' },
 ];
 
 export function systemsForMode(mode = 'gpu') {
@@ -110,22 +109,30 @@ export function isGenericAdapterName(name) {
 }
 
 // Best-effort exact GPU lookup via WebGL debug renderer when WebGPU masks Apple Silicon to "metal-3".
+// Cached once per session so repeated UI updates / keystrokes never churn WebGL2 contexts.
+let cachedWebGLRenderer = undefined;
 export function detectWebGLRendererName() {
-  if (typeof document === 'undefined') return null;
+  if (cachedWebGLRenderer !== undefined) return cachedWebGLRenderer;
+  if (typeof document === 'undefined') {
+    cachedWebGLRenderer = null;
+    return null;
+  }
   try {
     const cv = document.createElement('canvas');
     cv.width = 1; cv.height = 1;
     const gl = cv.getContext('webgl2') || cv.getContext('webgl');
-    if (!gl) return null;
+    if (!gl) { cachedWebGLRenderer = null; return null; }
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const raw = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '') : '';
     gl.getExtension('WEBGL_lose_context')?.loseContext?.();
-    if (!raw || /swiftshader|llvmpipe|software/i.test(raw)) return null;
+    if (!raw || /swiftshader|llvmpipe|software/i.test(raw)) { cachedWebGLRenderer = null; return null; }
     // Parse "ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Pro, Unspecified Version)" -> "Apple M5 Pro"
     const mMetal = raw.match(/Metal Renderer:\s*([^,)]+)/i);
     const cleaned = (mMetal ? mMetal[1] : raw.replace(/^ANGLE\s*\([^,]*,\s*/i, '').replace(/,?\s*Direct3D.*$|\s*OpenGL.*$|\s*Unspecified Version.*$/i, '').replace(/\)\s*$/, '')).trim();
-    return cleaned && !isGenericAdapterName(cleaned) ? cleaned : null;
+    cachedWebGLRenderer = cleaned && !isGenericAdapterName(cleaned) ? cleaned : null;
+    return cachedWebGLRenderer;
   } catch {
+    cachedWebGLRenderer = null;
     return null;
   }
 }
