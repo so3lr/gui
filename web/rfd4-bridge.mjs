@@ -49,8 +49,8 @@ export const RFD4_PRESETS = [
     path: './paper-data/1fkb-fkbp12.cif',
     displayName: 'FKBP12–rapamycin (1FKB)',
     ligandLabel: 'Rapamycin',
-    source: 'RCSB PDB 1FKB (Van Duyne et al., Science 1991)',
-    sourceUrl: 'https://doi.org/10.1126/science.1709302',
+    source: 'RCSB PDB 1FKB (Van Duyne et al., J. Am. Chem. Soc. 1991)',
+    sourceUrl: 'https://doi.org/10.1021/ja00019a057',
   },
   {
     id: 'h3pt11-tpo',

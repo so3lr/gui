@@ -164,6 +164,7 @@ function slimResult(r, task, keepForces = false) {
   delete out.hirshfeld_ratios;
   delete out.frame_forces;
   delete out.fragments;
+  delete out.pre_relax;
   if (!keepForces || !['energy', 'relax'].includes(task)) delete out.forces;
   else if (Array.isArray(out.forces)) out.forces = out.forces.map(f => roundArr(f, 4));
   if (out.energies) out.energies = roundArr(out.energies, 6);
@@ -233,6 +234,7 @@ function subsampleEntry(result, dsspCodes, targetFrames, focusFrame = 0) {
   delete sub.frame_forces;
   delete sub.fragments;
   delete sub.velocities;
+  delete sub.pre_relax;
   if (sub.energy_components) {
     const ec = {};
     for (const k of ['short', 'zbl', 'elec', 'disp']) {

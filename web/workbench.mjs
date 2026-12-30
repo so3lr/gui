@@ -2059,9 +2059,14 @@ async function continueRun() {
     const result=await runInBrowser(runStruct,config,r.coordinates);
     if(!result){openResult(previous);flash('Run cancelled; the trajectory is as it was.');return;}
     const joined=await joinRuns(r,result,molecule);
+    const nextEntry={result:joined,structure:molecule,config:{...c,steps,seed,seeds:[...used,seed]},provenance:(result.stopped?'Stopped calculation':'Browser calculation')+' · continued'};
+    if(previous._preRelaxEntry){
+      nextEntry._preRelaxEntry=previous._preRelaxEntry;
+      if(!result.stopped)previous._preRelaxEntry._mdPartner=nextEntry;
+    }
     // (stopped early, it may have thinned the earlier frames for nothing: those stay in the history)
     const i=journal.indexOf(previous);if(i>=0 && !result.stopped)journal.splice(i,1);
-    addResult({result:joined,structure:molecule,config:{...c,steps,seed,seeds:[...used,seed]},provenance:(result.stopped?'Stopped calculation':'Browser calculation')+' · continued'});
+    addResult(nextEntry);
     revealResult();
     tellStopped(result);
   }catch(e){openResult(previous);showError(e);}
@@ -2477,7 +2482,8 @@ const PAGE_REFERENCES = {
   'rfd4:1bpi': {
     text: 'Parkin et al., Acta Cryst. D 52, 18 (1996) · First MD protein: McCammon, Gelin & Karplus, Nature 267, 585 (1977)',
     links: [
-      { label: 'DOI', href: 'https://doi.org/10.1038/267585a0' },
+      { label: 'Acta Cryst. 1996', href: 'https://doi.org/10.1107/S0907444995008675' },
+      { label: 'Nature 1977', href: 'https://doi.org/10.1038/267585a0' },
       { label: 'PDB 1BPI', href: 'https://www.rcsb.org/structure/1BPI' },
     ],
   },
@@ -2496,9 +2502,9 @@ const PAGE_REFERENCES = {
     ],
   },
   'rfd4:1fkb': {
-    text: 'Van Duyne et al., Science 252, 839 (1991)',
+    text: 'Van Duyne et al., J. Am. Chem. Soc. 113, 7433 (1991)',
     links: [
-      { label: 'DOI', href: 'https://doi.org/10.1126/science.1709302' },
+      { label: 'DOI', href: 'https://doi.org/10.1021/ja00019a057' },
       { label: 'PDB 1FKB', href: 'https://www.rcsb.org/structure/1FKB' },
     ],
   },
@@ -2961,17 +2967,34 @@ function syncOptTrajToggle() {
 byId('opt-traj-toggle')?.addEventListener('click', () => {
   if (working) return;
   if (shown?._preRelaxEntry) openResult(shown._preRelaxEntry);
-  else if (shown?._mdPartner) openResult(shown._mdPartner);
+  else if (shown?._mdPartner) {
+    const partner = shown._mdPartner;
+    if (partner.config?.task === 'md' && byId('method').value !== 'md') {
+      const mdOpt = byId('method').querySelector('option[value="md"]');
+      if (mdOpt && !mdOpt.disabled) {
+        byId('method').value = 'md';
+        configureMethod();
+        updateAction();
+      }
+    }
+    openResult(partner);
+  }
 });
 
-function buildRelaxResultEntry(structure, relRes, { model, fmax = 0.05, provenance = 'Geometry relaxation' } = {}) {
+function buildRelaxResultEntry(structure, relRes, { model, fmax = 0.05, provenance = 'Geometry relaxation', includeForces = true } = {}) {
   if (!relRes?.frames?.length || relRes.frames.length < 2) return null;
+  const finalCoords = relRes.coordinates ?? relRes.frames.at(-1);
   const structSnap = {
     ...structure,
-    coordinates: relRes.frames[0].map((p) => [...p]),
+    coordinates: finalCoords.map((p) => [...p]),
   };
   const stepsRun = relRes.stepsRun ?? (relRes.frame_steps?.at(-1) ?? relRes.frames.length - 1);
   const atoms = structure.elements.length;
+  const forceBackend = relRes.engine === 'webgpu'
+    ? 'SO3LR WebGPU kernels (GPU)'
+    : relRes.engine === 'kernels'
+      ? 'so3lr CPU-engine kernels (WebAssembly)'
+      : undefined;
   return {
     structure: structSnap,
     config: {
@@ -2988,13 +3011,14 @@ function buildRelaxResultEntry(structure, relRes, { model, fmax = 0.05, provenan
       optimizer: 'LBFGS',
       model,
       precision: 'float32',
+      ...(forceBackend ? { force_backend: forceBackend } : {}),
       frames: relRes.frames,
       frame_steps: relRes.frame_steps,
       energies: relRes.energies,
       energy: relRes.finalEnergy ?? relRes.energies?.at(-1),
-      forces: relRes.forces ?? null,
+      forces: includeForces ? (relRes.forces ?? null) : null,
       converged: Boolean(relRes.converged),
-      coordinates: relRes.coordinates,
+      coordinates: finalCoords,
       ...(structure.cell ? { cell: structure.cell, pbc: [true, true, true] } : {}),
       timing: Number.isFinite(relRes.elapsed_s) ? {
         elapsed_s: relRes.elapsed_s,
@@ -4255,6 +4279,7 @@ async function openDesignAuditWithText(text, filename, { openPanel = false, auto
           model: 'so3lr-tauri-s',
           fmax: 0.06,
           provenance: 'Hydrogen relaxation',
+          includeForces: false,
         });
         if (hEntry) {
           journal.unshift(hEntry);
@@ -4601,7 +4626,7 @@ async function selectRfd4PresetById(presetId) {
   await openDesignAuditWithText(preset.text, preset.filename, {
     displayName: preset.displayName,
     ligandLabel: preset.ligandLabel,
-    presetId,
+    presetId: preset.id,
   });
 }
 
@@ -5864,33 +5889,53 @@ function syncBenchDialogForMode(bench, mode = benchMode) {
   byId('bench-gpu-info').textContent = benchSubtitleText(benchDeviceLabel(bench, mode), mode);
 }
 
+let benchDialogOpening = false;
 async function openBenchmarkDialog(autoStart = false) {
-  await abortPausedRunIfNeeded();
-  if (working) { flash('Wait for the current calculation to finish first.'); return; }
-  if (benchRunPromise) {
-    benchCancelRequested = true;
-    if (benchCancelRunId != null && browserWorker) {
-      browserWorker.postMessage({ control: 'cancel', runId: benchCancelRunId });
+  if (benchDialogOpening) return;
+  benchDialogOpening = true;
+  try {
+    await abortPausedRunIfNeeded();
+    if (working) { flash('Wait for the current calculation to finish first.'); return; }
+    if (benchRunPromise) {
+      benchCancelRequested = true;
+      if (benchCancelRunId != null && browserWorker) {
+        browserWorker.postMessage({ control: 'cancel', runId: benchCancelRunId });
+      }
+      await benchRunPromise.catch(() => {});
     }
-    await benchRunPromise.catch(() => {});
+    if (working) { flash('Wait for the current calculation to finish first.'); return; }
+    if (gpuUsable === null && 'gpu' in navigator && browserForces === 'webgpu') {
+      probeGPU();
+      await gpuProbe?.catch?.(() => {});
+    }
+    const bench = await loadBench();
+    const noWebGpu = !('gpu' in navigator) || browserForces !== 'webgpu' || gpuUsable === false;
+    if (noWebGpu && !benchReports.gpu) benchMode = 'cpu';
+    syncBenchDialogForMode(bench, benchMode);
+    const dlg = byId('bench-dialog');
+    if (!dlg.open) dlg.showModal();
+    if (autoStart) runBenchmarkGauntlet();
+  } finally {
+    benchDialogOpening = false;
   }
-  const bench = await loadBench();
-  const noWebGpu = !('gpu' in navigator) || browserForces !== 'webgpu' || gpuUsable === false;
-  if (noWebGpu && !benchReports.gpu) benchMode = 'cpu';
-  syncBenchDialogForMode(bench, benchMode);
-  byId('bench-dialog').showModal();
-  if (autoStart) runBenchmarkGauntlet();
 }
 
 async function runBenchmarkGauntlet() {
   if (benchRunning || working) return;
-  const bench = await loadBench();
-  const mode = benchMode;
-  const myToken = ++benchRunToken;
-  const systems = bench.systemsForMode(mode);
-  const engine = mode === 'cpu' ? 'kernels' : 'webgpu';
   benchRunning = true;
   benchCancelRequested = false;
+  const myToken = ++benchRunToken;
+  let bench;
+  try {
+    bench = await loadBench();
+  } catch (err) {
+    if (myToken === benchRunToken) benchRunning = false;
+    throw err;
+  }
+  if (myToken !== benchRunToken) return;
+  const mode = benchMode;
+  const systems = bench.systemsForMode(mode);
+  const engine = mode === 'cpu' ? 'kernels' : 'webgpu';
   benchReports[mode] = null;
   const errEl = byId('bench-error');
   errEl.hidden = true;
@@ -5899,7 +5944,10 @@ async function runBenchmarkGauntlet() {
   byId('bench-mode-cpu').disabled = true;
   byId('bench-run').disabled = true;
   byId('bench-run').replaceChildren(glyph('play'), node('span', 'Running…'));
-  byId('bench-stop').hidden = false;
+  const stopBtn = byId('bench-stop');
+  stopBtn.hidden = false;
+  stopBtn.disabled = false;
+  stopBtn.textContent = 'Stop';
   byId('bench-submit').hidden = true;
   byId('bench-png').hidden = true;
   byId('bench-copy').hidden = true;
@@ -6049,16 +6097,19 @@ async function runBenchmarkGauntlet() {
     } catch (e) {
       runError = e;
     } finally {
-      benchRunning = false;
-      benchCancelRunId = null;
-      benchCancelRequested = false;
-      activeBenchHandler = null;
-      benchRunPromise = null;
       if (myToken === benchRunToken) {
+        benchRunning = false;
+        benchCancelRunId = null;
+        benchCancelRequested = false;
+        activeBenchHandler = null;
+        benchRunPromise = null;
         byId('bench-mode-gpu').disabled = false;
         byId('bench-mode-cpu').disabled = false;
         byId('bench-run').disabled = false;
-        byId('bench-stop').hidden = true;
+        const stopBtn = byId('bench-stop');
+        stopBtn.hidden = true;
+        stopBtn.disabled = false;
+        stopBtn.textContent = 'Stop';
         if (!benchReports[mode]) {
           syncBenchDialogForMode(bench, mode);
           if (runError) {
@@ -6083,6 +6134,9 @@ byId('bench-mode-cpu').onclick = async () => { if (!benchRunning) syncBenchDialo
 byId('bench-run').onclick = runBenchmarkGauntlet;
 byId('bench-stop').onclick = () => {
   benchCancelRequested = true;
+  const stopBtn = byId('bench-stop');
+  stopBtn.disabled = true;
+  stopBtn.textContent = 'Stopping…';
   if (benchCancelRunId != null && browserWorker) {
     browserWorker.postMessage({ control: 'cancel', runId: benchCancelRunId });
   }
