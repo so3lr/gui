@@ -609,7 +609,7 @@ self.onmessage = async ({ data }) => {
               for (let st = 1; st <= blockSteps; st++) {
                 stepBaoab();
                 const now = performance.now();
-                if (st === blockSteps || now - tSlice >= 120) {
+                if (st === blockSteps || now - tSlice >= 180) {
                   computeMs += Math.max(1e-3, now - tSlice);
                   postMessage({
                     benchmarkFrame: true,
@@ -618,7 +618,6 @@ self.onmessage = async ({ data }) => {
                     blocks: cfg.blocks,
                     step: st,
                     total: blockSteps,
-                    positions: triples(x),
                   });
                   await new Promise((r) => setTimeout(r, 0));
                   if (control.isCancelled()) throw Object.assign(Error('Cancelled'), { cancelled: true });
@@ -746,11 +745,10 @@ self.onmessage = async ({ data }) => {
                 blocks: cfg.blocks,
                 step: frame.step,
                 total: blockSteps,
-                positions: triples(frame.x),
               });
-            }, (st, xp) => {
+            }, (st) => {
               const now = performance.now();
-              if (xp && now - lastEmit >= 75) {
+              if (now - lastEmit >= 200) {
                 lastEmit = now;
                 postMessage({
                   benchmarkFrame: true,
@@ -759,7 +757,6 @@ self.onmessage = async ({ data }) => {
                   blocks: cfg.blocks,
                   step: st,
                   total: blockSteps,
-                  positions: triples(xp),
                 });
               }
             });

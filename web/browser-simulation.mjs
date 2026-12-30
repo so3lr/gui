@@ -273,11 +273,26 @@ export async function simulate(structure, config, onFrame, control) {
     // Short 10-step L-BFGS pre-relaxation on fresh MD runs to relieve high-force contacts
     // before thermalization (skipped on continued runs and already-relaxed geometries).
     let preRelaxStepsDone = 0;
+    let preRelaxTraj = null;
     const preRelaxCap = !config.start && config.preRelax !== false && config.steps > 0
       ? Math.max(0, Math.min(20, Number.isFinite(Number(config.preRelaxSteps)) ? Math.round(Number(config.preRelaxSteps)) : 10))
       : 0;
     const preRelaxFmax = 0.05;
     if (preRelaxCap > 0 && maxNorm(state.forces) > preRelaxFmax) {
+      const preFrames = [triples(x)];
+      const preSteps = [0];
+      const preEnergies = [state.energy];
+      const preFmaxStart = maxNorm(state.forces);
+      const pushPreFrame = (stNum, xFlat, energyVal) => {
+        if (preSteps[preSteps.length - 1] === stNum) {
+          preFrames[preFrames.length - 1] = triples(xFlat);
+          preEnergies[preEnergies.length - 1] = energyVal;
+          return;
+        }
+        preFrames.push(triples(xFlat));
+        preSteps.push(stNum);
+        preEnergies.push(energyVal);
+      };
       const gpuPre = state.engine === 'webgpu' && config.gpuLoop !== false ? await evaluate.webgpu() : null;
       let preOnGpu = false;
       if (gpuPre?.optimize) {
@@ -287,11 +302,12 @@ export async function simulate(structure, config, onFrame, control) {
             forces: state.forces,
             steps: preRelaxCap,
             fmax: preRelaxFmax,
-            record: (s) => s === preRelaxCap,
+            record: () => true,
             ...control,
           }, (frame) => {
             x.set(frame.x);
             preRelaxStepsDone = frame.step;
+            pushPreFrame(frame.step, frame.x, frame.energy);
           });
           checkCancelled();
           state = await evaluate(x);
@@ -308,6 +324,28 @@ export async function simulate(structure, config, onFrame, control) {
           advancePre(x, state.forces);
           state = await evaluate(x);
           preRelaxStepsDone++;
+          pushPreFrame(preRelaxStepsDone, x, state.energy);
+        }
+      }
+      if (preRelaxStepsDone > 0) {
+        pushPreFrame(preRelaxStepsDone, x, state.energy);
+        if (preFrames.length > 1) {
+          const preFmaxEnd = maxNorm(state.forces);
+          preRelaxTraj = {
+            frames: preFrames,
+            frame_steps: preSteps,
+            energies: preEnergies,
+            energy: state.energy,
+            forces: triples(state.forces),
+            converged: preFmaxEnd <= preRelaxFmax,
+            fmax_start: preFmaxStart,
+            fmax_end: preFmaxEnd,
+            optimizer: 'LBFGS',
+            model: config.model,
+            precision: 'float32',
+            force_backend: result.force_backend,
+            ...(currentCell ? { cell: currentCell, pbc: [true, true, true] } : {}),
+          };
         }
       }
     }
@@ -342,6 +380,7 @@ export async function simulate(structure, config, onFrame, control) {
       temperatures: [],
       kinetic_energies: [],
       ...(isNpt ? { cells: [] } : {}),
+      ...(preRelaxTraj ? { pre_relax: preRelaxTraj } : {}),
       md: {
         integrator: isNpt ? 'BAOAB Langevin + C-rescale' : 'BAOAB Langevin',
         engine: 'wasm',

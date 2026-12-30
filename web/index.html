@@ -128,6 +128,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
               <button id="save-trajectory" type="button" title="Save trajectory" aria-label="Save trajectory"><em data-glyph="save"></em></button>
             </div>
             <button type="button" id="replay-peptide" class="dock-pill" hidden>Open recording</button>
+            <button type="button" id="opt-traj-toggle" class="dock-pill" hidden></button>
             <button id="analysis-toggle" class="dock-pill" type="button" aria-expanded="false" aria-controls="result" hidden>
               <em data-glyph="chart"></em>
               <span id="analysis-toggle-title">Analysis</span>
@@ -497,6 +498,7 @@ try{if(!/[?&](example|view|trajectory)=/.test(location.search)&&!location.hash.s
   </div>
   <div id="bench-rows" class="bench-rows" hidden></div>
   <p id="bench-idle-note" class="bench-idle-note">Measures Ala15, Water, and Chignolin in water with Tauri-M (1 fs MD).</p>
+  <p class="bench-feedback" id="bench-feedback" role="status" hidden></p>
   <p class="err" id="bench-error" role="alert" hidden></p>
   <div class="bench-actions">
     <button id="bench-run" class="action" type="button"><em data-glyph="play"></em><span>Run speedtest</span></button>

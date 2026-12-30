@@ -313,7 +313,7 @@ body:not(.sidebar-collapsed) .sidebar-toggle-btn,body.inspector-open .sidebar-to
 
 /* ---- Bottom Floating Studio Bar (Playback + Analysis Dock + Camera) ---- */
 .studio-bottom-bar{position:absolute;left:var(--space-4);right:var(--space-4);bottom:14px;z-index:4;display:flex;align-items:flex-end;justify-content:space-between;gap:10px;pointer-events:none}
-.studio-dock{display:flex;align-items:center;flex-wrap:nowrap;gap:6px;min-width:0;flex:1 1 auto;pointer-events:none}
+.studio-dock{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;flex:1 1 auto;pointer-events:none}
 .studio-dock>*{pointer-events:auto}
 .dock-pill{display:inline-flex;align-items:center;gap:6px;height:38px;padding:0 12px;border:1px solid var(--border);border-radius:var(--radius-lg);background:rgba(255,255,255,.94);backdrop-filter:blur(12px);box-shadow:var(--shadow-sm);color:var(--ink-strong);font-size:var(--text-sm);font-weight:var(--weight-medium);white-space:nowrap;flex:none;transition:border-color .12s ease,background .12s ease}
 .dock-pill .glyph{width:var(--icon-sm);height:var(--icon-sm);color:var(--soft)}
@@ -527,7 +527,7 @@ footer .glyph{width:var(--icon-sm);height:var(--icon-sm)}
 .source-bar a:hover{color:var(--accent-text)}
 .source-bar .glyph{width:var(--icon-sm);height:var(--icon-sm)}
 
-.viewport-player{display:inline-flex;align-items:center;gap:6px;height:38px;padding:0 6px 0 5px;max-width:min(344px,100%);flex:1 1 200px;min-width:170px;border:1px solid var(--border);border-radius:var(--radius-lg);background:rgba(255,255,255,.94);backdrop-filter:blur(12px);box-shadow:var(--shadow-sm);color:var(--main)}
+.viewport-player{display:inline-flex;align-items:center;gap:6px;height:38px;padding:0 6px 0 5px;max-width:min(344px,100%);flex:1 1 268px;min-width:min(268px,100%);border:1px solid var(--border);border-radius:var(--radius-lg);background:rgba(255,255,255,.94);backdrop-filter:blur(12px);box-shadow:var(--shadow-sm);color:var(--main)}
 #share-result{display:none}
 .viewer.expanded #share-result{display:inline-flex}
 #save-trajectory,#share-result{align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid transparent;border-radius:var(--radius-sm);background:transparent;color:var(--ink-secondary);flex:none}
@@ -540,7 +540,7 @@ footer .glyph{width:var(--icon-sm);height:var(--icon-sm)}
 #animate{display:grid;place-items:center;width:28px;height:28px;padding:0;flex:none;color:var(--accent);background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm)}
 #animate .glyph{width:var(--icon-sm);height:var(--icon-sm)}
 #animate:hover:enabled{background:var(--accent-soft);border-color:var(--accent-border-soft)}
-#scrub{flex:1 1 88px;min-width:60px;margin:0;accent-color:var(--accent);cursor:pointer}
+#scrub{flex:1 1 64px;min-width:48px;margin:0;accent-color:var(--accent);cursor:pointer}
 #playback-speed{appearance:none;-webkit-appearance:none;height:26px;line-height:24px;flex:none;background:var(--surface) var(--chevron) no-repeat right 5px center/11px 11px;color:var(--ink-strong);border:1px solid var(--border);border-radius:var(--radius-sm);padding:0 20px 0 6px;font:var(--weight-medium) var(--text-xs) var(--mono)}
 #frame-index{font:var(--weight-medium) var(--text-xs) var(--mono);font-variant-numeric:tabular-nums;color:var(--soft);white-space:nowrap;flex:none}
 .share-single{padding:0 var(--space-3);height:28px;min-height:28px;font-size:var(--text-xs)}
@@ -765,6 +765,8 @@ body.inspector-open #notice{left:calc((100vw - min(460px,44vw)) / 2)}
 .bench-fill.yours{background:var(--accent)}
 .bench-footnote{margin-top:var(--space-2);font:var(--weight-regular) var(--text-xs) var(--type);color:var(--ink-muted)}
 .bench-idle-note{margin:0 0 var(--space-3);font:var(--weight-regular) var(--text-sm) var(--type);color:var(--soft);line-height:1.45}
+.bench-feedback{margin:0 0 var(--space-2);font:var(--weight-medium) var(--text-xs) var(--type);color:var(--ok);line-height:1.4}
+.bench-feedback.muted{color:var(--soft)}
 .bench-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-2)}
 .bench-actions .action{flex:1 1 120px}
 .bench-actions .outline{flex:0 0 auto;padding:0 var(--space-3);font-size:var(--text-base)}
@@ -859,4 +861,5 @@ body.embed-mode .studio-bottom-bar{justify-content:flex-end}
   .share-png-bar{flex-wrap:wrap}
   .bench-row{grid-template-columns:1.35fr 1fr 1fr;row-gap:6px}
   .bench-row>div:first-child{grid-column:1/-1}
+  .bench-actions .outline{flex:1 1 100px}
 }

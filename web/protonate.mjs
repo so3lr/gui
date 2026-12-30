@@ -1008,7 +1008,7 @@ function synthesizeOXT(cCoord, caCoord, oCoord) {
 }
 
 // ---- Sidechain Protonation Engine (All 20 Standard Amino Acids + KCX & Modified Residues) ----
-function protonateSidechain(res, { pH, disulfide, checker, acceptors, histidineState, metalCoords = [] }, addH) {
+function protonateSidechain(res, { pH, disulfide, covalentBound = false, checker, acceptors, histidineState, metalCoords = [] }, addH) {
   const g = (name) => res.byName.get(name)?.coord ?? null;
   const rn = res.resName;
   const orig = res.origResName;
@@ -1129,13 +1129,13 @@ function protonateSidechain(res, { pH, disulfide, checker, acceptors, histidineS
       const SG = g('SG') ?? g('SE');
       h2(CB, CA, SG);
       const metalBound = Boolean(SG && metalCoords.some((m) => vDist2(SG, m) <= 2.65 * 2.65));
-      if (SG && CB && !disulfide && !metalBound && orig !== 'CYX' && orig !== 'CYM') {
+      if (SG && CB && !disulfide && !covalentBound && !metalBound && orig !== 'CYX' && orig !== 'CYM') {
         if (pH < 8.3) {
           addH(placeSingleRotatableH(SG, CB, CA, LEN_SH, 96, checker, acceptors));
         } else {
           q -= 1;
         }
-      } else if (orig === 'CYM' || (metalBound && !disulfide && orig !== 'CYX')) {
+      } else if (orig === 'CYM' || (metalBound && !disulfide && !covalentBound && orig !== 'CYX')) {
         // Metal-coordinated cysteine is a deprotonated thiolate (S-, q = -1)
         q -= 1;
       }
@@ -1403,7 +1403,7 @@ function angleSumAround3(i, nbs, coords) {
   return a01 + a12 + a20;
 }
 
-export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = [], keepExistingH = false, fixedZeroHIndices = null, bridgingPhosphates = null } = {}) {
+export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = [], keepExistingH = false, fixedZeroHIndices = null, bridgingPhosphates = null, externalBonds = null } = {}) {
   // Keep heavy atoms (and optionally existing H)
   const heavyAtoms = ligand.atoms.filter((a) => a.element !== 'H');
   const existingH = ligand.atoms.filter((a) => a.element === 'H');
@@ -1524,12 +1524,14 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
     }
   }
 
+  const extCount = (idx) => externalBonds?.get(idx)?.length ?? 0;
+
   for (let i = 0; i < n; i++) {
-    const el = els[i], nbs = adj[i], deg = nbs.length;
+    const el = els[i], nbs = adj[i], extDeg = extCount(i), deg = nbs.length + extDeg;
     if (aromaticAtom[i]) { hyb[i] = 'sp2'; continue; }
     // When explicit _chem_comp_bond records cover every heavy bond of atom i, derive hybridization
     // directly from those bond orders instead of letting noisy X-ray angles misclassify sp3 methylenes.
-    if (deg > 0 && explicitBondKeys.size > 0 && nbs.every((j) => explicitBondKeys.has(bKey(i, j)))) {
+    if (nbs.length > 0 && extDeg === 0 && explicitBondKeys.size > 0 && nbs.every((j) => explicitBondKeys.has(bKey(i, j)))) {
       let maxOrd = 1;
       for (const j of nbs) {
         const ord = bondOrder.get(bKey(i, j)) ?? 1;
@@ -1539,7 +1541,7 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
       else if (maxOrd >= 1.5) hyb[i] = 'sp2';
       continue;
     }
-    if (deg === 2) {
+    if (deg === 2 && extDeg === 0) {
       const ang = meanAngleAround(i, nbs, coords);
       const hasPiBondLen = nbs.some((j) => {
         const d = vDist(coords[i], coords[j]);
@@ -1548,10 +1550,10 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
       });
       if (ang > 162 && hasPiBondLen) hyb[i] = 'sp';
       else if (ang > 115.5 && hasPiBondLen) hyb[i] = 'sp2';
-    } else if (deg === 3) {
+    } else if (deg === 3 && extDeg === 0) {
       const sum = angleSumAround3(i, nbs, coords);
       if (sum > 348) hyb[i] = 'sp2';
-    } else if (deg === 1) {
+    } else if (deg === 1 && extDeg === 0) {
       const j = nbs[0], d = vDist(coords[i], coords[j]);
       if ((el === 'N' && els[j] === 'C' && d < 1.21) || (el === 'C' && els[j] === 'C' && d < 1.24)) {
         hyb[i] = 'sp';
@@ -1570,7 +1572,7 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
   }
 
   // Recognize functional groups before general valence assignment
-  const terminalO = (idx) => els[idx] === 'O' && adj[idx].length === 1;
+  const terminalO = (idx) => els[idx] === 'O' && (adj[idx].length + extCount(idx)) === 1;
   for (let i = 0; i < n; i++) {
     const el = els[i], nbs = adj[i];
     // Carboxylate / carboxylic acid: C bonded to 2 terminal O's and 1 other atom
@@ -1615,39 +1617,62 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
         continue;
       }
     }
-    // Sulfone / sulfonamide / sulfoxide: S bonded to 1-2 terminal O's
-    if (el === 'S' && nbs.length >= 3) {
+    // Sulfone / sulfonamide / sulfoxide / sulfonate / sulfate / sulfinate / sulfite: S bonded to 1-4 terminal O's
+    if (el === 'S' && (nbs.length + extCount(i)) >= 3) {
       const termOs = nbs.filter(terminalO);
       if (termOs.length >= 1) {
         assignedH[i] = 0;
-        for (const o of termOs) {
-          assignedH[o] = 0;
-          formalCharges[o] = formalCharges[o] ?? 0;
-          bondOrder.set(bKey(i, o), 2);
+        const maxDoubleO = (nbs.length + extCount(i)) >= 4 ? 2 : 1;
+        const sorted = [...termOs].sort((a, b) => vDist(coords[i], coords[a]) - vDist(coords[i], coords[b]));
+        for (let k = 0; k < sorted.length; k++) {
+          const o = sorted[k];
+          if (k < maxDoubleO) {
+            assignedH[o] = 0;
+            formalCharges[o] = formalCharges[o] ?? 0;
+            bondOrder.set(bKey(i, o), 2);
+          } else {
+            if (formalCharges[o] !== null) {
+              assignedH[o] = formalCharges[o] < 0 ? 0 : 1;
+            } else if (pH >= 2.0) {
+              assignedH[o] = 0;
+              formalCharges[o] = -1;
+            } else {
+              assignedH[o] = 1;
+              formalCharges[o] = 0;
+            }
+            bondOrder.set(bKey(i, o), 1);
+          }
         }
         continue;
       }
     }
     // Phosphate / phosphonate / nucleic phosphodiester: P bonded to 4 O's (or 3 + inter-residue O3')
-    if (el === 'P' && (nbs.length === 4 || bridgingPhosphates?.has(i))) {
+    if (el === 'P' && (nbs.length + extCount(i) === 4 || bridgingPhosphates?.has(i))) {
       const termOs = nbs.filter(terminalO);
       if (termOs.length >= 1) {
         assignedH[i] = 0;
-        // Shortest P-O is P=O (neutral, 0 H); remaining terminal O's are -O- at pH 7.4
+        // Shortest P-O is P=O (neutral, 0 H); remaining terminal O's follow pKa ladder:
+        // - Inorganic orthophosphate (4 terminal O): pKa1=2.2, pKa2=7.2, pKa3=12.3 -> HPO4(2-) at pH 7.4
+        // - Phosphomonoester/diester (2-3 terminal O): deprotonated at pH >= 6.5
         const sorted = [...termOs].sort((a, b) => vDist(coords[i], coords[a]) - vDist(coords[i], coords[b]));
         assignedH[sorted[0]] = 0;
         formalCharges[sorted[0]] = 0;
         bondOrder.set(bKey(i, sorted[0]), 2);
+        const isOrthoPhosphate = termOs.length === 4 && nbs.length === 4 && extCount(i) === 0;
+        const orthoPkas = [0, 2.2, 7.2, 12.3];
         for (let k = 1; k < sorted.length; k++) {
           const o = sorted[k];
           if (formalCharges[o] !== null) {
             assignedH[o] = formalCharges[o] < 0 ? 0 : 1;
-          } else if (pH >= 6.5) {
-            assignedH[o] = 0;
-            formalCharges[o] = -1;
           } else {
-            assignedH[o] = 1;
-            formalCharges[o] = 0;
+            const pka = isOrthoPhosphate ? orthoPkas[k] : (k === 1 ? 1.5 : 6.5);
+            if (pH >= pka) {
+              assignedH[o] = 0;
+              formalCharges[o] = -1;
+            } else {
+              assignedH[o] = 1;
+              formalCharges[o] = 0;
+            }
           }
           bondOrder.set(bKey(i, o), 1);
         }
@@ -1700,7 +1725,7 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
   const ambiguousAromN = [];
   for (let i = 0; i < n; i++) {
     if (assignedH[i] >= 0) continue;
-    const el = els[i], nbs = adj[i], deg = nbs.length;
+    const el = els[i], nbs = adj[i], extDeg = extCount(i), deg = nbs.length + extDeg;
     let q = formalCharges[i];
     if (el === 'C') {
       q = q ?? 0;
@@ -1708,7 +1733,7 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
       if (aromaticAtom[i]) {
         assignedH[i] = Math.max(0, 3 - deg);
       } else {
-        let bo = 0;
+        let bo = extDeg;
         for (const j of nbs) bo += Math.round(bondOrder.get(bKey(i, j)) ?? 1);
         if (hyb[i] === 'sp2' && bo === deg && deg <= 2) bo = deg + 1;
         else if (hyb[i] === 'sp' && bo === deg && deg === 1) bo = 3;
@@ -1755,16 +1780,16 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
           formalCharges[i] = q;
           assignedH[i] = 0;
         } else if (q !== null) {
-          let bo = 0;
+          let bo = extDeg;
           for (const j of nbs) bo += Math.round(bondOrder.get(bKey(i, j)) ?? 1);
           assignedH[i] = Math.max(0, 3 + q - bo);
-        } else if (hyb[i] === 'sp' || adj.length === 0) {
+        } else if (hyb[i] === 'sp' || deg === 0) {
           formalCharges[i] = 0;
-          let bo = 0;
+          let bo = extDeg;
           for (const j of nbs) bo += Math.round(bondOrder.get(bKey(i, j)) ?? 1);
           assignedH[i] = Math.max(0, 3 - bo);
         } else {
-          let bo = 0;
+          let bo = extDeg;
           for (const j of nbs) bo += Math.round(bondOrder.get(bKey(i, j)) ?? 1);
           const isAliphaticAmine = !adjToPi && bo === deg && deg >= 1 && deg <= 3 && hyb[i] === 'sp3';
           if (isAliphaticAmine && pH <= 8.5) {
@@ -1782,23 +1807,28 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
       if (aromaticAtom[i]) {
         assignedH[i] = 0;
       } else {
-        let bo = 0;
+        let bo = extDeg;
         for (const j of nbs) bo += Math.round(bondOrder.get(bKey(i, j)) ?? 1);
         assignedH[i] = Math.max(0, 2 + q - bo);
       }
     } else if (el === 'S') {
-      q = q ?? 0;
+      // Tri-coordinated organic sulfonium (e.g. S-adenosylmethionine, R3S+): formal charge +1, 0 H
+      const extEntries = externalBonds?.get(i) ?? [];
+      const isSulfonium = !aromaticAtom[i] && deg === 3
+        && nbs.every((j) => els[j] === 'C')
+        && extEntries.every((e) => (e?.el ?? null) === 'C');
+      q = q ?? (isSulfonium ? 1 : 0);
       formalCharges[i] = q;
       if (aromaticAtom[i] || deg >= 2) assignedH[i] = 0;
       else {
-        let bo = 0;
+        let bo = extDeg;
         for (const j of nbs) bo += Math.round(bondOrder.get(bKey(i, j)) ?? 1);
         assignedH[i] = Math.max(0, 2 + q - bo);
       }
     } else if (el === 'P') {
       q = q ?? 0;
       formalCharges[i] = q;
-      let bo = 0;
+      let bo = extDeg;
       for (const j of nbs) bo += Math.round(bondOrder.get(bKey(i, j)) ?? 1);
       assignedH[i] = bo <= 3 ? Math.max(0, 3 + q - bo) : 0;
     } else if (el === 'B') {
@@ -1822,7 +1852,8 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
   let totalQ = formalCharges.reduce((s, v) => s + (v ?? 0), 0);
   let totalZ = els.reduce((s, el) => s + Math.max(0, symbols.indexOf(el)), 0);
   let totalH = assignedH.reduce((s, h) => s + Math.max(0, h), 0);
-  if (!fixedZeroHIndices?.length && Math.abs(totalZ + totalH - totalQ) % 2 === 1) {
+  const extBondTotal = externalBonds ? [...externalBonds.values()].reduce((s, arr) => s + arr.length, 0) : 0;
+  if (!fixedZeroHIndices?.length && Math.abs(totalZ + totalH + extBondTotal - totalQ) % 2 === 1) {
     // Prefer resolving an ambiguous aromatic N or an sp2 C with degree 2
     let fixed = false;
     for (const idx of ambiguousAromN) {
@@ -1878,7 +1909,11 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
   for (let i = 0; i < n; i++) {
     const nh = assignedH[i];
     if (nh <= 0) continue;
-    const el = els[i], c = coords[i], nbs = adj[i], deg = nbs.length;
+    const el = els[i], c = coords[i], nbs = adj[i];
+    const extEntries = externalBonds?.get(i) || [];
+    const extCoords = extEntries.map((e) => (Array.isArray(e) ? e : e.coord));
+    const nbCoords = [...nbs.map((j) => coords[j]), ...extCoords];
+    const deg = nbCoords.length;
     const hLen = el === 'O' ? LEN_OH
       : el === 'N' ? LEN_NH
       : el === 'S' ? LEN_SH
@@ -1897,23 +1932,23 @@ export function protonateLigand(ligand, { pH = 7.4, checker = null, acceptors = 
     }
 
     if (deg === 3 && nh === 1) {
-      pushH(placeSp3OneH(c, coords[nbs[0]], coords[nbs[1]], coords[nbs[2]], hLen), i);
+      pushH(placeSp3OneH(c, nbCoords[0], nbCoords[1], nbCoords[2], hLen), i);
     } else if (deg === 2 && nh === 1) {
       if (hyb[i] === 'sp2' || aromaticAtom[i]) {
-        pushH(placeTrigonalH(c, coords[nbs[0]], coords[nbs[1]], hLen), i);
+        pushH(placeTrigonalH(c, nbCoords[0], nbCoords[1], hLen), i);
       } else {
         // Tetrahedral 1 H (e.g. secondary amine R2NH): pick best of the two tetrahedral slots
-        const [p1, p2] = placeSp3TwoH(c, coords[nbs[0]], coords[nbs[1]], hLen, localChecker);
+        const [p1, p2] = placeSp3TwoH(c, nbCoords[0], nbCoords[1], hLen, localChecker);
         const d1 = localChecker.minDistExcludingParent(p1, c);
         const d2 = localChecker.minDistExcludingParent(p2, c);
         pushH(d1 >= d2 ? p1 : p2, i);
       }
     } else if (deg === 2 && nh === 2) {
-      for (const p of placeSp3TwoH(c, coords[nbs[0]], coords[nbs[1]], hLen, localChecker)) pushH(p, i);
+      for (const p of placeSp3TwoH(c, nbCoords[0], nbCoords[1], hLen, localChecker)) pushH(p, i);
     } else if (deg === 1) {
       const bIdx = nbs[0];
-      const bCoord = coords[bIdx];
-      const refIdx = adj[bIdx].find((k) => k !== i);
+      const bCoord = nbCoords[0];
+      const refIdx = bIdx != null ? adj[bIdx].find((k) => k !== i) : null;
       const refCoord = refIdx != null ? coords[refIdx] : null;
       if (nh === 1) {
         if (hyb[i] === 'sp') {
@@ -2053,6 +2088,7 @@ export function protonateBiomol(parsed, options = {}) {
       if (a.element === 'H') continue;
       allHeavyCoords.push(a.coord);
       if (a.element === 'O' || a.element === 'N') acceptors.push(a.coord);
+      if (METAL_ELEMENTS.has(a.element)) metalCoords.push(a.coord);
     }
   }
   if (includeIons) {
@@ -2101,6 +2137,64 @@ export function protonateBiomol(parsed, options = {}) {
       b: `${cysSGs[j].res.chainId}:${cysSGs[j].res.resName}${cysSGs[j].res.seqId}`,
       distA: Math.sqrt(d2),
     });
+  }
+
+  // Detect cross-entity covalent links:
+  // - Protein CYS.SG <-> ligand thioethers (e.g. cytochrome c heme c; sidechain H suppression is matched on CYS.SG)
+  // - Inter-ligand covalent bridges (e.g. glycosidic O-C links between NAG/BMA/MAN sugar rings)
+  const NUCLEIC_RES = new Set(['DA', 'DT', 'DG', 'DC', 'DI', 'DU', 'A', 'U', 'G', 'C', 'I']);
+  const covalentCysSet = new Set();
+  const externalBondsByLig = new Map(); // li -> Map<heavyIdx, Array<{ coord, el }>>
+  const addExtBond = (li, hi, coord, el) => {
+    let m = externalBondsByLig.get(li);
+    if (!m) { m = new Map(); externalBondsByLig.set(li, m); }
+    let arr = m.get(hi);
+    if (!arr) { arr = []; m.set(hi, arr); }
+    arr.push({ coord, el });
+  };
+  const ligHeavyList = parsed.ligands.map((lig) => lig.atoms.filter((a) => a.element !== 'H'));
+  const polyCysSGs = [];
+  for (const chain of parsed.chains) {
+    for (const res of chain.residues) {
+      if (res.resName !== 'CYS') continue;
+      for (const a of res.atoms) {
+        if (a.atomName.toUpperCase() === 'SG') {
+          polyCysSGs.push({ res, atom: a, rad: covalentRadii[a.element] ?? 1.05 });
+        }
+      }
+    }
+  }
+  for (let li = 0; li < parsed.ligands.length; li++) {
+    const lig = parsed.ligands[li];
+    if (NUCLEIC_RES.has(String(lig.resName || '').toUpperCase())) continue;
+    const hAtoms = ligHeavyList[li];
+    for (let hi = 0; hi < hAtoms.length; hi++) {
+      const la = hAtoms[hi];
+      if (METAL_ELEMENTS.has(la.element)) continue;
+      const rL = covalentRadii[la.element] ?? 0.77;
+      for (const { res, atom: pa, rad: rP } of polyCysSGs) {
+        const d2 = vDist2(la.coord, pa.coord);
+        if (d2 < 2.2 * 2.2 && isCovalentBond(la.element, pa.element, d2, rL, rP)) {
+          addExtBond(li, hi, pa.coord, pa.element);
+          covalentCysSet.add(res);
+        }
+      }
+      // Inter-ligand covalent links (e.g. glycosidic O-C bridges between NAG/BMA/MAN sugar rings)
+      for (let lj = li + 1; lj < parsed.ligands.length; lj++) {
+        if (NUCLEIC_RES.has(String(parsed.ligands[lj].resName || '').toUpperCase())) continue;
+        const oAtoms = ligHeavyList[lj];
+        for (let hj = 0; hj < oAtoms.length; hj++) {
+          const oa = oAtoms[hj];
+          if (METAL_ELEMENTS.has(oa.element)) continue;
+          const rO = covalentRadii[oa.element] ?? 0.77;
+          const d2 = vDist2(la.coord, oa.coord);
+          if (d2 < 2.2 * 2.2 && isCovalentBond(la.element, oa.element, d2, rL, rO)) {
+            addExtBond(li, hi, oa.coord, oa.element);
+            addExtBond(lj, hj, la.coord, la.element);
+          }
+        }
+      }
+    }
   }
 
   const elements = [];
@@ -2254,7 +2348,7 @@ export function protonateBiomol(parsed, options = {}) {
         // Sidechain hydrogens & charge
         chainQ += protonateSidechain(
           res,
-          { pH, disulfide: disulfideSet.has(res), checker, acceptors, histidineState, metalCoords },
+          { pH, disulfide: disulfideSet.has(res), covalentBound: covalentCysSet.has(res), checker, acceptors, histidineState, metalCoords },
           pushH,
         );
 
@@ -2297,7 +2391,6 @@ export function protonateBiomol(parsed, options = {}) {
   }
 
   // 2. Protonate bound HETATM ligands (and inter-residue phosphodiesters on nucleic acids)
-  const NUCLEIC_RES = new Set(['DA', 'DT', 'DG', 'DC', 'DI', 'DU', 'A', 'U', 'G', 'C', 'I']);
   const nucP = [];
   const nucO3 = [];
   for (let li = 0; li < parsed.ligands.length; li++) {
@@ -2313,7 +2406,7 @@ export function protonateBiomol(parsed, options = {}) {
   for (let li = 0; li < parsed.ligands.length; li++) {
     const lig = parsed.ligands[li];
     const startIdx = elements.length;
-    const ligHeavyAtoms = lig.atoms.filter((a) => a.element !== 'H');
+    const ligHeavyAtoms = ligHeavyList[li];
     let fixedZeroHIndices = null;
     let bridgingPhosphates = null;
     if (NUCLEIC_RES.has(String(lig.resName || '').toUpperCase()) && nucP.length && nucO3.length) {
@@ -2331,7 +2424,8 @@ export function protonateBiomol(parsed, options = {}) {
         }
       }
     }
-    const resLig = protonateLigand(lig, { pH, checker, acceptors, keepExistingH, fixedZeroHIndices, bridgingPhosphates });
+    const externalBonds = externalBondsByLig.get(li) ?? null;
+    const resLig = protonateLigand(lig, { pH, checker, acceptors, keepExistingH, fixedZeroHIndices, bridgingPhosphates, externalBonds });
     for (let i = 0; i < resLig.elements.length; i++) {
       elements.push(resLig.elements[i]);
       coordinates.push(resLig.coordinates[i]);
@@ -2434,20 +2528,28 @@ export function protonateBiomol(parsed, options = {}) {
     }
   }
 
-  // Detect primary metal-ligand coordination shell (N/O/S donors within 2.70 Å)
+  // Detect primary metal-ligand coordination shell (N/O/S donors within 2.70 Å) for both ions and prosthetic metals
   const metalCoordinations = [];
   const coordDonors = new Set(['N', 'O', 'S']);
+  const metalCenters = [];
   for (const ion of ionReports) {
-    if (!METAL_ELEMENTS.has(ion.element)) continue;
-    const mc = coordinates[ion.index];
+    if (METAL_ELEMENTS.has(ion.element)) metalCenters.push({ index: ion.index, element: ion.element, key: ion.key });
+  }
+  for (const lr of ligandReports) {
+    for (const idx of lr.indices) {
+      if (METAL_ELEMENTS.has(elements[idx])) metalCenters.push({ index: idx, element: elements[idx], key: lr.key });
+    }
+  }
+  for (const mcCenter of metalCenters) {
+    const mc = coordinates[mcCenter.index];
     for (let j = 0; j < elements.length; j++) {
-      if (j === ion.index || !coordDonors.has(elements[j])) continue;
+      if (j === mcCenter.index || !coordDonors.has(elements[j])) continue;
       const d2 = vDist2(mc, coordinates[j]);
       if (d2 <= 2.70 * 2.70) {
         metalCoordinations.push({
-          metalIndex: ion.index,
-          metalElement: ion.element,
-          metalKey: ion.key,
+          metalIndex: mcCenter.index,
+          metalElement: mcCenter.element,
+          metalKey: mcCenter.key,
           ligIndex: j,
           ligElement: elements[j],
           ligLabel: atomLabels[j] || `${elements[j]}${j + 1}`,
@@ -2585,6 +2687,11 @@ export async function relaxHydrogensConstrained(
     let f = maskedForces(state.forces);
     let fmaxH = maxAtomNormMasked(f, mask);
     let step = 0;
+    const frames = [triplesFromFlat(x)];
+    const frame_steps = [0];
+    const energies = [initialEnergy];
+    const fmax_trace = [fmaxH];
+    const frameStride = Math.max(1, Math.ceil(Math.max(1, steps) / Math.max(20, Math.floor(200000 / Math.max(1, n)))));
 
     if (freeCount > 0 && fmaxH > fmax) {
       const history = [];
@@ -2629,6 +2736,13 @@ export async function relaxHydrogensConstrained(
         f = maskedForces(state.forces);
         fmaxH = maxAtomNormMasked(f, mask);
         step++;
+        const stepCoords = triplesFromFlat(x);
+        if (step % frameStride === 0 || step === steps || fmaxH <= fmax) {
+          frames.push(stepCoords);
+          frame_steps.push(step);
+          energies.push(state.energy);
+          fmax_trace.push(fmaxH);
+        }
         onProgress?.({
           step,
           total: steps,
@@ -2636,14 +2750,25 @@ export async function relaxHydrogensConstrained(
           deltaE_kcal: (state.energy - initialEnergy) * EV_TO_KCAL_MOL,
           fmaxH,
           fmaxAll: maxAtomNormMasked(state.forces, null),
-          coordinates: triplesFromFlat(x),
+          coordinates: stepCoords,
         });
       }
     }
 
+    const finalCoords = triplesFromFlat(x);
+    if (frame_steps[frame_steps.length - 1] !== step) {
+      frames.push(finalCoords);
+      frame_steps.push(step);
+      energies.push(state.energy);
+      fmax_trace.push(fmaxH);
+    }
     const elapsed_s = ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) / 1000;
     return {
-      coordinates: triplesFromFlat(x),
+      coordinates: finalCoords,
+      frames,
+      frame_steps,
+      energies,
+      fmax_trace,
       initialEnergy,
       finalEnergy: state.energy,
       deltaE_kcal: (state.energy - initialEnergy) * EV_TO_KCAL_MOL,
@@ -2707,6 +2832,25 @@ export async function relaxDesignStructure(
     let stepsRun = 0;
     let lastState = initialState;
 
+    const maxFrames = Math.max(25, Math.min(200, Math.floor(250000 / Math.max(1, n))));
+    const frameStride = Math.max(1, Math.ceil(Math.max(1, totalSteps) / maxFrames));
+    const frames = [curCoords.map((p) => [...p])];
+    const frame_steps = [0];
+    const energies = [initialEnergy];
+    const fmax_trace = [initialFmax];
+    const pushFrame = (stepNum, coordsArr, energyVal, fmaxVal) => {
+      if (frame_steps[frame_steps.length - 1] === stepNum) {
+        frames[frames.length - 1] = coordsArr;
+        energies[energies.length - 1] = energyVal;
+        fmax_trace[fmax_trace.length - 1] = fmaxVal;
+        return;
+      }
+      frames.push(coordsArr);
+      frame_steps.push(stepNum);
+      energies.push(energyVal);
+      fmax_trace.push(fmaxVal);
+    };
+
     // Phase 1 (optional): Constrained solvent/H relaxation keeping solute heavy atoms fixed
     if (constrainedSteps > 0 && fixedMask) {
       const p1 = await relaxHydrogensConstrained(
@@ -2721,6 +2865,9 @@ export async function relaxDesignStructure(
           evaluator: evaluate,
           control,
           onProgress: (p) => {
+            if (p.coordinates && (p.step % frameStride === 0 || p.step === constrainedSteps)) {
+              pushFrame(p.step, p.coordinates, p.energy, p.fmaxAll ?? p.fmaxH);
+            }
             onProgress?.({
               phase: 'constrained',
               step: p.step,
@@ -2736,12 +2883,14 @@ export async function relaxDesignStructure(
       curCoords = p1.coordinates;
       stepsRun += p1.stepsRun;
       lastState = await evaluate(Float64Array.from(curCoords.flat()));
+      pushFrame(stepsRun, curCoords.map((p) => [...p]), lastState.energy, maxAtomNormMasked(lastState.forces, null));
     }
 
     // Phase 2: All-atom L-BFGS (WebGPU single-submission fast path when available)
     if (steps > 0 && maxAtomNormMasked(lastState.forces, null) > fmax && !control?.isCancelled?.()) {
       const x = Float64Array.from(curCoords.flat());
       const gpu = lastState.engine === 'webgpu' ? await evaluate.webgpu?.() : null;
+      const preP2Len = frames.length;
       let ranGpu = false;
       if (gpu?.optimize) {
         try {
@@ -2751,18 +2900,21 @@ export async function relaxDesignStructure(
             forces: lastState.forces,
             steps,
             fmax,
-            record: (s) => s === steps || s % 5 === 0,
+            record: (s) => s === steps || s % frameStride === 0,
             ...control,
           }, (frame) => {
             lastFrame = frame;
+            const frameCoords = triplesFromFlat(frame.x);
+            const frameFmax = maxAtomNormMasked(frame.forces, null);
+            pushFrame(stepsRun + frame.step, frameCoords, frame.energy, frameFmax);
             onProgress?.({
               phase: 'all-atom',
               step: stepsRun + frame.step,
               total: totalSteps,
               energy: frame.energy,
               deltaE_kcal: (frame.energy - initialEnergy) * EV_TO_KCAL_MOL,
-              fmax: maxAtomNormMasked(frame.forces, null),
-              coordinates: triplesFromFlat(frame.x),
+              fmax: frameFmax,
+              coordinates: frameCoords,
             });
           });
           if (lastFrame) {
@@ -2783,6 +2935,10 @@ export async function relaxDesignStructure(
         }
       }
       if (!ranGpu) {
+        frames.length = preP2Len;
+        frame_steps.length = preP2Len;
+        energies.length = preP2Len;
+        fmax_trace.length = preP2Len;
         const zeroMask = new Uint8Array(n);
         const p2 = await relaxHydrogensConstrained(
           { ...structure, coordinates: curCoords },
@@ -2796,6 +2952,9 @@ export async function relaxDesignStructure(
             evaluator: evaluate,
             control,
             onProgress: (p) => {
+              if (p.coordinates && (p.step % frameStride === 0 || p.step === steps)) {
+                pushFrame(stepsRun + p.step, p.coordinates, p.energy, p.fmaxAll ?? p.fmaxH);
+              }
               onProgress?.({
                 phase: 'all-atom',
                 step: stepsRun + p.step,
@@ -2824,6 +2983,7 @@ export async function relaxDesignStructure(
     }
     const heavyRmsdA = heavyN > 0 ? Math.sqrt(sumSq / heavyN) : 0;
     const finalFmax = maxAtomNormMasked(lastState.forces, null);
+    pushFrame(stepsRun, curCoords.map((p) => [...p]), lastState.energy, finalFmax);
     const elapsed_s = ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) / 1000;
     const metalBefore = structure.biomol?.metalCoordinations?.length
       ? measureMetalCoordinations(ref, structure.biomol.metalCoordinations)
@@ -2834,6 +2994,10 @@ export async function relaxDesignStructure(
 
     return {
       coordinates: curCoords,
+      frames,
+      frame_steps,
+      energies,
+      fmax_trace,
       initialEnergy,
       finalEnergy: lastState.energy,
       deltaE_kcal: (lastState.energy - initialEnergy) * EV_TO_KCAL_MOL,
